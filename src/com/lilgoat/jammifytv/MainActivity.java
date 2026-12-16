@@ -52,6 +52,8 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -2997,6 +2999,83 @@ public class MainActivity extends Activity {
     // Carrega mais topicos ao rolar; no fim do catalogo de topicos
     // volta paginando (skip) os generos. Nada repete na sessao:
     // feedSeenVideos guarda tudo que ja apareceu nesta tela.
+    // Doramas curados (so catalogo/recomendacao; capas e dados
+    // vem do Cinemeta na hora, nada hospedado no app). Ordem =
+    // fama/popularidade, classicos e atuais misturados.
+    static final String[] DORAMAS_FAMOSOS = {
+        "Squid Game", "Crash Landing on You", "Queen of Tears",
+        "Goblin", "Descendants of the Sun", "Reply 1988",
+        "Hospital Playlist", "Vincenzo", "Itaewon Class",
+        "Hotel Del Luna", "Business Proposal", "Our Beloved Summer",
+        "Twenty-Five Twenty-One", "Hometown Cha-Cha-Cha",
+        "It's Okay to Not Be Okay", "My Demon",
+        "The King's Affection", "Lovely Runner",
+        "Marry My Husband", "Boys Over Flowers", "The Heirs",
+        "My Love from the Star", "W: Two Worlds Apart",
+        "Strong Woman Do Bong-soon",
+        "What's Wrong with Secretary Kim", "Start-Up",
+        "Move to Heaven", "Extraordinary Attorney Woo",
+        "All of Us Are Dead", "Sweet Home", "The Glory",
+        "King the Land", "Alchemy of Souls", "Mr. Queen",
+        "True Beauty", "Nevertheless", "Pinocchio",
+        "Weightlifting Fairy Kim Bok-joo", "Fight for My Way",
+        "Because This Is My First Life"};
+    static final String[] DORAMAS_NETFLIX = {
+        "Squid Game", "All of Us Are Dead", "Sweet Home",
+        "The Glory", "My Name", "D.P.", "Hellbound",
+        "Extraordinary Attorney Woo", "Business Proposal",
+        "Crash Landing on You", "Queen of Tears",
+        "Hometown Cha-Cha-Cha", "Twenty-Five Twenty-One",
+        "Our Beloved Summer", "My Demon", "King the Land",
+        "Gyeongseong Creature", "Parasyte: The Grey",
+        "Mask Girl", "Celebrity", "The Silent Sea",
+        "Juvenile Justice", "Love Alarm", "Nevertheless",
+        "Little Women", "Narco-Saints", "Money Heist: Korea",
+        "Crash Course in Romance", "Doctor Slump",
+        "The 8 Show", "Hierarchy", "Mr. Plankton",
+        "When the Phone Rings", "The Trunk",
+        "See You in My 19th Life", "A Time Called You",
+        "Doona!", "Daily Dose of Sunshine", "Song of the Bandits",
+        "The Good Bad Mother"};
+    // Busca cada titulo no catalogo e monta a fileira na ordem
+    // curada (quem nao achar no catalogo simplesmente nao entra).
+    void loadDoramaRow(final LinearLayout slot, final String title,
+            final String[] titles, final Runnable done) {
+        final Item[] found = new Item[titles.length];
+        final int[] left = {titles.length};
+        for (int i = 0; i < titles.length; i++) {
+            final int at = i;
+            final String want = titles[i];
+            String url = "https://v3-cinemeta.strem.io/catalog/series"
+                + "/top/search=" + enc(want) + ".json";
+            getJson(url, new Cb<JSONObject>() { public void ok(JSONObject o) {
+                try {
+                    JSONArray metas = o == null ? null
+                        : o.optJSONArray("metas");
+                    Item best = null;
+                    if (metas != null) for (int j = 0; j < metas.length(); j++) {
+                        Item it = parseMeta(metas.optJSONObject(j), "series");
+                        if (it.id.isEmpty() || it.image.isEmpty()) continue;
+                        if (best == null) best = it;
+                        String a = it.title.toLowerCase(Locale.US);
+                        String b = want.toLowerCase(Locale.US);
+                        if (a.equals(b) || a.startsWith(b)) { best = it; break; }
+                    }
+                    found[at] = best;
+                } catch (Exception ignored) {}
+                if (--left[0] == 0) {
+                    if (screen.equals("lilcine")) {
+                        List<Item> row = new ArrayList<>();
+                        Set<String> seen = new HashSet<>();
+                        for (Item it : found)
+                            if (it != null && seen.add(it.id)) row.add(it);
+                        if (!row.isEmpty()) addPosterRow(slot, title, row);
+                    }
+                    done.run();
+                }
+            }});
+        }
+    }
     void attachInfiniteCine(final ScrollView sv, LinearLayout body) {
         body.addView(sectionTitle("Descobrir"));
         final LinearLayout grid = col();
@@ -3017,6 +3096,8 @@ public class MainActivity extends Activity {
         String[][] all = {
             {"Filmes em alta", "movie", ""},
             {"Séries em alta", "series", ""},
+            {"Doramas mais famosos", "series", "doramas:famosos"},
+            {"Doramas da Netflix", "series", "doramas:netflix"},
             {"Doramas e K-dramas", "series", "search:korean"},
             {"Ação", "movie", "Action"},
             {"Séries de ação", "series", "Action"},
@@ -3081,6 +3162,21 @@ public class MainActivity extends Activity {
                 final String type = topic[1], spec = topic[2];
                 final String key = type + "|" + spec;
                 int skip = skips.containsKey(key) ? skips.get(key) : 0;
+                if (spec.startsWith("doramas:")) {
+                    if (round > 0) continue;
+                    final LinearLayout dslot = col();
+                    grid.addView(dslot);
+                    inFlight[0]++;
+                    final String dtitle = topic[0];
+                    loadDoramaRow(dslot, dtitle,
+                        spec.equals("doramas:netflix")
+                            ? DORAMAS_NETFLIX : DORAMAS_FAMOSOS,
+                        new Runnable() { public void run() {
+                            inFlight[0]--;
+                            if (inFlight[0] == 0) loadSlot.removeAllViews();
+                        }});
+                    continue;
+                }
                 String url;
                 if (spec.startsWith("search:")) {
                     if (round > 0) continue; // busca nao pagina
@@ -10879,7 +10975,8 @@ public class MainActivity extends Activity {
         if (itemsIn.isEmpty()) return;
         List<Item> items = new ArrayList<>(itemsIn);
         if (taste != null && taste.enabled() && taste.hasTaste()
-                && !title.startsWith("Continuar")) {
+                && !title.startsWith("Continuar")
+                && !title.startsWith("Doramas")) {
             Collections.sort(items, new Comparator<Item>() {
                 public int compare(Item a, Item b) {
                     double d = taste.scoreVideo(b.title, b.extra) - taste.scoreVideo(a.title, a.extra);

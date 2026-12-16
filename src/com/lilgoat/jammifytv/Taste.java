@@ -174,11 +174,11 @@ public class Taste {
                 else if (!profiles.isEmpty()) profileId = profiles.get(0)[0];
             } catch (Exception ignored) {
                 if (profiles.isEmpty())
-                    profiles.add(new String[]{"perfil1", "Perfil 1", "0"});
+                    profiles.add(new String[]{"perfil1", "Perfil 1", "0", "0"});
                 profileId = profiles.get(0)[0];
             }
         } else {
-            profiles.add(new String[]{"perfil1", "Perfil 1", "0"});
+            profiles.add(new String[]{"perfil1", "Perfil 1", "0", "0"});
         }
         load();
     }
@@ -194,7 +194,8 @@ public class Taste {
                     if (o == null || o.optString("id").isEmpty()) continue;
                     profiles.add(new String[]{o.optString("id"),
                         o.optString("name", "Perfil"),
-                        String.valueOf(o.optInt("color", 0))});
+                        String.valueOf(o.optInt("color", 0)),
+                        String.valueOf(o.optLong("updatedAt", 0))});
                 }
             } catch (Exception ignored) { profiles.clear(); }
         }
@@ -220,13 +221,13 @@ public class Taste {
             n++;
             String newId = "perfil" + n;
             profiles.add(new String[]{newId, "Perfil " + n,
-                String.valueOf((n - 1) % PROFILE_COLORS.length)});
+                String.valueOf((n - 1) % PROFILE_COLORS.length), "0"});
             if (taste != null && !taste.isEmpty())
                 ed.putString("taste_" + newId, taste);
             if (oldId.equals(active)) profileId = newId;
         }
         if (profiles.isEmpty())
-            profiles.add(new String[]{"perfil1", "Perfil 1", "0"});
+            profiles.add(new String[]{"perfil1", "Perfil 1", "0", "0"});
         for (String oldId : oldIds)
             if (!GUEST_ID.equals(oldId)) ed.remove("taste_" + oldId);
         ed.apply();
@@ -237,7 +238,7 @@ public class Taste {
 
     private void ensureGuest() {
         if (indexOfProfile(GUEST_ID) < 0)
-            profiles.add(new String[]{GUEST_ID, "Convidado", "3"});
+            profiles.add(new String[]{GUEST_ID, "Convidado", "3", "0"});
     }
 
     private void saveProfiles() {
@@ -248,6 +249,7 @@ public class Taste {
                 JSONObject o = new JSONObject();
                 o.put("id", p[0]); o.put("name", p[1]);
                 o.put("color", Integer.parseInt(p[2]));
+                o.put("updatedAt", p.length > 3 ? Long.parseLong(p[3]) : 0);
                 a.put(o);
             }
             prefs.edit().putString(PREF_PROFILES, a.toString()).apply();
@@ -292,7 +294,8 @@ public class Taste {
             ? profiles.size() % PROFILE_COLORS.length : color;
         // Insere antes do Convidado.
         int at = indexOfProfile(GUEST_ID);
-        String[] p = new String[]{id, clean, String.valueOf(c)};
+        String[] p = new String[]{id, clean, String.valueOf(c),
+            String.valueOf(System.currentTimeMillis())};
         if (at >= 0) profiles.add(at, p); else profiles.add(p);
         saveProfiles();
         setProfile(id);
@@ -306,6 +309,8 @@ public class Taste {
         if (i < 0 || clean.isEmpty()) return false;
         if (clean.length() > 24) clean = clean.substring(0, 24);
         profiles.get(i)[1] = clean;
+        if (profiles.get(i).length > 3)
+            profiles.get(i)[3] = String.valueOf(System.currentTimeMillis());
         saveProfiles();
         return true;
     }
@@ -314,6 +319,8 @@ public class Taste {
         int i = indexOfProfile(id);
         if (i < 0 || color < 0 || color >= PROFILE_COLORS.length) return false;
         profiles.get(i)[2] = String.valueOf(color);
+        if (profiles.get(i).length > 3)
+            profiles.get(i)[3] = String.valueOf(System.currentTimeMillis());
         saveProfiles();
         return true;
     }
@@ -324,7 +331,20 @@ public class Taste {
         int i = indexOfProfile(id);
         if (i < 0) return false;
         profiles.remove(i);
-        if (prefs != null) prefs.edit().remove("taste_" + id).apply();
+        if (prefs != null) {
+            // Lápide da exclusão: sem isso a sincronização traria o
+            // perfil de volta do outro aparelho.
+            try {
+                org.json.JSONObject tomb = new org.json.JSONObject(
+                    prefs.getString("taste_profiles_deleted", "{}"));
+                tomb.put(id, System.currentTimeMillis());
+                prefs.edit().remove("taste_" + id)
+                    .putString("taste_profiles_deleted", tomb.toString())
+                    .apply();
+            } catch (Exception ignored) {
+                prefs.edit().remove("taste_" + id).apply();
+            }
+        }
         saveProfiles();
         if (id.equals(profileId)) setProfile(profiles.get(0)[0]);
         return true;

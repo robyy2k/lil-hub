@@ -97,6 +97,10 @@ class HubFeatures {
     volatile int qrGeneration = 0;
     String pendingQrUri = "";
     long lastAutoSyncAt = 0;
+    volatile boolean applyingRemote = false;
+    volatile long syncPendingAt = 0;
+    final Map<String, String> lastKnownLists = new HashMap<>();
+    SharedPreferences.OnSharedPreferenceChangeListener prefsListener;
     List<JSONObject> epgProgrammes; // cache em memoria
     Map<String, String> epgChannelNames;
 
@@ -106,6 +110,13 @@ class HubFeatures {
         // Conta agora e so Firebase: servidor proprio e pareamento
         // local sairam da interface e nao sobem mais em segundo plano.
         applyEqualizer();
+        snapshotLists();
+        prefsListener = new SharedPreferences.OnSharedPreferenceChangeListener() {
+            public void onSharedPreferenceChanged(SharedPreferences sp, String key) {
+                onLocalDataChanged(key);
+            }
+        };
+        a.prefs.registerOnSharedPreferenceChangeListener(prefsListener);
         handleIntent(a.getIntent());
         lastAutoSyncAt = System.currentTimeMillis();
         if (a.prefs.getBoolean("fb_sync_auto", true) && firebaseLogged())
@@ -123,13 +134,20 @@ class HubFeatures {
         try { crossfadeTick(); } catch (Exception ignored) {}
         try { applyEqualizer(); } catch (Exception ignored) {}
         long now = System.currentTimeMillis();
-        // Logado: guarda addons/configuracoes/progressos na conta
-        // sozinho a cada 5 min (alem de ao abrir, ao sair do app
-        // e ao deslogar), sem a pessoa precisar apertar nada.
+        // Logado: sincroniza nos dois sentidos sozinho a cada
+        // 2 min (alem de ao abrir e logo apos qualquer mudanca),
+        // sem a pessoa precisar apertar nada. Antes era so upload
+        // com "local vence": o aparelho aberto nunca recebia o
+        // que o outro criava e ainda apagava a novidade da conta.
         if (firebaseLogged() && a.prefs.getBoolean("fb_sync_auto", true)
-                && now - lastAutoSyncAt > 5 * 60 * 1000) {
+                && now - lastAutoSyncAt > 2 * 60 * 1000) {
             lastAutoSyncAt = now;
-            firebaseSyncUpload();
+            firebaseSyncNow(false);
+        }
+        if (syncPendingAt > 0 && now >= syncPendingAt) {
+            syncPendingAt = 0;
+            lastAutoSyncAt = now;
+            firebaseSyncNow(false);
         }
         if (now - lastReminderCheck > 30000) {
             lastReminderCheck = now;
@@ -157,12 +175,90 @@ class HubFeatures {
         for (String k : ks) SECRET_KEYS.add(k);
     }
     boolean deviceKey(String k) {
+        // So deste aparelho: sessao, perfil ATIVO (cada aparelho
+        // fica no perfil que a pessoa escolheu nele; a lista de
+        // perfis sincroniza), caches de rede/fonte e avisos.
+        // A fila (queue_state/index) sincroniza: da pra continuar
+        // no outro aparelho de onde parou.
         return k.startsWith("sync_") || k.startsWith("fb_")
             || k.startsWith("remote_")
             || k.startsWith("oauth_") || k.startsWith("last_crash")
-            || k.startsWith("proxy_") || k.equals("queue_state")
+            || k.startsWith("proxy_") || k.startsWith("upd_")
+            || k.startsWith("goodsrc_") || k.startsWith("addons_defaults_")
+            || k.equals("taste_profile") || k.equals("tv_dead_urls")
             || k.equals("pluto_client_id") || k.equals("sc_client_id")
             || k.equals("epg_cache_at") || k.equals("sleep_deadline");
+    }
+    static final String[] UNION_KEYS = {"liked", "history",
+        "jam_mylist", "jam_favorites"};
+    void snapshotLists() {
+        for (String k : UNION_KEYS)
+            lastKnownLists.put(k, a.prefs.getString(k, "[]"));
+        lastKnownLists.put("playlists", a.prefs.getString("playlists", "{}"));
+    }
+    // Qualquer mudanca local relevante agenda um sync em ~6s
+    // (debounce) e marca a hora da mudanca p/ o "mais recente
+    // vence" ser de verdade. Exclusoes em listas viram lapides,
+    // senao a uniao traria o item apagado de volta.
+    void onLocalDataChanged(String key) {
+        if (applyingRemote || key == null) return;
+        if (key.equals("lilhub_tombstones") || key.equals("lilhub_readded")
+                || key.equals("taste_profiles_deleted")) return;
+        boolean isList = key.equals("playlists");
+        for (String k : UNION_KEYS) if (k.equals(key)) isList = true;
+        if (isList) recordListDiff(key);
+        if (deviceKey(key)) return;
+        a.prefs.edit().putLong("fb_data_changed_at",
+            System.currentTimeMillis()).apply();
+        if (key.equals("queue_state") || key.equals("queue_index")) return;
+        if (firebaseLogged() && a.prefs.getBoolean("fb_sync_auto", true))
+            syncPendingAt = System.currentTimeMillis() + 6000;
+    }
+    Set<String> itemIds(String json, boolean playlists) {
+        Set<String> out = new HashSet<>();
+        try {
+            if (playlists) {
+                JSONObject o = new JSONObject(json == null ? "{}" : json);
+                Iterator<String> it = o.keys();
+                while (it.hasNext()) out.add(it.next());
+            } else {
+                JSONArray arr = new JSONArray(json == null ? "[]" : json);
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject o = arr.optJSONObject(i);
+                    if (o != null) out.add(o.optString("id") + "|"
+                        + o.optString("title"));
+                }
+            }
+        } catch (Exception ignored) {}
+        return out;
+    }
+    void recordListDiff(String key) {
+        try {
+            boolean pl = key.equals("playlists");
+            String nowJson = a.prefs.getString(key, pl ? "{}" : "[]");
+            Set<String> before = itemIds(lastKnownLists.get(key), pl);
+            Set<String> after = itemIds(nowJson, pl);
+            lastKnownLists.put(key, nowJson);
+            long now = System.currentTimeMillis();
+            JSONObject tomb = new JSONObject(
+                a.prefs.getString("lilhub_tombstones", "{}"));
+            JSONObject readded = new JSONObject(
+                a.prefs.getString("lilhub_readded", "{}"));
+            JSONObject tk = tomb.optJSONObject(key);
+            if (tk == null) { tk = new JSONObject(); tomb.put(key, tk); }
+            JSONObject rk = readded.optJSONObject(key);
+            if (rk == null) { rk = new JSONObject(); readded.put(key, rk); }
+            boolean changed = false;
+            for (String id : before) if (!after.contains(id)) {
+                tk.put(id, now); changed = true;
+            }
+            for (String id : after) if (!before.contains(id)) {
+                rk.put(id, now); changed = true;
+            }
+            if (changed) a.prefs.edit()
+                .putString("lilhub_tombstones", tomb.toString())
+                .putString("lilhub_readded", readded.toString()).apply();
+        } catch (Exception ignored) {}
     }
     // Nunca vao para a conta: sessao do proprio login, tokens de
     // outros servicos (Spotify/YouTube) e indice de downloads
@@ -220,6 +316,17 @@ class HubFeatures {
     }
     void applyData(JSONObject data, boolean replace) {
         if (data == null) return;
+        String profilesBefore = a.prefs.getString("taste_profiles_v2", "");
+        applyingRemote = true;
+        try { applyDataInner(data, replace); }
+        finally { applyingRemote = false; }
+        snapshotLists();
+        boolean profilesChanged = !profilesBefore.equals(
+            a.prefs.getString("taste_profiles_v2", ""));
+        if ("settings".equals(a.screen)) a.showSettings();
+        else if (profilesChanged && "home".equals(a.screen)) a.showHome();
+    }
+    void applyDataInner(JSONObject data, boolean replace) {
         SharedPreferences.Editor ed = a.prefs.edit();
         if (replace) {
             for (String k : new ArrayList<>(a.prefs.getAll().keySet()))
@@ -262,10 +369,22 @@ class HubFeatures {
             while (i1.hasNext()) { String k = i1.next(); out.put(k, base.opt(k)); }
             Iterator<String> i2 = top.keys();
             while (i2.hasNext()) { String k = i2.next(); out.put(k, top.opt(k)); }
-            String[] unionKeys = {"liked", "history", "jam_mylist", "jam_favorites"};
-            for (String k : unionKeys) {
+            JSONObject tomb = mergeStampMap(local, remote, "lilhub_tombstones");
+            JSONObject readded = mergeStampMap(local, remote, "lilhub_readded");
+            if (tomb != null) {
+                JSONObject o = new JSONObject();
+                o.put("t", "s"); o.put("v", tomb.toString());
+                out.put("lilhub_tombstones", o);
+            }
+            if (readded != null) {
+                JSONObject o = new JSONObject();
+                o.put("t", "s"); o.put("v", readded.toString());
+                out.put("lilhub_readded", o);
+            }
+            for (String k : UNION_KEYS) {
                 JSONArray merged = unionSongArrays(local, remote, k);
                 if (merged != null) {
+                    merged = filterTombstoned(merged, k, tomb, readded);
                     JSONObject o = new JSONObject();
                     o.put("t", "s"); o.put("v", merged.toString());
                     out.put(k, o);
@@ -273,9 +392,40 @@ class HubFeatures {
             }
             JSONObject pl = mergePlaylists(local, remote);
             if (pl != null) {
+                // Playlist apagada num aparelho nao volta do outro.
+                JSONObject tk = tomb == null ? null
+                    : tomb.optJSONObject("playlists");
+                JSONObject rk = readded == null ? null
+                    : readded.optJSONObject("playlists");
+                if (tk != null) {
+                    List<String> names = new ArrayList<>();
+                    Iterator<String> it = pl.keys();
+                    while (it.hasNext()) names.add(it.next());
+                    for (String name : names) {
+                        long del = tk.optLong(name, 0);
+                        long add = rk == null ? 0 : rk.optLong(name, 0);
+                        if (del > add) pl.remove(name);
+                    }
+                }
                 JSONObject o = new JSONObject();
                 o.put("t", "s"); o.put("v", pl.toString());
                 out.put("playlists", o);
+            }
+            JSONArray profs = mergeProfiles(local, remote, remoteNewer);
+            if (profs != null) {
+                JSONObject o = new JSONObject();
+                o.put("t", "s"); o.put("v", profs.toString());
+                out.put("taste_profiles_v2", o);
+            }
+            JSONObject profTomb = mergeFlatStamps(local, remote,
+                "taste_profiles_deleted");
+            if (profTomb != null) {
+                JSONObject o = new JSONObject();
+                o.put("t", "s"); o.put("v", profTomb.toString());
+                out.put("taste_profiles_deleted", o);
+                // Gosto de perfil apagado sai junto.
+                Iterator<String> it = profTomb.keys();
+                while (it.hasNext()) out.remove("taste_" + it.next());
             }
             JSONArray cont = mergeContinue(local, remote);
             if (cont != null) {
@@ -285,6 +435,133 @@ class HubFeatures {
             }
         } catch (Exception ignored) {}
         return out;
+    }
+    JSONObject stampObj(JSONObject data, String key) {
+        try {
+            JSONObject o = data == null ? null : data.optJSONObject(key);
+            return o == null ? null : new JSONObject(o.optString("v", "{}"));
+        } catch (Exception e) { return null; }
+    }
+    // {chave:{item:timestamp}} dos dois lados, maior timestamp vence.
+    JSONObject mergeStampMap(JSONObject local, JSONObject remote, String key) {
+        JSONObject lo = stampObj(local, key), ro = stampObj(remote, key);
+        if (lo == null && ro == null) return null;
+        JSONObject out = new JSONObject();
+        try {
+            JSONObject[] both = {lo, ro};
+            for (JSONObject src : both) {
+                if (src == null) continue;
+                Iterator<String> it = src.keys();
+                while (it.hasNext()) {
+                    String k = it.next();
+                    JSONObject inner = src.optJSONObject(k);
+                    if (inner == null) continue;
+                    JSONObject cur = out.optJSONObject(k);
+                    if (cur == null) { cur = new JSONObject(); out.put(k, cur); }
+                    Iterator<String> i2 = inner.keys();
+                    while (i2.hasNext()) {
+                        String id = i2.next();
+                        long ts = inner.optLong(id, 0);
+                        if (ts > cur.optLong(id, 0)) cur.put(id, ts);
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        return out;
+    }
+    JSONObject mergeFlatStamps(JSONObject local, JSONObject remote, String key) {
+        JSONObject lo = stampObj(local, key), ro = stampObj(remote, key);
+        if (lo == null && ro == null) return null;
+        JSONObject out = new JSONObject();
+        try {
+            JSONObject[] both = {lo, ro};
+            for (JSONObject src : both) {
+                if (src == null) continue;
+                Iterator<String> it = src.keys();
+                while (it.hasNext()) {
+                    String id = it.next();
+                    long ts = src.optLong(id, 0);
+                    if (ts > out.optLong(id, 0)) out.put(id, ts);
+                }
+            }
+        } catch (Exception ignored) {}
+        return out;
+    }
+    JSONArray filterTombstoned(JSONArray arr, String key,
+            JSONObject tomb, JSONObject readded) {
+        try {
+            JSONObject tk = tomb == null ? null : tomb.optJSONObject(key);
+            if (tk == null) return arr;
+            JSONObject rk = readded == null ? null : readded.optJSONObject(key);
+            JSONArray out = new JSONArray();
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o == null) continue;
+                String id = o.optString("id") + "|" + o.optString("title");
+                long del = tk.optLong(id, 0);
+                long add = rk == null ? 0 : rk.optLong(id, 0);
+                if (del <= add) out.put(o);
+            }
+            return out;
+        } catch (Exception e) { return arr; }
+    }
+    // Perfis: uniao por id (criar num aparelho aparece no outro),
+    // edicao mais recente vence, exclusao (lapide) vence edicao
+    // antiga. Convidado sempre fica; nunca sobra zero perfil.
+    JSONArray mergeProfiles(JSONObject local, JSONObject remote,
+            boolean remoteNewer) {
+        try {
+            JSONArray la = songArray(local, "taste_profiles_v2");
+            JSONArray ra = songArray(remote, "taste_profiles_v2");
+            if (la == null && ra == null) return null;
+            JSONObject tomb = mergeFlatStamps(local, remote,
+                "taste_profiles_deleted");
+            Map<String, JSONObject> byId = new HashMap<>();
+            List<String> order = new ArrayList<>();
+            JSONArray[] both = remoteNewer
+                ? new JSONArray[]{la, ra} : new JSONArray[]{ra, la};
+            for (JSONArray arr : both) {
+                if (arr == null) continue;
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject o = arr.optJSONObject(i);
+                    if (o == null || o.optString("id").isEmpty()) continue;
+                    String id = o.optString("id");
+                    JSONObject cur = byId.get(id);
+                    if (cur == null) { byId.put(id, o); order.add(id); }
+                    else if (o.optLong("updatedAt", 0)
+                            >= cur.optLong("updatedAt", 0)) byId.put(id, o);
+                }
+            }
+            JSONArray out = new JSONArray();
+            JSONObject guest = null;
+            int real = 0;
+            for (String id : order) {
+                JSONObject o = byId.get(id);
+                if (id.equals("convidado")) { guest = o; continue; }
+                long del = tomb == null ? 0 : tomb.optLong(id, 0);
+                if (del > o.optLong("updatedAt", 0)) continue;
+                out.put(o); real++;
+            }
+            if (real == 0) {
+                // Todos apagados dos dois lados: mantem o mais novo.
+                JSONObject best = null;
+                for (String id : order) {
+                    if (id.equals("convidado")) continue;
+                    JSONObject o = byId.get(id);
+                    if (best == null || o.optLong("updatedAt", 0)
+                            > best.optLong("updatedAt", 0)) best = o;
+                }
+                if (best != null) out.put(best);
+            }
+            if (guest != null) out.put(guest);
+            else {
+                JSONObject g = new JSONObject();
+                g.put("id", "convidado"); g.put("name", "Convidado");
+                g.put("color", 3); g.put("updatedAt", 0);
+                out.put(g);
+            }
+            return out;
+        } catch (Exception e) { return null; }
     }
     JSONArray songArray(JSONObject data, String key) {
         try {
@@ -1540,7 +1817,7 @@ class HubFeatures {
                     toast("Não consegui atualizar agora. Tente de novo.");
                     return false;
                 }
-                long localAt = a.prefs.getLong("fb_sync_updated_at", 0);
+                long localAt = a.prefs.getLong("fb_data_changed_at", 0);
                 JSONObject local = exportAccountData();
                 final JSONObject merged = remoteData == null ? local
                     : mergeData(local, remoteData,
