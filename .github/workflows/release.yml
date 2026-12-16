@@ -23,6 +23,28 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Injetar configuração de login (segredo do Actions)
+        env:
+          LILHUB_FIREBASE_CONFIG_JSON: ${{ secrets.LILHUB_FIREBASE_CONFIG_JSON }}
+        run: |
+          if [ -z "$LILHUB_FIREBASE_CONFIG_JSON" ]; then
+            echo "::error::Segredo LILHUB_FIREBASE_CONFIG_JSON nao configurado."
+            exit 1
+          fi
+          mkdir -p assets
+          printf '%s' "$LILHUB_FIREBASE_CONFIG_JSON" > assets/firebase-config.json
+          chmod 600 assets/firebase-config.json
+          python3 - <<'PYEOF'
+          import json, sys
+          d = json.load(open("assets/firebase-config.json"))
+          faltam = [k for k in ("apiKey","projectId","googleOAuthClientId","googleOAuthClientSecret")
+                    if not str(d.get(k,"")).strip() or str(d.get(k,"")).startswith("COLE_")]
+          if faltam:
+              print("::error::firebase-config.json incompleto, faltam: " + ", ".join(faltam))
+              sys.exit(1)
+          print("Configuracao de login presente e completa (valores nao impressos).")
+          PYEOF
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -52,6 +74,17 @@ jobs:
           "$BT/apksigner" verify LilHub-celular.apk
           sha256sum LilHub-TV.apk LilHub-celular.apk
           ls -l LilHub-TV.apk LilHub-celular.apk
+          for apk in LilHub-TV.apk LilHub-celular.apk; do
+            if ! unzip -l "$apk" | grep -q "assets/firebase-config.json"; then
+              echo "::error::$apk saiu sem a configuracao de login."
+              exit 1
+            fi
+          done
+          echo "Login Google/e-mail presente nos dois APKs da release."
+
+      - name: Apagar configuração injetada
+        if: always()
+        run: rm -f assets/firebase-config.json
 
       - name: Publicar release
         uses: softprops/action-gh-release@v2
