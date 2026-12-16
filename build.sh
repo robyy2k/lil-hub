@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build do Lil Hub. aapt2 + javac + d8 + zipalign + apksigner.
-# Assinatura: chave AOSP publica (sideload; nao e chave de loja). Saída: build/JammifyTV.apk
+# Assinatura: chave AOSP publica (sideload; nao e chave de loja). Saída: build/LilHub-TV.apk
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -46,6 +46,13 @@ fetch_jar listenablefuture.jar https://repo1.maven.org/maven2/com/google/guava/l
 decode_b64() { [ -f "$1" ] && return 0; mkdir -p "$(dirname "$1")"; base64 -d "$1.b64" > "$1"; }
 decode_b64 res/drawable-nodpi/icon.png
 decode_b64 res/drawable-nodpi/banner.png
+decode_b64 res/drawable-nodpi/ic_launcher_foreground.png
+decode_b64 res/drawable-nodpi/ic_launcher_background.png
+decode_b64 res/mipmap-mdpi/ic_launcher.png
+decode_b64 res/mipmap-hdpi/ic_launcher.png
+decode_b64 res/mipmap-xhdpi/ic_launcher.png
+decode_b64 res/mipmap-xxhdpi/ic_launcher.png
+decode_b64 res/mipmap-xxxhdpi/ic_launcher.png
 decode_b64 libs/ffmpeg/arm64-v8a/libffmpegJNI.so
 decode_b64 libs/ffmpeg/armeabi-v7a/libffmpegJNI.so
 
@@ -92,8 +99,8 @@ fi
 
 "$BT/zipalign" -p -f 4 build/unsigned.apk build/aligned.apk
 "$BT/apksigner" sign --key "$KEYS/platform.pk8" --cert "$KEYS/platform.x509.pem" \
-  --out build/JammifyTV.apk build/aligned.apk
-"$BT/apksigner" verify --print-certs build/JammifyTV.apk
-"$BT/aapt2" dump badging build/JammifyTV.apk
-ls -l build/JammifyTV.apk
+  --out build/LilHub-TV.apk build/aligned.apk
+"$BT/apksigner" verify --print-certs build/LilHub-TV.apk
+"$BT/aapt2" dump badging build/LilHub-TV.apk
+ls -l build/LilHub-TV.apk
 echo BUILD-OK

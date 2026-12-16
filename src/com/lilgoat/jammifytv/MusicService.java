@@ -1,0 +1,321 @@
+package com.lilgoat.jammifytv;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.Intent;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Color;
+import android.media.MediaMetadata;
+import android.media.Rating;
+import android.media.session.MediaSession;
+import android.media.session.PlaybackState;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.IBinder;
+import android.os.SystemClock;
+
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+
+/** Servico em primeiro plano do celular: mantem a musica tocando
+ *  com a tela apagada / fora do app.
+ *
+ *  Notificacao conceito "Fundo da capa" (escolha dele): MediaSession
+ *  + MediaStyle, capa como arte grande e cor dominante da capa
+ *  tingindo o cartao (Android 12+ tinge os controles de midia pela
+ *  arte; setColorized cobre os anteriores). Controles: aleatorio,
+ *  anterior, tocar/pausar, proxima, repetir -- e curtir como acao
+ *  personalizada da sessao (aparece nos controles de midia quando
+ *  o sistema tem espaco). Barra de progresso vem do PlaybackState
+ *  (posicao + duracao nos metadados), igual Spotify/YT Music.
+ *
+ *  O player continua na MainActivity; os botoes chamam o callback
+ *  registrado por ela. */
+public class MusicService extends Service {
+    public interface Controls {
+        void onToggle();
+        void onNext();
+        void onPrev();
+        void onStop();
+        void onShuffle();
+        void onRepeat();
+        void onLike();
+        void onSeek(long posMs);
+    }
+    public static Controls controls;
+
+    MediaSession session;
+    String curTitle = "Lil Hub", curArtist = "", curAlbum = "", curImage = "";
+    boolean curPlaying = true, curShuffle = false, curLiked = false;
+    int curRepeat = 0;
+    long curPos = 0, curDur = 0;
+    Bitmap art;
+    String artUrl = "";
+    int artColor = 0xFF12261A;
+
+    @Override public IBinder onBind(Intent i) { return null; }
+
+    @Override public void onCreate() {
+        super.onCreate();
+        session = new MediaSession(this, "LilHub");
+        session.setCallback(new MediaSession.Callback() {
+            @Override public void onPlay() { if (!curPlaying) fire("toggle"); }
+            @Override public void onPause() { if (curPlaying) fire("toggle"); }
+            @Override public void onSkipToNext() { fire("next"); }
+            @Override public void onSkipToPrevious() { fire("prev"); }
+            @Override public void onStop() { fire("stop"); }
+            @Override public void onSeekTo(long pos) {
+                if (controls != null) controls.onSeek(pos);
+                curPos = pos; publish();
+            }
+            @Override public void onSetRating(Rating rating) { fire("like"); }
+            @Override public void onCustomAction(String action, Bundle extras) {
+                fire(action);
+            }
+        });
+        session.setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS
+            | MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS);
+        Intent open = new Intent(this, MainActivity.class);
+        open.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        session.setSessionActivity(PendingIntent.getActivity(this, 0, open,
+            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE));
+        session.setActive(true);
+    }
+
+    void fire(String action) {
+        if (controls == null) return;
+        if (action.equals("toggle")) controls.onToggle();
+        else if (action.equals("next")) controls.onNext();
+        else if (action.equals("prev")) controls.onPrev();
+        else if (action.equals("shuffle")) controls.onShuffle();
+        else if (action.equals("repeat")) controls.onRepeat();
+        else if (action.equals("like")) controls.onLike();
+        else if (action.equals("stop")) {
+            controls.onStop();
+            stopForeground(true);
+            stopSelf();
+        }
+    }
+
+    @Override public int onStartCommand(Intent intent, int flags, int startId) {
+        String action = intent == null ? "" : intent.getStringExtra("action");
+        if (action != null && !action.isEmpty()) {
+            fire(action);
+            if (action.equals("stop")) return START_NOT_STICKY;
+            // Acao de botao: a MainActivity manda um novo intent com o
+            // estado atualizado em seguida; publica o atual por ora.
+            publish();
+            return START_STICKY;
+        }
+        if (intent != null) {
+            String t = intent.getStringExtra("title");
+            if (t != null && !t.isEmpty()) curTitle = t;
+            String a = intent.getStringExtra("artist");
+            curArtist = a == null ? "" : a;
+            String al = intent.getStringExtra("album");
+            curAlbum = al == null ? "" : al;
+            curPlaying = intent.getBooleanExtra("playing", true);
+            curShuffle = intent.getBooleanExtra("shuffle", false);
+            curRepeat = intent.getIntExtra("repeat", 0);
+            curLiked = intent.getBooleanExtra("liked", false);
+            curPos = Math.max(0, intent.getLongExtra("pos", 0));
+            curDur = Math.max(0, intent.getLongExtra("dur", 0));
+            String img = intent.getStringExtra("image");
+            if (img == null) img = "";
+            if (!img.equals(curImage)) {
+                curImage = img;
+                art = null; artUrl = "";
+                loadArt(img);
+            }
+        }
+        publish();
+        return START_STICKY;
+    }
+
+    /** Baixa a capa fora da thread principal e republica tingindo o
+     *  cartao com a cor dominante dela. */
+    void loadArt(final String url) {
+        if (url == null || url.isEmpty()) return;
+        new Thread(new Runnable() { public void run() {
+            Bitmap bmp = null;
+            try {
+                HttpURLConnection c = (HttpURLConnection)
+                    new URL(url.replace("http://", "https://")).openConnection();
+                c.setConnectTimeout(8000); c.setReadTimeout(12000);
+                c.setRequestProperty("User-Agent", "Mozilla/5.0 LilHub/1.0");
+                InputStream in = c.getInputStream();
+                ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                byte[] buf = new byte[16384]; int n;
+                while ((n = in.read(buf)) > 0) {
+                    bos.write(buf, 0, n);
+                    if (bos.size() > 8 * 1024 * 1024) throw new Exception("grande");
+                }
+                byte[] data = bos.toByteArray();
+                BitmapFactory.Options o = new BitmapFactory.Options();
+                o.inJustDecodeBounds = true;
+                BitmapFactory.decodeByteArray(data, 0, data.length, o);
+                int sample = 1;
+                while (o.outWidth / (sample * 2) >= 512 && sample < 16) sample *= 2;
+                o.inJustDecodeBounds = false; o.inSampleSize = sample;
+                bmp = BitmapFactory.decodeByteArray(data, 0, data.length, o);
+                if (bmp != null && bmp.getWidth() > 512) {
+                    Bitmap s = Bitmap.createScaledBitmap(bmp, 512,
+                        Math.max(1, bmp.getHeight() * 512 / bmp.getWidth()), true);
+                    if (s != bmp) { bmp.recycle(); bmp = s; }
+                }
+            } catch (Throwable ignored) {}
+            if (bmp == null || !url.equals(curImage)) return;
+            art = bmp; artUrl = url;
+            artColor = dominantColor(bmp);
+            publish();
+        }}).start();
+    }
+
+    /** Cor media da capa, escurecida pra texto branco continuar
+     *  legivel em cima -- o "fundo da capa" do conceito. */
+    int dominantColor(Bitmap bmp) {
+        try {
+            Bitmap small = Bitmap.createScaledBitmap(bmp, 24, 24, true);
+            long r = 0, g = 0, b = 0; int cnt = 0;
+            for (int y = 0; y < 24; y++) for (int x = 0; x < 24; x++) {
+                int px = small.getPixel(x, y);
+                int pr = Color.red(px), pg = Color.green(px), pb = Color.blue(px);
+                int mx = Math.max(pr, Math.max(pg, pb));
+                int mn = Math.min(pr, Math.min(pg, pb));
+                if (mx < 24 || mx > 245) continue;      // preto/branco puro fora
+                int w = 1 + (mx - mn) / 32;             // cor viva pesa mais
+                r += (long) pr * w; g += (long) pg * w; b += (long) pb * w;
+                cnt += w;
+            }
+            if (small != bmp) small.recycle();
+            if (cnt == 0) return 0xFF12261A;
+            float[] hsv = new float[3];
+            Color.RGBToHSV((int) (r / cnt), (int) (g / cnt), (int) (b / cnt), hsv);
+            hsv[1] = Math.min(0.85f, Math.max(0.35f, hsv[1]));
+            hsv[2] = 0.30f;                            // fundo escuro tingido
+            return Color.HSVToColor(hsv);
+        } catch (Throwable e) { return 0xFF12261A; }
+    }
+
+    void publish() {
+        if (session == null) return;
+        // Metadados: titulo, artista, album, duracao e capa.
+        MediaMetadata.Builder mb = new MediaMetadata.Builder()
+            .putString(MediaMetadata.METADATA_KEY_TITLE, curTitle)
+            .putString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE, curTitle)
+            .putString(MediaMetadata.METADATA_KEY_ARTIST, curArtist)
+            .putString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE, curArtist)
+            .putString(MediaMetadata.METADATA_KEY_ALBUM, curAlbum)
+            .putLong(MediaMetadata.METADATA_KEY_DURATION, curDur)
+            .putRating(MediaMetadata.METADATA_KEY_USER_RATING,
+                Rating.newHeartRating(curLiked));
+        if (art != null) {
+            mb.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, art);
+            mb.putBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON, art);
+        }
+        session.setMetadata(mb.build());
+
+        long actions = PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE
+            | PlaybackState.ACTION_PLAY_PAUSE | PlaybackState.ACTION_SKIP_TO_NEXT
+            | PlaybackState.ACTION_SKIP_TO_PREVIOUS | PlaybackState.ACTION_STOP
+            | PlaybackState.ACTION_SEEK_TO | PlaybackState.ACTION_SET_RATING;
+        PlaybackState.Builder pb = new PlaybackState.Builder()
+            .setActions(actions)
+            .setState(curPlaying ? PlaybackState.STATE_PLAYING
+                                 : PlaybackState.STATE_PAUSED,
+                curPos, curPlaying ? 1f : 0f, SystemClock.elapsedRealtime())
+            .addCustomAction(new PlaybackState.CustomAction.Builder(
+                "like", curLiked ? "Remover das curtidas" : "Curtir",
+                curLiked ? resId("ic_notif_heart")
+                         : resId("ic_notif_heart_off")).build())
+            .addCustomAction(new PlaybackState.CustomAction.Builder(
+                "shuffle", "Aleatório",
+                curShuffle ? resId("ic_notif_shuffle_on")
+                           : resId("ic_notif_shuffle")).build())
+            .addCustomAction(new PlaybackState.CustomAction.Builder(
+                "repeat", "Repetir",
+                curRepeat == 2 ? resId("ic_notif_repeat_one")
+                    : curRepeat == 1 ? resId("ic_notif_repeat_on")
+                    : resId("ic_notif_repeat")).build());
+        session.setPlaybackState(pb.build());
+        // Aleatorio/repetir vao como acoes personalizadas acima: o
+        // MediaSession do framework nao tem setShuffleMode/
+        // setRepeatMode (isso e da lib de suporte).
+
+        NotificationManager nm = (NotificationManager)
+            getSystemService(NOTIFICATION_SERVICE);
+        if (Build.VERSION.SDK_INT >= 26 && nm != null) {
+            NotificationChannel ch = new NotificationChannel(
+                "musica", "Música", NotificationManager.IMPORTANCE_LOW);
+            ch.setShowBadge(false);
+            nm.createNotificationChannel(ch);
+        }
+        Intent open = new Intent(this, MainActivity.class);
+        open.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        PendingIntent openPi = PendingIntent.getActivity(this, 0, open,
+            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        Notification.Builder b = Build.VERSION.SDK_INT >= 26
+            ? new Notification.Builder(this, "musica")
+            : new Notification.Builder(this);
+        b.setContentTitle(curTitle)
+            .setContentText(curArtist)
+            .setSubText(curAlbum.isEmpty() ? null : curAlbum)
+            .setSmallIcon(resId("ic_notif_small"))
+            .setContentIntent(openPi)
+            .setOngoing(curPlaying)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .setColor(artColor)
+            .setColorized(true)
+            .setOnlyAlertOnce(true)
+            .setShowWhen(false)
+            .addAction(curShuffle ? resId("ic_notif_shuffle_on")
+                                  : resId("ic_notif_shuffle"),
+                "Aleatório", act("shuffle", 5))
+            .addAction(resId("ic_notif_prev"), "Anterior", act("prev", 1))
+            .addAction(curPlaying ? resId("ic_notif_pause")
+                                  : resId("ic_notif_play"),
+                curPlaying ? "Pausar" : "Tocar", act("toggle", 2))
+            .addAction(resId("ic_notif_next"), "Próxima", act("next", 3))
+            .addAction(curRepeat == 2 ? resId("ic_notif_repeat_one")
+                    : curRepeat == 1 ? resId("ic_notif_repeat_on")
+                    : resId("ic_notif_repeat"),
+                "Repetir", act("repeat", 6))
+            .setStyle(new Notification.MediaStyle()
+                .setMediaSession(session.getSessionToken())
+                .setShowActionsInCompactView(1, 2, 3));
+        if (art != null) b.setLargeIcon(art);
+        Notification notif = b.build();
+        try {
+            if (Build.VERSION.SDK_INT >= 29)
+                startForeground(42, notif,
+                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+            else startForeground(42, notif);
+        } catch (Exception e) {
+            try { startForeground(42, notif); } catch (Exception ignored) {}
+        }
+    }
+
+    /** R muda de pacote entre TV e celular; resolve pelo nome. */
+    int resId(String name) {
+        int id = getResources().getIdentifier(name, "drawable", getPackageName());
+        return id != 0 ? id : android.R.drawable.ic_media_play;
+    }
+
+    PendingIntent act(String action, int code) {
+        Intent i = new Intent(this, MusicService.class);
+        i.putExtra("action", action);
+        return PendingIntent.getService(this, code, i,
+            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+    }
+
+    @Override public void onDestroy() {
+        if (session != null) { session.setActive(false); session.release(); }
+        super.onDestroy();
+    }
+}

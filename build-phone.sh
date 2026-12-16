@@ -46,6 +46,13 @@ fetch_jar listenablefuture.jar https://repo1.maven.org/maven2/com/google/guava/l
 decode_b64() { [ -f "$1" ] && return 0; mkdir -p "$(dirname "$1")"; base64 -d "$1.b64" > "$1"; }
 decode_b64 res/drawable-nodpi/icon.png
 decode_b64 res/drawable-nodpi/banner.png
+decode_b64 res/drawable-nodpi/ic_launcher_foreground.png
+decode_b64 res/drawable-nodpi/ic_launcher_background.png
+decode_b64 res/mipmap-mdpi/ic_launcher.png
+decode_b64 res/mipmap-hdpi/ic_launcher.png
+decode_b64 res/mipmap-xhdpi/ic_launcher.png
+decode_b64 res/mipmap-xxhdpi/ic_launcher.png
+decode_b64 res/mipmap-xxxhdpi/ic_launcher.png
 decode_b64 libs/ffmpeg/arm64-v8a/libffmpegJNI.so
 decode_b64 libs/ffmpeg/armeabi-v7a/libffmpegJNI.so
 

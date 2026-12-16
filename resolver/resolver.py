@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Resolvedor do Jammify TV (opcional, auto-hospedado).
+"""Resolvedor do Lil Hub (opcional, auto-hospedado).
   GET /resolve?videoId=ID -> {"url": "http://HOST/stream?videoId=ID"}
   GET /stream?videoId=ID  -> audio de musica (cache local, Range)
   GET /probe?url=URL      -> faixas/duracao de um filme (ffprobe)
@@ -15,7 +15,7 @@ import argparse, hashlib, ipaddress, json, os, re, socket, subprocess, sys, thre
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 YTDLP = "yt-dlp"
-CACHE_DIR = os.path.expanduser("~/jammify-resolver/cache")
+CACHE_DIR = os.path.expanduser("~/lilhub-resolver/cache")
 LOCK = threading.Lock(); DL_LOCKS = {}
 VID_RE = re.compile(r"^[A-Za-z0-9_-]{6,20}$")
 PROBE_CACHE = {}
@@ -54,7 +54,7 @@ def probe(url, headers=None):
     if hit and time.time() - hit[0] < 3600:
         return hit[1]
     cmd = ["ffprobe", "-v", "error",
-           "-user_agent", "Mozilla/5.0 (X11; Linux x86_64) JammifyTV/1.0"]
+           "-user_agent", "Mozilla/5.0 (X11; Linux x86_64) LilHub/1.0"]
     if headers:
         cmd += ["-headers", "".join("%s: %s\r\n" % kv for kv in headers.items())]
     cmd += [
@@ -134,7 +134,7 @@ class Handler(BaseHTTPRequestHandler):
             except Exception: pass
     def transcode(self, url, astream, start, vcodec, headers=None):
         cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error",
-               "-user_agent", "Mozilla/5.0 (X11; Linux x86_64) JammifyTV/1.0",
+               "-user_agent", "Mozilla/5.0 (X11; Linux x86_64) LilHub/1.0",
                "-reconnect", "1", "-reconnect_streamed", "1",
                "-reconnect_delay_max", "5"]
         if headers:
