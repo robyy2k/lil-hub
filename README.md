@@ -45,8 +45,10 @@ Depois de baixar, abra o arquivo baixado e confirme a instalação.
 - **Música e videoclipe** — busca, álbuns/artistas, favoritos,
   playlists, letras sincronizadas, fila automática infinita que
   aprende seu gosto, recomendações locais por perfil, player
-  completo com capa, e alternância Música/Videoclipe sem perder
-  a posição. No celular: mini player, notificação com controles
+  completo com capa, alternância Música/Videoclipe sem perder
+  a posição e **Modo Só Clipe** (botão 📺 Só clipes no player
+  em tela cheia: fila só com músicas que têm videoclipe, um
+  atrás do outro). No celular: mini player, notificação com controles
   (fundo da capa) e reprodução em segundo plano.
 - **Lil Cine** — catálogo de filmes/séries/anime com destaque,
   continuar assistindo, busca e detalhe completo. Fontes
@@ -107,10 +109,12 @@ do seu aparelho e nunca são enviados ao projeto.
   preencha `assets/firebase-config.json` local seguindo
   [`firebase/README.md`](firebase/README.md) (use
   `firebase/firebase-config.example.json` como modelo). Esse
-  arquivo fica fora do Git e **nunca** deve ser publicado — os
-  APKs das releases oficiais não trazem configuração de login de
-  ninguém; sem ela, o app funciona sem conta e o pareamento
-  local continua disponível.
+  arquivo fica fora do Git e **nunca** deve ser publicado. Nos
+  APKs das releases oficiais o login já vem funcionando: a
+  configuração é injetada no build pelo segredo
+  `LILHUB_FIREBASE_CONFIG_JSON` do GitHub Actions (nunca
+  commitada), e o workflow falha se o segredo faltar, para
+  nenhuma release sair sem login Google/e-mail.
 - **Resolvedor opcional** — quem quiser pode hospedar o próprio
   (`resolver/resolver.py`, Python 3 + yt-dlp) e informar a URL em
   Ajustes → Música. Não é requisito: música e filme funcionam
@@ -137,10 +141,11 @@ do seu aparelho e nunca são enviados ao projeto.
 - Fontes públicas de terceiros podem cair, limitar ou mudar sem
   aviso; o app degrada para a próxima fonte, não quebra.
 - Catálogo dublado depende das fontes/addons configurados.
-- O login Firebase só funciona em builds com
-  `assets/firebase-config.json` do próprio desenvolvedor (acima);
-  nas releases oficiais ele fica desligado e o pareamento local
-  é o caminho sem conta.
+- O login Firebase funciona nas releases oficiais (configuração
+  injetada no build via segredo do Actions, fora do código) e
+  em builds próprios com `assets/firebase-config.json` local.
+  Sem conta, o app funciona normalmente e o pareamento local
+  continua disponível.
 - O decoder FFmpeg embarcado cobre áudio (AC3/EAC3/DTS/TrueHD
   etc.); vídeo continua no decoder de hardware do aparelho.
 

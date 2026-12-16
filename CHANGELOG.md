@@ -2,6 +2,18 @@
 
 Registro de desenvolvimento do Lil Hub (mais recente primeiro).
 
+## Modo Só Clipe + videoclipe sem tela preta (v2.26.0)
+
+- Novo Modo Só Clipe no player em tela cheia (botão 📺 Só
+  clipes): fila só com músicas que têm videoclipe, um atrás
+  do outro, puxando de curtidas/histórico; sem clipe pula
+  sozinho e clipe que falha vai pro próximo.
+- Correção do videoclipe preto na troca de faixa: superfície
+  de vídeo reaproveitada entre músicas, capa na tela até o
+  primeiro frame e vigia de "som sem imagem" que reanexa a
+  imagem, tenta qualidade reserva e só depois volta pra
+  música. TV v2.26.0 (code 103), celular v2.26.0 (code 104).
+
 ## Login Google no celular (v2.25.1)
 
 - No celular, Entrar com Google abre direto o link do Google

@@ -204,11 +204,26 @@ public class MainActivity extends Activity {
         new java.util.concurrent.ConcurrentHashMap<>();
     final Map<String,List<Cb<ClipSrc>>> clipSrcWaiters = new HashMap<>();
     boolean clipAltTried = false;
+    // Correcao videoclipe preto (v2.26.0): capa por cima ate o
+    // primeiro frame de verdade + vigia de primeiro frame. Se o
+    // audio toca e a imagem nao nasce (surface perdida na troca
+    // de faixa/reconstrucao da tela), reanexa a surface, tenta a
+    // qualidade reserva e so depois volta pra musica -- nunca
+    // fica preto com som tocando.
+    boolean clipFrameSeen = false;
+    int clipRecoverStage = 0;
+    View clipCover;
+    // Modo So Clipe (v2.26.0, funcao surpresa, isolada p/ remover
+    // facil): fila so com musicas que tem videoclipe conhecido,
+    // um clipe atras do outro em tela cheia.
+    boolean clipOnly = false;
+    TextView expClipOnlyBtn;
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
         prefs = openPrefs();
         clipMode = prefs.getBoolean("set_clip_mode", false);
+        clipOnly = prefs.getBoolean("set_clip_only", false);
         try {
             for (Map.Entry<String,?> e : prefs.getAll().entrySet())
                 if (e.getKey().startsWith("clipvid_")
@@ -367,6 +382,13 @@ public class MainActivity extends Activity {
                     }
                 cineSubView.setText(sb.toString());
             }
+            public void onRenderedFirstFrame() {
+                if (nowKind.equals("music") && clipActive) {
+                    clipFrameSeen = true;
+                    if (clipCover != null) clipCover.setVisibility(View.GONE);
+                    android.util.Log.i("LilHub", "videoclipe primeiro frame ok");
+                }
+            }
             public void onVideoSizeChanged(androidx.media3.common.VideoSize vs) {
                 if (cinePlayerOpen) cineApplyAspect();
                 if (nowKind.equals("tv")) tvApplyAspect();
@@ -485,10 +507,8 @@ public class MainActivity extends Activity {
         // Video em segundo plano segue a regra do sistema (a
         // surface some, o audio continua pelo servico); ao voltar,
         // reanexa a surface pra imagem reaparecer sem reiniciar.
-        if (clipActive && clipSurface != null && expandedOpen) {
-            try { player.setVideoSurfaceView(clipSurface); } catch (Exception ignored) {}
-            clipApplyAspect();
-        }
+        if (clipActive && clipSurface != null && expandedOpen)
+            clipAttachSurface();
     }
     @Override protected void onPause() {
         super.onPause();
@@ -2376,7 +2396,7 @@ public class MainActivity extends Activity {
         if (clipActive && clipSurface != null) {
             try { player.clearVideoSurfaceView(clipSurface); }
             catch (Exception ignored) {}
-            clipSurface = null; clipRoot = null;
+            clipRoot = null; clipCover = null;
         }
         updateKeepScreenOn();
         overlayKind = "";
@@ -5294,13 +5314,24 @@ public class MainActivity extends Activity {
                 fetchingRelated = false;
                 int added = 0;
                 for (Song x : ranked) {
+                    if (clipOnly && knownClipVideoId(x) == null) {
+                        if (!clipKnownNone(x)) enqueueClipDetect(x, false);
+                        continue;
+                    }
                     if (x.queueReason == null || x.queueReason.isEmpty())
                         x.queueReason = radioReason(x, seed);
                     queue.add(x); added++;
                     if (added >= 18) break;
                 }
+                if (clipOnly && added == 0) added += appendClipPool();
                 saveQueueState();
-                Song nx = qIndex + 1 < queue.size() ? queue.get(qIndex + 1) : null;
+                Song nx = null;
+        if (clipOnly) {
+            int ni = clipOnlyNextIndex();
+            if (ni >= 0) nx = queue.get(ni);
+        }
+        if (nx == null)
+            nx = qIndex + 1 < queue.size() ? queue.get(qIndex + 1) : null;
                 android.util.Log.i("LilHub", "autoplay relacionadas +" + added
                     + " fila=" + queue.size() + " proxima=" + (nx == null ? "-" : nx.title)
                     + " pool=" + ranked.size());
@@ -5324,7 +5355,9 @@ public class MainActivity extends Activity {
                     if (!nowKind.equals("music")) pendingAdvance = false;
                     else if (qIndex + 1 < queue.size()) {
                         pendingAdvance = false;
-                        qIndex++; saveQueueState(); playCurrent(); ensureRelated();
+                        int ni = clipOnly ? clipOnlyNextIndex() : qIndex + 1;
+                        qIndex = ni >= 0 ? ni : qIndex + 1;
+                        saveQueueState(); playCurrent(); ensureRelated();
                     }
                     // Sem proxima ainda: pendingAdvance continua
                     // ligado e o retry acima avanca quando encher.
@@ -5891,6 +5924,21 @@ public class MainActivity extends Activity {
             // Pulo rapido = sinal negativo; pulo no fim nao pune.
             if (cur != null && pos < 30000 && (dur <= 0 || pos < dur / 4))
                 taste.recordSong(cur.id, songTitle(cur), songArtist(cur), cur.album, -1.2, "skip");
+        }
+        // Modo So Clipe: pula direto pra proxima com videoclipe
+        // conhecido (detectando as desconhecidas no caminho).
+        if (clipOnly) {
+            int ni = clipOnlyNextIndex();
+            if (ni < 0) { appendClipPool(); ni = clipOnlyNextIndex(); }
+            if (ni >= 0) {
+                qIndex = ni;
+                android.util.Log.i("LilHub", "so clipe next idx=" + qIndex
+                    + " " + queue.get(qIndex).title);
+                playCurrent(); ensureRelated(); return;
+            }
+            clipOnly = false;
+            prefs.edit().putBoolean("set_clip_only", false).apply();
+            toast("Nenhuma música com videoclipe por perto — Modo Só Clipe desligado.");
         }
         // Aleatorio embaralha ao ligar, nao a cada avanco (era
         // reordenacao + toast + save na UI a cada next).
@@ -6528,6 +6576,10 @@ public class MainActivity extends Activity {
         if (on && knownClipVideoId(x) == null && !clipActive) return;
         clipMode = on;
         prefs.edit().putBoolean("set_clip_mode", on).apply();
+        if (!on && clipOnly) {
+            clipOnly = false;
+            prefs.edit().putBoolean("set_clip_only", false).apply();
+        }
         refreshClipToggle();
         if (on) {
             clipFailedSongId = "";
@@ -6746,11 +6798,138 @@ public class MainActivity extends Activity {
             }
         });
     }
+    // Surface unica reaproveitada entre reconstrucoes da tela
+    // cheia: criar uma SurfaceView nova a cada troca de faixa
+    // fazia a antiga ser destruida depois da nova entrar e o
+    // player perdia a imagem (preto com audio tocando).
+    android.view.SurfaceView clipSurfaceView() {
+        if (clipSurface == null) {
+            clipSurface = new android.view.SurfaceView(this);
+            clipSurface.getHolder().addCallback(
+                new android.view.SurfaceHolder.Callback() {
+                    public void surfaceCreated(android.view.SurfaceHolder h) {
+                        if (clipActive && expandedOpen) clipAttachSurface();
+                    }
+                    public void surfaceChanged(android.view.SurfaceHolder h,
+                            int f, int w, int hh) {
+                        if (clipActive) clipApplyAspect();
+                    }
+                    public void surfaceDestroyed(android.view.SurfaceHolder h) {
+                        android.util.Log.i("LilHub", "surface clipe destruida");
+                    }
+                });
+        }
+        android.view.ViewParent parent = clipSurface.getParent();
+        if (parent instanceof ViewGroup)
+            ((ViewGroup) parent).removeView(clipSurface);
+        return clipSurface;
+    }
+    void clipAttachSurface() {
+        if (clipSurface == null || player == null) return;
+        try { player.setVideoSurfaceView(clipSurface); }
+        catch (Throwable e) {
+            android.util.Log.e("LilHub", "reanexar surface clipe falhou", e);
+        }
+        clipApplyAspect();
+    }
+    // Vigia de primeiro frame: audio tocando (READY/playing) sem
+    // imagem por 6s = tela preta. Reanexa a surface uma vez,
+    // depois qualidade reserva, depois volta pra musica (ou pula
+    // pra proxima com clipe, no Modo So Clipe).
+    void clipFrameWatchdog(final int gen, final long startedAt) {
+        ui.postDelayed(new Runnable() { public void run() {
+            if (gen != clipGen || !clipActive || clipFrameSeen
+                    || !nowKind.equals("music")) return;
+            boolean ready = player.getPlaybackState() == Player.STATE_READY
+                || player.isPlaying();
+            if (!ready) {
+                if (System.currentTimeMillis() - startedAt < 45000)
+                    clipFrameWatchdog(gen, startedAt);
+                return;
+            }
+            if (!expandedOpen) return; // sem tela, sem preto p/ corrigir
+            Song x = currentSong();
+            if (clipRecoverStage == 0) {
+                clipRecoverStage = 1;
+                android.util.Log.i("LilHub",
+                    "videoclipe sem imagem, reanexando surface");
+                try { player.clearVideoSurfaceView(clipSurface); }
+                catch (Exception ignored) {}
+                ui.postDelayed(new Runnable() { public void run() {
+                    if (gen == clipGen && clipActive) clipAttachSurface();
+                }}, 250);
+                clipFrameWatchdog(gen, System.currentTimeMillis());
+            } else if (!clipAltTried && x != null
+                    && !clipVideoId.isEmpty()) {
+                ClipSrc src = clipSrcCache.get(clipVideoId);
+                if (src != null && !src.altVideo.isEmpty()) {
+                    android.util.Log.i("LilHub",
+                        "videoclipe sem imagem, qualidade reserva");
+                    switchToClip(x, clipVideoId, src, true);
+                    return;
+                }
+                clipFallbackToAudio();
+            } else clipFallbackToAudio();
+        }}, 6000);
+    }
+    // ---------- Modo So Clipe (v2.26.0) ----------
+    int clipOnlyNextIndex() {
+        int detects = 0;
+        for (int i = qIndex + 1; i < queue.size(); i++) {
+            Song q = queue.get(i);
+            if (knownClipVideoId(q) != null) return i;
+            if (detects < 4 && !clipKnownNone(q)) {
+                enqueueClipDetect(q, false); detects++;
+            }
+        }
+        return -1;
+    }
+    int appendClipPool() {
+        java.util.Set<String> inQueue = new java.util.HashSet<>();
+        for (Song q : queue) if (q.id != null) inQueue.add(q.id);
+        List<Song> pool = new ArrayList<>();
+        for (Song q : likedSongs())
+            if (q.id != null && !inQueue.contains(q.id)
+                    && knownClipVideoId(q) != null) pool.add(q);
+        for (Song q : historySongs())
+            if (q.id != null && !inQueue.contains(q.id)
+                    && knownClipVideoId(q) != null
+                    && !pool.contains(q)) pool.add(q);
+        java.util.Collections.shuffle(pool);
+        int added = 0;
+        for (Song q : pool) {
+            if (added >= 12) break;
+            Song c = queueCopy(q, false, "Só videoclipes");
+            queue.add(c); added++;
+        }
+        if (added > 0) saveQueueState();
+        return added;
+    }
+    void setClipOnly(boolean on) {
+        clipOnly = on;
+        prefs.edit().putBoolean("set_clip_only", on).apply();
+        if (!on) { toast("Modo Só Clipe desligado."); return; }
+        clipMode = true;
+        prefs.edit().putBoolean("set_clip_mode", true).apply();
+        appendClipPool();
+        Song cur = currentSong();
+        toast("Modo Só Clipe ligado: só músicas com videoclipe, um atrás do outro.");
+        if (cur != null && knownClipVideoId(cur) != null) {
+            if (!clipActive && !clipResolving) startClipSwitch(false);
+        } else if (cur != null) {
+            toast("Esta não tem videoclipe, indo pra próxima com clipe…");
+            ui.postDelayed(new Runnable() { public void run() {
+                if (clipOnly) nextSong(false);
+            }}, 600);
+        }
+        refreshClipToggle(); refreshUpNext();
+    }
     void switchToClip(Song x, String videoId, ClipSrc src, boolean alt) {
         long pos = Math.max(0, player.getCurrentPosition());
         boolean playing = player.getPlayWhenReady();
         clipActive = true; clipSongId = x.id; clipVideoId = videoId;
         clipAltTried = alt;
+        clipFrameSeen = false; clipRecoverStage = 0;
         clipProbeFailed.remove(x.id);
         putClipLink(x.id, videoId);
         refreshClipIcons(x.id);
@@ -6775,6 +6954,7 @@ public class MainActivity extends Activity {
         final ClipSrc fsrc = src; final String fvid = videoId;
         clipWatchdog(gen, sx, fvid, fsrc,
             System.currentTimeMillis(), -1, System.currentTimeMillis());
+        clipFrameWatchdog(gen, System.currentTimeMillis());
     }
     void clipWatchdog(final int gen, final Song sx, final String fvid,
             final ClipSrc fsrc, final long startedAt,
@@ -6838,6 +7018,18 @@ public class MainActivity extends Activity {
     }
     void clipFallbackToAudio() {
         Song x = currentSong();
+        if (clipOnly && x != null) {
+            clipActive = false;
+            clipFailedSongId = x.id;
+            if (!clipVideoId.isEmpty()) clipSrcCache.remove(clipVideoId);
+            clipVideoId = "";
+            hideLoading();
+            toast("Esse clipe falhou, indo pro próximo…");
+            ui.postDelayed(new Runnable() { public void run() {
+                if (clipOnly) nextSong(true);
+            }}, 500);
+            return;
+        }
         long pos = player == null ? 0 : player.getCurrentPosition();
         boolean playing = player != null && player.getPlayWhenReady();
         clipActive = false;
@@ -6908,19 +7100,31 @@ public class MainActivity extends Activity {
             // Videoclipe em tela cheia atras dos controles.
             fr.setBackgroundColor(Color.BLACK);
             clipRoot = fr;
-            clipSurface = new android.view.SurfaceView(this);
             FrameLayout.LayoutParams svlp = new FrameLayout.LayoutParams(-1, -1);
             svlp.gravity = Gravity.CENTER;
-            fr.addView(clipSurface, svlp);
-            try { player.setVideoSurfaceView(clipSurface); }
-            catch (Throwable e) { android.util.Log.e("LilHub", "surface clipe falhou", e); }
-            clipApplyAspect();
+            fr.addView(clipSurfaceView(), svlp);
+            clipAttachSurface();
+            // Capa da musica por cima ate o primeiro frame chegar:
+            // na troca de faixa a tela mostra a capa, nunca preto.
+            ImageView coverPh = new ImageView(this);
+            coverPh.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            coverPh.setAlpha(0.85f);
+            coverPh.setVisibility(clipFrameSeen ? View.GONE : View.VISIBLE);
+            fr.addView(coverPh, new FrameLayout.LayoutParams(-1, -1));
+            clipCover = coverPh;
+            loadImg(coverPh, img500(x.image), s(768));
             View veil = new View(this);
             veil.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
                 new int[]{0x99000000, 0x00000000, 0x00000000, 0xF2000000}));
             fr.addView(veil, new FrameLayout.LayoutParams(-1, -1));
         } else {
-            clipSurface = null; clipRoot = null;
+            // Mantem a surface p/ reaproveitar no proximo clipe;
+            // so solta do player enquanto e so musica.
+            if (clipSurface != null) {
+                try { player.clearVideoSurfaceView(clipSurface); }
+                catch (Exception ignored) {}
+            }
+            clipRoot = null; clipCover = null;
             ImageView bg = new ImageView(this);
             bg.setScaleType(ImageView.ScaleType.CENTER_CROP);
             bg.setAlpha(0.45f);
@@ -7015,6 +7219,14 @@ public class MainActivity extends Activity {
         heartRow.addView(ctrlBtn("＋ Fila", 17, TXT, new View.OnClickListener() {
             public void onClick(View v) { Song c = currentSong(); if (c != null) songMenu(c); }}),
             lpM(-2, -2, 6, 0, 0, 0));
+        expClipOnlyBtn = (TextView) ctrlBtn(
+            clipOnly ? "📺 Só clipes ✓" : "📺 Só clipes", 17,
+            clipOnly ? GREEN : TXT, new View.OnClickListener() {
+                public void onClick(View v) {
+                    setClipOnly(!clipOnly);
+                    if (expandedOpen) showExpanded();
+                }});
+        heartRow.addView(expClipOnlyBtn, lpM(-2, -2, 6, 0, 0, 0));
         if (PHONE && clipActive) heartRow.addView(
             ctrlBtn("⛶ Tela cheia", 17, TXT, new View.OnClickListener() {
                 public void onClick(View v) {
