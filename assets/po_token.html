@@ -1,0 +1,50 @@
+<!DOCTYPE html><html lang="en"><head><title></title><script>
+// Harness BotGuard -> poToken (implementacao propria, fluxo publico BgUtils/MIT).
+var __vmFns = null, __minter = null, __signal = null;
+function __loadVm(globalName, program) {
+  var vm = window[globalName];
+  if (!vm || !vm.a) throw new Error('VM BotGuard nao encontrada');
+  return new Promise(function (resolve, reject) {
+    var done = false;
+    var cb = function (asyncSnapshot, shutdown, passEvent, checkCamera) {
+      __vmFns = { asyncSnapshot: asyncSnapshot, shutdown: shutdown,
+                  passEvent: passEvent, checkCamera: checkCamera };
+      if (!done) { done = true; resolve(); }
+    };
+    try {
+      vm.a(program, cb, true, undefined, function () {}, [[], []], undefined, false,
+           [function(){}, function(){}, function(){}, function(){}, function(){}]);
+    } catch (e) { reject(e); }
+    setTimeout(function () { if (!done) { done = true; reject(new Error('timeout VM')); } }, 10000);
+  });
+}
+function runBotGuard(data) {
+  var js = data.interpreterJavascript &&
+    data.interpreterJavascript.privateDoNotAccessOrElseSafeScriptWrappedValue;
+  if (!js) throw new Error('sem interpreter JS');
+  new Function(js)();
+  __signal = [];
+  return __loadVm(data.globalName, data.program).then(function () {
+    return new Promise(function (resolve, reject) {
+      __vmFns.asyncSnapshot(function (resp) { resolve(resp); },
+        [undefined, undefined, __signal, undefined]);
+      setTimeout(function () { reject(new Error('timeout snapshot')); }, 10000);
+    });
+  }).then(function (resp) { return { botguardResponse: resp }; });
+}
+async function createPoTokenMinter(integrityToken) {
+  var getMinter = __signal && __signal[0];
+  if (typeof getMinter !== 'function') throw new Error('webPoSignalOutput vazio');
+  var m = getMinter(integrityToken);
+  if (m && typeof m.then === 'function') m = await m;
+  if (typeof m !== 'function') throw new Error('minter invalido');
+  __minter = m;
+}
+async function obtainPoToken(identifier) {
+  if (!__minter) throw new Error('minter nao inicializado');
+  var r = __minter(identifier);
+  if (r && typeof r.then === 'function') r = await r;
+  if (!(r instanceof Uint8Array)) throw new Error('token nao e Uint8Array');
+  return r;
+}
+</script></head><body></body></html>

@@ -1,0 +1,13 @@
+build/
+build-tmp/
+libs/x/
+libs/*.jar
+libs/*.aar
+libs/ffmpeg/*/libffmpegJNI.so
+res/drawable-nodpi/icon.png
+res/drawable-nodpi/banner.png
+*.apk
+*.idsig
+__pycache__/
+*.pyc
+.DS_Store
