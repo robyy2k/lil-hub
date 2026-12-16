@@ -752,8 +752,11 @@ public class Taste {
         }
         double days = (now - updatedAt) / 86400000.0;
         double factor = Math.pow(0.5, days / HALF_LIFE_DAYS);
-        updatedAt = now;
+        // Nao avancar o relogio sem aplicar: chamadas frequentes
+        // resetavam o decaimento acumulado e a meia-vida de 30
+        // dias nunca acontecia em uso ativo.
         if (factor > 0.999) return;
+        updatedAt = now;
         decayMap(artists, factor);
         decayMap(terms, factor);
         decayMap(videoGenres, factor);

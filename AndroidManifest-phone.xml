@@ -3,17 +3,14 @@
      Package .phone pra instalar no celular sem conflito com a versao TV. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.lilgoat.jammifytv.phone"
-    android:versionCode="79"
-    android:versionName="2.14.1">
+    android:versionCode="101"
+    android:versionName="2.25.0">
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
-    <!-- Wake-on-LAN: broadcast UDP na rede local p/ acordar o PC -->
-    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
-    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
     <uses-feature android:name="android.hardware.wifi" android:required="false" />
     <supports-screens
@@ -37,6 +34,7 @@
         android:label="Lil Hub"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher"
+        android:allowBackup="false"
         android:usesCleartextTraffic="true"
         android:hardwareAccelerated="true"
         android:largeHeap="true"
@@ -44,9 +42,22 @@
         android:theme="@android:style/Theme.Material.NoActionBar">
         <activity
             android:name="com.lilgoat.jammifytv.MainActivity"
+            android:launchMode="singleTop"
             android:exported="true"
             android:supportsPictureInPicture="true"
             android:configChanges="keyboardHidden|keyboard|orientation|screenSize|smallestScreenSize|screenLayout">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="lilhub" android:host="oauth" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="lilhub" android:host="login" />
+            </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

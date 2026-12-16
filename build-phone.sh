@@ -34,6 +34,7 @@ fetch_lib exifinterface       $GM/androidx/exifinterface/exifinterface/1.3.6/exi
 fetch_lib versionedparcelable $GM/androidx/versionedparcelable/versionedparcelable/1.1.1/versionedparcelable-1.1.1.aar aar
 fetch_lib lifecycle-common    $GM/androidx/lifecycle/lifecycle-common/2.5.1/lifecycle-common-2.5.1.jar jar
 fetch_lib checkerframework-qual https://repo1.maven.org/maven2/org/checkerframework/checker-qual/3.33.0/checker-qual-3.33.0.jar jar
+fetch_lib zxing-core          https://repo1.maven.org/maven2/com/google/zxing/core/3.5.3/core-3.5.3.jar jar
 fetch_lib concurrent-futures  $GM/androidx/concurrent/concurrent-futures/1.1.0/concurrent-futures-1.1.0.jar jar
 
 # Guava + transitivas (Maven Central)
@@ -98,8 +99,20 @@ if [ ! -f "$KEYS/platform.pk8" ] || [ ! -f "$KEYS/platform.x509.pem" ]; then
 fi
 
 "$BT/zipalign" -p -f 4 build/unsigned.apk build/aligned.apk
-"$BT/apksigner" sign --key "$KEYS/platform.pk8" --cert "$KEYS/platform.x509.pem" \
-  --out build/LilHub-celular.apk build/aligned.apk
+# Assinatura propria (opcional): so usa se voce definir
+# LILHUB_KEYSTORE + LILHUB_KEY_ALIAS (+ senhas por env
+# LILHUB_KS_PASS/LILHUB_KEY_PASS). Sem isso, assina com a chave
+# AOSP publica (sideload), igual as releases oficiais.
+if [ -n "${LILHUB_KEYSTORE:-}" ] && [ -f "$LILHUB_KEYSTORE" ]; then
+  echo "Assinando com keystore propria: $LILHUB_KEYSTORE"
+  "$BT/apksigner" sign --ks "$LILHUB_KEYSTORE" \
+    --ks-key-alias "${LILHUB_KEY_ALIAS:-lilhub}" \
+    --ks-pass "env:LILHUB_KS_PASS" --key-pass "env:LILHUB_KEY_PASS" \
+    --out build/LilHub-celular.apk build/aligned.apk
+else
+  "$BT/apksigner" sign --key "$KEYS/platform.pk8" --cert "$KEYS/platform.x509.pem" \
+    --out build/LilHub-celular.apk build/aligned.apk
+fi
 "$BT/apksigner" verify --print-certs build/LilHub-celular.apk
 "$BT/aapt2" dump badging build/LilHub-celular.apk
 ls -l build/LilHub-celular.apk

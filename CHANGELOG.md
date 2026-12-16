@@ -2,6 +2,71 @@
 
 Registro de desenvolvimento do Lil Hub (mais recente primeiro).
 
+## Aviso de nova versão (v2.25.0)
+
+- O app confere em segundo plano a release mais recente do
+  GitHub e avisa dentro do app (máx. 1x/dia por versão, com
+  Atualizar agora / Lembrar depois / Não lembrar desta versão)
+  e por notificação no celular. Atualizar abre direto o
+  download do APK certo (TV ou celular). Botão manual em
+  Ajustes → Sobre → Procurar atualização.
+
+## Menu de addons estilo Nuvio (v2.24.0)
+
+- Instalar addon no topo (colar link, o app confere antes),
+  atalhos do FrostStream e Addons instalados em cards com
+  logo/inicial, nome e versão, endereço, selos, chave
+  Ativo/Desativado e ações por addon (Atualizar, Subir/Descer,
+  Só dublados, Remover com confirmação).
+
+## Fontes dubladas PT-BR embutidas (v2.23.0)
+
+- Fontes públicas sem conta/link pessoal já embutidas com
+  prioridade para dublado PT-BR de verdade: King Cine, Kydra
+  Web, FenixFlix, Nika (anime), Pluto TV Brasil, HdHub, Brazuca
+  Torrents e MediaFusion; Torrentio só com o Real-Debrid da
+  própria pessoa; Archive.org; Samsung TV Plus BR / LG Channels
+  BR na TV ao vivo. Addons de link pessoal continuam manuais.
+
+## Videoclipe e FenixFlix pré-configurado (v2.22.0)
+
+- FenixFlix entra pré-configurado uma vez, sem duplicar quem já
+  tinha o seu. Videoclipe: TV começa em 480p (celular 720p),
+  busca de formatos com duas tentativas e watchdog com progresso
+  em vez de desistir em tempo fixo.
+
+## Login com QR code (v2.21.0)
+
+- Entrar com Google na TV mostra QR do link direto com o código;
+  entrar pelo celular aprova o login da TV escaneando um QR
+  (sessão de 5 minutos, uso único, conta cifrada na rede local).
+  QR gerado no aparelho com ZXing core.
+
+## Videoclipe, cache em disco e login (v2.20.x)
+
+- Alternância Música/Videoclipe, cache de fontes em disco e
+  login opcional configurável pelo desenvolvedor
+  (`assets/firebase-config.json` local, fora do Git).
+
+## Fila infinita, notificação Fundo da capa e nome Lil Hub (v2.14.1)
+
+- Fila automática infinita que aprende o gosto (curtidas,
+  playlists e histórico como base), controle de notificação com
+  a capa tingindo o cartão e o nome do app virou Lil Hub de vez.
+
+## Ajustes por menus, players e celular Aurora Glass (v2.4.0–v2.9.1)
+
+- Ajustes divididos em menus específicos, player Interno
+  Clássico, seek fino progressivo, gestos e PiP, interface
+  celular Aurora Glass, canais em grade, Pluto TV corrigido,
+  proporção até 4:3 e rolagem infinita sem repetir.
+
+## Players, fontes e perfis (v2.2.0–v2.3.x)
+
+- Players internos (IPTV/Cinema/Compacto) e externo, fontes
+  Archive.org/biblioteca Real-Debrid/Jellyfin/Plex/M3U, perfis
+  criáveis e canais King Cine/Kydra/Pluto/Samsung/LG.
+
 ## Fontes PT-BR da varredura (v2.2.0)
 
 Varredura testada em 16/12/2026; entrou o que provou tocar

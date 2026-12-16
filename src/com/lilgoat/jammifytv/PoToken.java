@@ -32,7 +32,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * Sem servidor, sem conta: cada aparelho gera o seu no próprio IP.
  */
 public class PoToken {
-    private static final String TAG = "JammifyTV";
+    private static final String TAG = "LilHub";
     private static final String REQUEST_KEY = "O43z0dpjhgX20SCx4KAo";
     // Chave pública do cliente web do YouTube (constante pública do BgUtils).
     private static final String GOOG_API_KEY = "AIzaSyDyT5W0Jh49F30Pqqtyfdf7pDLFKLJoAnw";

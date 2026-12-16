@@ -89,7 +89,10 @@ public class MusicService extends Service {
     }
 
     void fire(String action) {
-        if (controls == null) return;
+        if (controls == null) {
+            if ("stop".equals(action)) { stopForeground(true); stopSelf(); }
+            return;
+        }
         if (action.equals("toggle")) controls.onToggle();
         else if (action.equals("next")) controls.onNext();
         else if (action.equals("prev")) controls.onPrev();
@@ -111,7 +114,7 @@ public class MusicService extends Service {
             // Acao de botao: a MainActivity manda um novo intent com o
             // estado atualizado em seguida; publica o atual por ora.
             publish();
-            return START_STICKY;
+            return START_NOT_STICKY;
         }
         if (intent != null) {
             String t = intent.getStringExtra("title");
@@ -135,7 +138,7 @@ public class MusicService extends Service {
             }
         }
         publish();
-        return START_STICKY;
+        return START_NOT_STICKY;
     }
 
     /** Baixa a capa fora da thread principal e republica tingindo o

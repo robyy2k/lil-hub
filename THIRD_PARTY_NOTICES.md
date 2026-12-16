@@ -40,6 +40,12 @@ versionedparcelable, concurrent-futures) — Apache License 2.0
 Baixados do Google Maven pelos scripts de build.
 Fonte: https://github.com/androidx/androidx
 
+## ZXing core 3.5.3 — Apache License 2.0
+
+`zxing-core`, baixado do Maven Central pelos scripts de build
+(geração de QR code no login).
+Fonte: https://github.com/zxing/zxing
+
 ## Checker Framework qual 3.33.0 — MIT
 
 Baixado do Maven Central pelos scripts de build (anotações).

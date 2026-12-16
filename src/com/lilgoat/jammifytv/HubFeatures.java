@@ -1,0 +1,2993 @@
+package com.lilgoat.jammifytv;
+
+import android.app.AlertDialog;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.content.Context;
+import android.content.DialogInterface;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.media.AudioManager;
+import android.media.audiofx.BassBoost;
+import android.media.audiofx.Equalizer;
+import android.net.Uri;
+import android.os.Build;
+import android.text.InputType;
+import android.text.method.PasswordTransformationMethod;
+import android.view.Gravity;
+import android.view.KeyEvent;
+import android.view.View;
+import android.graphics.Bitmap;
+import android.provider.Settings;
+import android.widget.ImageView;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.NetworkInterface;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.URL;
+import java.net.URLEncoder;
+import java.nio.charset.Charset;
+import java.security.KeyStore;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Enumeration;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.zip.GZIPInputStream;
+
+/**
+ * Funcoes v2.15.0+: conta/sincronizacao (Firebase, servidor
+ * proprio e rede local), OAuth Spotify/YouTube,
+ * EPG, download de filme, sleep timer, equalizador/crossfade,
+ * controle do projetor pelo celular e backup.
+ *
+ * Conta/sync sem servidor pago: (1) rede local com codigo de
+ * pareamento entre celular e projetor; (2) servidor proprio
+ * opcional (sync-server/ no repo, Node zero dependencias) com
+ * e-mail/senha -> token, pensando na futura versao navegador.
+ * Senha nunca fica salva no app nem no codigo: so o token.
+ */
+class HubFeatures {
+    final MainActivity a;
+    static final int REQ_EXPORT = 8801, REQ_IMPORT = 8802;
+    static final int LAN_PORT = 8799;
+    ServerSocket server;
+    volatile boolean serverOn = false;
+    Equalizer equalizer;
+    BassBoost bassBoost;
+    int eqSession = -1;
+    String fadeSongId = "";
+    long lastReminderCheck = 0;
+    volatile boolean fbSyncing = false;
+    volatile boolean googleAuthCancel = false;
+    // Login pelo celular (QR): sessao temporaria de uso unico.
+    volatile String qrSession = "", qrKey = "";
+    volatile long qrExpiresAt = 0;
+    volatile int qrGeneration = 0;
+    String pendingQrUri = "";
+    long lastAutoSyncAt = 0;
+    List<JSONObject> epgProgrammes; // cache em memoria
+    Map<String, String> epgChannelNames;
+
+    HubFeatures(MainActivity a) { this.a = a; }
+
+    void init() {
+        // Conta agora e so Firebase: servidor proprio e pareamento
+        // local sairam da interface e nao sobem mais em segundo plano.
+        applyEqualizer();
+        handleIntent(a.getIntent());
+        lastAutoSyncAt = System.currentTimeMillis();
+        if (a.prefs.getBoolean("fb_sync_auto", true) && firebaseLogged())
+            firebaseSyncNow(false);
+        maybeLoginReminder();
+    }
+    void destroy() {
+        serverOn = false;
+        try { if (server != null) server.close(); } catch (Exception ignored) {}
+        try { if (equalizer != null) equalizer.release(); } catch (Exception ignored) {}
+        try { if (bassBoost != null) bassBoost.release(); } catch (Exception ignored) {}
+    }
+    void tick() {
+        try { sleepTick(); } catch (Exception ignored) {}
+        try { crossfadeTick(); } catch (Exception ignored) {}
+        try { applyEqualizer(); } catch (Exception ignored) {}
+        long now = System.currentTimeMillis();
+        // Logado: guarda addons/configuracoes/progressos na conta
+        // sozinho a cada 5 min (alem de ao abrir, ao sair do app
+        // e ao deslogar), sem a pessoa precisar apertar nada.
+        if (firebaseLogged() && a.prefs.getBoolean("fb_sync_auto", true)
+                && now - lastAutoSyncAt > 5 * 60 * 1000) {
+            lastAutoSyncAt = now;
+            firebaseSyncUpload();
+        }
+        if (now - lastReminderCheck > 30000) {
+            lastReminderCheck = now;
+            try { reminderTick(); } catch (Exception ignored) {}
+        }
+    }
+    String nz(String s) { return s == null ? "" : s; }
+    void toast(final String m) { a.ui.post(new Runnable() { public void run() { a.toast(m); } }); }
+    void refreshSettings() {
+        a.ui.post(new Runnable() { public void run() {
+            if ("settings".equals(a.screen)) a.showSettings();
+        }});
+    }
+
+    // ---------- dados: exportar / aplicar / mesclar ----------
+    static final Set<String> SECRET_KEYS = new HashSet<>();
+    static {
+        String[] ks = {"rd_token", "jelly_key", "plex_token", "sync_token",
+            "fb_api_key", "fb_google_client_secret", "fb_id_token_enc",
+            "fb_refresh_token_enc",
+            "spotify_token", "spotify_refresh", "yt_token", "yt_refresh",
+            "yt_client_secret", "frost_manifest", "fastcine_manifest",
+            "extra_manifests", "addons_v2", "resolver_url", "jelly_url",
+            "plex_url", "vod_m3u_url", "tv_custom_m3u"};
+        for (String k : ks) SECRET_KEYS.add(k);
+    }
+    boolean deviceKey(String k) {
+        return k.startsWith("sync_") || k.startsWith("fb_")
+            || k.startsWith("remote_")
+            || k.startsWith("oauth_") || k.startsWith("last_crash")
+            || k.startsWith("proxy_") || k.equals("queue_state")
+            || k.equals("pluto_client_id") || k.equals("sc_client_id")
+            || k.equals("epg_cache_at") || k.equals("sleep_deadline");
+    }
+    // Nunca vao para a conta: sessao do proprio login, tokens de
+    // outros servicos (Spotify/YouTube) e indice de downloads
+    // (arquivo fica no aparelho, nao na conta).
+    static final Set<String> NEVER_ACCOUNT_KEYS = new HashSet<>();
+    static {
+        String[] ks = {"spotify_token", "spotify_refresh", "yt_token",
+            "yt_refresh", "yt_client_secret", "movie_downloads",
+            "backup_include_secrets"};
+        for (String k : ks) NEVER_ACCOUNT_KEYS.add(k);
+    }
+    JSONObject exportData(boolean includeSecrets) {
+        return exportData(includeSecrets, false);
+    }
+    // Conta da pessoa: addons, links pessoais e tokens dela
+    // (Real-Debrid/Jellyfin/Plex) vao junto, senao ao logar em
+    // outro aparelho os addons nao voltam. Ficam so na conta dela
+    // (Firestore users/{uid}, regra so o dono le/escreve).
+    JSONObject exportAccountData() { return exportData(true, true); }
+    JSONObject exportData(boolean includeSecrets, boolean account) {
+        JSONObject data = new JSONObject();
+        try {
+            for (Map.Entry<String, ?> e : a.prefs.getAll().entrySet()) {
+                String k = e.getKey();
+                if (deviceKey(k)) continue;
+                if (account && NEVER_ACCOUNT_KEYS.contains(k)) continue;
+                if (!includeSecrets && SECRET_KEYS.contains(k)) continue;
+                Object v = e.getValue();
+                JSONObject o = new JSONObject();
+                if (v instanceof String) { o.put("t", "s"); o.put("v", v); }
+                else if (v instanceof Boolean) { o.put("t", "b"); o.put("v", v); }
+                else if (v instanceof Integer) { o.put("t", "i"); o.put("v", v); }
+                else if (v instanceof Long) { o.put("t", "l"); o.put("v", v); }
+                else if (v instanceof Float) { o.put("t", "f"); o.put("v", ((Float) v).doubleValue()); }
+                else if (v instanceof Set) {
+                    o.put("t", "set");
+                    JSONArray arr = new JSONArray();
+                    for (Object x : (Set<?>) v) arr.put(String.valueOf(x));
+                    o.put("v", arr);
+                } else continue;
+                data.put(k, o);
+            }
+        } catch (Exception ignored) {}
+        return data;
+    }
+    JSONObject exportBundle(boolean includeSecrets) {
+        JSONObject root = new JSONObject();
+        try {
+            root.put("app", "lilhub");
+            root.put("version", 1);
+            root.put("exportedAt", System.currentTimeMillis());
+            root.put("data", exportData(includeSecrets));
+        } catch (Exception ignored) {}
+        return root;
+    }
+    void applyData(JSONObject data, boolean replace) {
+        if (data == null) return;
+        SharedPreferences.Editor ed = a.prefs.edit();
+        if (replace) {
+            for (String k : new ArrayList<>(a.prefs.getAll().keySet()))
+                if (!deviceKey(k) && !data.has(k)) ed.remove(k);
+        }
+        Iterator<String> it = data.keys();
+        while (it.hasNext()) {
+            String k = it.next();
+            if (deviceKey(k)) continue;
+            JSONObject o = data.optJSONObject(k);
+            if (o == null) continue;
+            String t = o.optString("t");
+            try {
+                if (t.equals("s")) ed.putString(k, o.optString("v"));
+                else if (t.equals("b")) ed.putBoolean(k, o.optBoolean("v"));
+                else if (t.equals("i")) ed.putInt(k, o.optInt("v"));
+                else if (t.equals("l")) ed.putLong(k, o.optLong("v"));
+                else if (t.equals("f")) ed.putFloat(k, (float) o.optDouble("v"));
+                else if (t.equals("set")) {
+                    Set<String> s = new HashSet<>();
+                    JSONArray arr = o.optJSONArray("v");
+                    if (arr != null) for (int i = 0; i < arr.length(); i++) s.add(arr.optString(i));
+                    ed.putStringSet(k, s);
+                }
+            } catch (Exception ignored) {}
+        }
+        ed.apply();
+        a.taste = new Taste(a.prefs);
+        a.likedIdCache = null;
+        a.tvAll = null;
+    }
+    // Uniao das listas pessoais (curtidas/historico/playlists/
+    // continuar/minha lista/favoritos) para sync nao apagar nada.
+    JSONObject mergeData(JSONObject local, JSONObject remote, boolean remoteNewer) {
+        JSONObject out = new JSONObject();
+        try {
+            JSONObject base = remoteNewer ? local : remote;
+            JSONObject top = remoteNewer ? remote : local;
+            Iterator<String> i1 = base.keys();
+            while (i1.hasNext()) { String k = i1.next(); out.put(k, base.opt(k)); }
+            Iterator<String> i2 = top.keys();
+            while (i2.hasNext()) { String k = i2.next(); out.put(k, top.opt(k)); }
+            String[] unionKeys = {"liked", "history", "jam_mylist", "jam_favorites"};
+            for (String k : unionKeys) {
+                JSONArray merged = unionSongArrays(local, remote, k);
+                if (merged != null) {
+                    JSONObject o = new JSONObject();
+                    o.put("t", "s"); o.put("v", merged.toString());
+                    out.put(k, o);
+                }
+            }
+            JSONObject pl = mergePlaylists(local, remote);
+            if (pl != null) {
+                JSONObject o = new JSONObject();
+                o.put("t", "s"); o.put("v", pl.toString());
+                out.put("playlists", o);
+            }
+            JSONArray cont = mergeContinue(local, remote);
+            if (cont != null) {
+                JSONObject o = new JSONObject();
+                o.put("t", "s"); o.put("v", cont.toString());
+                out.put("jam_continue", o);
+            }
+        } catch (Exception ignored) {}
+        return out;
+    }
+    JSONArray songArray(JSONObject data, String key) {
+        try {
+            JSONObject o = data == null ? null : data.optJSONObject(key);
+            if (o == null) return null;
+            return new JSONArray(o.optString("v", "[]"));
+        } catch (Exception e) { return null; }
+    }
+    JSONArray unionSongArrays(JSONObject local, JSONObject remote, String key) {
+        JSONArray la = songArray(local, key), ra = songArray(remote, key);
+        if (la == null && ra == null) return null;
+        JSONArray out = new JSONArray();
+        Set<String> seen = new HashSet<>();
+        JSONArray[] both = {la, ra};
+        for (JSONArray arr : both) {
+            if (arr == null) continue;
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o == null) continue;
+                String id = o.optString("id") + "|" + o.optString("title");
+                if (seen.add(id)) out.put(o);
+            }
+        }
+        return out;
+    }
+    JSONObject mergePlaylists(JSONObject local, JSONObject remote) {
+        try {
+            JSONObject lo = null, ro = null;
+            JSONObject lk = local == null ? null : local.optJSONObject("playlists");
+            JSONObject rk = remote == null ? null : remote.optJSONObject("playlists");
+            if (lk != null) lo = new JSONObject(lk.optString("v", "{}"));
+            if (rk != null) ro = new JSONObject(rk.optString("v", "{}"));
+            if (lo == null && ro == null) return null;
+            JSONObject out = new JSONObject();
+            JSONObject[] both = {lo, ro};
+            for (JSONObject src : both) {
+                if (src == null) continue;
+                Iterator<String> it = src.keys();
+                while (it.hasNext()) {
+                    String name = it.next();
+                    JSONArray cur = out.optJSONArray(name);
+                    JSONArray add = src.optJSONArray(name);
+                    if (cur == null) { out.put(name, add == null ? new JSONArray() : add); continue; }
+                    Set<String> seen = new HashSet<>();
+                    for (int i = 0; i < cur.length(); i++) {
+                        JSONObject o = cur.optJSONObject(i);
+                        if (o != null) seen.add(o.optString("id") + "|" + o.optString("title"));
+                    }
+                    if (add != null) for (int i = 0; i < add.length(); i++) {
+                        JSONObject o = add.optJSONObject(i);
+                        if (o != null && seen.add(o.optString("id") + "|" + o.optString("title")))
+                            cur.put(o);
+                    }
+                }
+            }
+            return out;
+        } catch (Exception e) { return null; }
+    }
+    JSONArray mergeContinue(JSONObject local, JSONObject remote) {
+        try {
+            JSONObject lk = local == null ? null : local.optJSONObject("jam_continue");
+            JSONObject rk = remote == null ? null : remote.optJSONObject("jam_continue");
+            if (lk == null && rk == null) return null;
+            // jam_continue pode ser array ou objeto; uniao por id/titulo
+            // mantendo a maior posicao quando der para comparar.
+            JSONArray la = null, ra = null;
+            try { if (lk != null) la = new JSONArray(lk.optString("v", "[]")); } catch (Exception ignored) {}
+            try { if (rk != null) ra = new JSONArray(rk.optString("v", "[]")); } catch (Exception ignored) {}
+            if (la == null && ra == null) return null;
+            Map<String, JSONObject> byKey = new HashMap<>();
+            JSONArray[] both = {la, ra};
+            for (JSONArray arr : both) {
+                if (arr == null) continue;
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject o = arr.optJSONObject(i);
+                    if (o == null) continue;
+                    String k = o.optString("id") + "|" + o.optString("title")
+                        + "|" + o.optInt("season") + "|" + o.optInt("episode");
+                    JSONObject old = byKey.get(k);
+                    if (old == null || o.optLong("pos") > old.optLong("pos")) byKey.put(k, o);
+                }
+            }
+            JSONArray out = new JSONArray();
+            for (JSONObject o : byKey.values()) out.put(o);
+            return out;
+        } catch (Exception e) { return null; }
+    }
+
+    // ---------- HTTP generico ----------
+    static class Resp { int code; String body = ""; }
+    Resp http(String url, String method, String body, String contentType,
+              Map<String, String> headers) {
+        Resp r = new Resp();
+        try {
+            HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+            c.setConnectTimeout(10000); c.setReadTimeout(30000);
+            c.setRequestMethod(method);
+            c.setRequestProperty("User-Agent", "LilHub/2.15");
+            c.setRequestProperty("Accept", "application/json");
+            if (headers != null) for (Map.Entry<String, String> e : headers.entrySet())
+                c.setRequestProperty(e.getKey(), e.getValue());
+            if (body != null) {
+                c.setDoOutput(true);
+                if (contentType != null) c.setRequestProperty("Content-Type", contentType);
+                OutputStream os = c.getOutputStream();
+                os.write(body.getBytes("UTF-8")); os.close();
+            }
+            r.code = c.getResponseCode();
+            InputStream in = r.code >= 400 ? c.getErrorStream() : c.getInputStream();
+            if (in != null) {
+                BufferedReader br = new BufferedReader(new InputStreamReader(in, "UTF-8"));
+                StringBuilder sb = new StringBuilder(); String line;
+                while ((line = br.readLine()) != null) sb.append(line).append('\n');
+                br.close(); r.body = sb.toString();
+            }
+        } catch (Exception e) { r.code = -1; r.body = String.valueOf(e.getMessage()); }
+        return r;
+    }
+    String form(Map<String, String> m) {
+        StringBuilder sb = new StringBuilder();
+        try {
+            for (Map.Entry<String, String> e : m.entrySet()) {
+                if (sb.length() > 0) sb.append('&');
+                sb.append(URLEncoder.encode(e.getKey(), "UTF-8")).append('=')
+                  .append(URLEncoder.encode(e.getValue(), "UTF-8"));
+            }
+        } catch (Exception ignored) {}
+        return sb.toString();
+    }
+    Map<String, String> bearer(String token) {
+        Map<String, String> h = new HashMap<>();
+        h.put("Authorization", "Bearer " + token);
+        return h;
+    }
+
+    // ---------- conta propria + sync (servidor do usuario) ----------
+    String syncBase() {
+        String u = a.prefs.getString("sync_server_url", "").trim();
+        while (u.endsWith("/")) u = u.substring(0, u.length() - 1);
+        return u;
+    }
+    void passwordDialog(String title, final MainActivity.Cb<String> cb) {
+        final EditText et = new EditText(a);
+        et.setHint("Senha (não fica salva no app)");
+        et.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        et.setTransformationMethod(PasswordTransformationMethod.getInstance());
+        et.setSingleLine(true);
+        new AlertDialog.Builder(a, android.R.style.Theme_Material_Dialog_Alert)
+            .setTitle(title).setView(et)
+            .setPositiveButton("OK", new DialogInterface.OnClickListener() {
+                public void onClick(DialogInterface d, int w) { cb.ok(et.getText().toString()); }
+            })
+            .setNegativeButton("Cancelar", null).show();
+    }
+    void accountAuth(final boolean register) {
+        final String base = syncBase();
+        final String email = a.prefs.getString("sync_email", "").trim();
+        if (base.isEmpty()) { toast("Configure a URL do servidor de sincronização."); return; }
+        if (email.isEmpty() || !email.contains("@")) { toast("Configure seu e-mail da conta Lil Hub."); return; }
+        passwordDialog(register ? "Criar conta Lil Hub" : "Entrar na conta Lil Hub",
+            new MainActivity.Cb<String>() { public void ok(final String pass) {
+                if (pass == null || pass.length() < 8) {
+                    toast("Senha precisa de pelo menos 8 caracteres."); return;
+                }
+                toast(register ? "Criando conta…" : "Entrando…");
+                a.net.execute(new Runnable() { public void run() {
+                    try {
+                        JSONObject body = new JSONObject();
+                        body.put("email", email); body.put("password", pass);
+                        Resp r = http(base + (register ? "/auth/register" : "/auth/login"),
+                            "POST", body.toString(), "application/json", null);
+                        JSONObject o = new JSONObject(r.body);
+                        if ((r.code == 200 || r.code == 201) && !o.optString("token").isEmpty()) {
+                            a.prefs.edit().putString("sync_token", o.optString("token")).apply();
+                            toast(register ? "Conta criada. Guardando suas coisas…" : "Bem-vindo de volta!");
+                            syncNow(true);
+                        } else toast("Não deu: " + o.optString("error", "servidor respondeu " + r.code));
+                    } catch (Exception e) {
+                        toast("Servidor de sincronização não respondeu. Confira a URL.");
+                    }
+                    refreshSettings();
+                }});
+            }});
+    }
+    void syncNow(final boolean announce) {
+        final String base = syncBase();
+        final String token = a.prefs.getString("sync_token", "");
+        if (base.isEmpty() || token.isEmpty()) {
+            if (announce) toast("Entre na conta e configure o servidor para sincronizar.");
+            return;
+        }
+        if (announce) toast("Sincronizando…");
+        a.net.execute(new Runnable() { public void run() {
+            try {
+                Resp g = http(base + "/sync", "GET", null, null, bearer(token));
+                if (g.code != 200) { toast("Sync falhou (servidor " + g.code + ")."); return; }
+                JSONObject remote = new JSONObject(g.body);
+                JSONObject remoteData = remote.optJSONObject("data");
+                long remoteAt = parseIso(remote.optString("updatedAt"));
+                long localAt = a.prefs.getLong("sync_updated_at", 0);
+                JSONObject local = exportData(false);
+                JSONObject merged = remoteData == null ? local
+                    : mergeData(local, remoteData, remoteAt > localAt);
+                final JSONObject fMerged = merged;
+                a.ui.post(new Runnable() { public void run() { applyData(fMerged, false); }});
+                JSONObject put = new JSONObject();
+                put.put("data", merged);
+                Resp p = http(base + "/sync", "PUT", put.toString(),
+                    "application/json", bearer(token));
+                if (p.code == 200) {
+                    long at = parseIso(new JSONObject(p.body).optString("updatedAt"));
+                    a.prefs.edit().putLong("sync_updated_at",
+                        at > 0 ? at : System.currentTimeMillis()).apply();
+                    if (announce) toast("Sincronizado ✓");
+                } else if (announce) toast("Baixei, mas não consegui enviar (servidor " + p.code + ").");
+            } catch (Exception e) {
+                if (announce) toast("Sync falhou: servidor não respondeu.");
+            }
+            refreshSettings();
+        }});
+    }
+    long parseIso(String s) {
+        if (s == null || s.isEmpty() || s.equals("null")) return 0;
+        try {
+            SimpleDateFormat f = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US);
+            f.setTimeZone(java.util.TimeZone.getTimeZone("UTC"));
+            return f.parse(s).getTime();
+        } catch (Exception e) {
+            try { return Long.parseLong(s); } catch (Exception e2) { return 0; }
+        }
+    }
+
+
+
+    // Lembrete ocasional (login opcional): no maximo 1x por semana,
+    // a partir da 3a abertura, e some para sempre se a pessoa pedir.
+    void maybeLoginReminder() {
+        try {
+            int opens = a.prefs.getInt("fb_login_opens", 0) + 1;
+            a.prefs.edit().putInt("fb_login_opens", opens).apply();
+            if (firebaseLogged() || !firebaseConfigured()) return;
+            if (a.prefs.getBoolean("fb_login_reminder_off", false)) return;
+            long last = a.prefs.getLong("fb_login_reminder_at", 0);
+            if (opens < 3) return;
+            if (System.currentTimeMillis() - last < 7L * 24 * 3600 * 1000) return;
+            a.ui.postDelayed(new Runnable() { public void run() {
+                if (!"home".equals(a.screen) || !a.overlayKind.isEmpty()
+                        || firebaseLogged()) return;
+                a.prefs.edit().putLong("fb_login_reminder_at",
+                    System.currentTimeMillis()).apply();
+                new AlertDialog.Builder(a, android.R.style.Theme_Material_Dialog_Alert)
+                    .setTitle("Suas coisas em todos os aparelhos")
+                    .setMessage("Fazendo login, suas músicas curtidas, playlists, "
+                        + "filmes salvos e o ponto onde você parou ficam iguais "
+                        + "no celular e no projetor — e você não perde nada se "
+                        + "trocar de aparelho.\n\nÉ opcional: sem login, o Lil Hub "
+                        + "funciona normalmente neste aparelho.")
+                    .setPositiveButton("Fazer login", new DialogInterface.OnClickListener() {
+                        public void onClick(DialogInterface d, int w) {
+                            showLoginModal(false);
+                        }})
+                    .setNegativeButton("Agora não", null)
+                    .setNeutralButton("Não lembrar", new DialogInterface.OnClickListener() {
+                        public void onClick(DialogInterface d, int w) {
+                            a.prefs.edit().putBoolean("fb_login_reminder_off", true).apply();
+                        }})
+                    .show();
+            }}, 2500);
+        } catch (Exception ignored) {}
+    }
+
+    // ---------- Firebase Auth + Firestore (REST oficial, sem SDK) ----------
+    // Configuracao e do usuario (Ajustes): API key web + project id do
+    // projeto Firebase gratuito dele. Nada embutido no codigo. Senha
+    // nunca salva; id/refresh token ficam cifrados no AndroidKeyStore.
+    boolean firebaseLogged() {
+        return !a.prefs.getString("fb_uid", "").isEmpty()
+            && !a.prefs.getString("fb_refresh_token_enc", "").isEmpty();
+    }
+    JSONObject fbAssetConfig;
+    String fbCfg(String key) {
+        // Configuracao do projeto fica fora da interface: arquivo local
+        // assets/firebase-config.json preenchido pelo desenvolvedor
+        // (ver firebase/README.md; nunca commitar o Secret). Prefs
+        // antigas valem como fallback para nao quebrar quem ja configurou.
+        if (fbAssetConfig == null) {
+            fbAssetConfig = new JSONObject();
+            try {
+                InputStream in = a.getAssets().open("firebase-config.json");
+                BufferedReader br = new BufferedReader(
+                    new InputStreamReader(in, "UTF-8"));
+                StringBuilder sb = new StringBuilder(); String line;
+                while ((line = br.readLine()) != null) sb.append(line);
+                br.close();
+                fbAssetConfig = new JSONObject(sb.toString());
+            } catch (Exception ignored) {}
+        }
+        String assetKey = key.equals("fb_api_key") ? "apiKey"
+            : key.equals("fb_project_id") ? "projectId"
+            : key.equals("fb_google_client_id") ? "googleOAuthClientId"
+            : key.equals("fb_google_client_secret") ? "googleOAuthClientSecret"
+            : "";
+        String v = assetKey.isEmpty() ? "" : fbAssetConfig.optString(assetKey).trim();
+        if (!v.isEmpty() && !v.startsWith("COLE_")) return v;
+        return a.prefs.getString(key, "").trim();
+    }
+    boolean firebaseConfigured() {
+        return !fbCfg("fb_api_key").isEmpty() && !fbCfg("fb_project_id").isEmpty();
+    }
+    SecretKey fbKey() throws Exception {
+        KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+        ks.load(null);
+        if (ks.containsAlias("lilhub_firebase_session")) {
+            return ((KeyStore.SecretKeyEntry) ks.getEntry(
+                "lilhub_firebase_session", null)).getSecretKey();
+        }
+        KeyGenerator kg = KeyGenerator.getInstance(
+            KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+        kg.init(new KeyGenParameterSpec.Builder("lilhub_firebase_session",
+                KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .build());
+        return kg.generateKey();
+    }
+    String fbEncrypt(String plain) {
+        if (plain == null || plain.isEmpty()) return "";
+        try {
+            Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+            c.init(Cipher.ENCRYPT_MODE, fbKey());
+            byte[] iv = c.getIV();
+            byte[] out = c.doFinal(plain.getBytes("UTF-8"));
+            return android.util.Base64.encodeToString(iv, android.util.Base64.NO_WRAP)
+                + ":" + android.util.Base64.encodeToString(out, android.util.Base64.NO_WRAP);
+        } catch (Exception e) { return ""; }
+    }
+    String fbDecrypt(String stored) {
+        if (stored == null || stored.isEmpty() || !stored.contains(":")) return "";
+        try {
+            String[] parts = stored.split(":", 2);
+            Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+            c.init(Cipher.DECRYPT_MODE, fbKey(), new GCMParameterSpec(128,
+                android.util.Base64.decode(parts[0], android.util.Base64.NO_WRAP)));
+            return new String(c.doFinal(android.util.Base64.decode(
+                parts[1], android.util.Base64.NO_WRAP)), "UTF-8");
+        } catch (Exception e) { return ""; }
+    }
+    String firebaseError(Resp r) {
+        String msg = "";
+        try {
+            JSONObject o = new JSONObject(r.body);
+            JSONObject err = o.optJSONObject("error");
+            msg = err == null ? o.optString("error") : err.optString("message");
+        } catch (Exception ignored) {}
+        if (msg.contains("EMAIL_EXISTS")) return "Esse e-mail já tem conta. Use Entrar.";
+        if (msg.contains("INVALID_LOGIN_CREDENTIALS") || msg.contains("INVALID_PASSWORD")
+                || msg.contains("EMAIL_NOT_FOUND"))
+            return "E-mail ou senha não conferem.";
+        if (msg.contains("WEAK_PASSWORD")) return "Senha fraca: use pelo menos 6 caracteres.";
+        if (msg.contains("OPERATION_NOT_ALLOWED"))
+            return "Esse jeito de entrar ainda não está liberado. Tente outro.";
+        if (msg.contains("TOO_MANY_ATTEMPTS")) return "Muitas tentativas. Espere um pouco.";
+        if (msg.contains("INVALID_EMAIL")) return "E-mail inválido.";
+        if (msg.contains("API key not valid") || r.code == 400 && msg.contains("API_KEY"))
+            return "Não consegui entrar agora. Tente de novo em instantes.";
+        return "Não consegui entrar agora. Tente de novo em instantes.";
+    }
+    void firebaseSaveSession(JSONObject o, String provider) {
+        String idToken = o.optString("idToken", o.optString("id_token"));
+        String refresh = o.optString("refreshToken", o.optString("refresh_token"));
+        long expires = o.optLong("expiresIn", o.optLong("expires_in", 3600));
+        SharedPreferences.Editor ed = a.prefs.edit();
+        ed.putString("fb_uid", o.optString("localId", o.optString("user_id",
+            a.prefs.getString("fb_uid", ""))));
+        String email = o.optString("email");
+        if (!email.isEmpty()) ed.putString("fb_email", email);
+        if (!provider.isEmpty()) ed.putString("fb_provider", provider);
+        if (!idToken.isEmpty()) ed.putString("fb_id_token_enc", fbEncrypt(idToken));
+        if (!refresh.isEmpty()) ed.putString("fb_refresh_token_enc", fbEncrypt(refresh));
+        ed.putLong("fb_token_expires_at",
+            System.currentTimeMillis() + Math.max(60, expires - 120) * 1000L);
+        ed.apply();
+    }
+    // ---------- login em painel (igual referencia, cores Lil Hub) ----------
+    // Criar conta/Entrar abre este painel sobre os Ajustes, nao a
+    // tela antiga "Sua conta": titulo, conta/e-mail, senha,
+    // esqueceu a senha, botao principal e outras opcoes reais
+    // (Google). Sem termo tecnico, sem botao morto.
+    void showLoginModal(final boolean register) {
+        android.widget.FrameLayout fr = new android.widget.FrameLayout(a);
+        fr.setBackgroundColor(0xB3000000);
+        LinearLayout panel = a.col();
+        panel.setBackground(a.settingsGrad(0xFF0E3325, 0xFF07130C, 26));
+        if (a.PHONE) a.pad(panel, 40, 34, 40, 36);
+        else a.pad(panel, 54, 40, 54, 44);
+        // topo: marca + fechar
+        LinearLayout top = a.row();
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        top.addView(a.tv("LIL HUB ●", 13, MainActivity.GREEN, true));
+        LinearLayout tsp = a.col();
+        top.addView(tsp, a.lpM(0, 1, 0, 0, 0, 0));
+        ((LinearLayout.LayoutParams) tsp.getLayoutParams()).weight = 1;
+        TextView close = a.tv("✕", 20, MainActivity.MUT, true);
+        close.setGravity(Gravity.CENTER);
+        a.pad(close, 18, 10, 18, 10);
+        a.focusable(close, MainActivity.CARD2, 40);
+        close.setContentDescription("Fechar");
+        close.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { a.closeOverlay(); } });
+        top.addView(close);
+        panel.addView(top);
+        TextView title = a.tv(register ? "Criar conta" : "Login",
+            30, MainActivity.TXT, true);
+        title.setGravity(Gravity.CENTER);
+        panel.addView(title, a.lpM(-1, -2, 0, 10, 0, 4));
+        TextView sub = a.tv("Suas coisas iguais no celular e no projetor.",
+            14, MainActivity.MUT, false);
+        sub.setGravity(Gravity.CENTER);
+        panel.addView(sub, a.lpM(-1, -2, 0, 0, 0, 30));
+        panel.addView(a.tv("Conta:", 15, MainActivity.TXT, true),
+            a.lpM(-1, -2, 0, 0, 0, 8));
+        final EditText emailEt = loginField("Seu e-mail", false);
+        emailEt.setText(a.prefs.getString("fb_email", ""));
+        emailEt.setSelection(emailEt.getText().length());
+        panel.addView(emailEt, a.lpM(-1, -2, 0, 0, 0, 22));
+        panel.addView(a.tv("Senha:", 15, MainActivity.TXT, true),
+            a.lpM(-1, -2, 0, 0, 0, 8));
+        final EditText passEt = loginField("Sua senha", true);
+        panel.addView(passEt, a.lpM(-1, -2, 0, 0, 0, 10));
+        LinearLayout forgotRow = a.row();
+        forgotRow.setGravity(Gravity.RIGHT);
+        TextView forgot = a.tv("Esqueceu a senha", 14,
+            MainActivity.GREEN, true);
+        a.pad(forgot, 16, 10, 16, 10);
+        a.focusable(forgot, MainActivity.CARD2, 40);
+        forgot.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                String email = emailEt.getText().toString().trim();
+                if (email.isEmpty() || !email.contains("@")) {
+                    toast("Digite seu e-mail primeiro.");
+                    emailEt.requestFocus(); return;
+                }
+                a.prefs.edit().putString("fb_email", email).apply();
+                firebaseResetPasswordWith(email);
+            }});
+        forgotRow.addView(forgot);
+        panel.addView(forgotRow, a.lpM(-1, -2, 0, 0, 0, 22));
+        TextView main = a.tv(register ? "Criar conta" : "Login",
+            18, android.graphics.Color.BLACK, true);
+        main.setGravity(Gravity.CENTER);
+        a.pad(main, 30, 18, 30, 18);
+        main.setBackground(a.settingsGrad(MainActivity.GREEN, 0xFF0E9F6E, 40));
+        a.focusable(main, MainActivity.GREEN, 40);
+        main.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                String email = emailEt.getText().toString().trim();
+                String pass = passEt.getText().toString();
+                if (email.isEmpty() || !email.contains("@")) {
+                    toast("Digite seu e-mail.");
+                    emailEt.requestFocus(); return;
+                }
+                if (pass.length() < 6) {
+                    toast("Senha precisa de pelo menos 6 caracteres.");
+                    passEt.requestFocus(); return;
+                }
+                a.prefs.edit().putString("fb_email", email).apply();
+                firebaseEmailAuthWith(email, pass, register);
+            }});
+        panel.addView(main, a.lpM(-1, -2, 0, 0, 0, 30));
+        // divisor + outras opcoes reais
+        LinearLayout div = a.row();
+        div.setGravity(Gravity.CENTER_VERTICAL);
+        View line1 = new View(a);
+        line1.setBackgroundColor(0x33FFFFFF);
+        div.addView(line1, a.lpM(0, a.s(2), 0, 0, 18, 0));
+        ((LinearLayout.LayoutParams) line1.getLayoutParams()).weight = 1;
+        div.addView(a.tv("Outras opções de login", 14,
+            MainActivity.MUT, true));
+        View line2 = new View(a);
+        line2.setBackgroundColor(0x33FFFFFF);
+        div.addView(line2, a.lpM(0, a.s(2), 18, 0, 0, 0));
+        ((LinearLayout.LayoutParams) line2.getLayoutParams()).weight = 1;
+        panel.addView(div, a.lpM(-1, -2, 0, 0, 0, 24));
+        LinearLayout opts = a.row();
+        opts.setGravity(Gravity.CENTER);
+        LinearLayout google = a.col();
+        google.setGravity(Gravity.CENTER_HORIZONTAL);
+        TextView gIcon = a.tv("G", 24, MainActivity.TXT, true);
+        gIcon.setGravity(Gravity.CENTER);
+        gIcon.setBackground(a.roundStroke(0x1FFFFFFF, 100,
+            MainActivity.GREEN, 3));
+        google.addView(gIcon, a.lp(a.s(84), a.s(84)));
+        TextView gLabel = a.tv("Google", 14, MainActivity.TXT, true);
+        gLabel.setGravity(Gravity.CENTER);
+        google.addView(gLabel, a.lpM(-1, -2, 0, 10, 0, 0));
+        a.pad(google, 26, 14, 26, 14);
+        a.focusable(google, MainActivity.CARD2, 24);
+        google.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { firebaseGoogleAuth(); } });
+        opts.addView(google);
+        if (!a.PHONE) {
+            LinearLayout qrOpt = a.col();
+            qrOpt.setGravity(Gravity.CENTER_HORIZONTAL);
+            TextView qIcon = a.tv("▦", 24, MainActivity.TXT, true);
+            qIcon.setGravity(Gravity.CENTER);
+            qIcon.setBackground(a.roundStroke(0x1FFFFFFF, 100,
+                MainActivity.GREEN, 3));
+            qrOpt.addView(qIcon, a.lp(a.s(84), a.s(84)));
+            TextView qLabel = a.tv("Pelo celular", 14,
+                MainActivity.TXT, true);
+            qLabel.setGravity(Gravity.CENTER);
+            qrOpt.addView(qLabel, a.lpM(-1, -2, 0, 10, 0, 0));
+            a.pad(qrOpt, 26, 14, 26, 14);
+            a.focusable(qrOpt, MainActivity.CARD2, 24);
+            qrOpt.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) { startQrLogin(); } });
+            opts.addView(qrOpt, a.lpM(-2, -2, 36, 0, 0, 0));
+        }
+        panel.addView(opts, a.lpM(-1, -2, 0, 0, 0, 24));
+        TextView toggle = a.tv(register
+            ? "Já tem conta? Entrar" : "Primeira vez? Criar conta",
+            15, MainActivity.GREEN, true);
+        toggle.setGravity(Gravity.CENTER);
+        a.pad(toggle, 20, 12, 20, 12);
+        a.focusable(toggle, MainActivity.CARD2, 40);
+        toggle.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { showLoginModal(!register); } });
+        panel.addView(toggle, a.lpM(-1, -2, 0, 0, 0, 0));
+        android.widget.FrameLayout.LayoutParams mp =
+            new android.widget.FrameLayout.LayoutParams(
+                a.PHONE ? -1 : a.s(780), -2);
+        if (a.PHONE) mp.setMargins(a.s(30), a.s(30), a.s(30), a.s(30));
+        mp.gravity = Gravity.CENTER;
+        fr.addView(panel, mp);
+        a.overlayKind = "login";
+        a.showOverlay(fr);
+        a.ui.post(new Runnable() { public void run() {
+            emailEt.requestFocus();
+        }});
+    }
+    EditText loginField(String hint, boolean password) {
+        EditText et = new EditText(a);
+        et.setHint(hint);
+        et.setHintTextColor(0xFF8A8A8A);
+        et.setTextColor(MainActivity.TXT);
+        et.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX,
+            17 * a.S * 1.9f);
+        et.setSingleLine(true);
+        et.setBackground(a.roundStroke(0x2EFFFFFF, 16, 0x33FFFFFF, 2));
+        a.pad(et, 26, 18, 26, 18);
+        if (password) {
+            et.setInputType(InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+            et.setTransformationMethod(
+                PasswordTransformationMethod.getInstance());
+        } else {
+            et.setInputType(InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
+        }
+        return et;
+    }
+    void closeLoginModal() {
+        a.ui.post(new Runnable() { public void run() {
+            if ("login".equals(a.overlayKind)
+                    || "googleQr".equals(a.overlayKind)
+                    || "qrLogin".equals(a.overlayKind)) a.closeOverlay();
+            if (!pendingQrUri.isEmpty() && firebaseLogged()) {
+                String u = pendingQrUri; pendingQrUri = "";
+                showQrApproveModal(Uri.parse(u));
+                return;
+            }
+            if ("settings".equals(a.screen)) {
+                a.settingsDetailOpen = false;
+                a.settingsFocusTag = "set_acct_primary";
+                a.showSettings();
+            }
+        }});
+    }
+    // ---------- QR code (login Google e login pelo celular) ----------
+    Bitmap qrBitmap(String content, int sizePx) {
+        try {
+            java.util.EnumMap<com.google.zxing.EncodeHintType, Object> hints =
+                new java.util.EnumMap<>(com.google.zxing.EncodeHintType.class);
+            hints.put(com.google.zxing.EncodeHintType.MARGIN, 2);
+            hints.put(com.google.zxing.EncodeHintType.CHARACTER_SET, "UTF-8");
+            com.google.zxing.common.BitMatrix m =
+                new com.google.zxing.MultiFormatWriter().encode(content,
+                    com.google.zxing.BarcodeFormat.QR_CODE, sizePx, sizePx, hints);
+            Bitmap bmp = Bitmap.createBitmap(sizePx, sizePx,
+                Bitmap.Config.ARGB_8888);
+            for (int y = 0; y < sizePx; y++)
+                for (int x = 0; x < sizePx; x++)
+                    bmp.setPixel(x, y, m.get(x, y)
+                        ? android.graphics.Color.BLACK
+                        : android.graphics.Color.WHITE);
+            return bmp;
+        } catch (Exception e) { return null; }
+    }
+    ImageView qrImage(String content, int size) {
+        ImageView iv = new ImageView(a);
+        Bitmap bmp = qrBitmap(content, 640);
+        if (bmp != null) iv.setImageBitmap(bmp);
+        iv.setBackgroundColor(android.graphics.Color.WHITE);
+        iv.setContentDescription("Código para escanear com a câmera do celular");
+        a.pad(iv, 16, 16, 16, 16);
+        return iv;
+    }
+    String deviceDisplayName() {
+        String name = "";
+        try {
+            name = Settings.Global.getString(a.getContentResolver(),
+                Settings.Global.DEVICE_NAME);
+        } catch (Exception ignored) {}
+        if (name == null || name.trim().isEmpty()) name = Build.MODEL;
+        if (name == null || name.trim().isEmpty())
+            name = a.PHONE ? "Celular" : "Projetor";
+        name = name.trim();
+        return name.length() > 40 ? name.substring(0, 40) : name;
+    }
+    // Painel generico com QR grande no centro, igual desenho do login.
+    LinearLayout qrPanel(String title, String subtitle, String qrContent,
+            int qrSize) {
+        LinearLayout panel = a.col();
+        panel.setBackground(a.settingsGrad(0xFF0E3325, 0xFF07130C, 26));
+        if (a.PHONE) a.pad(panel, 40, 34, 40, 36);
+        else a.pad(panel, 54, 36, 54, 40);
+        panel.setGravity(Gravity.CENTER_HORIZONTAL);
+        TextView t = a.tv(title, 28, MainActivity.TXT, true);
+        t.setGravity(Gravity.CENTER);
+        panel.addView(t, a.lpM(-1, -2, 0, 0, 0, 10));
+        TextView sub = a.tv(subtitle, 15, MainActivity.MUT, false);
+        sub.setGravity(Gravity.CENTER);
+        panel.addView(sub, a.lpM(-1, -2, 0, 0, 0, 26));
+        panel.addView(qrImage(qrContent, qrSize), a.lp(qrSize, qrSize));
+        return panel;
+    }
+    android.widget.FrameLayout qrFrame(LinearLayout panel) {
+        android.widget.FrameLayout fr = new android.widget.FrameLayout(a);
+        fr.setBackgroundColor(0xB3000000);
+        android.widget.FrameLayout.LayoutParams mp =
+            new android.widget.FrameLayout.LayoutParams(
+                a.PHONE ? -1 : a.s(860), -2);
+        if (a.PHONE) mp.setMargins(a.s(30), a.s(30), a.s(30), a.s(30));
+        mp.gravity = Gravity.CENTER;
+        fr.addView(panel, mp);
+        return fr;
+    }
+    TextView qrCancelButton(final Runnable action) {
+        TextView cancel = a.tv("Cancelar", 16, MainActivity.TXT, true);
+        cancel.setGravity(Gravity.CENTER);
+        a.pad(cancel, 44, 16, 44, 16);
+        cancel.setBackground(a.roundStroke(0x2EFFFFFF, 40, 0x33FFFFFF, 2));
+        a.focusable(cancel, MainActivity.CARD2, 40);
+        cancel.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { action.run(); } });
+        return cancel;
+    }
+    void showGoogleQrModal(String link, String userCode) {
+        LinearLayout panel = qrPanel("Entrar com Google",
+            "Aponte a câmera do celular para o código, "
+            + "entre com sua conta Google e autorize.",
+            link, a.s(430));
+        TextView or = a.tv("Ou abra google.com/device e digite:",
+            14, MainActivity.MUT, false);
+        or.setGravity(Gravity.CENTER);
+        panel.addView(or, a.lpM(-1, -2, 0, 26, 0, 6));
+        TextView code = a.tv(userCode, 30, MainActivity.GREEN, true);
+        code.setGravity(Gravity.CENTER);
+        panel.addView(code, a.lpM(-1, -2, 0, 0, 0, 26));
+        panel.addView(qrCancelButton(new Runnable() { public void run() {
+            googleAuthCancel = true;
+            a.closeOverlay();
+            showLoginModal(false);
+        }}));
+        a.overlayKind = "googleQr";
+        a.showOverlay(qrFrame(panel));
+    }
+    // TV mostra o QR; o celular logado escaneia e aprova.
+    // A sessao vale 5 minutos, e de uso unico, e a conta viaja
+    // cifrada com a chave que so existe dentro do QR (rede local).
+    void startQrLogin() {
+        if (!firebaseConfigured()) {
+            toast("O login ainda não está liberado nesta versão."); return;
+        }
+        final String ip = localIp();
+        if (ip.isEmpty()) {
+            toast("Conecte este aparelho no Wi-Fi para entrar pelo celular.");
+            return;
+        }
+        try {
+            byte[] sid = new byte[16], key = new byte[32];
+            SecureRandom rnd = new SecureRandom();
+            rnd.nextBytes(sid); rnd.nextBytes(key);
+            qrSession = b64Url(sid);
+            qrKey = b64Url(key);
+            qrExpiresAt = System.currentTimeMillis() + 5 * 60 * 1000L;
+            final int gen = ++qrGeneration;
+            startLanServer();
+            String name = deviceDisplayName();
+            String link = "lilhub://login?ip=" + a.enc(ip)
+                + "&port=" + LAN_PORT
+                + "&s=" + a.enc(qrSession)
+                + "&k=" + a.enc(qrKey)
+                + "&name=" + a.enc(name)
+                + "&exp=" + qrExpiresAt;
+            LinearLayout panel = qrPanel("Entrar pelo celular",
+                "Abra a câmera do celular, aponte para o código "
+                + "e aprove a entrada neste aparelho.",
+                link, a.s(430));
+            final TextView confirm = a.tv("Confira no celular: "
+                + qrConfirmCode(qrSession), 16, MainActivity.GREEN, true);
+            confirm.setGravity(Gravity.CENTER);
+            panel.addView(confirm, a.lpM(-1, -2, 0, 26, 0, 8));
+            final TextView wait = a.tv("Esperando o celular… vale por 5 minutos. "
+                + "Celular e este aparelho no mesmo Wi-Fi.",
+                14, MainActivity.MUT, false);
+            wait.setGravity(Gravity.CENTER);
+            panel.addView(wait, a.lpM(-1, -2, 0, 0, 0, 26));
+            panel.addView(qrCancelButton(new Runnable() { public void run() {
+                cancelQrLogin();
+                a.closeOverlay();
+                showLoginModal(false);
+            }}));
+            a.overlayKind = "qrLogin";
+            a.showOverlay(qrFrame(panel));
+            // Vence sozinho: fecha e avisa, sem deixar sessao aberta.
+            a.ui.postDelayed(new Runnable() { public void run() {
+                if (gen != qrGeneration || qrSession.isEmpty()) return;
+                cancelQrLogin();
+                if ("qrLogin".equals(a.overlayKind)) {
+                    a.closeOverlay();
+                    toast("O código venceu. Tente de novo.");
+                    showLoginModal(false);
+                }
+            }}, 5 * 60 * 1000L);
+        } catch (Exception e) {
+            toast("Não consegui abrir a entrada pelo celular. Tente de novo.");
+        }
+    }
+    String qrConfirmCode(String session) {
+        try {
+            byte[] h = MessageDigest.getInstance("SHA-256")
+                .digest(session.getBytes("UTF-8"));
+            int n = ((h[0] & 0xFF) << 8 | (h[1] & 0xFF)) % 10000;
+            return String.format(Locale.US, "%04d", n);
+        } catch (Exception e) { return "----"; }
+    }
+    void cancelQrLogin() {
+        qrGeneration++;
+        qrSession = ""; qrKey = ""; qrExpiresAt = 0;
+        stopLanServer();
+    }
+    void stopLanServer() {
+        serverOn = false;
+        try { if (server != null) server.close(); } catch (Exception ignored) {}
+        server = null;
+    }
+    byte[] b64UrlDecode(String s) {
+        String b = s.replace('-', '+').replace('_', '/');
+        while (b.length() % 4 != 0) b += "=";
+        return android.util.Base64.decode(b, android.util.Base64.NO_WRAP);
+    }
+    String qrEncrypt(String plain, String keyB64) throws Exception {
+        Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+        c.init(Cipher.ENCRYPT_MODE,
+            new javax.crypto.spec.SecretKeySpec(b64UrlDecode(keyB64), "AES"));
+        byte[] iv = c.getIV();
+        byte[] out = c.doFinal(plain.getBytes("UTF-8"));
+        return android.util.Base64.encodeToString(iv, android.util.Base64.NO_WRAP)
+            + ":" + android.util.Base64.encodeToString(out,
+                android.util.Base64.NO_WRAP);
+    }
+    String qrDecrypt(String stored, String keyB64) throws Exception {
+        String[] parts = stored.split(":", 2);
+        Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+        c.init(Cipher.DECRYPT_MODE,
+            new javax.crypto.spec.SecretKeySpec(b64UrlDecode(keyB64), "AES"),
+            new GCMParameterSpec(128, android.util.Base64.decode(parts[0],
+                android.util.Base64.NO_WRAP)));
+        return new String(c.doFinal(android.util.Base64.decode(parts[1],
+            android.util.Base64.NO_WRAP)), "UTF-8");
+    }
+    boolean isPrivateIpv4(String ip) {
+        try {
+            InetAddress addr = InetAddress.getByName(ip);
+            return addr instanceof Inet4Address && addr.isSiteLocalAddress();
+        } catch (Exception e) { return false; }
+    }
+    // Celular: escaneou o QR da TV -> janelinha de aprovacao.
+    void showQrApproveModal(final Uri uri) {
+        final String ip = nz(uri.getQueryParameter("ip"));
+        final String session = nz(uri.getQueryParameter("s"));
+        final String key = nz(uri.getQueryParameter("k"));
+        String name = nz(uri.getQueryParameter("name"));
+        if (name.isEmpty()) name = "outro aparelho";
+        if (name.length() > 40) name = name.substring(0, 40);
+        long exp = 0;
+        try { exp = Long.parseLong(nz(uri.getQueryParameter("exp"))); }
+        catch (Exception ignored) {}
+        if (session.isEmpty() || key.isEmpty() || !isPrivateIpv4(ip)
+                || exp < System.currentTimeMillis()) {
+            toast("Esse código já venceu. Gere outro na TV.");
+            return;
+        }
+        final String fName = name;
+        LinearLayout panel = a.col();
+        panel.setBackground(a.settingsGrad(0xFF0E3325, 0xFF07130C, 26));
+        a.pad(panel, 44, 38, 44, 40);
+        panel.setGravity(Gravity.CENTER_HORIZONTAL);
+        TextView t = a.tv("Entrar em " + fName + "?", 26,
+            MainActivity.TXT, true);
+        t.setGravity(Gravity.CENTER);
+        panel.addView(t, a.lpM(-1, -2, 0, 0, 0, 14));
+        String email = a.prefs.getString("fb_email", "");
+        TextView sub = a.tv(firebaseLogged()
+            ? "Sua conta" + (email.isEmpty() ? "" : " " + email)
+                + " vai entrar em " + fName
+                + " e suas coisas ficam iguais nos dois."
+            : "Entre na sua conta neste celular primeiro. "
+                + "Depois a gente volta para esta aprovação.",
+            15, MainActivity.MUT, false);
+        sub.setGravity(Gravity.CENTER);
+        panel.addView(sub, a.lpM(-1, -2, 0, 0, 0, 14));
+        TextView confirm = a.tv("Confira na TV: " + qrConfirmCode(session),
+            16, MainActivity.GREEN, true);
+        confirm.setGravity(Gravity.CENTER);
+        panel.addView(confirm, a.lpM(-1, -2, 0, 0, 0, 30));
+        LinearLayout row = a.row();
+        row.setGravity(Gravity.CENTER);
+        TextView no = a.tv("Agora não", 16, MainActivity.TXT, true);
+        no.setGravity(Gravity.CENTER);
+        a.pad(no, 36, 16, 36, 16);
+        no.setBackground(a.roundStroke(0x2EFFFFFF, 40, 0x33FFFFFF, 2));
+        a.focusable(no, MainActivity.CARD2, 40);
+        no.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { pendingQrUri = ""; a.closeOverlay(); } });
+        row.addView(no, a.lpM(-2, -2, 0, 0, 18, 0));
+        TextView yes = a.tv(firebaseLogged() ? "Entrar nesse aparelho"
+            : "Fazer login", 16, android.graphics.Color.BLACK, true);
+        yes.setGravity(Gravity.CENTER);
+        a.pad(yes, 36, 16, 36, 16);
+        yes.setBackground(a.settingsGrad(MainActivity.GREEN, 0xFF0E9F6E, 40));
+        a.focusable(yes, MainActivity.GREEN, 40);
+        yes.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                if (!firebaseLogged()) {
+                    pendingQrUri = uri.toString();
+                    showLoginModal(false);
+                    return;
+                }
+                approveQrLogin(ip, session, key, fName);
+            }});
+        row.addView(yes);
+        panel.addView(row);
+        a.overlayKind = "qrApprove";
+        a.showOverlay(qrFrame(panel));
+        a.ui.post(new Runnable() { public void run() { yes.requestFocus(); }});
+    }
+    void approveQrLogin(final String ip, final String session,
+            final String key, final String name) {
+        toast("Entrando em " + name + "…");
+        a.net.execute(new Runnable() { public void run() {
+            try {
+                String idToken = firebaseIdToken();
+                String refresh = fbDecrypt(
+                    a.prefs.getString("fb_refresh_token_enc", ""));
+                if (idToken.isEmpty() || refresh.isEmpty()) {
+                    toast("Entre na sua conta de novo neste celular.");
+                    return;
+                }
+                JSONObject payload = new JSONObject();
+                payload.put("uid", a.prefs.getString("fb_uid", ""));
+                payload.put("email", a.prefs.getString("fb_email", ""));
+                payload.put("provider",
+                    a.prefs.getString("fb_provider", "password"));
+                payload.put("idToken", idToken);
+                payload.put("refreshToken", refresh);
+                payload.put("expiresIn", 3600);
+                JSONObject body = new JSONObject();
+                body.put("s", session);
+                body.put("data", qrEncrypt(payload.toString(), key));
+                Resp r = http("http://" + ip + ":" + LAN_PORT + "/qr-login",
+                    "POST", body.toString(), "application/json", null);
+                if (r.code == 200) {
+                    a.ui.post(new Runnable() { public void run() {
+                        if ("qrApprove".equals(a.overlayKind)) a.closeOverlay();
+                    }});
+                    toast("Pronto! " + name + " entrou na sua conta.");
+                } else {
+                    toast("Não consegui entrar em " + name
+                        + ". Mesmo Wi-Fi e código ainda na tela?");
+                }
+            } catch (Exception e) {
+                toast("Não consegui entrar em " + name
+                    + ". Mesmo Wi-Fi e código ainda na tela?");
+            }
+        }});
+    }
+    // TV: recebe a aprovacao do celular (rota /qr-login da rede local).
+    boolean handleQrLogin(String bodyJson) {
+        try {
+            if (qrSession.isEmpty()
+                    || System.currentTimeMillis() > qrExpiresAt) return false;
+            JSONObject body = new JSONObject(bodyJson);
+            if (!qrSession.equals(body.optString("s"))) return false;
+            String plain = qrDecrypt(body.optString("data"), qrKey);
+            JSONObject payload = new JSONObject(plain);
+            if (payload.optString("uid").isEmpty()
+                    || payload.optString("refreshToken").isEmpty())
+                return false;
+            // Uso unico: fecha a sessao antes de aplicar.
+            qrGeneration++;
+            qrSession = ""; qrKey = ""; qrExpiresAt = 0;
+            JSONObject session = new JSONObject();
+            session.put("localId", payload.optString("uid"));
+            session.put("email", payload.optString("email"));
+            session.put("idToken", payload.optString("idToken"));
+            session.put("refreshToken", payload.optString("refreshToken"));
+            session.put("expiresIn", payload.optLong("expiresIn", 3600));
+            firebaseSaveSession(session,
+                payload.optString("provider", "password"));
+            a.ui.post(new Runnable() { public void run() {
+                stopLanServer();
+                toast("Bem-vindo de volta!");
+                closeLoginModal();
+                firebaseSyncNow(true);
+                refreshSettings();
+            }});
+            return true;
+        } catch (Exception e) { return false; }
+    }
+
+    void firebaseEmailAuthWith(final String email, final String pass,
+            final boolean register) {
+        if (!firebaseConfigured()) {
+            toast("O login ainda não está liberado nesta versão.");
+            return;
+        }
+        toast(register ? "Criando conta…" : "Entrando…");
+        a.net.execute(new Runnable() { public void run() {
+            try {
+                JSONObject body = new JSONObject();
+                body.put("email", email); body.put("password", pass);
+                body.put("returnSecureToken", true);
+                String endpoint = register ? "accounts:signUp"
+                    : "accounts:signInWithPassword";
+                Resp r = http("https://identitytoolkit.googleapis.com/v1/"
+                    + endpoint + "?key=" + a.enc(fbCfg("fb_api_key")),
+                    "POST", body.toString(), "application/json", null);
+                JSONObject o = new JSONObject(r.body);
+                if (r.code == 200 && !o.optString("idToken").isEmpty()) {
+                    firebaseSaveSession(o, "password");
+                    toast(register ? "Conta criada. Guardando suas coisas…"
+                        : "Bem-vindo de volta!");
+                    closeLoginModal();
+                    firebaseSyncNow(true);
+                } else toast(firebaseError(r));
+            } catch (Exception e) {
+                toast("Sem internet agora. Tente de novo.");
+            }
+            refreshSettings();
+        }});
+    }
+    void firebaseResetPasswordWith(final String email) {
+        if (!firebaseConfigured()) {
+            toast("O login ainda não está liberado nesta versão.");
+            return;
+        }
+        a.net.execute(new Runnable() { public void run() {
+            try {
+                JSONObject body = new JSONObject();
+                body.put("requestType", "PASSWORD_RESET");
+                body.put("email", email);
+                Resp r = http("https://identitytoolkit.googleapis.com/v1/"
+                    + "accounts:sendOobCode?key="
+                    + a.enc(fbCfg("fb_api_key")), "POST",
+                    body.toString(), "application/json", null);
+                toast(r.code == 200
+                    ? "Enviamos um e-mail para você trocar a senha."
+                    : firebaseError(r));
+            } catch (Exception e) {
+                toast("Sem internet agora. Tente de novo.");
+            }
+        }});
+    }
+
+    void firebaseEmailAuth(final boolean register) {
+        showLoginModal(register);
+    }
+    void firebaseResetPassword() {
+        String email = fbCfg("fb_email");
+        if (email.isEmpty() || !email.contains("@")) {
+            showLoginModal(false); return;
+        }
+        firebaseResetPasswordWith(email);
+    }
+    // Google sem SDK: device flow oficial (TVs e dispositivos limitados)
+    // -> id_token do Google -> signInWithIdp do Firebase Auth.
+    void firebaseGoogleAuth() {
+        if (!firebaseConfigured()) { toast("O login ainda não está liberado nesta versão."); return; }
+        final String clientId = fbCfg("fb_google_client_id");
+        final String clientSecret = fbCfg("fb_google_client_secret");
+        if (clientId.isEmpty() || clientSecret.isEmpty()) {
+            toast("Entrar com Google ainda não está liberado nesta versão.");
+            return;
+        }
+        googleAuthCancel = false;
+        toast("Abrindo o login do Google…");
+        a.net.execute(new Runnable() { public void run() {
+            try {
+                Map<String, String> form = new HashMap<>();
+                form.put("client_id", clientId);
+                form.put("scope", "openid email profile");
+                Resp r = http("https://oauth2.googleapis.com/device/code", "POST",
+                    form(form), "application/x-www-form-urlencoded", null);
+                JSONObject o = new JSONObject(r.body);
+                final String deviceCode = o.optString("device_code");
+                final String userCode = o.optString("user_code");
+                final String verify = o.optString("verification_url",
+                    "https://www.google.com/device");
+                String complete = o.optString("verification_url_complete");
+                if (complete.isEmpty())
+                    complete = verify + (verify.contains("?") ? "&" : "?")
+                        + "user_code=" + a.enc(userCode);
+                final String qrLink = complete;
+                final int interval = Math.max(5, o.optInt("interval", 5));
+                final long deadline = System.currentTimeMillis()
+                    + Math.max(120, o.optInt("expires_in", 1800)) * 1000L;
+                if (deviceCode.isEmpty()) {
+                    toast("Não consegui abrir o login do Google. Tente de novo.");
+                    return;
+                }
+                a.ui.post(new Runnable() { public void run() {
+                    showGoogleQrModal(qrLink, userCode);
+                }});
+                while (System.currentTimeMillis() < deadline) {
+                    for (int i = 0; i < interval && !googleAuthCancel; i++)
+                        Thread.sleep(1000L);
+                    if (googleAuthCancel) return;
+                    Map<String, String> tf = new HashMap<>();
+                    tf.put("client_id", clientId);
+                    tf.put("client_secret", clientSecret);
+                    tf.put("device_code", deviceCode);
+                    tf.put("grant_type", "urn:ietf:params:oauth:grant-type:device_code");
+                    Resp tr = http("https://oauth2.googleapis.com/token", "POST",
+                        form(tf), "application/x-www-form-urlencoded", null);
+                    JSONObject to = new JSONObject(tr.body);
+                    String googleIdToken = to.optString("id_token");
+                    if (!googleIdToken.isEmpty()) {
+                        JSONObject body = new JSONObject();
+                        body.put("postBody", "id_token=" + googleIdToken
+                            + "&providerId=google.com");
+                        body.put("requestUri", "http://localhost");
+                        body.put("returnIdpCredential", true);
+                        body.put("returnSecureToken", true);
+                        Resp fr = http("https://identitytoolkit.googleapis.com/v1/"
+                            + "accounts:signInWithIdp?key=" + a.enc(fbCfg("fb_api_key")),
+                            "POST", body.toString(), "application/json", null);
+                        JSONObject fo = new JSONObject(fr.body);
+                        if (fr.code == 200 && !fo.optString("idToken").isEmpty()) {
+                            firebaseSaveSession(fo, "google.com");
+                            toast("Bem-vindo de volta!");
+                            closeLoginModal();
+                            firebaseSyncNow(true);
+                        } else toast(firebaseError(fr));
+                        refreshSettings();
+                        return;
+                    }
+                    String err = to.optString("error");
+                    if (!err.equals("authorization_pending") && !err.equals("slow_down")) {
+                        a.ui.post(new Runnable() { public void run() {
+                            if ("googleQr".equals(a.overlayKind)) {
+                                a.closeOverlay(); showLoginModal(false);
+                            }
+                        }});
+                        toast("Não consegui entrar com Google. Tente de novo.");
+                        refreshSettings();
+                        return;
+                    }
+                }
+                a.ui.post(new Runnable() { public void run() {
+                    if ("googleQr".equals(a.overlayKind)) {
+                        a.closeOverlay(); showLoginModal(false);
+                    }
+                }});
+                toast("O código venceu. Tente entrar de novo.");
+            } catch (Exception e) { toast("Não consegui entrar com Google. Tente de novo."); }
+            refreshSettings();
+        }});
+    }
+    String firebaseIdToken() {
+        String token = fbDecrypt(a.prefs.getString("fb_id_token_enc", ""));
+        if (!token.isEmpty()
+                && System.currentTimeMillis() < a.prefs.getLong("fb_token_expires_at", 0))
+            return token;
+        String refresh = fbDecrypt(a.prefs.getString("fb_refresh_token_enc", ""));
+        if (refresh.isEmpty() || !firebaseConfigured()) return "";
+        Map<String, String> form = new HashMap<>();
+        form.put("grant_type", "refresh_token");
+        form.put("refresh_token", refresh);
+        Resp r = http("https://securetoken.googleapis.com/v1/token?key="
+            + a.enc(fbCfg("fb_api_key")), "POST", form(form),
+            "application/x-www-form-urlencoded", null);
+        try {
+            JSONObject o = new JSONObject(r.body);
+            if (r.code == 200 && !o.optString("id_token").isEmpty()) {
+                firebaseSaveSession(o, "");
+                return o.optString("id_token");
+            }
+        } catch (Exception ignored) {}
+        return "";
+    }
+    String firestoreDocUrl(String path) {
+        return "https://firestore.googleapis.com/v1/projects/"
+            + a.enc(fbCfg("fb_project_id"))
+            + "/databases/(default)/documents/" + path;
+    }
+    JSONObject fsString(String v) throws Exception {
+        JSONObject o = new JSONObject(); o.put("stringValue", v); return o;
+    }
+    JSONObject fsInt(long v) throws Exception {
+        JSONObject o = new JSONObject(); o.put("integerValue", String.valueOf(v)); return o;
+    }
+    String fsFieldString(JSONObject doc, String field) {
+        try {
+            JSONObject fields = doc == null ? null : doc.optJSONObject("fields");
+            JSONObject f = fields == null ? null : fields.optJSONObject(field);
+            return f == null ? "" : f.optString("stringValue");
+        } catch (Exception e) { return ""; }
+    }
+    long fsFieldInt(JSONObject doc, String field) {
+        try {
+            JSONObject fields = doc == null ? null : doc.optJSONObject("fields");
+            JSONObject f = fields == null ? null : fields.optJSONObject(field);
+            return f == null ? 0 : Long.parseLong(f.optString("integerValue", "0"));
+        } catch (Exception e) { return 0; }
+    }
+    void firebaseSyncNow(final boolean announce) {
+        firebaseSyncInternal(announce, false, null, null);
+    }
+    // Upload silencioso do estado deste aparelho (local vence nas
+    // configuracoes/addons; listas pessoais fazem uniao).
+    void firebaseSyncUpload() {
+        if (firebaseLogged() && a.prefs.getBoolean("fb_sync_auto", true))
+            firebaseSyncInternal(false, true, null, null);
+    }
+    void firebaseSyncInternal(final boolean announce, final boolean localWins,
+            final Runnable onOk, final Runnable onFail) {
+        if (!firebaseConfigured() || !firebaseLogged()) {
+            if (announce) toast("Entre na sua conta para manter tudo igual nos aparelhos.");
+            if (onFail != null) a.ui.post(onFail);
+            return;
+        }
+        synchronized (this) {
+            if (fbSyncing) { if (onFail != null) a.ui.post(onFail); return; }
+            fbSyncing = true;
+        }
+        if (announce) toast("Atualizando suas coisas…");
+        a.net.execute(new Runnable() { public void run() {
+            boolean ok = false;
+            try { ok = firebaseSyncBody(announce, localWins); }
+            catch (Exception ignored) {}
+            synchronized (HubFeatures.this) { fbSyncing = false; }
+            final Runnable cb = ok ? onOk : onFail;
+            if (cb != null) a.ui.post(cb);
+        }});
+    }
+    boolean firebaseSyncBody(final boolean announce, final boolean localWins) {
+            boolean success = false;
+            try {
+                String token = firebaseIdToken();
+                if (token.isEmpty()) {
+                    toast("Sua sessão venceu. Entre de novo."); refreshSettings(); return false;
+                }
+                String uid = a.prefs.getString("fb_uid", "");
+                String base = "users/" + a.enc(uid);
+                Resp metaResp = http(firestoreDocUrl(base + "/state/lilhub"),
+                    "GET", null, null, bearer(token));
+                JSONObject remoteData = null;
+                long remoteAt = 0;
+                if (metaResp.code == 200) {
+                    JSONObject meta = new JSONObject(metaResp.body);
+                    remoteAt = fsFieldInt(meta, "updatedAt");
+                    String direct = fsFieldString(meta, "dataJson");
+                    if (!direct.isEmpty()) {
+                        remoteData = new JSONObject(direct);
+                    } else {
+                        String generation = fsFieldString(meta, "generation");
+                        long chunks = fsFieldInt(meta, "chunks");
+                        if (chunks < 0 || chunks > 50) throw new Exception("chunks");
+                        StringBuilder sb = new StringBuilder();
+                        for (int i = 0; i < chunks; i++) {
+                            Resp cr = http(firestoreDocUrl(base + "/chunks/" + i),
+                                "GET", null, null, bearer(token));
+                            if (cr.code != 200) throw new Exception("chunk " + i);
+                            JSONObject chunk = new JSONObject(cr.body);
+                            if (!generation.equals(fsFieldString(chunk, "generation")))
+                                throw new Exception("generation");
+                            sb.append(fsFieldString(chunk, "data"));
+                        }
+                        if (sb.length() > 0) remoteData = new JSONObject(sb.toString());
+                    }
+                } else if (metaResp.code != 404) {
+                    toast("Não consegui atualizar agora. Tente de novo.");
+                    return false;
+                }
+                long localAt = a.prefs.getLong("fb_sync_updated_at", 0);
+                JSONObject local = exportAccountData();
+                final JSONObject merged = remoteData == null ? local
+                    : mergeData(local, remoteData,
+                        !localWins && remoteAt > localAt);
+                if (!localWins)
+                    a.ui.post(new Runnable() { public void run() { applyData(merged, false); }});
+                String json = merged.toString();
+                int chunkSize = 400000;
+                int chunks = Math.max(1, (json.length() + chunkSize - 1) / chunkSize);
+                if (chunks > 50) { toast("Você tem muita coisa guardada. Não consegui atualizar tudo."); return false; }
+                String generation = Long.toHexString(System.currentTimeMillis())
+                    + Long.toHexString(new SecureRandom().nextLong());
+                for (int i = 0; i < chunks; i++) {
+                    int from = i * chunkSize;
+                    int to = Math.min(json.length(), from + chunkSize);
+                    JSONObject fields = new JSONObject();
+                    fields.put("generation", fsString(generation));
+                    fields.put("index", fsInt(i));
+                    fields.put("data", fsString(json.substring(from, to)));
+                    JSONObject doc = new JSONObject(); doc.put("fields", fields);
+                    Resp pr = http(firestoreDocUrl(base + "/chunks/" + i)
+                        + "?updateMask.fieldPaths=generation"
+                        + "&updateMask.fieldPaths=index&updateMask.fieldPaths=data",
+                        "PATCH", doc.toString(), "application/json", bearer(token));
+                    if (pr.code != 200) {
+                        toast("Não consegui guardar tudo agora. Tente de novo.");
+                        return false;
+                    }
+                }
+                long now = System.currentTimeMillis();
+                JSONObject metaFields = new JSONObject();
+                metaFields.put("generation", fsString(generation));
+                metaFields.put("chunks", fsInt(chunks));
+                metaFields.put("updatedAt", fsInt(now));
+                metaFields.put("version", fsInt(2));
+                JSONObject metaDoc = new JSONObject(); metaDoc.put("fields", metaFields);
+                Resp mr = http(firestoreDocUrl(base + "/state/lilhub")
+                    + "?updateMask.fieldPaths=generation&updateMask.fieldPaths=chunks"
+                    + "&updateMask.fieldPaths=updatedAt&updateMask.fieldPaths=version",
+                    "PATCH", metaDoc.toString(), "application/json", bearer(token));
+                if (mr.code == 200) {
+                    success = true;
+                    a.prefs.edit().putLong("fb_sync_updated_at", now).apply();
+                    if (announce) toast("Tudo atualizado ✓");
+                } else if (announce) {
+                    toast("Não consegui concluir agora. Tente de novo.");
+                }
+            } catch (Exception e) {
+                if (announce) toast("Não consegui atualizar. Confira a internet e tente de novo.");
+            }
+            refreshSettings();
+            return success;
+    }
+    void firebaseLogout() { firebaseLogout(true, null); }
+    // Deslogar: primeiro guarda tudo na conta (addons,
+    // configuracoes, progressos); so depois tira tudo deste
+    // aparelho. Se nao conseguir guardar (sem internet), nao
+    // desloga nem apaga nada. Ao logar de novo, volta tudo.
+    // Quem usa sem conta nao e afetado: nada e apagado sem login.
+    void firebaseLogout(final boolean announce, final Runnable after) {
+        if (!firebaseLogged()) {
+            clearAccountFromDevice();
+            if (after != null) after.run();
+            return;
+        }
+        toast("Guardando suas coisas na conta…");
+        firebaseSyncInternal(false, true, new Runnable() {
+            public void run() {
+                clearAccountFromDevice();
+                if (announce)
+                    toast("Você saiu. Suas coisas ficaram guardadas na conta.");
+                refreshSettings();
+                if (after != null) after.run();
+            }
+        }, new Runnable() {
+            public void run() {
+                toast("Não consegui guardar na conta. Confira a "
+                    + "internet e tente sair de novo.");
+                refreshSettings();
+            }
+        });
+    }
+    void clearAccountFromDevice() {
+        // Fica so o que e do aparelho/uso sem conta; addons,
+        // configuracoes, curtidas, playlists, perfis, historico
+        // e progressos saem. Downloads offline tambem.
+        Set<String> keep = new HashSet<>();
+        String[] ks = {"fb_login_opens", "fb_login_reminder_at",
+            "fb_login_reminder_off", "fb_sync_auto", "pluto_client_id",
+            "sc_client_id", "proxy_fail_at", "proxy_ok_at",
+            "epg_cache_at", "pluto_dead_cleaned_v280"};
+        for (String k : ks) keep.add(k);
+        SharedPreferences.Editor ed = a.prefs.edit();
+        for (String k : new ArrayList<>(a.prefs.getAll().keySet()))
+            if (!keep.contains(k)) ed.remove(k);
+        ed.apply();
+        try {
+            if (a.player != null) { a.player.stop(); a.player.clearMediaItems(); }
+        } catch (Exception ignored) {}
+        a.queue.clear(); a.qIndex = -1; a.nowKind = ""; a.nowItem = null;
+        a.taste = new Taste(a.prefs);
+        a.likedIdCache = null;
+        a.tvAll = null;
+        deleteDir(new File(a.getExternalFilesDir(null), "filmes"));
+        deleteDir(new File(a.getExternalFilesDir(null), "musicas"));
+    }
+    void deleteDir(File dir) {
+        try {
+            File[] fs = dir == null ? null : dir.listFiles();
+            if (fs != null) for (File f : fs) {
+                if (f.isDirectory()) deleteDir(f); else f.delete();
+            }
+        } catch (Exception ignored) {}
+    }
+
+    // ---------- rede local: pareamento, sync e controle ----------
+    String ensurePairCode() {
+        String code = a.prefs.getString("remote_pair_code", "");
+        if (code.length() != 6) {
+            code = String.format(Locale.US, "%06d",
+                new SecureRandom().nextInt(1000000));
+            a.prefs.edit().putString("remote_pair_code", code).apply();
+        }
+        return code;
+    }
+    String localIp() {
+        try {
+            Enumeration<NetworkInterface> ifs = NetworkInterface.getNetworkInterfaces();
+            while (ifs.hasMoreElements()) {
+                NetworkInterface ni = ifs.nextElement();
+                if (!ni.isUp() || ni.isLoopback()) continue;
+                Enumeration<InetAddress> addrs = ni.getInetAddresses();
+                while (addrs.hasMoreElements()) {
+                    InetAddress ip = addrs.nextElement();
+                    if (ip instanceof Inet4Address && ip.isSiteLocalAddress())
+                        return ip.getHostAddress();
+                }
+            }
+        } catch (Exception ignored) {}
+        return "";
+    }
+    void startLanServer() {
+        if (serverOn) return;
+        serverOn = true;
+        Thread t = new Thread(new Runnable() { public void run() {
+            try {
+                server = new ServerSocket(LAN_PORT);
+                while (serverOn) {
+                    final Socket s = server.accept();
+                    Thread h = new Thread(new Runnable() { public void run() {
+                        handleLan(s);
+                    }});
+                    h.setDaemon(true); h.start();
+                }
+            } catch (Exception e) {
+                android.util.Log.i("LilHub", "servidor local nao subiu: " + e.getMessage());
+            }
+            serverOn = false;
+        }});
+        t.setDaemon(true); t.start();
+    }
+    void handleLan(Socket s) {
+        try {
+            s.setSoTimeout(15000);
+            BufferedReader br = new BufferedReader(
+                new InputStreamReader(s.getInputStream(), "UTF-8"));
+            String first = br.readLine();
+            if (first == null) { s.close(); return; }
+            String[] parts = first.split(" ");
+            String method = parts.length > 0 ? parts[0] : "";
+            String path = parts.length > 1 ? parts[1] : "/";
+            int len = 0; String line;
+            while ((line = br.readLine()) != null && !line.isEmpty()) {
+                if (line.toLowerCase(Locale.ROOT).startsWith("content-length:"))
+                    try { len = Integer.parseInt(line.substring(15).trim()); }
+                    catch (Exception ignored) {}
+            }
+            StringBuilder body = new StringBuilder();
+            if (len > 0 && len < 8 * 1024 * 1024) {
+                char[] buf = new char[8192]; int left = len;
+                while (left > 0) {
+                    int n = br.read(buf, 0, Math.min(buf.length, left));
+                    if (n < 0) break;
+                    body.append(buf, 0, n); left -= n;
+                }
+            }
+            String route = path.split("\\?")[0];
+            String code = queryParam(path, "code");
+            boolean okCode = ensurePairCode().equals(code);
+            int status = 200; String out;
+            if (route.equals("/qr-login") && method.equals("POST")) {
+                if (handleQrLogin(body.toString())) out = "{\"ok\":true}";
+                else { status = 401; out = "{\"error\":\"codigo vencido\"}"; }
+            } else if (route.equals("/health")) {
+                out = "{\"ok\":true,\"app\":\"lilhub\",\"device\":\""
+                    + (a.PHONE ? "celular" : "tv") + "\"}";
+            } else if (!okCode) {
+                status = 401; out = "{\"error\":\"codigo de pareamento invalido\"}";
+            } else if (route.equals("/sync") && method.equals("GET")) {
+                JSONObject o = new JSONObject();
+                o.put("data", exportData(false));
+                o.put("updatedAt", a.prefs.getLong("sync_updated_at", 0));
+                out = o.toString();
+            } else if (route.equals("/sync") && method.equals("POST")) {
+                JSONObject remote = new JSONObject(body.toString());
+                JSONObject remoteData = remote.optJSONObject("data");
+                if (remoteData != null) {
+                    final JSONObject merged = mergeData(exportData(false), remoteData, true);
+                    a.ui.post(new Runnable() { public void run() {
+                        applyData(merged, false);
+                        toast("Sincronizado pela rede local ✓");
+                    }});
+                    out = "{\"ok\":true}";
+                } else { status = 400; out = "{\"error\":\"sem data\"}"; }
+            } else if (route.equals("/remote") && method.equals("POST")) {
+                JSONObject o = new JSONObject(body.toString());
+                final String key = o.optString("key");
+                a.ui.post(new Runnable() { public void run() { remoteKey(key); }});
+                out = "{\"ok\":true}";
+            } else { status = 404; out = "{\"error\":\"rota nao encontrada\"}"; }
+            OutputStream os = s.getOutputStream();
+            byte[] bytes = out.getBytes("UTF-8");
+            String head = "HTTP/1.1 " + status + " OK\r\nContent-Type: application/json\r\n"
+                + "Content-Length: " + bytes.length + "\r\nConnection: close\r\n\r\n";
+            os.write(head.getBytes("UTF-8")); os.write(bytes); os.flush();
+            s.close();
+        } catch (Exception e) {
+            try { s.close(); } catch (Exception ignored) {}
+        }
+    }
+    String queryParam(String path, String name) {
+        int q = path.indexOf('?');
+        if (q < 0) return "";
+        for (String part : path.substring(q + 1).split("&")) {
+            String[] kv = part.split("=", 2);
+            if (kv.length == 2 && kv[0].equals(name)) {
+                try { return java.net.URLDecoder.decode(kv[1], "UTF-8"); }
+                catch (Exception e) { return kv[1]; }
+            }
+        }
+        return "";
+    }
+    void remoteKey(String key) {
+        if (key == null) return;
+        int code = -1;
+        if (key.equals("UP")) code = KeyEvent.KEYCODE_DPAD_UP;
+        else if (key.equals("DOWN")) code = KeyEvent.KEYCODE_DPAD_DOWN;
+        else if (key.equals("LEFT")) code = KeyEvent.KEYCODE_DPAD_LEFT;
+        else if (key.equals("RIGHT")) code = KeyEvent.KEYCODE_DPAD_RIGHT;
+        else if (key.equals("OK")) code = KeyEvent.KEYCODE_DPAD_CENTER;
+        else if (key.equals("BACK")) code = KeyEvent.KEYCODE_BACK;
+        else if (key.equals("PLAY")) code = KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE;
+        else if (key.equals("NEXT")) code = KeyEvent.KEYCODE_MEDIA_NEXT;
+        else if (key.equals("PREV")) code = KeyEvent.KEYCODE_MEDIA_PREVIOUS;
+        else if (key.equals("HOME")) { a.go("home"); return; }
+        else if (key.equals("VOL_UP") || key.equals("VOL_DOWN")) {
+            AudioManager am = (AudioManager) a.getSystemService(Context.AUDIO_SERVICE);
+            if (am != null) am.adjustStreamVolume(AudioManager.STREAM_MUSIC,
+                key.equals("VOL_UP") ? AudioManager.ADJUST_RAISE : AudioManager.ADJUST_LOWER,
+                AudioManager.FLAG_SHOW_UI);
+            return;
+        }
+        if (code < 0) return;
+        a.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, code));
+        a.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, code));
+    }
+    String lanBase() {
+        String ip = a.prefs.getString("remote_ip", "").trim();
+        if (ip.isEmpty()) return "";
+        if (!ip.startsWith("http")) ip = "http://" + ip;
+        if (!ip.contains(":" + LAN_PORT) && ip.lastIndexOf(':') <= 6) ip = ip + ":" + LAN_PORT;
+        while (ip.endsWith("/")) ip = ip.substring(0, ip.length() - 1);
+        return ip;
+    }
+    void lanSync() {
+        final String base = lanBase();
+        final String code = a.prefs.getString("remote_code", "").trim();
+        if (base.isEmpty() || code.isEmpty()) {
+            toast("Configure o IP do projetor e o código de pareamento."); return;
+        }
+        toast("Sincronizando com o projetor…");
+        a.net.execute(new Runnable() { public void run() {
+            Resp g = http(base + "/sync?code=" + code, "GET", null, null, null);
+            if (g.code != 200) {
+                toast(g.code == 401 ? "Código de pareamento errado."
+                    : "Projetor não respondeu. Mesmo Wi-Fi e app aberto nele?");
+                return;
+            }
+            try {
+                JSONObject remote = new JSONObject(g.body);
+                JSONObject merged = mergeData(exportData(false),
+                    remote.optJSONObject("data"), true);
+                final JSONObject fMerged = merged;
+                a.ui.post(new Runnable() { public void run() { applyData(fMerged, false); }});
+                JSONObject put = new JSONObject(); put.put("data", merged);
+                Resp p = http(base + "/sync?code=" + code, "POST",
+                    put.toString(), "application/json", null);
+                toast(p.code == 200 ? "Sincronizado com o projetor ✓"
+                    : "Baixei do projetor, mas não consegui enviar de volta.");
+            } catch (Exception e) { toast("Sync local falhou."); }
+            refreshSettings();
+        }});
+    }
+    void sendRemote(final String key) {
+        final String base = lanBase();
+        final String code = a.prefs.getString("remote_code", "").trim();
+        if (base.isEmpty() || code.isEmpty()) {
+            toast("Configure o IP do projetor e o código em Ajustes → Conta e sincronização.");
+            return;
+        }
+        a.net.execute(new Runnable() { public void run() {
+            try {
+                JSONObject o = new JSONObject(); o.put("key", key);
+                Resp r = http(base + "/remote?code=" + code, "POST",
+                    o.toString(), "application/json", null);
+                if (r.code == 401) toast("Código de pareamento errado.");
+                else if (r.code != 200) toast("Projetor não respondeu.");
+            } catch (Exception ignored) {}
+        }});
+    }
+    void showRemoteControl() {
+        LinearLayout page = a.col();
+        a.pad(page, 36, 24, 36, 24);
+        page.addView(a.tv("Controle do projetor", 30, MainActivity.TXT, true));
+        page.addView(a.tv("IP " + a.prefs.getString("remote_ip", "não configurado")
+            + " · mesma rede Wi-Fi, app aberto no projetor",
+            14, MainActivity.MUT, false), a.lpM(-1, -2, 0, 8, 0, 22));
+        String[][] rows = {
+            {"", "▲", ""},
+            {"◀", "OK", "▶"},
+            {"", "▼", ""},
+            {"Voltar", "Início", "Play/Pause"},
+            {"Anterior", "Próxima", "Vol −"},
+            {"Vol +", "", ""}};
+        String[][] keys = {
+            {"", "UP", ""},
+            {"LEFT", "OK", "RIGHT"},
+            {"", "DOWN", ""},
+            {"BACK", "HOME", "PLAY"},
+            {"PREV", "NEXT", "VOL_DOWN"},
+            {"VOL_UP", "", ""}};
+        for (int i = 0; i < rows.length; i++) {
+            LinearLayout r = a.row();
+            for (int j = 0; j < 3; j++) {
+                final String key = keys[i][j];
+                TextView b = a.tv(rows[i][j], 20, MainActivity.TXT, true);
+                b.setGravity(Gravity.CENTER);
+                a.pad(b, 18, 26, 18, 26);
+                a.focusable(b, key.equals("OK") ? MainActivity.GREEN : MainActivity.CARD, 18);
+                if (!key.isEmpty()) b.setOnClickListener(new View.OnClickListener() {
+                    public void onClick(View v) { sendRemote(key); }
+                });
+                r.addView(b, a.lpM(0, -2, 0, 0, 14, 14));
+                ((LinearLayout.LayoutParams) b.getLayoutParams()).weight = 1;
+            }
+            page.addView(r);
+        }
+        TextView close = a.tv("Fechar controle", 17, MainActivity.TXT, true);
+        close.setGravity(Gravity.CENTER);
+        a.pad(close, 24, 20, 24, 20);
+        a.focusable(close, MainActivity.CARD, 16);
+        close.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { a.closeOverlay(); }
+        });
+        page.addView(close, a.lpM(-1, -2, 0, 10, 0, 0));
+        ScrollView sv = new ScrollView(a);
+        sv.setBackgroundColor(MainActivity.BG);
+        sv.addView(page);
+        a.overlayKind = "remote";
+        a.showOverlay(sv);
+    }
+
+    // ---------- OAuth Spotify (PKCE) / YouTube (device flow) ----------
+    String b64Url(byte[] b) {
+        return android.util.Base64.encodeToString(b,
+            android.util.Base64.URL_SAFE | android.util.Base64.NO_WRAP
+            | android.util.Base64.NO_PADDING);
+    }
+    void connectSpotify() {
+        String clientId = a.prefs.getString("spotify_client_id", "").trim();
+        if (clientId.isEmpty()) {
+            toast("Configure o Client ID do seu app Spotify primeiro."); return;
+        }
+        try {
+            byte[] rnd = new byte[32];
+            new SecureRandom().nextBytes(rnd);
+            String verifier = b64Url(rnd);
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            String challenge = b64Url(md.digest(verifier.getBytes("UTF-8")));
+            String state = b64Url(rnd).substring(0, 16);
+            a.prefs.edit().putString("oauth_spotify_verifier", verifier)
+                .putString("oauth_spotify_state", state).apply();
+            String url = "https://accounts.spotify.com/authorize?client_id=" + clientId
+                + "&response_type=code&redirect_uri=" + a.enc("lilhub://oauth/spotify")
+                + "&scope=" + a.enc("user-library-read playlist-read-private playlist-read-collaborative")
+                + "&code_challenge_method=S256&code_challenge=" + challenge
+                + "&state=" + state;
+            a.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+            toast("Autorize no navegador e volte pro Lil Hub.");
+        } catch (Exception e) { toast("Não consegui abrir o login do Spotify."); }
+    }
+    void handleIntent(Intent intent) {
+        if (intent == null || intent.getData() == null) return;
+        Uri uri = intent.getData();
+        if (!"lilhub".equals(uri.getScheme())) return;
+        if ("login".equals(uri.getHost())) {
+            final Uri fUri = uri;
+            a.ui.postDelayed(new Runnable() { public void run() {
+                showQrApproveModal(fUri);
+            }}, 350);
+            return;
+        }
+        String code = uri.getQueryParameter("code");
+        String state = uri.getQueryParameter("state");
+        if (code == null || code.isEmpty()) return;
+        if (!nz(state).equals(a.prefs.getString("oauth_spotify_state", ""))) {
+            toast("Retorno do Spotify não confere. Tente conectar de novo."); return;
+        }
+        final String fCode = code;
+        toast("Conectando Spotify…");
+        a.net.execute(new Runnable() { public void run() {
+            Map<String, String> form = new HashMap<>();
+            form.put("grant_type", "authorization_code");
+            form.put("code", fCode);
+            form.put("redirect_uri", "lilhub://oauth/spotify");
+            form.put("client_id", a.prefs.getString("spotify_client_id", "").trim());
+            form.put("code_verifier", a.prefs.getString("oauth_spotify_verifier", ""));
+            Resp r = http("https://accounts.spotify.com/api/token", "POST",
+                form(form), "application/x-www-form-urlencoded", null);
+            try {
+                JSONObject o = new JSONObject(r.body);
+                if (!o.optString("access_token").isEmpty()) {
+                    a.prefs.edit()
+                        .putString("spotify_token", o.optString("access_token"))
+                        .putString("spotify_refresh", o.optString("refresh_token"))
+                        .putLong("spotify_token_at", System.currentTimeMillis())
+                        .apply();
+                    toast("Spotify conectado ✓ Importando biblioteca…");
+                    importSpotifyLibrary();
+                } else toast("Spotify recusou: " + o.optString("error_description",
+                    o.optString("error", "resposta " + r.code)));
+            } catch (Exception e) { toast("Login do Spotify falhou."); }
+            refreshSettings();
+        }});
+    }
+    String spotifyToken() {
+        // Token dura 1h; refresh com PKCE nao pede segredo.
+        long at = a.prefs.getLong("spotify_token_at", 0);
+        String token = a.prefs.getString("spotify_token", "");
+        if (!token.isEmpty() && System.currentTimeMillis() - at < 50 * 60 * 1000) return token;
+        String refresh = a.prefs.getString("spotify_refresh", "");
+        if (refresh.isEmpty()) return token;
+        Map<String, String> form = new HashMap<>();
+        form.put("grant_type", "refresh_token");
+        form.put("refresh_token", refresh);
+        form.put("client_id", a.prefs.getString("spotify_client_id", "").trim());
+        Resp r = http("https://accounts.spotify.com/api/token", "POST",
+            form(form), "application/x-www-form-urlencoded", null);
+        try {
+            JSONObject o = new JSONObject(r.body);
+            if (!o.optString("access_token").isEmpty()) {
+                a.prefs.edit().putString("spotify_token", o.optString("access_token"))
+                    .putLong("spotify_token_at", System.currentTimeMillis()).apply();
+                return o.optString("access_token");
+            }
+        } catch (Exception ignored) {}
+        return token;
+    }
+    void importSpotifyLibrary() {
+        toast("Importando biblioteca do Spotify…");
+        a.net.execute(new Runnable() { public void run() {
+            String token = spotifyToken();
+            if (token.isEmpty()) { toast("Conecte o Spotify primeiro."); return; }
+            int imported = 0;
+            try {
+                // Curtidas
+                List<String[]> liked = new ArrayList<>();
+                String next = "https://api.spotify.com/v1/me/tracks?limit=50";
+                while (next != null && !next.isEmpty() && liked.size() < 200) {
+                    Resp r = http(next, "GET", null, null, bearer(token));
+                    if (r.code != 200) break;
+                    JSONObject o = new JSONObject(r.body);
+                    JSONArray items = o.optJSONArray("items");
+                    if (items != null) for (int i = 0; i < items.length(); i++) {
+                        JSONObject tr = items.optJSONObject(i) == null ? null
+                            : items.optJSONObject(i).optJSONObject("track");
+                        if (tr != null) liked.add(spotifyPair(tr));
+                    }
+                    next = o.isNull("next") ? "" : o.optString("next");
+                }
+                if (!liked.isEmpty()) {
+                    final List<String[]> fLiked = liked;
+                    a.ui.post(new Runnable() { public void run() {
+                        a.matchAndSavePlaylist("Spotify · Curtidas", fLiked);
+                    }});
+                    imported++;
+                }
+                // Playlists da conta (privadas incluidas)
+                Resp rp = http("https://api.spotify.com/v1/me/playlists?limit=50",
+                    "GET", null, null, bearer(token));
+                if (rp.code == 200) {
+                    JSONArray pls = new JSONObject(rp.body).optJSONArray("items");
+                    if (pls != null) for (int i = 0; i < pls.length() && i < 20; i++) {
+                        JSONObject pl = pls.optJSONObject(i);
+                        if (pl == null) continue;
+                        String pid = pl.optString("id");
+                        String pname = pl.optString("name", "Spotify");
+                        List<String[]> pairs = new ArrayList<>();
+                        String n2 = "https://api.spotify.com/v1/playlists/" + pid
+                            + "/tracks?limit=100";
+                        while (n2 != null && !n2.isEmpty() && pairs.size() < 200) {
+                            Resp rt = http(n2, "GET", null, null, bearer(token));
+                            if (rt.code != 200) break;
+                            JSONObject ot = new JSONObject(rt.body);
+                            JSONArray its = ot.optJSONArray("items");
+                            if (its != null) for (int j = 0; j < its.length(); j++) {
+                                JSONObject tr = its.optJSONObject(j) == null ? null
+                                    : its.optJSONObject(j).optJSONObject("track");
+                                if (tr != null && !tr.isNull("name")) pairs.add(spotifyPair(tr));
+                            }
+                            n2 = ot.isNull("next") ? "" : ot.optString("next");
+                        }
+                        if (!pairs.isEmpty()) {
+                            final String fName = pname;
+                            final List<String[]> fPairs = pairs;
+                            a.ui.post(new Runnable() { public void run() {
+                                a.matchAndSavePlaylist(fName, fPairs);
+                            }});
+                            imported++;
+                        }
+                    }
+                }
+                toast(imported > 0
+                    ? "Spotify: importando " + imported + " listas (casando músicas)…"
+                    : "Spotify conectado, mas nenhuma lista veio. Confira as permissões do app.");
+            } catch (Exception e) { toast("Importação do Spotify falhou."); }
+            refreshSettings();
+        }});
+    }
+    String[] spotifyPair(JSONObject tr) {
+        String artist = "";
+        JSONArray arts = tr.optJSONArray("artists");
+        if (arts != null && arts.length() > 0 && arts.optJSONObject(0) != null)
+            artist = arts.optJSONObject(0).optString("name");
+        return new String[]{tr.optString("name"), artist};
+    }
+    void connectYoutube() {
+        final String clientId = a.prefs.getString("yt_client_id", "").trim();
+        final String clientSecret = a.prefs.getString("yt_client_secret", "").trim();
+        if (clientId.isEmpty() || clientSecret.isEmpty()) {
+            toast("Configure Client ID e Secret do seu app Google (TVs e dispositivos).");
+            return;
+        }
+        toast("Pedindo código do YouTube…");
+        a.net.execute(new Runnable() { public void run() {
+            Map<String, String> form = new HashMap<>();
+            form.put("client_id", clientId);
+            form.put("scope", "https://www.googleapis.com/auth/youtube.readonly");
+            Resp r = http("https://oauth2.googleapis.com/device/code", "POST",
+                form(form), "application/x-www-form-urlencoded", null);
+            try {
+                JSONObject o = new JSONObject(r.body);
+                final String deviceCode = o.optString("device_code");
+                final String userCode = o.optString("user_code");
+                final String verify = o.optString("verification_url", "https://www.google.com/device");
+                final int interval = Math.max(5, o.optInt("interval", 5));
+                if (deviceCode.isEmpty()) {
+                    toast("Não consegui abrir o login do Google. Tente de novo.");
+                    return;
+                }
+                a.ui.post(new Runnable() { public void run() {
+                    new AlertDialog.Builder(a, android.R.style.Theme_Material_Dialog_Alert)
+                        .setTitle("Conectar YouTube Music")
+                        .setMessage("No celular ou PC, abra:\n" + verify
+                            + "\n\ne digite o código:\n\n" + userCode
+                            + "\n\nDepois autorize. O Lil Hub detecta sozinho.")
+                        .setPositiveButton("Entendi", null).show();
+                }});
+                for (int tries = 0; tries < 60; tries++) {
+                    Thread.sleep(interval * 1000L);
+                    Map<String, String> tf = new HashMap<>();
+                    tf.put("client_id", clientId);
+                    tf.put("client_secret", clientSecret);
+                    tf.put("device_code", deviceCode);
+                    tf.put("grant_type", "urn:ietf:params:oauth:grant-type:device_code");
+                    Resp tr = http("https://oauth2.googleapis.com/token", "POST",
+                        form(tf), "application/x-www-form-urlencoded", null);
+                    JSONObject to = new JSONObject(tr.body);
+                    if (!to.optString("access_token").isEmpty()) {
+                        a.prefs.edit()
+                            .putString("yt_token", to.optString("access_token"))
+                            .putString("yt_refresh", to.optString("refresh_token"))
+                            .putLong("yt_token_at", System.currentTimeMillis())
+                            .apply();
+                        toast("YouTube conectado ✓ Importando biblioteca…");
+                        importYoutubeLibrary();
+                        refreshSettings();
+                        return;
+                    }
+                    String err = to.optString("error");
+                    if (!err.equals("authorization_pending") && !err.equals("slow_down")) {
+                        toast("Login do YouTube falhou: " + err);
+                        return;
+                    }
+                }
+                toast("Código do YouTube expirou. Tente conectar de novo.");
+            } catch (Exception e) { toast("Login do YouTube falhou."); }
+            refreshSettings();
+        }});
+    }
+    String youtubeToken() {
+        long at = a.prefs.getLong("yt_token_at", 0);
+        String token = a.prefs.getString("yt_token", "");
+        if (!token.isEmpty() && System.currentTimeMillis() - at < 50 * 60 * 1000) return token;
+        String refresh = a.prefs.getString("yt_refresh", "");
+        if (refresh.isEmpty()) return token;
+        Map<String, String> form = new HashMap<>();
+        form.put("client_id", a.prefs.getString("yt_client_id", "").trim());
+        form.put("client_secret", a.prefs.getString("yt_client_secret", "").trim());
+        form.put("refresh_token", refresh);
+        form.put("grant_type", "refresh_token");
+        Resp r = http("https://oauth2.googleapis.com/token", "POST",
+            form(form), "application/x-www-form-urlencoded", null);
+        try {
+            JSONObject o = new JSONObject(r.body);
+            if (!o.optString("access_token").isEmpty()) {
+                a.prefs.edit().putString("yt_token", o.optString("access_token"))
+                    .putLong("yt_token_at", System.currentTimeMillis()).apply();
+                return o.optString("access_token");
+            }
+        } catch (Exception ignored) {}
+        return token;
+    }
+    void importYoutubeLibrary() {
+        toast("Importando biblioteca do YouTube…");
+        a.net.execute(new Runnable() { public void run() {
+            String token = youtubeToken();
+            if (token.isEmpty()) { toast("Conecte o YouTube primeiro."); return; }
+            int imported = 0;
+            try {
+                // Curtidos
+                List<MainActivity.Song> liked = ytSongs(token,
+                    "https://www.googleapis.com/youtube/v3/videos?part=snippet"
+                    + "&myRating=like&maxResults=50");
+                if (!liked.isEmpty()) {
+                    final List<MainActivity.Song> f = liked;
+                    a.ui.post(new Runnable() { public void run() {
+                        a.saveImported("YouTube · Curtidos", f);
+                    }});
+                    imported++;
+                }
+                // Playlists da conta
+                Resp rp = http("https://www.googleapis.com/youtube/v3/playlists"
+                    + "?part=snippet&mine=true&maxResults=50",
+                    "GET", null, null, bearer(token));
+                if (rp.code == 200) {
+                    JSONArray items = new JSONObject(rp.body).optJSONArray("items");
+                    if (items != null) for (int i = 0; i < items.length() && i < 20; i++) {
+                        JSONObject pl = items.optJSONObject(i);
+                        if (pl == null) continue;
+                        String pid = pl.optString("id");
+                        String pname = pl.optJSONObject("snippet") == null ? "YouTube"
+                            : pl.optJSONObject("snippet").optString("title", "YouTube");
+                        List<MainActivity.Song> songs = ytPlaylistSongs(token, pid);
+                        if (!songs.isEmpty()) {
+                            final String fName = pname;
+                            final List<MainActivity.Song> fSongs = songs;
+                            a.ui.post(new Runnable() { public void run() {
+                                a.saveImported(fName, fSongs);
+                            }});
+                            imported++;
+                        }
+                    }
+                }
+                toast(imported > 0 ? "YouTube: " + imported + " listas importadas ✓"
+                    : "YouTube conectado, mas nenhuma lista veio.");
+            } catch (Exception e) { toast("Importação do YouTube falhou."); }
+            refreshSettings();
+        }});
+    }
+    List<MainActivity.Song> ytSongs(String token, String url) throws Exception {
+        List<MainActivity.Song> out = new ArrayList<>();
+        Resp r = http(url, "GET", null, null, bearer(token));
+        if (r.code != 200) return out;
+        JSONArray items = new JSONObject(r.body).optJSONArray("items");
+        if (items == null) return out;
+        for (int i = 0; i < items.length(); i++) {
+            JSONObject it = items.optJSONObject(i);
+            if (it == null) continue;
+            JSONObject sn = it.optJSONObject("snippet");
+            if (sn == null) continue;
+            MainActivity.Song x = new MainActivity.Song();
+            x.id = it.optString("id");
+            x.title = sn.optString("title");
+            x.artist = sn.optString("channelTitle");
+            x.source = "yt";
+            JSONObject th = sn.optJSONObject("thumbnails");
+            if (th != null && th.optJSONObject("high") != null)
+                x.image = th.optJSONObject("high").optString("url");
+            if (!x.id.isEmpty()) out.add(x);
+        }
+        return out;
+    }
+    List<MainActivity.Song> ytPlaylistSongs(String token, String playlistId) throws Exception {
+        List<MainActivity.Song> out = new ArrayList<>();
+        String page = "";
+        while (out.size() < 200) {
+            String url = "https://www.googleapis.com/youtube/v3/playlistItems"
+                + "?part=snippet&maxResults=50&playlistId=" + playlistId
+                + (page.isEmpty() ? "" : "&pageToken=" + page);
+            Resp r = http(url, "GET", null, null, bearer(token));
+            if (r.code != 200) break;
+            JSONObject o = new JSONObject(r.body);
+            JSONArray items = o.optJSONArray("items");
+            if (items != null) for (int i = 0; i < items.length(); i++) {
+                JSONObject it = items.optJSONObject(i);
+                if (it == null) continue;
+                JSONObject sn = it.optJSONObject("snippet");
+                if (sn == null) continue;
+                JSONObject res = sn.optJSONObject("resourceId");
+                MainActivity.Song x = new MainActivity.Song();
+                x.id = res == null ? "" : res.optString("videoId");
+                x.title = sn.optString("title");
+                x.artist = sn.optString("videoOwnerChannelTitle",
+                    sn.optString("channelTitle"));
+                x.source = "yt";
+                JSONObject th = sn.optJSONObject("thumbnails");
+                if (th != null && th.optJSONObject("high") != null)
+                    x.image = th.optJSONObject("high").optString("url");
+                if (!x.id.isEmpty() && !x.title.equals("Private video")
+                        && !x.title.equals("Deleted video")) out.add(x);
+            }
+            page = o.optString("nextPageToken");
+            if (page.isEmpty()) break;
+        }
+        return out;
+    }
+
+    // ---------- sleep timer / equalizador / crossfade ----------
+    void setSleepMinutes(int minutes) {
+        if (minutes <= 0) {
+            a.prefs.edit().remove("sleep_deadline").putInt("sleep_minutes", 0).apply();
+            toast("Sleep timer desligado.");
+        } else {
+            a.prefs.edit().putLong("sleep_deadline",
+                System.currentTimeMillis() + minutes * 60000L)
+                .putInt("sleep_minutes", minutes).apply();
+            toast("Sleep timer: para em " + minutes + " min.");
+        }
+    }
+    String sleepLabel() {
+        long dl = a.prefs.getLong("sleep_deadline", 0);
+        if (dl <= System.currentTimeMillis()) return "Desligado";
+        long left = (dl - System.currentTimeMillis()) / 60000;
+        return "Para em " + Math.max(1, left) + " min";
+    }
+    void sleepTick() {
+        long dl = a.prefs.getLong("sleep_deadline", 0);
+        if (dl > 0 && System.currentTimeMillis() >= dl) {
+            a.prefs.edit().remove("sleep_deadline").putInt("sleep_minutes", 0).apply();
+            try { a.player.pause(); } catch (Exception ignored) {}
+            a.hideLoading();
+            a.refreshPlayerBar();
+            toast("Sleep timer: reprodução pausada. Boa noite 🌙");
+        }
+    }
+    void applyEqualizer() {
+        try {
+            if (a.player == null) return;
+            int session = a.player.getAudioSessionId();
+            int preset = a.prefs.getInt("eq_preset", -1);
+            int bass = a.prefs.getInt("eq_bass", 0);
+            if (preset < 0 && bass <= 0) {
+                if (equalizer != null) { equalizer.setEnabled(false); }
+                if (bassBoost != null) { bassBoost.setEnabled(false); }
+                return;
+            }
+            if (session == 0) return;
+            if (equalizer == null || eqSession != session) {
+                if (equalizer != null) equalizer.release();
+                if (bassBoost != null) bassBoost.release();
+                equalizer = new Equalizer(0, session);
+                bassBoost = new BassBoost(0, session);
+                eqSession = session;
+            }
+            if (preset >= 0 && preset < equalizer.getNumberOfPresets()) {
+                equalizer.usePreset((short) preset);
+                equalizer.setEnabled(true);
+            } else equalizer.setEnabled(false);
+            if (bass > 0) {
+                bassBoost.setStrength((short) Math.min(1000, bass * 200));
+                bassBoost.setEnabled(true);
+            } else bassBoost.setEnabled(false);
+        } catch (Exception e) {
+            android.util.Log.i("LilHub", "equalizador indisponivel: " + e.getMessage());
+        }
+    }
+    String eqPresetName() {
+        int preset = a.prefs.getInt("eq_preset", -1);
+        if (preset < 0) return "Desligado";
+        try {
+            Equalizer eq = new Equalizer(0, 0);
+            String name = preset < eq.getNumberOfPresets()
+                ? eq.getPresetName((short) preset) : "Preset " + preset;
+            eq.release();
+            return name;
+        } catch (Exception e) { return "Preset " + preset; }
+    }
+    void cycleEqPreset() {
+        int count = 0;
+        try {
+            Equalizer eq = new Equalizer(0, 0);
+            count = eq.getNumberOfPresets();
+            eq.release();
+        } catch (Exception ignored) {}
+        if (count <= 0) { toast("Este aparelho não expõe equalizador."); return; }
+        int cur = a.prefs.getInt("eq_preset", -1);
+        int next = cur + 1 >= count ? -1 : cur + 1;
+        a.prefs.edit().putInt("eq_preset", next).apply();
+        eqSession = -1;
+        applyEqualizer();
+        toast("Equalizador: " + eqPresetName());
+    }
+    void crossfadeTick() {
+        int secs = a.prefs.getInt("crossfade_secs", 0);
+        if (secs <= 0 || a.player == null) return;
+        if (!"music".equals(a.nowKind)) return;
+        MainActivity.Song cur = a.currentSong();
+        String id = cur == null ? "" : cur.id;
+        long dur = a.player.getDuration();
+        long pos = a.player.getCurrentPosition();
+        if (!id.equals(fadeSongId)) {
+            fadeSongId = id;
+            // Comeco da faixa: sobe o volume suavemente.
+            fadeVolume(0.25f, 1f, Math.min(secs, 6) * 1000L);
+            return;
+        }
+        if (dur > 0 && pos > 0 && dur - pos <= secs * 1000L && a.player.isPlaying()) {
+            float frac = Math.max(0.15f, (dur - pos) / (float) (secs * 1000L));
+            a.player.setVolume(frac);
+        }
+    }
+    void fadeVolume(final float from, final float to, final long ms) {
+        if (a.player == null) return;
+        final long start = System.currentTimeMillis();
+        a.player.setVolume(from);
+        a.ui.postDelayed(new Runnable() { public void run() {
+            if (a.player == null) return;
+            float f = Math.min(1f, (System.currentTimeMillis() - start) / (float) ms);
+            a.player.setVolume(from + (to - from) * f);
+            if (f < 1f) a.ui.postDelayed(this, 120);
+        }}, 120);
+    }
+
+    // ---------- download de filme offline ----------
+    File movieDir() {
+        File dir = new File(a.getExternalFilesDir(null), "filmes");
+        if (!dir.exists()) dir.mkdirs();
+        return dir;
+    }
+    JSONArray movieIndex() {
+        try { return new JSONArray(a.prefs.getString("movie_downloads", "[]")); }
+        catch (Exception e) { return new JSONArray(); }
+    }
+    void saveMovieIndex(JSONArray arr) {
+        a.prefs.edit().putString("movie_downloads", arr.toString()).apply();
+    }
+    void downloadCurrentMovie() {
+        MainActivity.CineSource src = a.cineSourceIdx >= 0
+            && a.cineSourceIdx < a.cineSources.size()
+            ? a.cineSources.get(a.cineSourceIdx) : null;
+        String title = a.cineItem == null ? "Filme" : a.cineItem.title
+            + ("series".equals(a.cineItem.kind2)
+                ? " T" + a.cineSeason + ":E" + a.cineEpisode : "");
+        if (src == null || nz(src.url).isEmpty()) {
+            toast("Abra o filme e comece a assistir; depois baixe por aqui.");
+            return;
+        }
+        downloadMovie(title, src.url, src.headers,
+            a.cineItem == null ? "" : a.cineItem.image);
+    }
+    void downloadMovie(final String title, final String url,
+            final Map<String, String> headers, final String image) {
+        if (url.contains(".m3u8")) {
+            toast("Esta fonte é streaming (HLS) e não baixa como arquivo. "
+                + "Escolha outra fonte em Fontes e tente de novo.");
+            return;
+        }
+        toast("Baixando " + title + "… pode demorar, fica em Ajustes → Backup e downloads.");
+        a.net.execute(new Runnable() { public void run() {
+            File tmp = null;
+            try {
+                String ext = ".mp4";
+                String low = url.toLowerCase(Locale.ROOT);
+                if (low.contains(".mkv")) ext = ".mkv";
+                else if (low.contains(".avi")) ext = ".avi";
+                else if (low.contains(".webm")) ext = ".webm";
+                String safe = title.replaceAll("[^A-Za-z0-9 _-]", "_").trim();
+                if (safe.isEmpty()) safe = "filme";
+                File out = new File(movieDir(), safe + ext);
+                tmp = new File(out.getAbsolutePath() + ".tmp");
+                HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+                c.setConnectTimeout(15000); c.setReadTimeout(60000);
+                c.setRequestProperty("User-Agent",
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36");
+                if (headers != null) for (Map.Entry<String, String> e : headers.entrySet())
+                    c.setRequestProperty(e.getKey(), e.getValue());
+                if (c.getResponseCode() >= 400) throw new Exception("HTTP " + c.getResponseCode());
+                long total = c.getContentLengthLong();
+                InputStream in = c.getInputStream();
+                FileOutputStream fos = new FileOutputStream(tmp);
+                byte[] buf = new byte[131072]; int n; long done = 0; int lastPct = -1;
+                while ((n = in.read(buf)) > 0) {
+                    fos.write(buf, 0, n); done += n;
+                    if (total > 0) {
+                        int pct = (int) (done * 100 / total);
+                        if (pct >= lastPct + 10) {
+                            lastPct = pct;
+                            toast("Baixando " + title + ": " + pct + "%");
+                        }
+                    }
+                }
+                fos.close(); in.close();
+                if (done < 1000000) throw new Exception("arquivo pequeno demais");
+                if (out.exists()) out.delete();
+                if (!tmp.renameTo(out)) throw new Exception("nao consegui salvar");
+                JSONArray idx = movieIndex();
+                JSONArray kept = new JSONArray();
+                for (int i = 0; i < idx.length(); i++) {
+                    JSONObject o = idx.optJSONObject(i);
+                    if (o != null && !o.optString("file").equals(out.getName())) kept.put(o);
+                }
+                JSONObject o = new JSONObject();
+                o.put("title", title); o.put("file", out.getName());
+                o.put("image", image == null ? "" : image);
+                o.put("size", done); o.put("at", System.currentTimeMillis());
+                kept.put(o);
+                saveMovieIndex(kept);
+                toast("Baixado para assistir offline: " + title + " ✓");
+            } catch (Exception e) {
+                if (tmp != null) tmp.delete();
+                toast("Download falhou: " + e.getMessage());
+            }
+            refreshSettings();
+        }});
+    }
+    void playDownloaded(JSONObject o) {
+        File f = new File(movieDir(), o.optString("file"));
+        if (!f.exists()) { toast("Arquivo não está mais no aparelho."); return; }
+        MainActivity.Item it = new MainActivity.Item();
+        it.title = o.optString("title");
+        it.image = o.optString("image");
+        it.url = Uri.fromFile(f).toString();
+        it.sub = "Download offline";
+        a.nowKind = "cine"; a.nowItem = it;
+        a.cineItem = it;
+        a.playStreamItem(it, "cine");
+        a.showJamPlayer();
+    }
+    String fmtSize(long bytes) {
+        if (bytes > 1024L * 1024 * 1024)
+            return String.format(Locale.US, "%.1f GB", bytes / 1073741824.0);
+        if (bytes > 1024 * 1024)
+            return String.format(Locale.US, "%.0f MB", bytes / 1048576.0);
+        return Math.max(1, bytes / 1024) + " KB";
+    }
+
+    // ---------- backup exportar / importar (SAF) ----------
+    void exportBackup() {
+        try {
+            Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+            i.addCategory(Intent.CATEGORY_OPENABLE);
+            i.setType("application/json");
+            i.putExtra(Intent.EXTRA_TITLE, "lilhub-backup.json");
+            a.startActivityForResult(i, REQ_EXPORT);
+        } catch (Exception e) { toast("Não consegui abrir o seletor de arquivos."); }
+    }
+    void importBackup() {
+        try {
+            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            i.addCategory(Intent.CATEGORY_OPENABLE);
+            i.setType("*/*");
+            a.startActivityForResult(i, REQ_IMPORT);
+        } catch (Exception e) { toast("Não consegui abrir o seletor de arquivos."); }
+    }
+    boolean onActivityResult(int req, int result, Intent data) {
+        if (req != REQ_EXPORT && req != REQ_IMPORT) return false;
+        if (result != android.app.Activity.RESULT_OK || data == null
+                || data.getData() == null) return true;
+        final Uri uri = data.getData();
+        if (req == REQ_EXPORT) {
+            a.net.execute(new Runnable() { public void run() {
+                try {
+                    boolean secrets = a.prefs.getBoolean("backup_include_secrets", false);
+                    String json = exportBundle(secrets).toString(2);
+                    OutputStream os = a.getContentResolver().openOutputStream(uri, "wt");
+                    os.write(json.getBytes("UTF-8")); os.close();
+                    toast("Backup exportado ✓" + (secrets
+                        ? " (com tokens: guarde o arquivo com cuidado)" : ""));
+                } catch (Exception e) { toast("Exportar backup falhou."); }
+            }});
+        } else {
+            a.net.execute(new Runnable() { public void run() {
+                try {
+                    InputStream in = a.getContentResolver().openInputStream(uri);
+                    BufferedReader br = new BufferedReader(
+                        new InputStreamReader(in, "UTF-8"));
+                    StringBuilder sb = new StringBuilder(); String line;
+                    while ((line = br.readLine()) != null) sb.append(line).append('\n');
+                    br.close();
+                    JSONObject root = new JSONObject(sb.toString());
+                    JSONObject dataObj = root.optJSONObject("data");
+                    if (dataObj == null) { toast("Arquivo não é um backup do Lil Hub."); return; }
+                    final JSONObject fData = dataObj;
+                    a.ui.post(new Runnable() { public void run() {
+                        new AlertDialog.Builder(a, android.R.style.Theme_Material_Dialog_Alert)
+                            .setTitle("Importar backup?")
+                            .setMessage("Substitui configurações, perfis, curtidas, "
+                                + "playlists e continuar pelos do arquivo. "
+                                + "Conta e pareamento deste aparelho ficam.")
+                            .setPositiveButton("Importar", new DialogInterface.OnClickListener() {
+                                public void onClick(DialogInterface d, int w) {
+                                    applyData(fData, true);
+                                    toast("Backup importado ✓");
+                                    refreshSettings();
+                                }
+                            })
+                            .setNegativeButton("Cancelar", null).show();
+                    }});
+                } catch (Exception e) { toast("Importar backup falhou: arquivo inválido."); }
+            }});
+        }
+        return true;
+    }
+
+    // ---------- EPG (grade de programacao + lembrete) ----------
+    static final String EPG_DEFAULT =
+        "https://epgshare01.online/epgshare01/epg_ripper_BR2.xml.gz";
+    String epgUrl() {
+        String u = a.prefs.getString("epg_url", "").trim();
+        return u.isEmpty() ? EPG_DEFAULT : u;
+    }
+    File epgFile() { return new File(a.getFilesDir(), "epg.xml"); }
+    void refreshEpg(final boolean announce) {
+        if (announce) toast("Atualizando grade de programação…");
+        a.net.execute(new Runnable() { public void run() {
+            try {
+                HttpURLConnection c = (HttpURLConnection) new URL(epgUrl()).openConnection();
+                c.setConnectTimeout(12000); c.setReadTimeout(60000);
+                c.setRequestProperty("User-Agent", "LilHub/2.15");
+                if (c.getResponseCode() >= 400) throw new Exception("HTTP " + c.getResponseCode());
+                InputStream in = c.getInputStream();
+                if (epgUrl().endsWith(".gz")) in = new GZIPInputStream(in);
+                File tmp = new File(epgFile().getAbsolutePath() + ".tmp");
+                FileOutputStream out = new FileOutputStream(tmp);
+                byte[] buf = new byte[65536]; int n; long total = 0;
+                while ((n = in.read(buf)) > 0) { out.write(buf, 0, n); total += n; }
+                out.close(); in.close();
+                if (total < 10000) throw new Exception("grade vazia");
+                if (epgFile().exists()) epgFile().delete();
+                tmp.renameTo(epgFile());
+                a.prefs.edit().putLong("epg_cache_at", System.currentTimeMillis()).apply();
+                epgProgrammes = null;
+                if (announce) toast("Grade de programação atualizada ✓");
+            } catch (Exception e) {
+                if (announce) toast("Não consegui baixar a grade: " + e.getMessage());
+            }
+            refreshSettings();
+        }});
+    }
+    String normChannel(String s) {
+        String n = a.normTitle(nz(s).replaceAll("@.*$", ""));
+        n = n.replaceAll("\\b(sao paulo|sp|rj|brasilia)\\b", " ");
+        n = n.replaceAll("\\b(hd|fhd|sd|4k|br|brasil hd)\\b", " ");
+        n = n.replaceAll("\\s+", " ").trim();
+        // Aliases iptv-org x EPG (ids nao casam crus: 0/409 no teste).
+        if (n.equals("rede globo") || n.startsWith("tv globo")) return "globo";
+        if (n.equals("sbt nacional")) return "sbt";
+        if (n.equals("record tv")) return "record";
+        if (n.equals("rede tv")) return "redetv";
+        return n;
+    }
+    // Parse XMLTV leve com regex (arquivo ~200KB-2MB, cache em memoria).
+    boolean loadEpg() {
+        if (epgProgrammes != null) return true;
+        File f = epgFile();
+        if (!f.exists()) return false;
+        try {
+            StringBuilder sb = new StringBuilder();
+            BufferedReader br = new BufferedReader(new InputStreamReader(
+                new FileInputStream(f), "UTF-8"));
+            char[] buf = new char[16384]; int n;
+            while ((n = br.read(buf)) > 0) sb.append(buf, 0, n);
+            br.close();
+            String xml = sb.toString();
+            epgChannelNames = new HashMap<>();
+            java.util.regex.Matcher cm = java.util.regex.Pattern.compile(
+                "<channel id=\"([^\"]+)\">.*?<display-name[^>]*>([^<]+)</display-name>",
+                java.util.regex.Pattern.DOTALL).matcher(xml);
+            while (cm.find()) epgChannelNames.put(cm.group(1), cm.group(2).trim());
+            epgProgrammes = new ArrayList<>();
+            java.util.regex.Matcher pm = java.util.regex.Pattern.compile(
+                "<programme start=\"([^\"]+)\" stop=\"([^\"]+)\" channel=\"([^\"]+)\">"
+                + ".*?<title[^>]*>([^<]*)</title>",
+                java.util.regex.Pattern.DOTALL).matcher(xml);
+            long now = System.currentTimeMillis();
+            while (pm.find()) {
+                long start = parseXmltvDate(pm.group(1));
+                long stop = parseXmltvDate(pm.group(2));
+                if (stop < now - 3600000 || start > now + 48L * 3600000) continue;
+                JSONObject o = new JSONObject();
+                o.put("start", start); o.put("stop", stop);
+                o.put("channel", pm.group(3));
+                o.put("title", pm.group(4).trim());
+                epgProgrammes.add(o);
+            }
+            Collections.sort(epgProgrammes, new java.util.Comparator<JSONObject>() {
+                public int compare(JSONObject x, JSONObject y) {
+                    long d = x.optLong("start") - y.optLong("start");
+                    return d < 0 ? -1 : d > 0 ? 1 : 0;
+                }
+            });
+            return !epgProgrammes.isEmpty();
+        } catch (Exception e) {
+            android.util.Log.i("LilHub", "epg parse falhou: " + e.getMessage());
+            return false;
+        }
+    }
+    long parseXmltvDate(String s) {
+        try {
+            String d = s.trim();
+            SimpleDateFormat f = new SimpleDateFormat("yyyyMMddHHmmss Z", Locale.US);
+            if (d.length() >= 20) return f.parse(d.substring(0, 14) + " " + d.substring(15)).getTime();
+            SimpleDateFormat f2 = new SimpleDateFormat("yyyyMMddHHmmss", Locale.US);
+            f2.setTimeZone(java.util.TimeZone.getTimeZone("America/Sao_Paulo"));
+            return f2.parse(d.substring(0, 14)).getTime();
+        } catch (Exception e) { return 0; }
+    }
+    // Agora/a seguir de um canal da grade (casa por tvg-id ou nome).
+    JSONObject[] epgNowNext(MainActivity.Item channel) {
+        if (!loadEpg() || channel == null) return null;
+        String wantId = nz(channel.id);
+        String wantName = normChannel(channel.title);
+        long now = System.currentTimeMillis();
+        JSONObject cur = null, next = null;
+        for (JSONObject o : epgProgrammes) {
+            String cid = o.optString("channel");
+            String cname = epgChannelNames == null ? "" : nz(epgChannelNames.get(cid));
+            boolean match = (!wantId.isEmpty() && wantId.equals(cid))
+                || normChannel(cname).equals(wantName)
+                || normChannel(cid.replace('.', ' ')).contains(wantName);
+            if (!match) continue;
+            long start = o.optLong("start"), stop = o.optLong("stop");
+            if (start <= now && stop > now) cur = o;
+            else if (start > now && (next == null || start < next.optLong("start"))) next = o;
+        }
+        if (cur == null && next == null) return null;
+        return new JSONObject[]{cur, next};
+    }
+    String fmtHour(long ms) {
+        return new SimpleDateFormat("HH:mm", Locale.getDefault())
+            .format(new java.util.Date(ms));
+    }
+    void showEpg() {
+        if (!epgFile().exists()
+                || System.currentTimeMillis() - a.prefs.getLong("epg_cache_at", 0)
+                    > 12L * 3600000) {
+            refreshEpg(true);
+            toast("Baixando a grade; abra de novo em instantes.");
+            return;
+        }
+        a.loadTvChannels(new MainActivity.Cb<List<MainActivity.Item>>() {
+            public void ok(final List<MainActivity.Item> chans) {
+                a.net.execute(new Runnable() { public void run() {
+                    final List<Object[]> rows = new ArrayList<>();
+                    for (MainActivity.Item ch : chans) {
+                        JSONObject[] nn = epgNowNext(ch);
+                        if (nn != null) rows.add(new Object[]{ch, nn});
+                        if (rows.size() >= 80) break;
+                    }
+                    a.ui.post(new Runnable() { public void run() {
+                        LinearLayout page = a.col();
+                        a.pad(page, 36, 24, 36, 24);
+                        page.addView(a.tv("Grade de programação", 30,
+                            MainActivity.TXT, true));
+                        page.addView(a.tv(rows.isEmpty()
+                            ? "Nenhum canal casou com a grade ainda. Atualize a grade nos Ajustes."
+                            : "Agora e a seguir · OK assiste · segurar cria lembrete do próximo",
+                            14, MainActivity.MUT, false), a.lpM(-1, -2, 0, 8, 0, 20));
+                        for (Object[] rowObj : rows) {
+                            final MainActivity.Item ch = (MainActivity.Item) rowObj[0];
+                            JSONObject[] nn = (JSONObject[]) rowObj[1];
+                            final JSONObject cur = nn[0], next = nn[1];
+                            LinearLayout r = a.col();
+                            a.pad(r, 22, 18, 22, 18);
+                            a.focusable(r, MainActivity.CARD, 14);
+                            r.addView(a.tv(ch.title, 19, MainActivity.TXT, true));
+                            if (cur != null) r.addView(a.tv("Agora · "
+                                + fmtHour(cur.optLong("start")) + "–"
+                                + fmtHour(cur.optLong("stop")) + " · "
+                                + cur.optString("title"),
+                                15, MainActivity.GREEN, false), a.lpM(-1, -2, 0, 6, 0, 0));
+                            if (next != null) r.addView(a.tv("A seguir · "
+                                + fmtHour(next.optLong("start")) + " · "
+                                + next.optString("title"),
+                                15, MainActivity.MUT, false), a.lpM(-1, -2, 0, 4, 0, 0));
+                            r.setLayoutParams(a.lpM(-1, -2, 0, 0, 0, 12));
+                            r.setOnClickListener(new View.OnClickListener() {
+                                public void onClick(View v) {
+                                    a.closeOverlay();
+                                    a.tvChannels = chans;
+                                    a.tvIndex = chans.indexOf(ch);
+                                    a.playTvChannel();
+                                }
+                            });
+                            r.setOnLongClickListener(new View.OnLongClickListener() {
+                                public boolean onLongClick(View v) {
+                                    if (next != null) addReminder(ch.title, next);
+                                    else toast("Sem próximo programa na grade.");
+                                    return true;
+                                }
+                            });
+                            page.addView(r);
+                        }
+                        TextView close = a.tv("Fechar grade", 17, MainActivity.TXT, true);
+                        close.setGravity(Gravity.CENTER);
+                        a.pad(close, 24, 20, 24, 20);
+                        a.focusable(close, MainActivity.CARD, 16);
+                        close.setOnClickListener(new View.OnClickListener() {
+                            public void onClick(View v) { a.closeOverlay(); }
+                        });
+                        page.addView(close, a.lpM(-1, -2, 0, 10, 0, 0));
+                        ScrollView sv = new ScrollView(a);
+                        sv.setBackgroundColor(MainActivity.BG);
+                        sv.addView(page);
+                        a.overlayKind = "epg";
+                        a.showOverlay(sv);
+                    }});
+                }});
+            }
+        });
+    }
+    void addReminder(String channel, JSONObject prog) {
+        try {
+            JSONArray arr = new JSONArray(a.prefs.getString("epg_reminders", "[]"));
+            JSONObject o = new JSONObject();
+            o.put("channel", channel);
+            o.put("title", prog.optString("title"));
+            o.put("start", prog.optLong("start"));
+            arr.put(o);
+            a.prefs.edit().putString("epg_reminders", arr.toString()).apply();
+            toast("Lembrete criado: " + prog.optString("title")
+                + " às " + fmtHour(prog.optLong("start")));
+        } catch (Exception ignored) {}
+    }
+    void reminderTick() {
+        try {
+            JSONArray arr = new JSONArray(a.prefs.getString("epg_reminders", "[]"));
+            if (arr.length() == 0) return;
+            long now = System.currentTimeMillis();
+            JSONArray kept = new JSONArray();
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o == null) continue;
+                long start = o.optLong("start");
+                if (start - now <= 2 * 60000 && start - now > -10 * 60000) {
+                    String msg = "Começando: " + o.optString("title")
+                        + " em " + o.optString("channel");
+                    toast("🔔 " + msg);
+                    notifyUser("Lil Hub · TV ao vivo", msg);
+                } else if (start > now) kept.put(o);
+            }
+            if (kept.length() != arr.length())
+                a.prefs.edit().putString("epg_reminders", kept.toString()).apply();
+        } catch (Exception ignored) {}
+    }
+    void notifyUser(String title, String text) {
+        try {
+            NotificationManager nm = (NotificationManager)
+                a.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) return;
+            if (Build.VERSION.SDK_INT >= 26) {
+                NotificationChannel ch = new NotificationChannel("lilhub_epg",
+                    "Lembretes de TV", NotificationManager.IMPORTANCE_DEFAULT);
+                nm.createNotificationChannel(ch);
+            }
+            android.app.Notification.Builder b = Build.VERSION.SDK_INT >= 26
+                ? new android.app.Notification.Builder(a, "lilhub_epg")
+                : new android.app.Notification.Builder(a);
+            b.setSmallIcon(android.R.drawable.ic_dialog_info)
+                .setContentTitle(title).setContentText(text)
+                .setAutoCancel(true);
+            nm.notify((int) (System.currentTimeMillis() % 100000), b.build());
+        } catch (Exception ignored) {}
+    }
+
+    // ---------- telas de Ajustes ----------
+    View action(String tag, String label, String value, String sub,
+            View.OnClickListener click) {
+        return a.settingsValueRow(tag, label, value, sub, click);
+    }
+    void addMusicRows(LinearLayout page) {
+        final int[] sleeps = {0, 15, 30, 45, 60, 90};
+        a.addSettingsRow(page, action("set_sleep", "Sleep timer", sleepLabel(),
+            "Pausa a reprodução sozinho depois do tempo escolhido.",
+            new View.OnClickListener() { public void onClick(View v) {
+                int cur = a.prefs.getInt("sleep_minutes", 0);
+                int next = sleeps[0];
+                for (int i = 0; i < sleeps.length; i++)
+                    if (sleeps[i] == cur) next = sleeps[(i + 1) % sleeps.length];
+                setSleepMinutes(next);
+                a.settingsFocusTag = "set_sleep"; a.showSettings();
+            }}));
+        final int[] fades = {0, 3, 6, 10};
+        a.addSettingsRow(page, action("set_crossfade", "Crossfade entre músicas",
+            a.prefs.getInt("crossfade_secs", 0) == 0 ? "Desligado"
+                : a.prefs.getInt("crossfade_secs", 0) + " segundos",
+            "Suaviza a troca de faixa baixando e subindo o volume.",
+            new View.OnClickListener() { public void onClick(View v) {
+                int cur = a.prefs.getInt("crossfade_secs", 0);
+                int next = fades[0];
+                for (int i = 0; i < fades.length; i++)
+                    if (fades[i] == cur) next = fades[(i + 1) % fades.length];
+                a.prefs.edit().putInt("crossfade_secs", next).apply();
+                if (next == 0 && a.player != null) a.player.setVolume(1f);
+                a.settingsFocusTag = "set_crossfade"; a.showSettings();
+            }}));
+        a.addSettingsRow(page, action("set_eq", "Equalizador", eqPresetName(),
+            "Presets de som do aparelho (rock, pop, jazz…). OK troca.",
+            new View.OnClickListener() { public void onClick(View v) {
+                cycleEqPreset();
+                a.settingsFocusTag = "set_eq"; a.showSettings();
+            }}));
+        final int[] basses = {0, 1, 2, 3, 4, 5};
+        a.addSettingsRow(page, action("set_bass", "Reforço de graves",
+            a.prefs.getInt("eq_bass", 0) == 0 ? "Desligado"
+                : "Nível " + a.prefs.getInt("eq_bass", 0),
+            "Bass boost do aparelho. OK aumenta, volta ao zero no fim.",
+            new View.OnClickListener() { public void onClick(View v) {
+                int cur = a.prefs.getInt("eq_bass", 0);
+                int next = basses[(cur + 1) % basses.length];
+                a.prefs.edit().putInt("eq_bass", next).apply();
+                eqSession = -1; applyEqualizer();
+                a.settingsFocusTag = "set_bass"; a.showSettings();
+            }}));
+    }
+    void addTvRows(LinearLayout page) {
+        long at = a.prefs.getLong("epg_cache_at", 0);
+        a.addSettingsRow(page, action("set_epg_show", "Grade de programação (EPG)",
+            at == 0 ? "Baixar e ver" : "Ver agora",
+            at == 0 ? "Baixa a grade brasileira e mostra agora/a seguir de cada canal."
+                : "Atualizada em " + new SimpleDateFormat("dd/MM HH:mm",
+                    Locale.getDefault()).format(new java.util.Date(at))
+                    + " · segurar num programa cria lembrete.",
+            new View.OnClickListener() { public void onClick(View v) { showEpg(); } }));
+        a.addSettingsRow(page, action("set_epg_refresh", "Atualizar grade agora",
+            "Atualizar", "Baixa a grade de novo da fonte configurada abaixo.",
+            new View.OnClickListener() { public void onClick(View v) { refreshEpg(true); } }));
+        a.addSettingsRow(page, a.settingsRow("Fonte da grade (URL XMLTV)", "epg_url",
+            false, "URL da grade XMLTV (.xml ou .xml.gz); vazio usa a brasileira padrão",
+            "Padrão: grade brasileira pública. Troque se quiser outra fonte."));
+        int reminders = 0;
+        try { reminders = new JSONArray(
+            a.prefs.getString("epg_reminders", "[]")).length(); }
+        catch (Exception ignored) {}
+        if (reminders > 0) {
+            a.addSettingsRow(page, action("set_epg_reminders",
+                "Lembretes de programa", reminders + " ativo(s)",
+                "OK apaga todos os lembretes.",
+                new View.OnClickListener() { public void onClick(View v) {
+                    a.prefs.edit().remove("epg_reminders").apply();
+                    toast("Lembretes apagados.");
+                    a.settingsFocusTag = "set_epg_show"; a.showSettings();
+                }}));
+        }
+    }
+    void addCineRows(LinearLayout page) {
+        a.addSettingsRow(page, action("set_movie_dl", "Baixar filme/série atual",
+            "Baixar",
+            "Baixa a fonte que está tocando para assistir offline. "
+            + "Fontes streaming (HLS) não baixam; escolha outra em Fontes.",
+            new View.OnClickListener() { public void onClick(View v) {
+                downloadCurrentMovie();
+            }}));
+        a.addSettingsRow(page, action("set_movie_list", "Meus downloads de filmes",
+            movieIndex().length() + " filme(s)",
+            "Assistir e apagar downloads ficam em Ajustes → Backup e downloads.",
+            new View.OnClickListener() { public void onClick(View v) {
+                a.settingsCategory = 10; a.settingsDetailOpen = true;
+                a.showSettings();
+            }}));
+    }
+    void settingsPanel(LinearLayout page, int cat) {
+        if (cat == 9) accountPanel(page);
+        else backupPanel(page);
+    }
+    void accountPanel(LinearLayout page) {
+        page.addView(a.tv("Sua conta", 30, MainActivity.TXT, true));
+        boolean fbLogged = firebaseLogged();
+        if (fbLogged) {
+            page.addView(a.tv("Você está conectado como "
+                + a.prefs.getString("fb_email", "") + ". Seus addons, "
+                + "configurações, músicas curtidas, playlists, filmes salvos "
+                + "e o ponto onde você parou ficam guardados na conta e "
+                + "iguais no celular e no projetor.",
+                15, MainActivity.MUT, false), a.lpM(-1, -2, 0, 8, 0, 22));
+            a.addSettingsRow(page, action("set_fb_sync", "Atualizar agora",
+                "Atualizar", "Deixa tudo igual nos seus aparelhos.",
+                new View.OnClickListener() { public void onClick(View v) {
+                    firebaseSyncNow(true);
+                }}));
+            a.addSettingsRow(page, a.toggleRow("set_fb_auto",
+                "Atualizar sozinho ao abrir", "fb_sync_auto",
+                "Toda vez que abrir o app, suas coisas ficam em dia.", true));
+            a.addSettingsRow(page, action("set_fb_logout", "Sair da conta",
+                "Sair", "Guarda tudo na conta e tira deste aparelho. "
+                    + "Ao entrar de novo, volta tudo.",
+                new View.OnClickListener() { public void onClick(View v) {
+                    firebaseLogout(true, new Runnable() { public void run() {
+                        a.settingsFocusTag = "set_fb_login"; a.showSettings();
+                    }});
+                }}));
+            return;
+        }
+        page.addView(a.tv("Faça login para suas coisas ficarem iguais "
+            + "no celular e no projetor. É opcional: sem login, o "
+            + "Lil Hub funciona normalmente neste aparelho.",
+            15, MainActivity.MUT, false), a.lpM(-1, -2, 0, 8, 0, 22));
+        a.addSettingsRow(page, action("set_fb_login", "Entrar",
+            "Entrar", "Já tem conta? Entre com e-mail e senha.",
+            new View.OnClickListener() { public void onClick(View v) {
+                showLoginModal(false);
+            }}));
+        a.addSettingsRow(page, action("set_fb_register", "Criar conta",
+            "Criar", "Primeira vez? Crie sua conta com e-mail e senha.",
+            new View.OnClickListener() { public void onClick(View v) {
+                showLoginModal(true);
+            }}));
+    }
+    void backupPanel(LinearLayout page) {
+        page.addView(a.tv("Backup e downloads", 30, MainActivity.TXT, true));
+        page.addView(a.tv("Exporte tudo para um arquivo, importe em outro aparelho "
+            + "e gerencie filmes baixados.",
+            15, MainActivity.MUT, false), a.lpM(-1, -2, 0, 8, 0, 22));
+        a.addSettingsRow(page, action("set_backup_export", "Exportar backup",
+            "Exportar", "Configurações, addons, perfis, curtidas, playlists e continuar.",
+            new View.OnClickListener() { public void onClick(View v) { exportBackup(); } }));
+        a.addSettingsRow(page, a.toggleRow("set_backup_secrets",
+            "Incluir tokens no backup", "backup_include_secrets",
+            "Real-Debrid, Jellyfin, Plex e links de addon. Arquivo vira segredo: "
+            + "guarde com cuidado.", false));
+        a.addSettingsRow(page, action("set_backup_import", "Importar backup",
+            "Importar", "Substitui os dados pelos do arquivo (conta/pareamento ficam).",
+            new View.OnClickListener() { public void onClick(View v) { importBackup(); } }));
+        page.addView(a.tv("Filmes baixados", 24, MainActivity.TXT, true),
+            a.lpM(-1, -2, 0, 18, 0, 14));
+        JSONArray idx = movieIndex();
+        if (idx.length() == 0) {
+            a.addSettingsRow(page, a.settingsInfo("Nenhum filme baixado",
+                "Abra um filme, comece a assistir e baixe em Ajustes → Lil Cine "
+                + "→ Baixar filme/série atual."));
+        }
+        for (int i = 0; i < idx.length(); i++) {
+            final JSONObject o = idx.optJSONObject(i);
+            if (o == null) continue;
+            final int fIdx = i;
+            a.addSettingsRow(page, action("set_movie_" + i, o.optString("title"),
+                "Assistir", fmtSize(o.optLong("size")) + " · OK assiste offline · "
+                + "segurar apaga",
+                new View.OnClickListener() { public void onClick(View v) {
+                    playDownloaded(o);
+                }}));
+            View row = page.getChildAt(page.getChildCount() - 1);
+            row.setOnLongClickListener(new View.OnLongClickListener() {
+                public boolean onLongClick(View v) {
+                    try {
+                        new File(movieDir(), o.optString("file")).delete();
+                        JSONArray cur = movieIndex();
+                        JSONArray kept = new JSONArray();
+                        for (int j = 0; j < cur.length(); j++)
+                            if (j != fIdx) kept.put(cur.opt(j));
+                        saveMovieIndex(kept);
+                        toast("Download apagado.");
+                        a.showSettings();
+                    } catch (Exception ignored) {}
+                    return true;
+                }
+            });
+        }
+        page.addView(a.tv("Assinatura do app", 24, MainActivity.TXT, true),
+            a.lpM(-1, -2, 0, 18, 0, 14));
+        a.addSettingsRow(page, a.settingsInfo("Assinatura própria preparada",
+            "Hoje o app ainda usa a assinatura pública antiga para atualizar por "
+            + "cima sem perder dados. Trocar para uma chave própria é mais seguro, "
+            + "mas exige desinstalar e reinstalar uma vez (exporte o backup antes). "
+            + "O passo a passo e os scripts estão em tools/signing no projeto; "
+            + "a troca só acontece quando você confirmar."));
+    }
+}

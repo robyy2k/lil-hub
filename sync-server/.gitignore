@@ -1,0 +1,4 @@
+# Dados locais: hashes de senha/token e conteúdo sincronizado. Nunca versionar.
+data.json
+data.json.tmp-*
+data.json.corrompido-*

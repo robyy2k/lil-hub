@@ -1,0 +1,1 @@
+{"description":"Servidor de sincronização self-hosted do Lil Hub (Node.js puro, zero dependências)","engines":{"node":">=18"},"main":"server.js","name":"lil-hub-sync-server","private":true,"scripts":{"start":"node server.js"},"version":"1.0.0"}
