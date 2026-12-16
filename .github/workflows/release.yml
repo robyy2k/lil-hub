@@ -1,0 +1,79 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag da versão (ex.: v2.25.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Instalar Android SDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;35.0.0" "platforms;android-30"
+
+      - name: Build TV
+        run: |
+          bash build.sh
+          cp build/LilHub-TV.apk LilHub-TV.apk
+
+      - name: Build celular
+        run: |
+          bash build-phone.sh
+          cp build/LilHub-celular.apk LilHub-celular.apk
+
+      - name: Conferir os APKs
+        run: |
+          BT="$ANDROID_HOME/build-tools/35.0.0"
+          "$BT/aapt2" dump badging LilHub-TV.apk | head -n 1
+          "$BT/aapt2" dump badging LilHub-celular.apk | head -n 1
+          "$BT/apksigner" verify LilHub-TV.apk
+          "$BT/apksigner" verify LilHub-celular.apk
+          sha256sum LilHub-TV.apk LilHub-celular.apk
+          ls -l LilHub-TV.apk LilHub-celular.apk
+
+      - name: Publicar release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: Lil Hub ${{ inputs.tag || github.ref_name }}
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          body: |
+            ## Baixar
+
+            - **TV, projetor e TV box:** baixe `LilHub-TV.apk`
+            - **Celular:** baixe `LilHub-celular.apk`
+
+            Abra o arquivo baixado e confirme a instalação (permita
+            "instalar apps desconhecidos" se o Android pedir). Quem já
+            tem o Lil Hub instala por cima, sem perder suas coisas.
+
+            A partir da v2.25.0, o próprio app avisa quando sair uma
+            versão nova — dentro do app e, no celular, por notificação —
+            com botão direto para baixar a atualização. Para procurar
+            na hora: **Ajustes → Sobre → Procurar atualização**.
+          files: |
+            LilHub-TV.apk
+            LilHub-celular.apk
