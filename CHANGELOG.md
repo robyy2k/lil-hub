@@ -2,6 +2,15 @@
 
 Registro de desenvolvimento do Lil Hub (mais recente primeiro).
 
+## Login Google no celular (v2.25.1)
+
+- No celular, Entrar com Google abre direto o link do Google
+  (já com o código) no navegador do aparelho, sem QR para
+  escanear com o próprio celular; autorizar e voltar termina a
+  entrada sozinho no app (botão Abrir o Google, código de
+  reserva e Cancelar na tela). Na TV/projetor continua o QR
+  grande com link direto + código digitável.
+
 ## Aviso de nova versão (v2.25.0)
 
 - O app confere em segundo plano a release mais recente do

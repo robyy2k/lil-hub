@@ -962,6 +962,54 @@ class HubFeatures {
         a.overlayKind = "googleQr";
         a.showOverlay(qrFrame(panel));
     }
+    // No celular nao faz sentido mostrar QR para escanear com o
+    // proprio celular: abre o link direto (ja com o codigo) no
+    // navegador e espera a autorizacao aqui no app.
+    void openGoogleLink(String link) {
+        try {
+            a.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(link)));
+        } catch (Exception e) {
+            toast("Não consegui abrir o navegador. Toque em Abrir o Google.");
+        }
+    }
+    void showGooglePhoneModal(final String link, String userCode) {
+        LinearLayout panel = a.col();
+        panel.setBackground(a.settingsGrad(0xFF0E3325, 0xFF07130C, 26));
+        a.pad(panel, 40, 34, 40, 36);
+        panel.setGravity(Gravity.CENTER_HORIZONTAL);
+        TextView t = a.tv("Entrar com Google", 28, MainActivity.TXT, true);
+        t.setGravity(Gravity.CENTER);
+        panel.addView(t, a.lpM(-1, -2, 0, 0, 0, 12));
+        TextView sub = a.tv("Abrimos o Google no navegador. Entre com sua "
+            + "conta, autorize e volte para o Lil Hub — a entrada "
+            + "termina sozinha aqui.", 15, MainActivity.MUT, false);
+        sub.setGravity(Gravity.CENTER);
+        panel.addView(sub, a.lpM(-1, -2, 0, 0, 0, 28));
+        TextView open = a.tv("Abrir o Google", 17,
+            android.graphics.Color.BLACK, true);
+        open.setGravity(Gravity.CENTER);
+        a.pad(open, 44, 18, 44, 18);
+        open.setBackground(a.settingsGrad(MainActivity.GREEN, 0xFF0E9F6E, 40));
+        a.focusable(open, MainActivity.GREEN, 40);
+        open.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { openGoogleLink(link); } });
+        panel.addView(open, a.lpM(-2, -2, 0, 0, 0, 26));
+        TextView or = a.tv("Se pedir um código, digite:", 14,
+            MainActivity.MUT, false);
+        or.setGravity(Gravity.CENTER);
+        panel.addView(or, a.lpM(-1, -2, 0, 0, 0, 6));
+        TextView code = a.tv(userCode, 30, MainActivity.GREEN, true);
+        code.setGravity(Gravity.CENTER);
+        panel.addView(code, a.lpM(-1, -2, 0, 0, 0, 26));
+        panel.addView(qrCancelButton(new Runnable() { public void run() {
+            googleAuthCancel = true;
+            a.closeOverlay();
+            showLoginModal(false);
+        }}));
+        a.overlayKind = "googleQr";
+        a.showOverlay(qrFrame(panel));
+        openGoogleLink(link);
+    }
     // TV mostra o QR; o celular logado escaneia e aprova.
     // A sessao vale 5 minutos, e de uso unico, e a conta viaja
     // cifrada com a chave que so existe dentro do QR (rede local).
@@ -1318,7 +1366,8 @@ class HubFeatures {
                     return;
                 }
                 a.ui.post(new Runnable() { public void run() {
-                    showGoogleQrModal(qrLink, userCode);
+                    if (a.PHONE) showGooglePhoneModal(qrLink, userCode);
+                    else showGoogleQrModal(qrLink, userCode);
                 }});
                 while (System.currentTimeMillis() < deadline) {
                     for (int i = 0; i < interval && !googleAuthCancel; i++)
