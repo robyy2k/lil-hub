@@ -63,8 +63,14 @@ jobs:
 
       - name: Instalar Android SDK
         run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          mkdir -p "$HOME/Android"
+          if [ ! -e "$HOME/Android/Sdk" ]; then
+            ln -s "$ANDROID_HOME" "$HOME/Android/Sdk"
+          fi
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;35.0.0" "platforms;android-30"
+          ls -l "$HOME/Android/Sdk/build-tools/35.0.0/aapt2"
 
       - name: Build TV
         run: |
