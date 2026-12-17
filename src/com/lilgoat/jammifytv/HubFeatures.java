@@ -56,6 +56,7 @@ import android.security.keystore.KeyProperties;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -185,7 +186,9 @@ class HubFeatures {
             || k.startsWith("oauth_") || k.startsWith("last_crash")
             || k.startsWith("proxy_") || k.startsWith("upd_")
             || k.startsWith("goodsrc_") || k.startsWith("addons_defaults_")
+            || k.startsWith("skip_cache_")
             || k.equals("taste_profile") || k.equals("tv_dead_urls")
+            || k.equals("movie_downloads") || k.equals("music_downloads")
             || k.equals("pluto_client_id") || k.equals("sc_client_id")
             || k.equals("epg_cache_at") || k.equals("sleep_deadline");
     }
@@ -210,7 +213,8 @@ class HubFeatures {
         if (deviceKey(key)) return;
         a.prefs.edit().putLong("fb_data_changed_at",
             System.currentTimeMillis()).apply();
-        if (key.equals("queue_state") || key.equals("queue_index")) return;
+        // Fila+posicao tambem sincronizam (continuar no outro
+        // aparelho); o debounce de 6s evita escrita a cada tick.
         if (firebaseLogged() && a.prefs.getBoolean("fb_sync_auto", true))
             syncPendingAt = System.currentTimeMillis() + 6000;
     }
@@ -266,7 +270,7 @@ class HubFeatures {
     static final Set<String> NEVER_ACCOUNT_KEYS = new HashSet<>();
     static {
         String[] ks = {"spotify_token", "spotify_refresh", "yt_token",
-            "yt_refresh", "yt_client_secret", "movie_downloads",
+            "yt_refresh", "yt_client_secret", "movie_downloads", "music_downloads",
             "backup_include_secrets"};
         for (String k : ks) NEVER_ACCOUNT_KEYS.add(k);
     }
@@ -317,12 +321,23 @@ class HubFeatures {
     void applyData(JSONObject data, boolean replace) {
         if (data == null) return;
         String profilesBefore = a.prefs.getString("taste_profiles_v2", "");
+        String queueBefore = a.prefs.getString("queue_state", "")
+            + a.prefs.getLong("queue_updated_at", 0);
         applyingRemote = true;
         try { applyDataInner(data, replace); }
         finally { applyingRemote = false; }
         snapshotLists();
         boolean profilesChanged = !profilesBefore.equals(
             a.prefs.getString("taste_profiles_v2", ""));
+        boolean queueChanged = !queueBefore.equals(
+            a.prefs.getString("queue_state", "")
+            + a.prefs.getLong("queue_updated_at", 0));
+        // Fila nova da conta entra sem interromper o que toca aqui.
+        if (queueChanged && !(a.nowKind.equals("music")
+                && a.player != null && a.player.isPlaying())) {
+            a.restoreQueueState();
+            a.refreshPlayerBar();
+        }
         if ("settings".equals(a.screen)) a.showSettings();
         else if (profilesChanged && "home".equals(a.screen)) a.showHome();
     }
@@ -427,6 +442,29 @@ class HubFeatures {
                 Iterator<String> it = profTomb.keys();
                 while (it.hasNext()) out.remove("taste_" + it.next());
             }
+            // Fila+posicao: lado que mexeu por ultimo vence inteiro,
+            // senao misturava fila de um com posicao do outro.
+            long lq = stampLong(local, "queue_updated_at");
+            long rq = stampLong(remote, "queue_updated_at");
+            JSONObject qsrc = rq > lq ? remote : local;
+            String[] qkeys = {"queue_state", "queue_index", "queue_pos",
+                "queue_song_id", "queue_updated_at", "queue_shuffle",
+                "queue_repeat"};
+            for (String qk : qkeys)
+                if (qsrc != null && qsrc.has(qk)) out.put(qk, qsrc.opt(qk));
+            // Aprendizado de abertura: amostras dos dois aparelhos
+            // unem (mediana), correcao de episodio mais recente vence.
+            JSONObject skipL = stampObj(local, "skip_segments_v2");
+            JSONObject skipR = stampObj(remote, "skip_segments_v2");
+            if (skipL != null || skipR != null) {
+                JSONObject o = new JSONObject();
+                o.put("t", "s");
+                o.put("v", SkipSegments.mergeStores(
+                    SkipSegments.store(skipL == null ? "" : skipL.toString()),
+                    SkipSegments.store(skipR == null ? "" : skipR.toString()))
+                    .toString());
+                out.put("skip_segments_v2", o);
+            }
             JSONArray cont = mergeContinue(local, remote);
             if (cont != null) {
                 JSONObject o = new JSONObject();
@@ -435,6 +473,12 @@ class HubFeatures {
             }
         } catch (Exception ignored) {}
         return out;
+    }
+    long stampLong(JSONObject data, String key) {
+        try {
+            JSONObject o = data == null ? null : data.optJSONObject(key);
+            return o == null ? 0 : o.optLong("v", 0);
+        } catch (Exception e) { return 0; }
     }
     JSONObject stampObj(JSONObject data, String key) {
         try {
@@ -638,14 +682,27 @@ class HubFeatures {
                 for (int i = 0; i < arr.length(); i++) {
                     JSONObject o = arr.optJSONObject(i);
                     if (o == null) continue;
-                    String k = o.optString("id") + "|" + o.optString("title")
+                    String k = o.optString("profile") + "|" + o.optString("id")
+                        + "|" + o.optString("title")
                         + "|" + o.optInt("season") + "|" + o.optInt("episode");
                     JSONObject old = byKey.get(k);
-                    if (old == null || o.optLong("pos") > old.optLong("pos")) byKey.put(k, o);
+                    // Mais recente vence (nao a maior posicao): se a
+                    // pessoa voltou atras no outro aparelho, vale isso.
+                    if (old == null
+                            || o.optLong("updatedAt") > old.optLong("updatedAt")
+                            || (o.optLong("updatedAt") == old.optLong("updatedAt")
+                                && o.optLong("pos") > old.optLong("pos")))
+                        byKey.put(k, o);
                 }
             }
+            List<JSONObject> vals = new ArrayList<>(byKey.values());
+            Collections.sort(vals, new Comparator<JSONObject>() {
+                public int compare(JSONObject x, JSONObject y) {
+                    return Long.compare(y.optLong("updatedAt"),
+                        x.optLong("updatedAt"));
+                }});
             JSONArray out = new JSONArray();
-            for (JSONObject o : byKey.values()) out.put(o);
+            for (JSONObject o : vals) if (out.length() < 20) out.put(o);
             return out;
         } catch (Exception e) { return null; }
     }
@@ -2699,72 +2756,193 @@ class HubFeatures {
         downloadMovie(title, src.url, src.headers,
             a.cineItem == null ? "" : a.cineItem.image);
     }
+    void saveMovieProgress(String title, String file, String image,
+            String state, int pct, long size) {
+        try {
+            JSONArray idx = movieIndex(), kept = new JSONArray();
+            for (int i = 0; i < idx.length(); i++) {
+                JSONObject o = idx.optJSONObject(i);
+                if (o != null && !o.optString("title").equals(title)) kept.put(o);
+            }
+            JSONObject o = new JSONObject();
+            o.put("title", title); o.put("file", file == null ? "" : file);
+            o.put("image", image == null ? "" : image);
+            o.put("state", state); o.put("pct", pct); o.put("size", size);
+            o.put("at", System.currentTimeMillis());
+            kept.put(o); saveMovieIndex(kept);
+        } catch (Exception ignored) {}
+    }
     void downloadMovie(final String title, final String url,
             final Map<String, String> headers, final String image) {
-        if (url.contains(".m3u8")) {
-            toast("Esta fonte é streaming (HLS) e não baixa como arquivo. "
-                + "Escolha outra fonte em Fontes e tente de novo.");
+        MainActivity.CineSource one = new MainActivity.CineSource();
+        one.url = url; one.headers = headers;
+        java.util.List<MainActivity.CineSource> list = new ArrayList<>();
+        list.add(one);
+        downloadMovieList(title, list, image);
+    }
+    // Baixa tentando as fontes dubladas em ordem: fonte invalida,
+    // pequena, playlist disfarcada ou HTTP ruim e pulada em silencio
+    // pra proxima; erro so aparece se TODAS falharem.
+    void downloadMovieList(final String title,
+            final java.util.List<MainActivity.CineSource> candidates,
+            final String image) {
+        final java.util.List<MainActivity.CineSource> list = new ArrayList<>();
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        for (MainActivity.CineSource c : candidates) {
+            String low = nz(c.url).toLowerCase(Locale.ROOT);
+            if (low.isEmpty() || low.contains(".m3u8")
+                    || low.contains("/m3u8/") || low.contains("master.txt"))
+                continue;
+            if (seen.add(c.url)) list.add(c);
+            if (list.size() >= 12) break;
+        }
+        if (list.isEmpty()) {
+            a.showDownloadDone(title, false);
+            toast("Só achei fonte streaming (HLS) para este título, "
+                + "que não baixa como arquivo. Tente Assistir.");
             return;
         }
-        toast("Baixando " + title + "… pode demorar, fica em Ajustes → Backup e downloads.");
+        saveMovieProgress(title, "", image, "downloading", 0, 0);
+        a.showDownloadProgress(title, 0);
         a.net.execute(new Runnable() { public void run() {
-            File tmp = null;
-            try {
-                String ext = ".mp4";
-                String low = url.toLowerCase(Locale.ROOT);
-                if (low.contains(".mkv")) ext = ".mkv";
-                else if (low.contains(".avi")) ext = ".avi";
-                else if (low.contains(".webm")) ext = ".webm";
-                String safe = title.replaceAll("[^A-Za-z0-9 _-]", "_").trim();
-                if (safe.isEmpty()) safe = "filme";
-                File out = new File(movieDir(), safe + ext);
-                tmp = new File(out.getAbsolutePath() + ".tmp");
-                HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-                c.setConnectTimeout(15000); c.setReadTimeout(60000);
-                c.setRequestProperty("User-Agent",
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36");
-                if (headers != null) for (Map.Entry<String, String> e : headers.entrySet())
-                    c.setRequestProperty(e.getKey(), e.getValue());
-                if (c.getResponseCode() >= 400) throw new Exception("HTTP " + c.getResponseCode());
-                long total = c.getContentLengthLong();
-                InputStream in = c.getInputStream();
-                FileOutputStream fos = new FileOutputStream(tmp);
-                byte[] buf = new byte[131072]; int n; long done = 0; int lastPct = -1;
-                while ((n = in.read(buf)) > 0) {
-                    fos.write(buf, 0, n); done += n;
-                    if (total > 0) {
-                        int pct = (int) (done * 100 / total);
-                        if (pct >= lastPct + 10) {
-                            lastPct = pct;
-                            toast("Baixando " + title + ": " + pct + "%");
-                        }
-                    }
+            Exception last = null;
+            for (int i = 0; i < list.size(); i++) {
+                MainActivity.CineSource c = list.get(i);
+                try {
+                    android.util.Log.i("LilHub", "download tentativa "
+                        + (i + 1) + "/" + list.size() + " fonte="
+                        + nz(c.origin) + " " + nz(c.name));
+                    saveMovieProgress(title, "", image, "downloading", 0, 0);
+                    a.showDownloadProgress(title, 0);
+                    long done = attemptDownload(title, c, image);
+                    android.util.Log.i("LilHub", "download ok fonte="
+                        + nz(c.origin) + " bytes=" + done);
+                    a.showDownloadDone(title, true);
+                    refreshSettings();
+                    return;
+                } catch (Exception e) {
+                    last = e;
+                    android.util.Log.i("LilHub", "download fonte pulada ("
+                        + nz(c.origin) + " " + nz(c.name) + "): "
+                        + e.getMessage());
                 }
-                fos.close(); in.close();
-                if (done < 1000000) throw new Exception("arquivo pequeno demais");
-                if (out.exists()) out.delete();
-                if (!tmp.renameTo(out)) throw new Exception("nao consegui salvar");
-                JSONArray idx = movieIndex();
-                JSONArray kept = new JSONArray();
-                for (int i = 0; i < idx.length(); i++) {
-                    JSONObject o = idx.optJSONObject(i);
-                    if (o != null && !o.optString("file").equals(out.getName())) kept.put(o);
-                }
-                JSONObject o = new JSONObject();
-                o.put("title", title); o.put("file", out.getName());
-                o.put("image", image == null ? "" : image);
-                o.put("size", done); o.put("at", System.currentTimeMillis());
-                kept.put(o);
-                saveMovieIndex(kept);
-                toast("Baixado para assistir offline: " + title + " ✓");
-            } catch (Exception e) {
-                if (tmp != null) tmp.delete();
-                toast("Download falhou: " + e.getMessage());
             }
+            saveMovieProgress(title, "", image, "failed", 0, 0);
+            a.showDownloadDone(title, false);
+            toast("Não consegui baixar este título agora. "
+                + "Tente Assistir ou baixar de novo daqui a pouco.");
+            if (last != null) android.util.Log.i("LilHub",
+                "download todas as fontes falharam: " + last.getMessage());
             refreshSettings();
         }});
     }
+    // Uma tentativa: valida tamanho/tipo antes e durante; devolve
+    // os bytes baixados ou lanca excecao pra pular pra proxima fonte.
+    long attemptDownload(String title, MainActivity.CineSource src,
+            String image) throws Exception {
+        String url = src.url;
+        String ext = ".mp4";
+        String low = url.toLowerCase(Locale.ROOT);
+        if (low.contains(".mkv")) ext = ".mkv";
+        else if (low.contains(".avi")) ext = ".avi";
+        else if (low.contains(".webm")) ext = ".webm";
+        String safe = title.replaceAll("[^A-Za-z0-9 _-]", "_").trim();
+        if (safe.isEmpty()) safe = "filme";
+        File out = new File(movieDir(), safe + ext);
+        File tmp = new File(out.getAbsolutePath() + ".tmp");
+        HttpURLConnection c = null;
+        InputStream in = null;
+        FileOutputStream fos = null;
+        try {
+            // Segue redirect manual (inclusive http<->https): varias
+            // fontes respondem 302 pra CDN e o automatico nao cruza.
+            String cur = url;
+            for (int hop = 0; hop < 6; hop++) {
+                c = (HttpURLConnection) new URL(cur).openConnection();
+                c.setInstanceFollowRedirects(false);
+                c.setConnectTimeout(15000); c.setReadTimeout(45000);
+                c.setRequestProperty("User-Agent",
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36");
+                if (src.headers != null)
+                    for (Map.Entry<String, String> e : src.headers.entrySet())
+                        c.setRequestProperty(e.getKey(), e.getValue());
+                int code = c.getResponseCode();
+                if (code >= 300 && code < 400) {
+                    String loc = c.getHeaderField("Location");
+                    c.disconnect();
+                    if (loc == null || loc.isEmpty())
+                        throw new Exception("redirect sem destino");
+                    cur = new URL(new URL(cur), loc).toString();
+                    continue;
+                }
+                if (code >= 400) throw new Exception("HTTP " + code);
+                break;
+            }
+            String type = nz(c.getContentType()).toLowerCase(Locale.ROOT);
+            if (type.contains("text/html") || type.contains("application/json")
+                    || type.contains("mpegurl") || type.contains("text/plain"))
+                throw new Exception("fonte nao e arquivo (" + type + ")");
+            long total = c.getContentLengthLong();
+            if (total > 0 && total < 1000000)
+                throw new Exception("arquivo pequeno demais (" + total + ")");
+            in = c.getInputStream();
+            fos = new FileOutputStream(tmp);
+            byte[] buf = new byte[131072]; int n; long done = 0; int lastPct = -1;
+            boolean sniffed = false;
+            while ((n = in.read(buf)) > 0) {
+                if (!sniffed) {
+                    sniffed = true;
+                    String head = new String(buf, 0, Math.min(n, 64),
+                        Charset.forName("UTF-8")).trim();
+                    if (head.startsWith("#EXTM3U") || head.startsWith("<")
+                            || head.startsWith("{"))
+                        throw new Exception("fonte nao e arquivo de video");
+                }
+                fos.write(buf, 0, n); done += n;
+                if (total > 0) {
+                    int pct = (int) (done * 100 / total);
+                    if (pct >= lastPct + 2) {
+                        lastPct = pct;
+                        saveMovieProgress(title, "", image,
+                            "downloading", pct, done);
+                        a.showDownloadProgress(title, pct);
+                    }
+                }
+            }
+            fos.close(); fos = null;
+            in.close(); in = null;
+            if (done < 1000000)
+                throw new Exception("arquivo pequeno demais (" + done + ")");
+            if (out.exists()) out.delete();
+            if (!tmp.renameTo(out)) throw new Exception("nao consegui salvar");
+            JSONArray idx = movieIndex();
+            JSONArray kept = new JSONArray();
+            for (int i = 0; i < idx.length(); i++) {
+                JSONObject o = idx.optJSONObject(i);
+                if (o != null && !o.optString("file").equals(out.getName())
+                        && !o.optString("title").equals(title)) kept.put(o);
+            }
+            JSONObject o = new JSONObject();
+            o.put("title", title); o.put("file", out.getName());
+            o.put("image", image == null ? "" : image);
+            o.put("state", "done"); o.put("pct", 100);
+            o.put("size", done); o.put("at", System.currentTimeMillis());
+            kept.put(o);
+            saveMovieIndex(kept);
+            return done;
+        } catch (Exception e) {
+            if (tmp != null) tmp.delete();
+            throw e;
+        } finally {
+            try { if (fos != null) fos.close(); } catch (Exception ignored) {}
+            try { if (in != null) in.close(); } catch (Exception ignored) {}
+            if (c != null) c.disconnect();
+        }
+    }
     void playDownloaded(JSONObject o) {
+        if (!o.optString("state", "done").equals("done")) {
+            toast("Ainda baixando: " + o.optInt("pct") + "%"); return;
+        }
         File f = new File(movieDir(), o.optString("file"));
         if (!f.exists()) { toast("Arquivo não está mais no aparelho."); return; }
         MainActivity.Item it = new MainActivity.Item();
@@ -3272,6 +3450,34 @@ class HubFeatures {
         a.addSettingsRow(page, action("set_backup_import", "Importar backup",
             "Importar", "Substitui os dados pelos do arquivo (conta/pareamento ficam).",
             new View.OnClickListener() { public void onClick(View v) { importBackup(); } }));
+        page.addView(a.tv("Músicas baixadas", 24, MainActivity.TXT, true),
+            a.lpM(-1, -2, 0, 18, 0, 14));
+        JSONArray songs = a.musicDownloadIndex();
+        if (songs.length() == 0) {
+            a.addSettingsRow(page, a.settingsInfo("Nenhuma música baixada",
+                "Segure numa música e escolha Baixar para ouvir offline."));
+        }
+        for (int i = 0; i < songs.length(); i++) {
+            final JSONObject o = songs.optJSONObject(i);
+            if (o == null) continue;
+            String st = o.optString("state", "done");
+            String sub = st.equals("downloading")
+                ? "Baixando… " + o.optInt("pct") + "%"
+                : st.equals("failed") ? "Falhou · segurar apaga"
+                : fmtSize(o.optLong("size")) + " · OK toca offline · segurar apaga";
+            a.addSettingsRow(page, action("set_song_dl_" + i,
+                o.optString("title"), "Tocar", sub,
+                new View.OnClickListener() { public void onClick(View v) {
+                    a.playDownloadedSong(o);
+                }}));
+            View srow = page.getChildAt(page.getChildCount() - 1);
+            srow.setOnLongClickListener(new View.OnLongClickListener() {
+                public boolean onLongClick(View v) {
+                    a.removeDownload(MainActivity.Song.fromJson(o));
+                    a.showSettings(); return true;
+                }
+            });
+        }
         page.addView(a.tv("Filmes baixados", 24, MainActivity.TXT, true),
             a.lpM(-1, -2, 0, 18, 0, 14));
         JSONArray idx = movieIndex();
@@ -3284,9 +3490,13 @@ class HubFeatures {
             final JSONObject o = idx.optJSONObject(i);
             if (o == null) continue;
             final int fIdx = i;
+            String mst = o.optString("state", "done");
+            String msub = mst.equals("downloading")
+                ? "Baixando… " + o.optInt("pct") + "%"
+                : mst.equals("failed") ? "Falhou · segurar apaga"
+                : fmtSize(o.optLong("size")) + " · OK assiste offline · segurar apaga";
             a.addSettingsRow(page, action("set_movie_" + i, o.optString("title"),
-                "Assistir", fmtSize(o.optLong("size")) + " · OK assiste offline · "
-                + "segurar apaga",
+                "Assistir", msub,
                 new View.OnClickListener() { public void onClick(View v) {
                     playDownloaded(o);
                 }}));
