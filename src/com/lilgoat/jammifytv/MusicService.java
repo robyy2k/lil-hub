@@ -49,10 +49,14 @@ public class MusicService extends Service {
         void onSeek(long posMs);
     }
     public static Controls controls;
+    /** A MainActivity consulta pra saber se o servico esta vivo:
+     *  morto com musica tocando, ela religa o foreground. */
+    public static volatile boolean running = false;
 
     MediaSession session;
     String curTitle = "Lil Hub", curArtist = "", curAlbum = "", curImage = "";
-    boolean curPlaying = true, curShuffle = false, curLiked = false;
+    boolean curPlaying = true, curBuffering = false;
+    boolean curShuffle = false, curLiked = false;
     int curRepeat = 0;
     long curPos = 0, curDur = 0;
     Bitmap art;
@@ -63,6 +67,7 @@ public class MusicService extends Service {
 
     @Override public void onCreate() {
         super.onCreate();
+        running = true;
         session = new MediaSession(this, "LilHub");
         session.setCallback(new MediaSession.Callback() {
             @Override public void onPlay() { if (!curPlaying) fire("toggle"); }
@@ -83,6 +88,7 @@ public class MusicService extends Service {
             | MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS);
         Intent open = new Intent(this, MainActivity.class);
         open.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        open.putExtra("auto_resume", true);
         session.setSessionActivity(PendingIntent.getActivity(this, 0, open,
             PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE));
         session.setActive(true);
@@ -90,7 +96,16 @@ public class MusicService extends Service {
 
     void fire(String action) {
         if (controls == null) {
-            if ("stop".equals(action)) { stopForeground(true); stopSelf(); }
+            if ("stop".equals(action)) {
+                getSharedPreferences("lilhub", MODE_PRIVATE).edit()
+                    .putBoolean("sync_music_was_playing", false).apply();
+                stopForeground(true); stopSelf();
+            } else {
+                // Processo morto pelo sistema: botao da notificacao
+                // relanca o app retomando a musica, em vez de ser
+                // um botao morto.
+                launchAppToResume();
+            }
             return;
         }
         if (action.equals("toggle")) controls.onToggle();
@@ -106,39 +121,106 @@ public class MusicService extends Service {
         }
     }
 
+    void launchAppToResume() {
+        try {
+            Intent open = new Intent(this, MainActivity.class);
+            open.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            open.putExtra("auto_resume", true);
+            startActivity(open);
+        } catch (Exception ignored) {
+            // Abertura em segundo plano barrada: a notificacao
+            // continua viva e tocar nela retoma do mesmo ponto.
+        }
+    }
+    void persistState() {
+        try {
+            getSharedPreferences("lilhub", MODE_PRIVATE).edit()
+                .putString("sync_svc_title", curTitle)
+                .putString("sync_svc_artist", curArtist)
+                .putString("sync_svc_album", curAlbum)
+                .putString("sync_svc_image", curImage)
+                .putLong("sync_svc_pos", curPos)
+                .putLong("sync_svc_dur", curDur)
+                .apply();
+        } catch (Exception ignored) {}
+    }
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
-        String action = intent == null ? "" : intent.getStringExtra("action");
+        // Restart pelo sistema (START_STICKY) vem sem intent:
+        // o processo foi morto em segundo plano (v2.37.10, era a
+        // musica parando do nada). Se estava tocando, mantem a
+        // notificacao em foreground e relanca o app retomando a
+        // mesma faixa/minuto -- antes o servico se encerrava e a
+        // musica morria de vez. Pausado/parado nao ressuscita.
+        if (intent == null) {
+            if (controls == null) {
+                android.content.SharedPreferences sp =
+                    getSharedPreferences("lilhub", MODE_PRIVATE);
+                if (!sp.getBoolean("sync_music_was_playing", false)) {
+                    stopForeground(true);
+                    stopSelf();
+                    return START_NOT_STICKY;
+                }
+                curTitle = sp.getString("sync_svc_title", "Lil Hub");
+                curArtist = sp.getString("sync_svc_artist", "");
+                curAlbum = sp.getString("sync_svc_album", "");
+                curPos = Math.max(0, sp.getLong("sync_svc_pos", 0));
+                curDur = Math.max(0, sp.getLong("sync_svc_dur", 0));
+                curPlaying = true; curBuffering = true;
+                String img = sp.getString("sync_svc_image", "");
+                if (img != null && !img.isEmpty() && !img.equals(curImage)) {
+                    curImage = img; loadArt(img);
+                }
+                publish();
+                launchAppToResume();
+                return START_STICKY;
+            }
+            publish();
+            return curPlaying ? START_STICKY : START_NOT_STICKY;
+        }
+        String action = intent.getStringExtra("action");
         if (action != null && !action.isEmpty()) {
             fire(action);
+            // Parar pelo usuario nunca ressuscita.
             if (action.equals("stop")) return START_NOT_STICKY;
             // Acao de botao: a MainActivity manda um novo intent com o
             // estado atualizado em seguida; publica o atual por ora.
             publish();
-            return START_NOT_STICKY;
+            return curPlaying ? START_STICKY : START_NOT_STICKY;
         }
-        if (intent != null) {
-            String t = intent.getStringExtra("title");
-            if (t != null && !t.isEmpty()) curTitle = t;
-            String a = intent.getStringExtra("artist");
-            curArtist = a == null ? "" : a;
-            String al = intent.getStringExtra("album");
-            curAlbum = al == null ? "" : al;
-            curPlaying = intent.getBooleanExtra("playing", true);
-            curShuffle = intent.getBooleanExtra("shuffle", false);
-            curRepeat = intent.getIntExtra("repeat", 0);
-            curLiked = intent.getBooleanExtra("liked", false);
-            curPos = Math.max(0, intent.getLongExtra("pos", 0));
-            curDur = Math.max(0, intent.getLongExtra("dur", 0));
-            String img = intent.getStringExtra("image");
-            if (img == null) img = "";
-            if (!img.equals(curImage)) {
-                curImage = img;
-                art = null; artUrl = "";
-                loadArt(img);
-            }
+        String t = intent.getStringExtra("title");
+        if (t != null && !t.isEmpty()) curTitle = t;
+        String a = intent.getStringExtra("artist");
+        curArtist = a == null ? "" : a;
+        String al = intent.getStringExtra("album");
+        curAlbum = al == null ? "" : al;
+        curPlaying = intent.getBooleanExtra("playing", true);
+        curBuffering = intent.getBooleanExtra("buffering", false);
+        curShuffle = intent.getBooleanExtra("shuffle", false);
+        curRepeat = intent.getIntExtra("repeat", 0);
+        curLiked = intent.getBooleanExtra("liked", false);
+        curPos = Math.max(0, intent.getLongExtra("pos", 0));
+        curDur = Math.max(0, intent.getLongExtra("dur", 0));
+        String img = intent.getStringExtra("image");
+        if (img == null) img = "";
+        if (!img.equals(curImage)) {
+            curImage = img;
+            art = null; artUrl = "";
+            loadArt(img);
         }
+        persistState();
         publish();
-        return START_NOT_STICKY;
+        // Tocando (inclui buffering/resolvendo): se o sistema
+        // matar o servico, ele volta. Pausado: nao ressuscita.
+        return curPlaying ? START_STICKY : START_NOT_STICKY;
+    }
+
+    @Override public void onTaskRemoved(Intent rootIntent) {
+        // Arrastar o app dos recentes nao para a musica: reafirma
+        // o foreground na hora (alguns OEMs tentam matar o
+        // processo logo depois do swipe).
+        if (curPlaying) publish();
+        super.onTaskRemoved(rootIntent);
     }
 
     /** Baixa a capa fora da thread principal e republica tingindo o
@@ -149,7 +231,7 @@ public class MusicService extends Service {
             Bitmap bmp = null;
             try {
                 HttpURLConnection c = (HttpURLConnection)
-                    new URL(url.replace("http://", "https://")).openConnection();
+                    new URL(NetGuard.secure(url.replace("http://", "https://"))).openConnection();
                 c.setConnectTimeout(8000); c.setReadTimeout(12000);
                 c.setRequestProperty("User-Agent", "Mozilla/5.0 LilHub/1.0");
                 InputStream in = c.getInputStream();
@@ -230,9 +312,12 @@ public class MusicService extends Service {
             | PlaybackState.ACTION_SEEK_TO | PlaybackState.ACTION_SET_RATING;
         PlaybackState.Builder pb = new PlaybackState.Builder()
             .setActions(actions)
-            .setState(curPlaying ? PlaybackState.STATE_PLAYING
+            .setState(curPlaying && curBuffering
+                    ? PlaybackState.STATE_BUFFERING
+                    : curPlaying ? PlaybackState.STATE_PLAYING
                                  : PlaybackState.STATE_PAUSED,
-                curPos, curPlaying ? 1f : 0f, SystemClock.elapsedRealtime())
+                curPos, curPlaying && !curBuffering ? 1f : 0f,
+                SystemClock.elapsedRealtime())
             .addCustomAction(new PlaybackState.CustomAction.Builder(
                 "like", curLiked ? "Remover das curtidas" : "Curtir",
                 curLiked ? resId("ic_notif_heart")
@@ -261,6 +346,7 @@ public class MusicService extends Service {
         }
         Intent open = new Intent(this, MainActivity.class);
         open.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        open.putExtra("auto_resume", true);
         PendingIntent openPi = PendingIntent.getActivity(this, 0, open,
             PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         Notification.Builder b = Build.VERSION.SDK_INT >= 26
@@ -318,6 +404,7 @@ public class MusicService extends Service {
     }
 
     @Override public void onDestroy() {
+        running = false;
         if (session != null) { session.setActive(false); session.release(); }
         super.onDestroy();
     }

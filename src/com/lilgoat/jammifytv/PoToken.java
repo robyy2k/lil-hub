@@ -227,7 +227,7 @@ public class PoToken {
                           "https://jnn-pa.googleapis.com/$rpc/google.internal.waa.v1.Waa/"};
         for (String base : bases) {
             try {
-                HttpURLConnection c = (HttpURLConnection) new URL(base + method).openConnection();
+                HttpURLConnection c = (HttpURLConnection) new URL(NetGuard.secure(base + method)).openConnection();
                 c.setRequestMethod("POST");
                 c.setConnectTimeout(10000); c.setReadTimeout(15000);
                 c.setRequestProperty("Content-Type", "application/json+protobuf");

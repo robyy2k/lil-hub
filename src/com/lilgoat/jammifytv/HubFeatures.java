@@ -99,6 +99,7 @@ class HubFeatures {
     String pendingQrUri = "";
     long lastAutoSyncAt = 0;
     volatile boolean applyingRemote = false;
+    volatile boolean syncDeferredBg = false;
     volatile long syncPendingAt = 0;
     final Map<String, String> lastKnownLists = new HashMap<>();
     SharedPreferences.OnSharedPreferenceChangeListener prefsListener;
@@ -131,6 +132,7 @@ class HubFeatures {
         try { if (bassBoost != null) bassBoost.release(); } catch (Exception ignored) {}
     }
     void tick() {
+        try { musicSyncTick(); } catch (Exception ignored) {}
         try { sleepTick(); } catch (Exception ignored) {}
         try { crossfadeTick(); } catch (Exception ignored) {}
         try { applyEqualizer(); } catch (Exception ignored) {}
@@ -140,21 +142,470 @@ class HubFeatures {
         // sem a pessoa precisar apertar nada. Antes era so upload
         // com "local vence": o aparelho aberto nunca recebia o
         // que o outro criava e ainda apagava a novidade da conta.
+        // Sync grande espera a tela voltar se a musica esta
+        // tocando em segundo plano no celular (music_now, o
+        // tempo real, continua a cada 2,5s).
+        boolean bgMusic = a.PHONE && !a.activityResumed
+            && "music".equals(a.nowKind) && a.musicWantPlay;
         if (firebaseLogged() && a.prefs.getBoolean("fb_sync_auto", true)
                 && now - lastAutoSyncAt > 2 * 60 * 1000) {
-            lastAutoSyncAt = now;
-            firebaseSyncNow(false);
+            if (bgMusic) { syncDeferredBg = true; lastAutoSyncAt = now - 90000; }
+            else { lastAutoSyncAt = now; firebaseSyncNow(false); }
         }
         if (syncPendingAt > 0 && now >= syncPendingAt) {
-            syncPendingAt = 0;
-            lastAutoSyncAt = now;
-            firebaseSyncNow(false);
+            if (bgMusic) { syncDeferredBg = true; syncPendingAt = now + 30000; }
+            else {
+                syncPendingAt = 0;
+                lastAutoSyncAt = now;
+                firebaseSyncNow(false);
+            }
         }
         if (now - lastReminderCheck > 30000) {
             lastReminderCheck = now;
             try { reminderTick(); } catch (Exception ignored) {}
         }
     }
+
+    // ---------- musica sincronizada em tempo real ----------
+    // Pedido dele (17/12): mesma musica e mesmo minuto no PC,
+    // celular e TV, nos dois sentidos, em tempo real e ao
+    // trocar de aparelho. Documento pequeno da conta
+    // users/{uid}/state/music_now (regra: so o dono), separado
+    // do pacote grande: quem esta tocando e o lider e publica
+    // play/pause/seek/troca na hora + heartbeat a cada 8s com a
+    // posicao; os outros consultam a cada 2,5s, extrapolam a
+    // posicao pelo relogio e corrigem deriva > 2,5s. Acao em
+    // qualquer aparelho (pausar no celular) vira lideranca e
+    // vale nos outros. Fechar o app do lider libera (released):
+    // quem ja tocava junto assume e continua; aparelho que
+    // abre depois pega a musica pausada no mesmo minuto.
+    // Filme/TV tocando aqui nunca e interrompido: fica pendente
+    // e entra quando liberar. Sem login ou com o ajuste
+    // desligado, nada muda.
+    String msDeviceId = "", msLeader = "";
+    long msLastRemoteAt = 0, msLastPollAt = 0, msLastPublishAt = 0;
+    long msApplyingUntil = 0, msSeq = 0;
+    volatile boolean msPolling = false, msPublishing = false;
+    volatile boolean msPublishAgain = false;
+    String msPrevSongId = null, msPrevQueueSig = null;
+    boolean msPrevWant = false;
+    long msPrevPos = 0, msPrevPosAt = 0;
+    String msPublishedQueueSig = "";
+    JSONObject msPendingNow = null, msPendingQueue = null;
+    boolean msFirstApply = true;
+
+    boolean musicLiveOn() {
+        return firebaseLogged()
+            && a.prefs.getBoolean("fb_sync_auto", true)
+            && a.prefs.getBoolean("sync_music_live", true);
+    }
+    String musicDeviceId() {
+        if (!msDeviceId.isEmpty()) return msDeviceId;
+        msDeviceId = a.prefs.getString("sync_device_id", "");
+        if (msDeviceId.isEmpty()) {
+            msDeviceId = (a.PHONE ? "phone-" : "tv-")
+                + Long.toHexString(new SecureRandom().nextLong());
+            a.prefs.edit().putString("sync_device_id", msDeviceId).apply();
+        }
+        return msDeviceId;
+    }
+    boolean musicFollowerFresh() {
+        return musicLiveOn() && !msLeader.isEmpty()
+            && !msLeader.equals(musicDeviceId())
+            && System.currentTimeMillis() - msLastRemoteAt < 20000;
+    }
+    String musicQueueSig() {
+        StringBuilder sb = new StringBuilder();
+        sb.append(a.qIndex).append('|').append(a.shuffle)
+            .append('|').append(a.repeat);
+        for (MainActivity.Song x : a.queue) sb.append('|').append(x.id);
+        return sb.toString();
+    }
+    JSONObject musicQueueJson() throws Exception {
+        JSONArray arr = new JSONArray();
+        int from = Math.max(0, a.qIndex - 5);
+        for (int i = from; i < a.queue.size() && arr.length() < 80; i++)
+            arr.put(a.queue.get(i).toJson());
+        JSONObject o = new JSONObject();
+        o.put("songs", arr); o.put("index", a.qIndex - from);
+        o.put("shuffle", a.shuffle); o.put("repeat", a.repeat);
+        o.put("at", System.currentTimeMillis());
+        o.put("device", musicDeviceId());
+        return o;
+    }
+    JSONObject musicNowJson(boolean released) throws Exception {
+        MainActivity.Song cur = a.currentSong();
+        long pos = cur != null && cur.id != null
+                && cur.id.equals(a.queueResumeSongId)
+            ? a.queueResumePos : 0;
+        long dur = 0;
+        try {
+            if (a.player != null && cur != null && cur.id != null
+                    && cur.id.equals(a.loadedSongId)
+                    && a.player.getPlaybackState()
+                        != androidx.media3.common.Player.STATE_IDLE) {
+                pos = Math.max(0, a.player.getCurrentPosition());
+                dur = Math.max(0, a.player.getDuration());
+            }
+        } catch (Exception ignored) {}
+        if (dur <= 0 && cur != null) dur = cur.duration * 1000L;
+        JSONObject o = new JSONObject();
+        o.put("v", 1); o.put("device", musicDeviceId());
+        o.put("kind", a.PHONE ? "phone" : "tv");
+        o.put("song", cur == null ? new JSONObject() : cur.toJson());
+        o.put("posMs", pos); o.put("durMs", dur);
+        o.put("playing", "music".equals(a.nowKind) && a.musicWantPlay);
+        o.put("released", released);
+        o.put("profile", a.prefs.getString("taste_profile", ""));
+        o.put("updatedAt", System.currentTimeMillis());
+        o.put("seq", ++msSeq);
+        return o;
+    }
+    void musicPublish(final boolean released) {
+        if (!musicLiveOn() || !"music".equals(a.nowKind)
+                || a.currentSong() == null) return;
+        if (msPublishing) { msPublishAgain = true; return; }
+        final JSONObject nowJ, queueJ;
+        final String sig = musicQueueSig();
+        try {
+            nowJ = musicNowJson(released);
+            queueJ = sig.equals(msPublishedQueueSig)
+                ? null : musicQueueJson();
+        } catch (Exception e) { return; }
+        msLeader = musicDeviceId();
+        msLastPublishAt = System.currentTimeMillis();
+        msPublishing = true;
+        a.net.execute(new Runnable() { public void run() {
+            boolean ok = false;
+            try {
+                String token = firebaseIdToken();
+                if (!token.isEmpty()) {
+                    String uid = a.prefs.getString("fb_uid", "");
+                    JSONObject fields = new JSONObject();
+                    fields.put("now", fsString(nowJ.toString()));
+                    String mask = "?updateMask.fieldPaths=now";
+                    if (queueJ != null) {
+                        fields.put("queue", fsString(queueJ.toString()));
+                        mask += "&updateMask.fieldPaths=queue";
+                    }
+                    JSONObject doc = new JSONObject();
+                    doc.put("fields", fields);
+                    Resp r = http(firestoreDocUrl("users/" + a.enc(uid)
+                        + "/state/music_now") + mask, "PATCH",
+                        doc.toString(), "application/json", bearer(token));
+                    ok = r.code == 200;
+                }
+            } catch (Exception ignored) {}
+            msPublishing = false;
+            if (ok && queueJ != null) msPublishedQueueSig = sig;
+            if (!ok) msLastPublishAt =
+                System.currentTimeMillis() - 5000;
+            if (msPublishAgain) {
+                msPublishAgain = false;
+                a.ui.post(new Runnable() { public void run() {
+                    musicPublish(false);
+                }});
+            }
+        }});
+    }
+    // Fechar o app libera a lideranca sem pausar os outros.
+    void musicRelease() {
+        if (!musicLiveOn() || !msLeader.equals(musicDeviceId())
+                || !"music".equals(a.nowKind)
+                || a.currentSong() == null) return;
+        try {
+            final JSONObject nowJ = musicNowJson(true);
+            Thread t = new Thread(new Runnable() { public void run() {
+                try {
+                    String token = firebaseIdToken();
+                    if (token.isEmpty()) return;
+                    String uid = a.prefs.getString("fb_uid", "");
+                    JSONObject fields = new JSONObject();
+                    fields.put("now", fsString(nowJ.toString()));
+                    JSONObject doc = new JSONObject();
+                    doc.put("fields", fields);
+                    http(firestoreDocUrl("users/" + a.enc(uid)
+                        + "/state/music_now")
+                        + "?updateMask.fieldPaths=now", "PATCH",
+                        doc.toString(), "application/json", bearer(token));
+                } catch (Exception ignored) {}
+            }});
+            t.start(); t.join(700);
+        } catch (Exception ignored) {}
+    }
+    void musicPoll() {
+        if (msPolling) return;
+        msPolling = true;
+        msLastPollAt = System.currentTimeMillis();
+        a.net.execute(new Runnable() { public void run() {
+            JSONObject nowJ = null, queueJ = null;
+            boolean empty = false;
+            try {
+                String token = firebaseIdToken();
+                if (!token.isEmpty()) {
+                    String uid = a.prefs.getString("fb_uid", "");
+                    Resp r = http(firestoreDocUrl("users/" + a.enc(uid)
+                        + "/state/music_now"), "GET", null, null,
+                        bearer(token));
+                    if (r.code == 404) empty = true;
+                    else if (r.code == 200) {
+                        JSONObject doc = new JSONObject(r.body);
+                        String ns = fsFieldString(doc, "now");
+                        String qs = fsFieldString(doc, "queue");
+                        if (!ns.isEmpty()) nowJ = new JSONObject(ns);
+                        if (!qs.isEmpty()) queueJ = new JSONObject(qs);
+                        if (nowJ == null) empty = true;
+                    }
+                }
+            } catch (Exception ignored) {}
+            msPolling = false;
+            final JSONObject fNow = nowJ, fQueue = queueJ;
+            final boolean fEmpty = empty;
+            a.ui.post(new Runnable() { public void run() {
+                if (fNow != null) applyRemoteMusic(fNow, fQueue);
+                else if (fEmpty && "music".equals(a.nowKind)
+                        && a.musicWantPlay && a.currentSong() != null
+                        && msLeader.isEmpty())
+                    musicPublish(false);
+            }});
+        }});
+    }
+    boolean musicVideoBusy() {
+        return ("cine".equals(a.nowKind) || "tv".equals(a.nowKind))
+            && a.player != null && a.player.isPlaying();
+    }
+    void musicSyncTick() {
+        if (!musicLiveOn()) return;
+        long now = System.currentTimeMillis();
+        if (msPendingNow != null && !musicVideoBusy()) {
+            JSONObject pn = msPendingNow, pq = msPendingQueue;
+            msPendingNow = null; msPendingQueue = null;
+            applyRemoteMusic(pn, pq);
+        }
+        if (now - msLastPollAt >= 2500) musicPoll();
+        MainActivity.Song cur = a.currentSong();
+        if (!"music".equals(a.nowKind) || cur == null) {
+            msPrevSongId = null; msPrevQueueSig = null;
+            return;
+        }
+        boolean want = a.musicWantPlay;
+        long pos = cur.id != null && cur.id.equals(a.queueResumeSongId)
+            ? a.queueResumePos : 0;
+        boolean ready = false;
+        try {
+            if (a.player != null && cur.id != null
+                    && cur.id.equals(a.loadedSongId)
+                    && a.player.getPlaybackState()
+                        != androidx.media3.common.Player.STATE_IDLE) {
+                pos = Math.max(0, a.player.getCurrentPosition());
+                ready = a.player.getPlaybackState()
+                    == androidx.media3.common.Player.STATE_READY;
+            }
+        } catch (Exception ignored) {}
+        String sig = musicQueueSig();
+        boolean changed = false;
+        if (msPrevSongId != null
+                && (!cur.id.equals(msPrevSongId) || want != msPrevWant))
+            changed = true;
+        if (!changed && msPrevSongId != null
+                && cur.id.equals(msPrevSongId) && want == msPrevWant
+                && ready && !a.crossfading) {
+            long expected = msPrevPos
+                + (msPrevWant ? now - msPrevPosAt : 0);
+            if (Math.abs(pos - expected) > 3500) changed = true;
+        }
+        boolean queueChanged = msPrevQueueSig != null
+            && !sig.equals(msPrevQueueSig);
+        msPrevSongId = cur.id; msPrevWant = want;
+        msPrevPos = pos; msPrevPosAt = now; msPrevQueueSig = sig;
+        if ((changed || queueChanged) && now > msApplyingUntil) {
+            musicPublish(false);
+            return;
+        }
+        if (want && msLeader.equals(musicDeviceId())
+                && now - msLastPublishAt >= 8000) {
+            musicPublish(false);
+            return;
+        }
+        // Lider sumiu (fechou/caiu) e aqui a musica segue: assume.
+        if (want && !msLeader.isEmpty()
+                && !msLeader.equals(musicDeviceId())
+                && msLastRemoteAt > 0 && now - msLastRemoteAt > 20000)
+            musicPublish(false);
+    }
+    boolean adoptRemoteQueue(JSONObject queueJ,
+            MainActivity.Song song) {
+        try {
+            JSONArray arr = queueJ == null ? null
+                : queueJ.optJSONArray("songs");
+            List<MainActivity.Song> list = new ArrayList<>();
+            if (arr != null) for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o != null && !o.optString("id").isEmpty())
+                    list.add(MainActivity.Song.fromJson(o));
+            }
+            if (list.isEmpty()) { list.add(song); }
+            int idx = queueJ == null ? 0 : queueJ.optInt("index", 0);
+            idx = Math.max(0, Math.min(idx, list.size() - 1));
+            if (!list.get(idx).id.equals(song.id)) {
+                int found = -1;
+                for (int i = 0; i < list.size(); i++)
+                    if (list.get(i).id.equals(song.id)) { found = i; break; }
+                if (found >= 0) idx = found;
+                else { list.clear(); list.add(song); idx = 0; }
+            }
+            a.queue = list; a.qIndex = idx;
+            if (queueJ != null) {
+                a.shuffle = queueJ.optBoolean("shuffle", a.shuffle);
+                a.repeat = queueJ.optInt("repeat", a.repeat);
+            }
+            return true;
+        } catch (Exception e) { return false; }
+    }
+    void applyRemoteMusic(JSONObject nowJ, JSONObject queueJ) {
+        try {
+            String device = nowJ.optString("device");
+            long updatedAt = nowJ.optLong("updatedAt");
+            if (device.isEmpty() || updatedAt <= 0) return;
+            long now = System.currentTimeMillis();
+            if (device.equals(musicDeviceId())) {
+                msLeader = device;
+                msLastRemoteAt = Math.max(msLastRemoteAt, updatedAt);
+                msFirstApply = false;
+                return;
+            }
+            if (updatedAt <= msLastRemoteAt
+                    && device.equals(msLeader)) return;
+            long age = now - updatedAt;
+            // Abrindo o app: estado velho nao derruba fila local
+            // mais nova (este aparelho foi o ultimo usado).
+            if (msFirstApply && age > 45000
+                    && a.prefs.getLong("queue_updated_at", 0) > updatedAt) {
+                msFirstApply = false;
+                return;
+            }
+            msFirstApply = false;
+            JSONObject songJ = nowJ.optJSONObject("song");
+            if (songJ == null) return;
+            MainActivity.Song song = MainActivity.Song.fromJson(songJ);
+            if (song.id.isEmpty()) return;
+            boolean playing = nowJ.optBoolean("playing");
+            boolean released = nowJ.optBoolean("released");
+            msLeader = device; msLastRemoteAt = updatedAt;
+            MainActivity.Song cur = a.currentSong();
+            boolean same = "music".equals(a.nowKind) && cur != null
+                && cur.id.equals(song.id);
+            // Lider fechou o app tocando e aqui ja toca junto:
+            // assume sem pausar.
+            if (released && playing && same && a.musicWantPlay) {
+                musicPublish(false);
+                return;
+            }
+            if (musicVideoBusy()) {
+                msPendingNow = nowJ; msPendingQueue = queueJ;
+                return;
+            }
+            boolean effPlaying = playing && !released && age <= 45000;
+            long target = nowJ.optLong("posMs")
+                + (effPlaying ? Math.max(0, age) : 0);
+            long dur = nowJ.optLong("durMs");
+            if (dur > 0) target = Math.min(target,
+                Math.max(0, dur - 1000));
+            target = Math.max(0, target);
+            msApplyingUntil = now + 1800;
+            if (!same) {
+                adoptRemoteQueue(queueJ, song);
+                a.nowKind = "music"; a.nowItem = null;
+                a.queueRestored = true;
+                a.setMusicResume(target, song.id);
+                applyingRemote = true;
+                try { a.saveQueueState(); }
+                finally { applyingRemote = false; }
+                if (effPlaying) {
+                    a.playCurrent();
+                } else {
+                    a.musicWantPlay = false;
+                    a.loadedSongId = "";
+                    try {
+                        a.player.pause(); a.player.stop();
+                        a.player.clearMediaItems();
+                    } catch (Exception ignored) {}
+                    a.refreshPlayerBar();
+                }
+            } else {
+                if (queueJ != null
+                        && !musicUpcomingSig().equals(remoteQueueSig(queueJ))) {
+                    adoptRemoteQueue(queueJ, song);
+                    applyingRemote = true;
+                    try { a.saveQueueState(); }
+                    finally { applyingRemote = false; }
+                }
+                long pos = 0;
+                boolean idle = true, ready = false;
+                try {
+                    idle = a.player.getPlaybackState()
+                        == androidx.media3.common.Player.STATE_IDLE;
+                    ready = a.player.getPlaybackState()
+                        == androidx.media3.common.Player.STATE_READY;
+                    if (!idle) pos = Math.max(0,
+                        a.player.getCurrentPosition());
+                } catch (Exception ignored) {}
+                if (effPlaying) {
+                    if (!a.musicWantPlay) {
+                        a.musicWantPlay = true;
+                        if (idle) {
+                            a.setMusicResume(target, song.id);
+                            a.playCurrent();
+                        } else {
+                            a.player.play();
+                            if (ready && Math.abs(pos - target) > 2500)
+                                a.player.seekTo(target);
+                        }
+                    } else if (ready && !a.crossfading
+                            && Math.abs(pos - target) > 2500) {
+                        a.player.seekTo(target);
+                    }
+                } else {
+                    a.musicWantPlay = false;
+                    try { a.player.pause(); } catch (Exception ignored) {}
+                    if (!idle && Math.abs(pos - target) > 1500) {
+                        try { a.player.seekTo(target); }
+                        catch (Exception ignored) {}
+                    }
+                    a.setMusicResume(target, song.id);
+                }
+                a.refreshPlayerBar();
+            }
+            msPrevSongId = song.id; msPrevWant = effPlaying;
+            msPrevPos = target; msPrevPosAt = now;
+            msPrevQueueSig = musicQueueSig();
+            a.updatePipParams();
+        } catch (Exception ignored) {}
+    }
+    // Compara so do indice atual pra frente (a fatia remota
+    // corta o historico): e o que importa tocar a seguir.
+    String musicUpcomingSig() {
+        StringBuilder sb = new StringBuilder();
+        sb.append(a.shuffle).append('|').append(a.repeat);
+        for (int i = Math.max(0, a.qIndex); i < a.queue.size(); i++)
+            sb.append('|').append(a.queue.get(i).id);
+        return sb.toString();
+    }
+    String remoteQueueSig(JSONObject queueJ) {
+        try {
+            StringBuilder sb = new StringBuilder();
+            sb.append(queueJ.optBoolean("shuffle")).append('|')
+                .append(queueJ.optInt("repeat"));
+            JSONArray arr = queueJ.optJSONArray("songs");
+            int from = Math.max(0, queueJ.optInt("index", 0));
+            if (arr != null) for (int i = from; i < arr.length(); i++) {
+                JSONObject o = arr.optJSONObject(i);
+                sb.append('|').append(o == null ? "" : o.optString("id"));
+            }
+            return sb.toString();
+        } catch (Exception e) { return ""; }
+    }
+
     String nz(String s) { return s == null ? "" : s; }
     void toast(final String m) { a.ui.post(new Runnable() { public void run() { a.toast(m); } }); }
     void refreshSettings() {
@@ -171,23 +622,25 @@ class HubFeatures {
             "fb_refresh_token_enc",
             "spotify_token", "spotify_refresh", "yt_token", "yt_refresh",
             "yt_client_secret", "frost_manifest", "fastcine_manifest",
-            "extra_manifests", "addons_v2", "resolver_url", "jelly_url",
+            "extra_manifests", "addons_v2", "addons_deleted",
+            "resolver_url", "jelly_url",
             "plex_url", "vod_m3u_url", "tv_custom_m3u"};
         for (String k : ks) SECRET_KEYS.add(k);
     }
     boolean deviceKey(String k) {
-        // So deste aparelho: sessao, perfil ATIVO (cada aparelho
-        // fica no perfil que a pessoa escolheu nele; a lista de
-        // perfis sincroniza), caches de rede/fonte e avisos.
-        // A fila (queue_state/index) sincroniza: da pra continuar
-        // no outro aparelho de onde parou.
+        // So deste aparelho: sessao, caches de rede/fonte/categoria
+        // e avisos. Perfil ATIVO (taste_profile) SINCRONIZA desde a
+        // v2.37.8 (pedido dele: logou no PC e o perfil nao veio,
+        // ficou "Perfil 1"): quem troca de perfil num aparelho
+        // troca em todos. A fila (queue_state/index) tambem
+        // sincroniza: da pra continuar no outro aparelho.
         return k.startsWith("sync_") || k.startsWith("fb_")
             || k.startsWith("remote_")
             || k.startsWith("oauth_") || k.startsWith("last_crash")
             || k.startsWith("proxy_") || k.startsWith("upd_")
             || k.startsWith("goodsrc_") || k.startsWith("addons_defaults_")
-            || k.startsWith("skip_cache_")
-            || k.equals("taste_profile") || k.equals("tv_dead_urls")
+            || k.startsWith("skip_cache_") || k.startsWith("catcache_")
+            || k.equals("tv_dead_urls")
             || k.equals("movie_downloads") || k.equals("music_downloads")
             || k.equals("pluto_client_id") || k.equals("sc_client_id")
             || k.equals("epg_cache_at") || k.equals("sleep_deadline");
@@ -203,16 +656,48 @@ class HubFeatures {
     // (debounce) e marca a hora da mudanca p/ o "mais recente
     // vence" ser de verdade. Exclusoes em listas viram lapides,
     // senao a uniao traria o item apagado de volta.
+    // Timestamp por chave (v2.37.8, formato compartilhado com o
+    // PC): lilhub_key_at = {chave: epochMs da ultima mudanca
+    // local}. Sincroniza com merge max por chave e decide, chave
+    // a chave, qual lado vence no mergeData -- sem isso o PC
+    // sobrescrevia addon/token/config mexido no Android (e o
+    // contrario) so por ter sincronizado depois. Lapides e a
+    // propria lilhub_key_at nao ganham timestamp.
+    JSONObject keyAtCache = null;
+    boolean stampExemptKey(String key) {
+        return key.equals("lilhub_key_at")
+            || key.equals("lilhub_tombstones")
+            || key.equals("lilhub_readded")
+            || key.equals("taste_profiles_deleted")
+            || key.equals("addons_deleted");
+    }
+    synchronized void stampKeyAt(String key, long now) {
+        try {
+            if (keyAtCache == null) keyAtCache = new JSONObject(
+                a.prefs.getString("lilhub_key_at", "{}"));
+            if (now <= keyAtCache.optLong(key, 0)) return;
+            keyAtCache.put(key, now);
+            a.prefs.edit().putString("lilhub_key_at",
+                keyAtCache.toString()).apply();
+        } catch (Exception ignored) {}
+    }
     void onLocalDataChanged(String key) {
         if (applyingRemote || key == null) return;
-        if (key.equals("lilhub_tombstones") || key.equals("lilhub_readded")
-                || key.equals("taste_profiles_deleted")) return;
+        if (key.equals("lilhub_key_at")) return;
         boolean isList = key.equals("playlists");
         for (String k : UNION_KEYS) if (k.equals(key)) isList = true;
         if (isList) recordListDiff(key);
         if (deviceKey(key)) return;
-        a.prefs.edit().putLong("fb_data_changed_at",
-            System.currentTimeMillis()).apply();
+        long now = System.currentTimeMillis();
+        if (!stampExemptKey(key)) stampKeyAt(key, now);
+        // Fila/posicao mudam a cada 15s tocando: agendar o sync
+        // grande (exportar+subir+baixar+mesclar tudo) a cada
+        // mudanca era CPU/rede/bateria sem parar em segundo
+        // plano -- e o sistema fechava o app. Tempo real quem
+        // faz e o music_now; a fila viaja no sync periodico,
+        // ao pausar/sair e ao abrir. Sincronizacao intacta.
+        if (key.startsWith("queue_")) return;
+        a.prefs.edit().putLong("fb_data_changed_at", now).apply();
         // Fila+posicao tambem sincronizam (continuar no outro
         // aparelho); o debounce de 6s evita escrita a cada tick.
         if (firebaseLogged() && a.prefs.getBoolean("fb_sync_auto", true))
@@ -369,21 +854,85 @@ class HubFeatures {
             } catch (Exception ignored) {}
         }
         ed.apply();
+        keyAtCache = null; // lilhub_key_at pode ter vindo do remoto
+        fixActiveProfileAfterApply();
         a.taste = new Taste(a.prefs);
         a.likedIdCache = null;
         a.tvAll = null;
+    }
+    // Perfil ativo vindo da conta pode nao existir mais na lista
+    // (apagado em outro aparelho, backup antigo sem ativo): cai
+    // pro primeiro perfil real (nao Convidado), nunca fica orfao.
+    void fixActiveProfileAfterApply() {
+        try {
+            JSONArray profs = new JSONArray(
+                a.prefs.getString("taste_profiles_v2", "[]"));
+            if (profs.length() == 0) return;
+            String active = a.prefs.getString("taste_profile", "");
+            String firstReal = "", firstAny = "";
+            for (int i = 0; i < profs.length(); i++) {
+                JSONObject o = profs.optJSONObject(i);
+                if (o == null || o.optString("id").isEmpty()) continue;
+                String id = o.optString("id");
+                if (firstAny.isEmpty()) firstAny = id;
+                if (firstReal.isEmpty() && !id.equals("convidado"))
+                    firstReal = id;
+                if (id.equals(active)) return; // ativo valido
+            }
+            String pick = !firstReal.isEmpty() ? firstReal : firstAny;
+            if (!pick.isEmpty())
+                a.prefs.edit().putString("taste_profile", pick).apply();
+        } catch (Exception ignored) {}
     }
     // Uniao das listas pessoais (curtidas/historico/playlists/
     // continuar/minha lista/favoritos) para sync nao apagar nada.
     JSONObject mergeData(JSONObject local, JSONObject remote, boolean remoteNewer) {
         JSONObject out = new JSONObject();
         try {
-            JSONObject base = remoteNewer ? local : remote;
-            JSONObject top = remoteNewer ? remote : local;
-            Iterator<String> i1 = base.keys();
-            while (i1.hasNext()) { String k = i1.next(); out.put(k, base.opt(k)); }
-            Iterator<String> i2 = top.keys();
-            while (i2.hasNext()) { String k = i2.next(); out.put(k, top.opt(k)); }
+            // Generico chave a chave: vence o lado com
+            // lilhub_key_at maior pra aquela chave; sem timestamp
+            // (dado antigo) mantem a regra de antes (remoteNewer).
+            // Chaves especiais (unioes/lapides/fila/addons/perfil
+            // ativo) sao refeitas logo abaixo e sobrescrevem isto.
+            JSONObject lKeyAt = stampObj(local, "lilhub_key_at");
+            JSONObject rKeyAt = stampObj(remote, "lilhub_key_at");
+            Set<String> allKeys = new HashSet<>();
+            if (local != null) {
+                Iterator<String> it = local.keys();
+                while (it.hasNext()) allKeys.add(it.next());
+            }
+            if (remote != null) {
+                Iterator<String> it = remote.keys();
+                while (it.hasNext()) allKeys.add(it.next());
+            }
+            for (String k : allKeys) {
+                boolean inL = local != null && local.has(k);
+                boolean inR = remote != null && remote.has(k);
+                JSONObject src;
+                if (inL && inR) {
+                    long lt = lKeyAt == null ? 0 : lKeyAt.optLong(k, 0);
+                    long rt = rKeyAt == null ? 0 : rKeyAt.optLong(k, 0);
+                    if (lt != rt) src = lt > rt ? local : remote;
+                    else src = remoteNewer ? remote : local;
+                } else {
+                    // Chave apagada num lado (timestamp da exclusao
+                    // maior que o da copia que sobrou) nao ressuscita
+                    // do outro aparelho.
+                    long lt = lKeyAt == null ? 0 : lKeyAt.optLong(k, 0);
+                    long rt = rKeyAt == null ? 0 : rKeyAt.optLong(k, 0);
+                    if (inL && rt > lt && rt > 0) continue;
+                    if (inR && lt > rt && lt > 0) continue;
+                    src = inL ? local : remote;
+                }
+                out.put(k, src.opt(k));
+            }
+            JSONObject keyAt = mergeFlatStamps(local, remote,
+                "lilhub_key_at");
+            if (keyAt != null) {
+                JSONObject o = new JSONObject();
+                o.put("t", "s"); o.put("v", keyAt.toString());
+                out.put("lilhub_key_at", o);
+            }
             JSONObject tomb = mergeStampMap(local, remote, "lilhub_tombstones");
             JSONObject readded = mergeStampMap(local, remote, "lilhub_readded");
             if (tomb != null) {
@@ -442,6 +991,37 @@ class HubFeatures {
                 Iterator<String> it = profTomb.keys();
                 while (it.hasNext()) out.remove("taste_" + it.next());
             }
+            // Perfil ATIVO sincroniza (v2.37.8): vence o lado que
+            // trocou por ultimo (lilhub_key_at), mas aparelho novo
+            // so com padroes (Perfil 1 updatedAt 0 + Convidado)
+            // nunca derruba o perfil real da conta -- era o bug
+            // "logou no PC e ficou Perfil 1". Ativo orfao cai pro
+            // primeiro perfil real da lista mesclada.
+            String active = mergeActiveProfile(local, remote,
+                remoteNewer, profs, lKeyAt, rKeyAt);
+            if (active != null && !active.isEmpty()) {
+                JSONObject o = new JSONObject();
+                o.put("t", "s"); o.put("v", active);
+                out.put("taste_profile", o);
+            }
+            // Addons: uniao com lapide de remocao (v2.37.8, formato
+            // compartilhado com o PC). Instalar no PC aparece na
+            // TV/celular e vice-versa; remover num nao volta do
+            // outro; reinstalar depois vence a lapide.
+            JSONObject addonsDeleted = mergeFlatStamps(local, remote,
+                "addons_deleted");
+            if (addonsDeleted != null) {
+                JSONObject o = new JSONObject();
+                o.put("t", "s"); o.put("v", addonsDeleted.toString());
+                out.put("addons_deleted", o);
+            }
+            JSONArray addons = mergeAddons(local, remote, remoteNewer,
+                addonsDeleted, lKeyAt, rKeyAt);
+            if (addons != null) {
+                JSONObject o = new JSONObject();
+                o.put("t", "s"); o.put("v", addons.toString());
+                out.put("addons_v2", o);
+            }
             // Fila+posicao: lado que mexeu por ultimo vence inteiro,
             // senao misturava fila de um com posicao do outro.
             long lq = stampLong(local, "queue_updated_at");
@@ -473,6 +1053,155 @@ class HubFeatures {
             }
         } catch (Exception ignored) {}
         return out;
+    }
+    String stampStr(JSONObject data, String key) {
+        try {
+            JSONObject o = data == null ? null : data.optJSONObject(key);
+            return o == null ? null : o.optString("v", null);
+        } catch (Exception e) { return null; }
+    }
+    // So padroes de fabrica: nenhum perfil real alem do
+    // "perfil1" intocado (updatedAt 0) e o Convidado.
+    boolean profilesDefaultOnly(JSONArray profs) {
+        if (profs == null) return true;
+        for (int i = 0; i < profs.length(); i++) {
+            JSONObject o = profs.optJSONObject(i);
+            if (o == null) continue;
+            String id = o.optString("id");
+            if (id.isEmpty() || id.equals("convidado")) continue;
+            if (id.equals("perfil1")
+                    && o.optLong("updatedAt", 0) == 0) continue;
+            return false;
+        }
+        return true;
+    }
+    String mergeActiveProfile(JSONObject local, JSONObject remote,
+            boolean remoteNewer, JSONArray mergedProfs,
+            JSONObject lKeyAt, JSONObject rKeyAt) {
+        try {
+            String la = stampStr(local, "taste_profile");
+            String ra = stampStr(remote, "taste_profile");
+            boolean lDef = profilesDefaultOnly(
+                songArray(local, "taste_profiles_v2"));
+            boolean rDef = profilesDefaultOnly(
+                songArray(remote, "taste_profiles_v2"));
+            String pick;
+            if (lDef && !rDef && ra != null && !ra.isEmpty()) pick = ra;
+            else if (rDef && !lDef && la != null && !la.isEmpty())
+                pick = la;
+            else if (la == null || la.isEmpty()) pick = ra;
+            else if (ra == null || ra.isEmpty()) pick = la;
+            else {
+                long lt = lKeyAt == null ? 0
+                    : lKeyAt.optLong("taste_profile", 0);
+                long rt = rKeyAt == null ? 0
+                    : rKeyAt.optLong("taste_profile", 0);
+                if (lt != rt) pick = lt > rt ? la : ra;
+                else pick = remoteNewer ? ra : la;
+            }
+            if (mergedProfs == null || mergedProfs.length() == 0)
+                return pick;
+            String firstReal = "", firstAny = "";
+            for (int i = 0; i < mergedProfs.length(); i++) {
+                JSONObject o = mergedProfs.optJSONObject(i);
+                if (o == null || o.optString("id").isEmpty()) continue;
+                String id = o.optString("id");
+                if (firstAny.isEmpty()) firstAny = id;
+                if (firstReal.isEmpty() && !id.equals("convidado"))
+                    firstReal = id;
+                if (id.equals(pick)) return pick;
+            }
+            return !firstReal.isEmpty() ? firstReal : firstAny;
+        } catch (Exception e) { return null; }
+    }
+    // Chave do addon no sync (mesma regra no PC): base sem
+    // /manifest.json e sem barra final; sem base, cai pro nome.
+    static String normalizeAddonBase(String base) {
+        String u = base == null ? "" : base.trim();
+        while (u.endsWith("/")) u = u.substring(0, u.length() - 1);
+        if (u.endsWith("/manifest.json"))
+            u = u.substring(0, u.length() - "/manifest.json".length());
+        while (u.endsWith("/")) u = u.substring(0, u.length() - 1);
+        return u;
+    }
+    static String addonSyncKey(JSONObject a) {
+        if (a == null) return "";
+        String base = normalizeAddonBase(a.optString("base"));
+        if (!base.isEmpty()) return base;
+        String name = a.optString("name").trim();
+        return name.isEmpty() ? "" : "name:" + name;
+    }
+    // addons_v2: uniao por chave; entrada com updatedAt maior
+    // vence (instalar/atualizar/ativar/desativar/reordenar grava
+    // updatedAt=agora); ordem = lista mais recente primeiro +
+    // extras da outra; lapide addons_deleted {base: ts} descarta
+    // entrada com updatedAt menor que a remocao.
+    JSONArray mergeAddons(JSONObject local, JSONObject remote,
+            boolean remoteNewer, JSONObject deleted,
+            JSONObject lKeyAt, JSONObject rKeyAt) {
+        try {
+            JSONArray la = songArray(local, "addons_v2");
+            JSONArray ra = songArray(remote, "addons_v2");
+            if (la == null && ra == null) return null;
+            long lt = lKeyAt == null ? 0
+                : lKeyAt.optLong("addons_v2", 0);
+            long rt = rKeyAt == null ? 0
+                : rKeyAt.optLong("addons_v2", 0);
+            if (lt == 0 && la != null)
+                for (int i = 0; i < la.length(); i++) {
+                    JSONObject o = la.optJSONObject(i);
+                    if (o != null) lt = Math.max(lt,
+                        o.optLong("updatedAt", 0));
+                }
+            if (rt == 0 && ra != null)
+                for (int i = 0; i < ra.length(); i++) {
+                    JSONObject o = ra.optJSONObject(i);
+                    if (o != null) rt = Math.max(rt,
+                        o.optLong("updatedAt", 0));
+                }
+            JSONArray primary, secondary;
+            if (la == null) { primary = ra; secondary = null; }
+            else if (ra == null) { primary = la; secondary = null; }
+            else if (lt != rt) {
+                primary = lt > rt ? la : ra;
+                secondary = lt > rt ? ra : la;
+            } else {
+                primary = remoteNewer ? ra : la;
+                secondary = remoteNewer ? la : ra;
+            }
+            Map<String, JSONObject> winner = new HashMap<>();
+            JSONArray[] both = {primary, secondary};
+            for (JSONArray arr : both) {
+                if (arr == null) continue;
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject o = arr.optJSONObject(i);
+                    String key = addonSyncKey(o);
+                    if (key.isEmpty()) continue;
+                    JSONObject cur = winner.get(key);
+                    // Empate: fica a da lista mais recente (primary
+                    // entra primeiro e so troca por mais nova).
+                    if (cur == null || o.optLong("updatedAt", 0)
+                            > cur.optLong("updatedAt", 0))
+                        winner.put(key, o);
+                }
+            }
+            JSONArray out = new JSONArray();
+            Set<String> placed = new HashSet<>();
+            for (JSONArray arr : both) {
+                if (arr == null) continue;
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject o = arr.optJSONObject(i);
+                    String key = addonSyncKey(o);
+                    if (key.isEmpty() || !placed.add(key)) continue;
+                    JSONObject w = winner.get(key);
+                    long del = deleted == null ? 0
+                        : deleted.optLong(key, 0);
+                    if (del > w.optLong("updatedAt", 0)) continue;
+                    out.put(w);
+                }
+            }
+            return out;
+        } catch (Exception e) { return null; }
     }
     long stampLong(JSONObject data, String key) {
         try {
@@ -713,7 +1442,7 @@ class HubFeatures {
               Map<String, String> headers) {
         Resp r = new Resp();
         try {
-            HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+            HttpURLConnection c = (HttpURLConnection) new URL(NetGuard.secure(url)).openConnection();
             c.setConnectTimeout(10000); c.setReadTimeout(30000);
             c.setRequestMethod(method);
             c.setRequestProperty("User-Agent", "LilHub/2.15");
@@ -1967,15 +2696,22 @@ class HubFeatures {
             "sc_client_id", "proxy_fail_at", "proxy_ok_at",
             "epg_cache_at", "pluto_dead_cleaned_v280"};
         for (String k : ks) keep.add(k);
-        SharedPreferences.Editor ed = a.prefs.edit();
-        for (String k : new ArrayList<>(a.prefs.getAll().keySet()))
-            if (!keep.contains(k)) ed.remove(k);
-        ed.apply();
+        // Sem carimbar lilhub_key_at nem agendar sync com as
+        // remocoes do logout (senao os timestamps da conta
+        // ressuscitavam no aparelho limpo).
+        applyingRemote = true;
+        try {
+            SharedPreferences.Editor ed = a.prefs.edit();
+            for (String k : new ArrayList<>(a.prefs.getAll().keySet()))
+                if (!keep.contains(k)) ed.remove(k);
+            ed.apply();
+            keyAtCache = null;
+            a.taste = new Taste(a.prefs);
+        } finally { applyingRemote = false; }
         try {
             if (a.player != null) { a.player.stop(); a.player.clearMediaItems(); }
         } catch (Exception ignored) {}
         a.queue.clear(); a.qIndex = -1; a.nowKind = ""; a.nowItem = null;
-        a.taste = new Taste(a.prefs);
         a.likedIdCache = null;
         a.tvAll = null;
         deleteDir(new File(a.getExternalFilesDir(null), "filmes"));
@@ -2858,7 +3594,7 @@ class HubFeatures {
             // fontes respondem 302 pra CDN e o automatico nao cruza.
             String cur = url;
             for (int hop = 0; hop < 6; hop++) {
-                c = (HttpURLConnection) new URL(cur).openConnection();
+                c = (HttpURLConnection) new URL(NetGuard.secure(cur)).openConnection();
                 c.setInstanceFollowRedirects(false);
                 c.setConnectTimeout(15000); c.setReadTimeout(45000);
                 c.setRequestProperty("User-Agent",
@@ -2872,7 +3608,7 @@ class HubFeatures {
                     c.disconnect();
                     if (loc == null || loc.isEmpty())
                         throw new Exception("redirect sem destino");
-                    cur = new URL(new URL(cur), loc).toString();
+                    cur = new URL(NetGuard.secure(new URL(new URL(cur), loc).toString())).toString();
                     continue;
                 }
                 if (code >= 400) throw new Exception("HTTP " + code);
@@ -3043,7 +3779,7 @@ class HubFeatures {
         if (announce) toast("Atualizando grade de programação…");
         a.net.execute(new Runnable() { public void run() {
             try {
-                HttpURLConnection c = (HttpURLConnection) new URL(epgUrl()).openConnection();
+                HttpURLConnection c = (HttpURLConnection) new URL(NetGuard.secure(epgUrl())).openConnection();
                 c.setConnectTimeout(12000); c.setReadTimeout(60000);
                 c.setRequestProperty("User-Agent", "LilHub/2.15");
                 if (c.getResponseCode() >= 400) throw new Exception("HTTP " + c.getResponseCode());
@@ -3410,6 +4146,9 @@ class HubFeatures {
             a.addSettingsRow(page, a.toggleRow("set_fb_auto",
                 "Atualizar sozinho ao abrir", "fb_sync_auto",
                 "Toda vez que abrir o app, suas coisas ficam em dia.", true));
+            a.addSettingsRow(page, a.toggleRow("set_music_live",
+                "Música sincronizada entre aparelhos", "sync_music_live",
+                "Mesma música e mesmo minuto no celular, projetor e PC, em tempo real.", true));
             a.addSettingsRow(page, action("set_fb_logout", "Sair da conta",
                 "Sair", "Guarda tudo na conta e tira deste aparelho. "
                     + "Ao entrar de novo, volta tudo.",

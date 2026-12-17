@@ -171,7 +171,15 @@ public class Taste {
                 loadProfiles();
                 String saved = prefs.getString(PREF_PROFILE, "");
                 if (indexOfProfile(saved) >= 0) profileId = saved;
-                else if (!profiles.isEmpty()) profileId = profiles.get(0)[0];
+                else if (!profiles.isEmpty()) {
+                    // Ativo orfao (apagado/sync): primeiro perfil
+                    // real, nao o Convidado.
+                    profileId = profiles.get(0)[0];
+                    for (String[] pr : profiles)
+                        if (!GUEST_ID.equals(pr[0])) {
+                            profileId = pr[0]; break;
+                        }
+                }
             } catch (Exception ignored) {
                 if (profiles.isEmpty())
                     profiles.add(new String[]{"perfil1", "Perfil 1", "0", "0"});

@@ -138,10 +138,129 @@ public class PlayerIcon extends View {
         } else if ("close".equals(kind)) {    // fechar: X no mesmo traco
             line(c, 6, 6, 18, 18);
             line(c, 18, 6, 6, 18);
+        } else if ("pip".equals(kind)) {      // miniatura: tela + janelinha
+            c.drawRoundRect(new RectF(3, 5, 21, 19), 2.5f, 2.5f, stroke);
+            c.drawRoundRect(new RectF(12.5f, 12, 18.5f, 16.5f), 1.2f, 1.2f, fill);
         } else if ("menu".equals(kind)) {
             c.drawCircle(5, 12, 1.8f, fill);
             c.drawCircle(12, 12, 1.8f, fill);
             c.drawCircle(19, 12, 1.8f, fill);
+        } else if ("dotsV".equals(kind)) {
+            c.drawCircle(12, 5, 1.8f, fill);
+            c.drawCircle(12, 12, 1.8f, fill);
+            c.drawCircle(12, 19, 1.8f, fill);
+        } else if ("heart".equals(kind) || "heartFill".equals(kind)) {
+            Path p = new Path();
+            p.moveTo(12, 20.2f);
+            p.cubicTo(5.2f, 15.8f, 3.2f, 12.4f, 3.2f, 8.9f);
+            p.cubicTo(3.2f, 5.8f, 5.5f, 3.8f, 8.2f, 3.8f);
+            p.cubicTo(9.8f, 3.8f, 11.2f, 4.7f, 12, 6.1f);
+            p.cubicTo(12.8f, 4.7f, 14.2f, 3.8f, 15.8f, 3.8f);
+            p.cubicTo(18.5f, 3.8f, 20.8f, 5.8f, 20.8f, 8.9f);
+            p.cubicTo(20.8f, 12.4f, 18.8f, 15.8f, 12, 20.2f);
+            p.close();
+            c.drawPath(p, "heartFill".equals(kind) ? fill : stroke);
+        } else if ("shuffle".equals(kind)) {
+            Path a = new Path();
+            a.moveTo(3.5f, 6.5f); a.cubicTo(8, 6.5f, 9.5f, 17.5f, 14.5f, 17.5f);
+            a.lineTo(18.5f, 17.5f);
+            c.drawPath(a, stroke);
+            poly(c, 15.8f, 14.8f, 18.8f, 17.5f, 15.8f, 20.2f);
+            Path b = new Path();
+            b.moveTo(3.5f, 17.5f); b.cubicTo(7.2f, 17.5f, 8.7f, 11.8f, 11.2f, 9.2f);
+            c.drawPath(b, stroke);
+            Path d = new Path();
+            d.moveTo(14.5f, 6.5f); d.lineTo(18.5f, 6.5f);
+            c.drawPath(d, stroke);
+            poly(c, 15.8f, 3.8f, 18.8f, 6.5f, 15.8f, 9.2f);
+        } else if ("repeat".equals(kind)) {
+            Path a = new Path();
+            a.moveTo(7, 5.5f); a.lineTo(16.5f, 5.5f);
+            a.cubicTo(19, 5.5f, 20.5f, 7.3f, 20.5f, 9.8f);
+            a.lineTo(20.5f, 13.5f);
+            c.drawPath(a, stroke);
+            poly(c, 17.8f, 11, 20.5f, 14, 23.2f, 11);
+            Path b = new Path();
+            b.moveTo(17, 18.5f); b.lineTo(7.5f, 18.5f);
+            b.cubicTo(5, 18.5f, 3.5f, 16.7f, 3.5f, 14.2f);
+            b.lineTo(3.5f, 10.5f);
+            c.drawPath(b, stroke);
+            poly(c, 0.8f, 13, 3.5f, 10, 6.2f, 13);
+        } else if ("infinity".equals(kind)) {
+            Path p = new Path();
+            p.moveTo(12, 12);
+            p.cubicTo(9.5f, 8.2f, 7.2f, 6.2f, 5.3f, 6.2f);
+            p.cubicTo(3.2f, 6.2f, 2.2f, 8.7f, 2.2f, 12);
+            p.cubicTo(2.2f, 15.3f, 3.2f, 17.8f, 5.3f, 17.8f);
+            p.cubicTo(7.2f, 17.8f, 9.5f, 15.8f, 12, 12);
+            p.cubicTo(14.5f, 8.2f, 16.8f, 6.2f, 18.7f, 6.2f);
+            p.cubicTo(20.8f, 6.2f, 21.8f, 8.7f, 21.8f, 12);
+            p.cubicTo(21.8f, 15.3f, 20.8f, 17.8f, 18.7f, 17.8f);
+            p.cubicTo(16.8f, 17.8f, 14.5f, 15.8f, 12, 12);
+            c.drawPath(p, stroke);
+        } else if ("queue".equals(kind)) {
+            line(c, 3.5f, 6, 14.5f, 6);
+            line(c, 3.5f, 11, 14.5f, 11);
+            line(c, 3.5f, 16, 9.5f, 16);
+            Path p = new Path();
+            p.moveTo(17.5f, 10.5f); p.lineTo(17.5f, 18.2f);
+            c.drawPath(p, stroke);
+            c.drawCircle(15.2f, 18.4f, 2.3f, fill);
+            Path flag = new Path();
+            flag.moveTo(17.5f, 10.5f);
+            flag.cubicTo(19.2f, 10.8f, 20.4f, 11.8f, 20.8f, 13.4f);
+            c.drawPath(flag, stroke);
+        } else if ("note".equals(kind)) {
+            Path p = new Path();
+            p.moveTo(9.5f, 18.2f); p.lineTo(9.5f, 5.2f);
+            p.cubicTo(12.5f, 6.2f, 15.8f, 6.8f, 19, 6.8f);
+            p.lineTo(19, 15.8f);
+            c.drawPath(p, stroke);
+            c.drawCircle(7.2f, 18.4f, 2.4f, fill);
+            c.drawCircle(16.7f, 16f, 2.4f, fill);
+        } else if ("wave".equals(kind)) {
+            Path p = new Path();
+            p.moveTo(2.5f, 12);
+            p.cubicTo(5, 7.5f, 7, 7.5f, 9.5f, 12);
+            p.cubicTo(12, 16.5f, 14, 16.5f, 16.5f, 12);
+            p.cubicTo(18.3f, 8.8f, 19.8f, 8.8f, 21.5f, 12);
+            c.drawPath(p, stroke);
+        } else if ("chevronRight".equals(kind)) {
+            poly(c, 9, 5, 16, 12, 9, 19);
+        } else if ("download".equals(kind)) {
+            line(c, 12, 3.5f, 12, 15.5f);
+            poly(c, 7, 11, 12, 16, 17, 11);
+            Path p = new Path();
+            p.moveTo(4.5f, 17.5f); p.lineTo(4.5f, 20.5f);
+            p.lineTo(19.5f, 20.5f); p.lineTo(19.5f, 17.5f);
+            c.drawPath(p, stroke);
+        } else if ("plus".equals(kind)) {
+            line(c, 12, 5, 12, 19);
+            line(c, 5, 12, 19, 12);
+        } else if ("radio".equals(kind)) {
+            c.drawCircle(12, 12, 2.2f, fill);
+            c.drawArc(new RectF(6.5f, 6.5f, 17.5f, 17.5f), -55, 110, false, stroke);
+            c.drawArc(new RectF(6.5f, 6.5f, 17.5f, 17.5f), 125, 110, false, stroke);
+            c.drawArc(new RectF(3.5f, 3.5f, 20.5f, 20.5f), -55, 110, false, stroke);
+            c.drawArc(new RectF(3.5f, 3.5f, 20.5f, 20.5f), 125, 110, false, stroke);
+        } else if ("disc".equals(kind)) {
+            c.drawCircle(12, 12, 8.5f, stroke);
+            c.drawCircle(12, 12, 3.2f, stroke);
+            c.drawCircle(12, 12, 1.1f, fill);
+        } else if ("user".equals(kind)) {
+            c.drawCircle(12, 8, 3.8f, stroke);
+            Path p = new Path();
+            p.moveTo(4.5f, 20.5f);
+            p.cubicTo(5.5f, 16.5f, 8.5f, 14.8f, 12, 14.8f);
+            p.cubicTo(15.5f, 14.8f, 18.5f, 16.5f, 19.5f, 20.5f);
+            c.drawPath(p, stroke);
+        } else if ("share".equals(kind)) {
+            line(c, 12, 15.5f, 12, 4);
+            poly(c, 7.5f, 8, 12, 3.5f, 16.5f, 8);
+            Path p = new Path();
+            p.moveTo(5.5f, 12.5f); p.lineTo(5.5f, 20f);
+            p.lineTo(18.5f, 20f); p.lineTo(18.5f, 12.5f);
+            c.drawPath(p, stroke);
         }
         c.restore();
     }

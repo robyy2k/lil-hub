@@ -273,7 +273,7 @@ class UpdateChecker {
 
     // ---------- rede / leitura da versao publicada ----------
     private Release fetchLatest() throws Exception {
-        HttpURLConnection c = (HttpURLConnection) new URL(LATEST_URL).openConnection();
+        HttpURLConnection c = (HttpURLConnection) new URL(NetGuard.secure(LATEST_URL)).openConnection();
         c.setConnectTimeout(8000);
         c.setReadTimeout(10000);
         c.setRequestProperty("Accept", "application/vnd.github+json");
