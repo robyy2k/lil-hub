@@ -11,8 +11,7 @@
     <div class="logo"><span class="logo-dot"></span>Lil&nbsp;Hub</div>
     <button id="profile-chip" title="Trocar de perfil"></button>
     <nav>
-      <button data-view="home" class="nav on">Início</button>
-      <button data-view="cine" class="nav">Lil Cine</button>
+      <button data-view="cine" class="nav on">Lil Cine</button>
       <button data-view="music" class="nav">Música</button>
       <button data-view="tv" class="nav">TV ao vivo</button>
       <button data-view="library" class="nav">Biblioteca</button>
@@ -21,20 +20,23 @@
     </nav>
     <div class="side-foot">
       <button id="account-chip"></button>
-      <div class="ver">PC · <span id="ver">v2.0.1</span><br>Windows e Linux</div>
+      <div class="ver">PC · <span id="ver">v2.0.7</span><br>Windows e Linux</div>
     </div>
   </aside>
   <main id="main">
     <header id="top">
+      <div id="sync-state" title="Sincronização da conta"></div>
+    </header>
+    <div id="search-pop" class="hidden">
       <div id="searchbox">
         <input id="search" type="text" autocomplete="off"
           placeholder="Buscar filme, série, dorama, música ou canal…">
         <div id="suggest"></div>
       </div>
-      <div id="sync-state" title="Sincronização da conta"></div>
-    </header>
+    </div>
     <section id="view"></section>
   </main>
+  <aside id="np-side" class="hidden" aria-label="Tocando agora"></aside>
 </div>
 
 <div id="detail" class="overlay hidden"></div>
@@ -73,6 +75,7 @@
   <input id="mb-seek" type="range" min="0" max="1000" value="0">
   <span id="mb-dur">0:00</span>
   <button id="mb-queue" class="mbtn" title="Fila"></button>
+  <button id="mb-side" class="mbtn" title="Tocando agora"></button>
   <button id="mb-expand" class="mbtn" title="Tela cheia"></button>
   <input id="mb-vol" type="range" min="0" max="100" value="90" title="Volume">
 </footer>

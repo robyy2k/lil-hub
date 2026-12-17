@@ -35,6 +35,9 @@ simples.
   no celular no mesmo ponto. Começou no PC, termina na TV.
 - **Grátis e aberto** — código-fonte público, sem conta obrigatória
   e sem prender você a nenhum serviço.
+- **Conexão protegida** — fora da sua rede, o app força HTTPS em
+  tudo: filme, música, capa e fonte. HTTP só continua dentro de
+  casa, para conversar com sua TV e seus servidores locais.
 
 ---
 

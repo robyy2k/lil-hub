@@ -1,10 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.lilgoat.jammifytv"
-    android:versionCode="121"
-    android:versionName="2.37.4">
+    android:versionCode="128"
+    android:versionName="2.37.16">
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
@@ -22,6 +24,11 @@
             <data android:mimeType="video/*" />
         </intent>
     </queries>
+    <!-- usesCleartextTraffic: necessario SO pra rede local (login
+         por QR, Jellyfin/Plex/resolvedor no PC, sincronizacao com
+         a TV), que nao tem HTTPS e o Android nao libera por faixa
+         de IP. Endereco publico nunca sai em HTTP: a camada
+         NetGuard forca HTTPS fora da rede local (v2.37.16). -->
     <application
         android:label="Lil Hub"
         android:icon="@mipmap/ic_launcher"

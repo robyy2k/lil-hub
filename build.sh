@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Build do Lil Hub. aapt2 + javac + d8 + zipalign + apksigner.
-# Assinatura: chave AOSP publica (sideload; nao e chave de loja). Saída: build/LilHub-TV.apk
+# Build do Lil Hub. aapt2 + javac + d8 + zipalign + apksigner (chave AOSP,
+# mesma assinatura do Lil TV instalado). Saída: build/LilHub-TV.apk
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -37,28 +37,9 @@ fetch_lib checkerframework-qual https://repo1.maven.org/maven2/org/checkerframew
 fetch_lib zxing-core          https://repo1.maven.org/maven2/com/google/zxing/core/3.5.3/core-3.5.3.jar jar
 fetch_lib concurrent-futures  $GM/androidx/concurrent/concurrent-futures/1.1.0/concurrent-futures-1.1.0.jar jar
 
-# Guava + transitivas (Maven Central)
-fetch_jar() { [ -f "libs/$1" ] && return 0; echo "Baixando $1..."; mkdir -p libs; curl -sfL --retry 5 -o "libs/$1" "$2"; }
-fetch_jar guava.jar            https://repo1.maven.org/maven2/com/google/guava/guava/32.1.2-android/guava-32.1.2-android.jar
-fetch_jar failureaccess.jar    https://repo1.maven.org/maven2/com/google/guava/failureaccess/1.0.2/failureaccess-1.0.2.jar
-fetch_jar listenablefuture.jar https://repo1.maven.org/maven2/com/google/guava/listenablefuture/9999.0-empty-to-avoid-conflict-with-guava/listenablefuture-9999.0-empty-to-avoid-conflict-with-guava.jar
-
-# Binarios versionados em base64 (repo so texto): decodifica se faltarem
-decode_b64() { [ -f "$1" ] && return 0; mkdir -p "$(dirname "$1")"; base64 -d "$1.b64" > "$1"; }
-decode_b64 res/drawable-nodpi/icon.png
-decode_b64 res/drawable-nodpi/banner.png
-decode_b64 res/drawable-nodpi/ic_launcher_foreground.png
-decode_b64 res/drawable-nodpi/ic_launcher_background.png
-decode_b64 res/mipmap-mdpi/ic_launcher.png
-decode_b64 res/mipmap-hdpi/ic_launcher.png
-decode_b64 res/mipmap-xhdpi/ic_launcher.png
-decode_b64 res/mipmap-xxhdpi/ic_launcher.png
-decode_b64 res/mipmap-xxxhdpi/ic_launcher.png
-decode_b64 libs/ffmpeg/arm64-v8a/libffmpegJNI.so
-decode_b64 libs/ffmpeg/armeabi-v7a/libffmpegJNI.so
-
-[ -n "${JAVA_HOME:-}" ] && export PATH="$JAVA_HOME/bin:$PATH"
-SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
+export JAVA_HOME="${JAVA_HOME:-$HOME/workspace/hy320-remote/toolchain/jdk-17.0.21.1+2}"
+export PATH="$JAVA_HOME/bin:$PATH"
+SDK="$HOME/Android/Sdk"
 BT="$SDK/build-tools/35.0.0"
 AJ="$SDK/platforms/android-30/android.jar"
 
@@ -99,10 +80,10 @@ if [ ! -f "$KEYS/platform.pk8" ] || [ ! -f "$KEYS/platform.x509.pem" ]; then
 fi
 
 "$BT/zipalign" -p -f 4 build/unsigned.apk build/aligned.apk
-# Assinatura propria (opcional): so usa se voce definir
-# LILHUB_KEYSTORE + LILHUB_KEY_ALIAS (+ senhas por env
-# LILHUB_KS_PASS/LILHUB_KEY_PASS). Sem isso, assina com a chave
-# AOSP publica (sideload), igual as releases oficiais.
+# Assinatura propria (opcional, tools/signing): so usa se o dono
+# definir LILHUB_KEYSTORE + LILHUB_KEY_ALIAS (+ senhas por env
+# LILHUB_KS_PASS/LILHUB_KEY_PASS). Sem isso, mantem a assinatura
+# atual para update por cima nao quebrar.
 if [ -n "${LILHUB_KEYSTORE:-}" ] && [ -f "$LILHUB_KEYSTORE" ]; then
   echo "Assinando com keystore propria: $LILHUB_KEYSTORE"
   "$BT/apksigner" sign --ks "$LILHUB_KEYSTORE" \

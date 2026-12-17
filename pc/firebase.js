@@ -286,6 +286,37 @@ class Firebase {
       throw new Error('Não consegui concluir agora. Tente de novo.');
     return now;
   }
+  /* Musica sincronizada em tempo real: documento pequeno
+     users/{uid}/state/music_now, igual ao Android. now = JSON
+     {device,song,posMs,playing,updatedAt,...}; queue = JSON da
+     fila (so sobe quando muda). */
+  async musicNowGet() {
+    const token = await this.idToken();
+    if (!token) return null;
+    const uid = this.session().uid;
+    const r = await this.fsGet('users/' + encodeURIComponent(uid)
+      + '/state/music_now', token);
+    if (r.code === 404) return { empty: true };
+    if (r.code !== 200) return null;
+    const f = (r.json && r.json.fields) || {};
+    const parse = x => {
+      try { return x && x.stringValue ? JSON.parse(x.stringValue) : null; }
+      catch (e) { return null; }
+    };
+    const now = parse(f.now);
+    if (!now) return { empty: true };
+    return { now, queue: parse(f.queue) };
+  }
+  async musicNowPut(now, queue) {
+    const token = await this.idToken();
+    if (!token) return false;
+    const uid = this.session().uid;
+    const fields = { now: { stringValue: JSON.stringify(now) } };
+    if (queue) fields.queue = { stringValue: JSON.stringify(queue) };
+    const r = await this.fsPatch('users/' + encodeURIComponent(uid)
+      + '/state/music_now', fields, token);
+    return r.code === 200;
+  }
   logout() { this.store.set(null); }
 }
 

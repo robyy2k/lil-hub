@@ -1,5 +1,5 @@
 'use strict';
-/* Lil Hub PC v2.0.1 - Windows/Linux, no nivel do Android.
+/* Lil Hub PC v2.0.7 - Windows/Linux, no nivel do Android.
    Mesma conta/perfis/curtidas/playlists/continuar/fila do
    celular e do projetor (sync.js + merge.js), titulo/sinopse
    PT-BR, fontes dubladas, musica com radio do YouTube Music,
@@ -78,9 +78,45 @@ const ICONS = {
   x: '<path d="M6 6l12 12M18 6L6 18"/>',
   search: '<circle cx="11" cy="11" r="6.5"/><path d="M16 16l5 5"/>',
   layers: '<path d="M12 3l9 5-9 5-9-5z"/><path d="M3 13l9 5 9-5"/>',
+  panel: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M15 5v14"/>',
 };
 const icon = name => '<svg class="icon" viewBox="0 0 24 24">'
   + (ICONS[name] || '') + '</svg>';
+/* Busca sem barra fixa no topo: cada menu tem o icone num lugar
+   proprio e ele abre o campo flutuante perto dali. */
+const searchBtn = (pos, label) =>
+  '<button class="search-open pos-' + pos + '" data-search-pos="'
+  + pos + '" title="' + esc(label || 'Buscar') + '" aria-label="'
+  + esc(label || 'Buscar') + '">' + icon('search') + '</button>';
+const SEARCH_PLACEHOLDER = {
+  cine: 'Buscar filme, série ou dorama…',
+  music: 'Buscar música ou artista…',
+  tv: 'Buscar canal…',
+  library: 'Buscar na biblioteca e no Lil Hub…',
+  downloads: 'Buscar filme, série ou música…',
+  settings: 'Buscar filme, série, dorama, música ou canal…',
+  search: 'Buscar de novo…' };
+function openSearch(pos) {
+  if (pos === 'cine' || view === 'cine' || view === 'cine-search') {
+    if (typeof renderCineSearch === 'function') renderCineSearch();
+    return;
+  }
+  if (view === 'music' && $('#music-q')) {
+    $('#music-q').focus(); $('#music-q').select();
+    return;
+  }
+  const pop = $('#search-pop'), input = $('#search');
+  if (!pop || !input) return;
+  pop.className = 'pos-' + (pos || view);
+  input.placeholder = SEARCH_PLACEHOLDER[view]
+    || SEARCH_PLACEHOLDER.settings;
+  input.focus(); input.select();
+}
+function closeSearch() {
+  const pop = $('#search-pop');
+  if (pop) pop.className = 'hidden';
+  hideSuggest();
+}
 
 /* ---------- dados curados + PT-BR (igual Android) ---------- */
 let DATA = { known: {}, doramas: [], cdramas: [] };
@@ -95,8 +131,8 @@ const GENRE_PT = { Action: 'Ação', Adventure: 'Aventura',
   Kids: 'Infantil', Biography: 'Biografia', Sport: 'Esporte' };
 const genrePt = g => GENRE_PT[g] || g;
 const TMDB_HOSTS = [
-  'https://94c8cb9f702d-tmdb-addon.baby-beamup.club',
-  'https://tmdb.elfhosted.com'];
+  'https://tmdb.elfhosted.com',
+  'https://94c8cb9f702d-tmdb-addon.baby-beamup.club'];
 const tmdbBase = h => h + '/' + encodeURIComponent(
   JSON.stringify({ language: 'pt-BR', provideImdbId: true }));
 function looksPt(t) {
@@ -240,9 +276,12 @@ function cardHtml(it) {
     ? Math.min(100, cont.pos / cont.dur * 100) : 0;
   return '<div class="card" data-id="' + esc(it.id)
     + '" data-type="' + it.type + '">'
-    + '<img loading="lazy" src="' + esc(it.poster) + '" alt="">'
+    + '<div class="poster-wrap"><img loading="lazy" '
+    + 'decoding="async" src="' + esc(it.poster) + '" alt="">'
+    + (it.has4k ? '<span class="badge4k">4K</span>' : '')
+    + '<span class="card-play">' + icon('play') + '</span>'
     + (pct ? '<div class="prog"><i style="width:' + pct
-      + '%"></i></div>' : '')
+      + '%"></i></div>' : '') + '</div>'
     + '<div class="t">' + esc(it.title) + '</div>'
     + '<div class="s">' + esc(cont && it.type === 'series'
       ? 'T' + cont.season + ':E' + cont.episode + ' · faltam '
@@ -259,15 +298,26 @@ function rowHtml(title, items) {
     + '</button></div><div class="row">'
     + items.map(cardHtml).join('') + '</div></div>';
 }
+function gridHtml(title, items) {
+  if (!items.length) return '';
+  items.forEach(it => { itemByKey[it.type + '|' + it.id] = it; });
+  return '<h2 class="sec">' + esc(title) + '</h2>'
+    + '<div class="cine-grid">' + items.map(cardHtml).join('')
+    + '</div>';
+}
 function bindCards(root) {
-  root.querySelectorAll('.row-arrows button').forEach(b => {
+  // So liga o que ainda nao foi ligado: religar tudo a cada leva
+  // da rolagem infinita (com localize por card) congelava a tela.
+  root.querySelectorAll('.row-arrows button:not([data-bound])')
+    .forEach(b => { b.dataset.bound = '1';
     b.onclick = () => {
       const row = b.closest('.row-wrap').querySelector('.row');
       row.scrollBy({ left: Number(b.dataset.dir) * 720,
         behavior: 'smooth' });
     };
   });
-  root.querySelectorAll('.card').forEach(c => {
+  root.querySelectorAll('.card:not([data-bound])').forEach(c => {
+    c.dataset.bound = '1';
     const it = itemByKey[c.dataset.type + '|' + c.dataset.id];
     if (!it) return;
     c.onclick = () => openDetail(it);
@@ -387,25 +437,40 @@ async function loadMoreFeed(el, token, viewName) {
         : 'Você viu tudo por aqui por enquanto.';
   } finally { feedLoading = false; }
 }
+let feedIo = null;
 function armInfiniteFeed(el, token, viewName) {
   el.insertAdjacentHTML('beforeend',
     '<div id="feed-more" class="loading">Continue rolando '
     + 'pra ver mais</div>');
   const sentinel = el.querySelector('#feed-more');
   if (!sentinel) return;
+  let queued = false, lastLoad = 0;
   const check = () => {
-    if (token !== feedToken || view !== viewName) return;
-    const rect = sentinel.getBoundingClientRect();
-    if (rect.top < window.innerHeight + 900)
-      loadMoreFeed(el, token, viewName).then(check);
+    if (token !== feedToken || view !== viewName || feedLoading)
+      return;
+    // Cooldown: sem isso, leva rapida + sentinela perto do fim
+    // virava loop de carregamento e congelava a rolagem.
+    const wait = 700 - (Date.now() - lastLoad);
+    if (wait > 0) { setTimeout(check, wait); return; }
+    if (sentinel.getBoundingClientRect().top
+        < window.innerHeight + 700) {
+      lastLoad = Date.now();
+      loadMoreFeed(el, token, viewName);
+    }
   };
+  const onScroll = () => {
+    if (queued) return;
+    queued = true;
+    requestAnimationFrame(() => { queued = false; check(); });
+  };
+  if (feedIo) feedIo.disconnect();
   if (window.IntersectionObserver) {
-    const io = new IntersectionObserver(entries => {
+    feedIo = new IntersectionObserver(entries => {
       if (entries.some(e => e.isIntersecting)) check();
-    }, { root: el, rootMargin: '900px' });
-    io.observe(sentinel);
+    }, { root: el, rootMargin: '700px' });
+    feedIo.observe(sentinel);
   }
-  el.onscroll = check;
+  el.onscroll = onScroll;
   check();
 }
 async function personalizedRows() {
@@ -557,76 +622,23 @@ function addHistory(s) {
 }
 
 /* ---------- telas ---------- */
-let view = 'home', heroTimer = 0, heroItems = [], heroIdx = 0;
+let view = 'cine', heroTimer = 0, heroItems = [], heroIdx = 0;
 function setView(v) {
   view = v;
   document.querySelectorAll('.nav').forEach(b =>
     b.classList.toggle('on', b.dataset.view === v));
   clearInterval(heroTimer);
+  if (typeof feedIo !== 'undefined' && feedIo) feedIo.disconnect();
   const el = $('#view');
+  el.onscroll = null;
   el.scrollTop = 0;
-  if (v === 'home') renderHome(el);
-  else if (v === 'cine') renderCine(el);
+  closeSearch();
+  if (v === 'cine') renderCine(el);
   else if (v === 'music') renderMusic(el);
   else if (v === 'tv') renderTv(el);
   else if (v === 'library') renderLibrary(el);
   else if (v === 'downloads') renderDownloads(el);
   else renderSettings(el);
-}
-function greeting() {
-  const h = new Date().getHours();
-  return h < 12 ? 'Bom dia' : h < 18 ? 'Boa tarde' : 'Boa noite';
-}
-async function renderHome(el) {
-  const token = resetFeed('home');
-  el.innerHTML = '<div class="loading">Carregando…</div>';
-  const [movies, series] = await Promise.all([
-    catalog('movie', ''), catalog('series', '')]);
-  if (view !== 'home' || token !== feedToken) return;
-  heroItems = R.rankItems(movies.concat(series)
-    .filter(i => i.backdrop), activeTaste(),
-    { seen: new Set(), limit: 6, explore: true, seed: token });
-  markSeen(heroItems);
-  heroIdx = Math.min(heroIdx, Math.max(0, heroItems.length - 1));
-  let html = '<h2 class="sec">' + greeting() + ', '
-    + esc(window.Profiles.active().name) + '</h2>'
-    + '<div class="hero" id="hero"></div>';
-  const cont = continueItems();
-  if (cont.length) html += ownRow('Continuar assistindo', cont);
-  const mine = myList();
-  if (mine.length) markSeen(mine);
-  el.innerHTML = html;
-  bindCards(el);
-  drawHero();
-  heroTimer = setInterval(() => {
-    if (view !== 'home' || !heroItems.length) return;
-    heroIdx = (heroIdx + 1) % heroItems.length;
-    drawHero();
-  }, 9000);
-  const liked = likedSongs();
-  const [personal, dor, cdr] = await Promise.all([
-    personalizedRows(), curatedRow(DATA.doramas),
-    curatedRow(DATA.cdramas)]);
-  if (view !== 'home' || token !== feedToken) return;
-  let more = personal;
-  if (liked.length) {
-    const songs = await musicForYou(12);
-    window._homeSongs = songs;
-    if (view !== 'home' || token !== feedToken) return;
-    if (songs.length) more += '<h2 class="sec">Músicas pra você</h2>'
-      + '<div id="home-foryou">' + songs
-        .map((x, i) => songRow(x, i)).join('') + '</div>';
-  }
-  more += rankedRow('Filmes em alta', movies, 24);
-  more += rankedRow('Séries em alta', series, 24);
-  if (mine.length) more += rowHtml('Minha lista', mine);
-  more += rankedRow('Doramas e K-dramas', dor, 24);
-  more += rankedRow('C-dramas', cdr, 24);
-  el.insertAdjacentHTML('beforeend', more);
-  bindCards(el);
-  const fy = $('#home-foryou');
-  if (fy && window._homeSongs) bindSongs(fy, window._homeSongs);
-  armInfiniteFeed(el, token, 'home');
 }
 function drawHero() {
   const box = $('#hero');
@@ -647,7 +659,7 @@ function drawHero() {
   $('#hero-info').onclick = () => openDetail(it);
   box.querySelectorAll('.hero-dots span').forEach(d =>
     d.onclick = () => { heroIdx = Number(d.dataset.i); drawHero(); });
-  localize(it, () => { if (view === 'home') drawHero(); });
+  localize(it, () => { if (view === 'cine') drawHero(); });
 }
 const CINE_ROWS = [
   ['Filmes em alta', 'movie', ''],
@@ -663,14 +675,23 @@ const CINE_ROWS = [
 ];
 async function renderCine(el) {
   const token = resetFeed('cine');
-  el.innerHTML = '<h2 class="sec">Lil Cine</h2><div class="chips">'
-    + ['Dorama', 'C-drama', 'Terror', 'Comédia romântica',
-       'Filme de ação', 'Anime', 'Romance', 'Suspense']
-      .map(c => '<button class="chip">' + c + '</button>').join('')
+  el.innerHTML = '<h2 class="sec">Lil Cine</h2>'
+    + '<div class="chips">'
+    + ['4K', 'Dorama', 'Anime', 'Terror', 'Comédia', 'Ação',
+       'Romance', 'Suspense', 'Drama', 'Animação']
+      .map(c => '<button class="chip' + (c === '4K' ? ' chip4k' : '')
+        + '">' + c + '</button>').join('')
+    + searchBtn('cine', 'Buscar filme, série ou dorama')
     + '</div><div class="hero" id="hero" style="min-height:300px"></div>'
     + '<div class="loading">Carregando…</div>';
   el.querySelectorAll('.chip').forEach(c =>
-    c.onclick = () => runSearch(c.textContent));
+    c.onclick = () => {
+      const label = c.textContent.trim();
+      if (label === '4K') render4k(el);
+      else if (CAT_LABEL_KEY[norm(label)])
+        renderCategory(el, CAT_LABEL_KEY[norm(label)]);
+      else runSearch(label, true);
+    });
   const rows = await Promise.all(CINE_ROWS.slice(0, 4)
     .map(r => catalog(r[1], r[2])));
   if (view !== 'cine' || token !== feedToken) return;
@@ -683,7 +704,7 @@ async function renderCine(el) {
     if (view !== 'cine' || !heroItems.length) return;
     heroIdx = (heroIdx + 1) % heroItems.length;
     drawHero();
-  }, 9000);
+  }, 12000);
   const loading = el.querySelector('.loading');
   if (loading) loading.remove();
   const cont = continueItems();
@@ -715,7 +736,8 @@ function renderLibrary(el) {
   const liked = likedSongs(), hist = historySongs();
   const pls = playlists(), mine = myList();
   const favIds = favorites();
-  el.innerHTML = '<h2 class="sec">Biblioteca</h2>'
+  el.innerHTML = '<div class="view-head"><h2 class="sec">Biblioteca</h2>'
+    + searchBtn('library', 'Buscar') + '</div>'
     + '<div class="lib-grid">'
     + '<button class="lib-card" data-go="liked" '
     + 'style="background:linear-gradient(135deg,#450af5,#8e8ee5)">'
@@ -893,7 +915,8 @@ function renderDownloads(el) {
         + icon('play') + '</button>' : '')
     + '<button class="round-btn" data-act="del" title="Apagar">'
     + icon('trash') + '</button></div>';
-  el.innerHTML = '<h2 class="sec">Downloads</h2>'
+  el.innerHTML = '<div class="view-head"><h2 class="sec">Downloads</h2>'
+    + searchBtn('downloads', 'Buscar') + '</div>'
     + '<p class="muted" style="margin-bottom:14px">Ficam só neste '
     + 'PC, pra ouvir e assistir sem internet. Não vão pra conta.</p>'
     + '<h2 class="sec">Músicas</h2>'
@@ -944,7 +967,11 @@ const GENRE_WORDS = { terror: 'Horror', horror: 'Horror',
   suspense: 'Thriller', drama: 'Drama', animacao: 'Animation',
   crime: 'Crime', aventura: 'Adventure', fantasia: 'Fantasy',
   misterio: 'Mystery', familia: 'Family', guerra: 'War',
-  faroeste: 'Western', documentario: 'Documentary' };
+  faroeste: 'Western', documentario: 'Documentary',
+  ficcao: 'Science Fiction', fantasia: 'Fantasy',
+  aventura: 'Adventure', familia: 'Family', misterio: 'Mystery',
+  guerra: 'War', historico: 'History', biografia: 'Biography',
+  infantil: 'Kids', musica: 'Music' };
 async function tmdbSearch(q, type) {
   for (const host of TMDB_HOSTS) {
     const o = await getJson(tmdbBase(host) + '/catalog/' + type
@@ -959,17 +986,120 @@ async function tmdbSearch(q, type) {
   }
   return [];
 }
-async function runSearch(rawQ) {
+const CINE_SEARCH_CATS = ['4K', 'Dorama', 'Anime', 'Terror',
+  'Comédia', 'Ação', 'Romance', 'Suspense', 'Drama', 'Animação',
+  'C-drama', 'Ficção científica'];
+function cineSearchHead(q) {
+  return '<div class="cine-search-head">'
+    + '<button class="mback" id="cs-back">' + icon('back')
+    + ' Lil Cine</button>'
+    + '<h1 class="cs-title">Buscar</h1>'
+    + '<div class="cs-box">' + icon('search')
+    + '<input id="cs-q" type="text" autocomplete="off" value="'
+    + esc(q || '') + '" placeholder="Filme, série ou dorama…">'
+    + (q ? '<button class="cs-clear" id="cs-clear" title="Limpar">'
+      + icon('x') + '</button>' : '')
+    + '</div><div id="cs-suggest" class="hidden"></div></div>';
+}
+function bindCineSearchHead() {
+  const back = $('#cs-back'), input = $('#cs-q'),
+    box = $('#cs-suggest'), clear = $('#cs-clear');
+  if (back) back.onclick = () => setView('cine');
+  if (clear) clear.onclick = () => renderCineSearch();
+  if (!input) return;
+  const hide = () => { if (box) { box.classList.add('hidden');
+    box.innerHTML = ''; } };
+  input.oninput = () => {
+    const q = input.value.trim();
+    if (!box || q.length < 2) { hide(); return; }
+    const all = CINE_SEARCH_CATS.concat(recentSearches())
+      .filter(x => norm(x).startsWith(norm(q))
+        && norm(x) !== norm(q)).slice(0, 4);
+    if (!all.length) { hide(); return; }
+    box.innerHTML = all.map(x =>
+      '<div data-q="' + esc(x) + '">' + icon('search') + '<span>'
+      + esc(x.slice(0, q.length)) + '<b>'
+      + esc(x.slice(q.length)) + '</b></span></div>').join('');
+    box.classList.remove('hidden');
+    box.querySelectorAll('div').forEach(d => {
+      d.onclick = () => runSearch(d.dataset.q, true);
+    });
+  };
+  input.onkeydown = e => {
+    if (e.key === 'Enter' && input.value.trim())
+      runSearch(input.value, true);
+    else if (e.key === 'Escape') { hide(); input.blur(); }
+  };
+  input.onblur = () => setTimeout(hide, 180);
+}
+async function renderCineSearch() {
+  view = 'cine-search';
+  document.querySelectorAll('.nav').forEach(b =>
+    b.classList.toggle('on', b.dataset.view === 'cine'));
+  closeSearch();
+  const el = $('#view');
+  el.onscroll = null; el.scrollTop = 0;
+  const token = ++feedToken;
+  const recent = recentSearches();
+  el.innerHTML = cineSearchHead('')
+    + (recent.length ? '<h2 class="sec">Buscas recentes</h2>'
+      + '<div class="chips">' + recent.map(q =>
+        '<button class="chip cs-recent">' + esc(q)
+        + '</button>').join('') + '</div>' : '')
+    + '<h2 class="sec">Explorar categorias</h2>'
+    + '<div class="cs-cats">' + CINE_SEARCH_CATS.map((c, i) =>
+      '<button class="cs-cat" data-cat="' + esc(c)
+      + '" style="background:linear-gradient(135deg,'
+      + ['#14532d','#7a1f3d','#1e3a5f','#4c1d95','#8a5a12',
+         '#7c2d12'][i % 6] + ',#101017)"><span>' + esc(c)
+      + '</span></button>').join('') + '</div>'
+    + '<div id="cs-pop"><div class="loading">Carregando…</div></div>';
+  bindCineSearchHead();
+  el.querySelectorAll('.cs-recent').forEach(b =>
+    b.onclick = () => runSearch(b.textContent, true));
+  el.querySelectorAll('.cs-cat').forEach(b =>
+    b.onclick = () => {
+      if (b.dataset.cat === '4K') render4k(el);
+      else if (CAT_LABEL_KEY[norm(b.dataset.cat)])
+        renderCategory(el, CAT_LABEL_KEY[norm(b.dataset.cat)]);
+      else runSearch(b.dataset.cat, true);
+    });
+  const input = $('#cs-q');
+  if (input) input.focus();
+  try {
+    const items = await catalog('movie', '');
+    if (view !== 'cine-search' || token !== feedToken) return;
+    const pop = $('#cs-pop');
+    if (pop) {
+      pop.innerHTML = gridHtml('Em alta agora', items.slice(0, 18));
+      bindCards(pop);
+    }
+  } catch (e) {
+    const pop = $('#cs-pop');
+    if (pop) pop.innerHTML = '';
+  }
+}
+async function runSearch(rawQ, cineOnly) {
   const q = String(rawQ || '').trim();
   if (!q) return;
   $('#suggest').style.display = 'none';
-  view = 'search';
+  view = cineOnly ? 'cine-search' : 'search';
   document.querySelectorAll('.nav').forEach(b =>
-    b.classList.remove('on'));
+    b.classList.toggle('on',
+      cineOnly && b.dataset.view === 'cine'));
   const el = $('#view');
-  el.innerHTML = '<h2 class="sec">Busca: ' + esc(q) + '</h2>'
-    + '<div class="loading">Buscando…</div>';
+  el.innerHTML = (cineOnly ? cineSearchHead(q)
+    : '<div class="view-head"><h2 class="sec">Busca: '
+    + esc(q) + '</h2>' + searchBtn('search', 'Buscar de novo')
+    + '</div>') + '<div class="loading">Buscando…</div>';
+  if (cineOnly) bindCineSearchHead();
   const nq = norm(q);
+  if (nq === '4k' || nq === 'filme 4k' || nq === 'filmes 4k') {
+    render4k(el); return;
+  }
+  if (cineOnly && CAT_LABEL_KEY[nq]) {
+    renderCategory(el, CAT_LABEL_KEY[nq]); return;
+  }
   let special = '';
   if (/(^| )c ?drama/.test(nq) || nq.includes('drama chines')
       || nq.includes('serie chinesa')) special = 'cdrama';
@@ -982,8 +1112,9 @@ async function runSearch(rawQ) {
   const wantMovie = /(^| )filme/.test(nq);
   const wantSeries = /(^| )(serie|series)/.test(nq);
   let sections = [];
-  const songJob = musicSearch(q).then(songs =>
-    ['Músicas', songs, 'songs']);
+  const songJob = cineOnly
+    ? Promise.resolve(['Músicas', [], 'songs'])
+    : musicSearch(q).then(songs => ['Músicas', songs, 'songs']);
   if (special === 'dorama' || special === 'cdrama') {
     let items = await curatedRow(
       special === 'cdrama' ? DATA.cdramas : DATA.doramas);
@@ -1019,9 +1150,12 @@ async function runSearch(rawQ) {
     sections = await Promise.all(jobs);
   }
   sections.push(await songJob);
-  if (view !== 'search') return;
+  if (view !== (cineOnly ? 'cine-search' : 'search')) return;
   const seen = new Set();
-  let html = '<h2 class="sec">Busca: ' + esc(q) + '</h2>';
+  let html = cineOnly ? cineSearchHead(q)
+    : '<div class="view-head"><h2 class="sec">Busca: '
+    + esc(q) + '</h2>' + searchBtn('search', 'Buscar de novo')
+    + '</div>';
   let any = false;
   const songSections = [];
   sections.forEach(([title, items, kind]) => {
@@ -1040,14 +1174,439 @@ async function runSearch(rawQ) {
       if (seen.has(k)) return false;
       seen.add(k); return true;
     }).slice(0, 24);
-    if (fresh.length) { any = true; html += rowHtml(title, fresh); }
+    if (fresh.length) { any = true; html += cineOnly
+      ? gridHtml(title, fresh) : rowHtml(title, fresh); }
   });
   if (!any) html += '<p class="muted">Nada encontrado pra “'
     + esc(q) + '”. Tenta o nome em português ou o original.</p>';
   el.innerHTML = html;
+  if (cineOnly) bindCineSearchHead();
   bindCards(el);
   songSections.forEach(songs =>
     bindSongs(el.querySelector('.search-songs'), songs));
+}
+
+
+/* ---------- categorias pre-carregadas + 4K ----------
+   Ao abrir o app, em segundo plano e sem mostrar nada, as
+   categorias enchem o cache (centenas de titulos certos do
+   genero, conferidos um a um) e a conferencia 4K roda junto.
+   Apertar numa categoria abre de cara do cache e rola infinito
+   paginando mais. Nas aberturas seguintes so as primeiras
+   paginas sao conferidas de novo, pra entrar o que e novo. */
+const CAT_DEFS = [
+  { key: 'dorama', label: 'Dorama', sub: 'Séries coreanas pra maratonar',
+    sources: [{ kind: 'tmdb-lang', type: 'series', lang: 'Korean' },
+      { kind: 'curated', titles: 'doramas' }] },
+  { key: 'anime', label: 'Anime', sub: 'Animação japonesa, dublado e legendado',
+    sources: [{ kind: 'tmdb-lang', type: 'series', lang: 'Japanese',
+        needAnim: true },
+      { kind: 'tmdb-lang', type: 'movie', lang: 'Japanese',
+        needAnim: true }] },
+  { key: 'cdrama', label: 'C-drama', sub: 'Séries chinesas',
+    sources: [{ kind: 'tmdb-lang', type: 'series', lang: 'Chinese' },
+      { kind: 'curated', titles: 'cdramas' }] },
+  { key: 'terror', label: 'Terror', genre: 'Horror' },
+  { key: 'comedia', label: 'Comédia', genre: 'Comedy' },
+  { key: 'acao', label: 'Ação', genre: 'Action' },
+  { key: 'romance', label: 'Romance', genre: 'Romance' },
+  { key: 'suspense', label: 'Suspense', genre: 'Thriller' },
+  { key: 'drama', label: 'Drama', genre: 'Drama' },
+  { key: 'animacao', label: 'Animação', genre: 'Animation' },
+  { key: 'ficcao', label: 'Ficção científica',
+    genre: 'Science Fiction', alias: 'Sci-Fi' },
+];
+CAT_DEFS.forEach(d => {
+  if (d.genre && !d.sources) {
+    d.sub = 'Filmes e séries de ' + d.label.toLowerCase();
+    d.sources = [{ kind: 'cinemeta', type: 'movie', genre: d.genre,
+        alias: d.alias },
+      { kind: 'cinemeta', type: 'series', genre: d.genre,
+        alias: d.alias }];
+  }
+});
+const catByKey = k => CAT_DEFS.find(d => d.key === k);
+const CAT_LABEL_KEY = {};
+CAT_DEFS.forEach(d => { CAT_LABEL_KEY[norm(d.label)] = d.key; });
+CAT_LABEL_KEY['c drama'] = 'cdrama';
+CAT_LABEL_KEY['k drama'] = 'dorama';
+CAT_LABEL_KEY['kdrama'] = 'dorama';
+CAT_LABEL_KEY['doramas'] = 'dorama';
+CAT_LABEL_KEY['animes'] = 'anime';
+
+let catCache = {};
+try { catCache = JSON.parse(
+  localStorage.getItem('pc_cat_cache_v1') || '{}'); } catch (e) {}
+let catCacheSaveTimer = 0;
+function saveCatCache() {
+  clearTimeout(catCacheSaveTimer);
+  catCacheSaveTimer = setTimeout(() => {
+    try { localStorage.setItem('pc_cat_cache_v1',
+      JSON.stringify(catCache)); } catch (e) {}
+  }, 800);
+}
+function compactItem(it) {
+  return { id: it.id, type: it.type, title: it.title,
+    origTitle: it.origTitle || it.title, poster: it.poster,
+    backdrop: it.backdrop, genres: (it.genres || []).slice(0, 4),
+    year: it.year || '', rating: it.rating || 0,
+    imdbId: it.imdbId || '',
+    syn: String(it.syn || '').slice(0, 220),
+    has4k: !!it.has4k };
+}
+function catEntry(key) {
+  if (!catCache[key]) catCache[key] = { at: 0, skips: {},
+    done: {}, items: [] };
+  return catCache[key];
+}
+const itemDedupeKey = it => it.type + '|'
+  + (it.imdbId || it.id);
+function catAddItems(entry, items, front) {
+  const seen = new Set(entry.items.map(itemDedupeKey));
+  const fresh = [];
+  items.forEach(it => {
+    const k = itemDedupeKey(it);
+    if (!seen.has(k) && it.poster && it.title) {
+      seen.add(k); fresh.push(compactItem(it));
+    }
+  });
+  if (front) entry.items = fresh.concat(entry.items);
+  else entry.items = entry.items.concat(fresh);
+  entry.items = entry.items.slice(0, 600);
+  if (fresh.length) saveCatCache();
+  return fresh.length;
+}
+async function catFetchPage(def, srcIdx, skip) {
+  const src = def.sources[srcIdx];
+  if (!src) return [];
+  if (src.kind === 'curated') {
+    if (skip > 0) return [];
+    return curatedRow(DATA[src.titles] || []);
+  }
+  if (src.kind === 'cinemeta') {
+    const items = await catalog(src.type,
+      'genre=' + encodeURIComponent(src.genre), skip);
+    /* Sem errar nenhum: so entra quem tem o genero na ficha. */
+    return items.filter(it => (it.genres || [])
+      .some(g => g === src.genre || g === src.alias));
+  }
+  if (src.kind === 'tmdb-lang') {
+    for (const host of TMDB_HOSTS) {
+      const o = await getJson(tmdbBase(host) + '/catalog/'
+        + src.type + '/tmdb.language/genre='
+        + encodeURIComponent(src.lang)
+        + (skip ? '&skip=' + skip : '') + '.json', 9000);
+      const out = [];
+      ((o && o.metas) || []).forEach(m => {
+        const it = parseMeta(m, src.type);
+        if (!it) return;
+        const gs = it.genres || [];
+        if (gs.some(g => /reality|news|talk/i.test(g))) return;
+        if (src.needAnim && !gs.some(g =>
+            /anim/i.test(g))) return;
+        out.push(it);
+      });
+      if (out.length) return out;
+    }
+    return [];
+  }
+  return [];
+}
+const catPageStep = src => src.kind === 'cinemeta' ? 50
+  : src.kind === 'tmdb-lang' ? 20 : 1;
+const idleWait = ms => new Promise(r =>
+  setTimeout(r, ms || 0));
+const mediaBusy = () => {
+  const v = $('#video');
+  return (v && !v.paused && !$('#player').classList
+      .contains('hidden'))
+    || (typeof audio === 'function' && currentSong()
+      && !audio().paused);
+};
+/* Enche uma categoria ate o alvo, pagina a pagina, cedendo a
+   vez pra interface entre paginas. */
+const catFillLocks = {};
+async function catFill(def, target, refreshNew) {
+  if (catFillLocks[def.key]) {
+    await catFillLocks[def.key].catch(() => {});
+    if (catEntry(def.key).items.length >= target)
+      return catEntry(def.key);
+  }
+  const job = (async () => {
+    const entry = catEntry(def.key);
+    if (refreshNew) {
+      await Promise.all(def.sources.map(async (src, s) => {
+        if (src.kind === 'curated') return;
+        const items = await catFetchPage(def, s, 0)
+          .catch(() => []);
+        if (items.length) catAddItems(entry, items, true);
+      }));
+      entry.at = Date.now();
+      saveCatCache();
+    }
+    const fillSource = async s => {
+      let guard = 0;
+      while (entry.items.length < target && guard++ < 40) {
+        if (entry.done[s]) return;
+        while (mediaBusy()) await idleWait(1500);
+        const step = catPageStep(def.sources[s]);
+        const base = entry.skips[s] || 0;
+        const skips = def.sources[s].kind === 'curated'
+          ? [0] : [base, base + step, base + step * 2];
+        const pages = await Promise.all(skips.map(skip =>
+          catFetchPage(def, s, skip).catch(() => [])));
+        entry.skips[s] = base + step * skips.length;
+        let added = 0;
+        pages.forEach(items => {
+          added += catAddItems(entry, items, false);
+        });
+        if (!added && base > 0) { entry.done[s] = true; return; }
+        if (!added) await idleWait(600);
+        saveCatCache();
+        await idleWait(80);
+      }
+    };
+    await Promise.all(def.sources.map((_, s) => fillSource(s)));
+    entry.at = Date.now();
+    saveCatCache();
+    return entry;
+  })();
+  catFillLocks[def.key] = job;
+  try { return await job; }
+  finally {
+    if (catFillLocks[def.key] === job)
+      delete catFillLocks[def.key];
+  }
+}
+let catPreloadStarted = false;
+async function preloadCategories() {
+  if (catPreloadStarted) return;
+  catPreloadStarted = true;
+  await idleWait(600);
+  /* Tres categorias por vez, sem pesar: a tela abre normal e
+     o cache enche por tras. Primeira passada deixa todas com
+     centenas; a segunda aprofunda. */
+  const pass = async target => {
+    const queue = CAT_DEFS.slice();
+    const worker = async () => {
+      while (queue.length) {
+        const def = queue.shift();
+        const had = catEntry(def.key).items.length;
+        try {
+          await catFill(def, target, had > 0 && target <= 160);
+        } catch (e) {}
+        await idleWait(200);
+      }
+    };
+    await Promise.all([worker(), worker(), worker()]);
+  };
+  await pass(160);
+  preload4k(72).catch(() => {});
+  await pass(360);
+}
+function catHeadHtml(title, sub, count) {
+  return '<div class="cat-head"><div class="cat-head-info">'
+    + '<div class="cat-tag">Lil Cine</div>'
+    + '<h1>' + esc(title) + '</h1>'
+    + '<p>' + esc(sub || '') + '</p></div>'
+    + '<div class="cat-count"><b>' + count + '</b><span>'
+    + (count === 1 ? 'título' : 'títulos') + '</span></div>'
+    + searchBtn('cine', 'Buscar filme, série ou dorama')
+    + '</div>';
+}
+async function renderCategory(el, key) {
+  const def = catByKey(key);
+  if (!def) return;
+  const token = ++feedToken;
+  view = 'cine';
+  document.querySelectorAll('.nav').forEach(b =>
+    b.classList.toggle('on', b.dataset.view === 'cine'));
+  closeSearch();
+  el.onscroll = null;
+  el.scrollTop = 0;
+  const entry = catEntry(key);
+  let shown = 0;
+  el.innerHTML = catHeadHtml(def.label, def.sub,
+      entry.items.length)
+    + '<div class="cine-grid cat-grid" id="cat-grid"></div>'
+    + (entry.items.length ? ''
+      : '<div class="loading">Carregando ' + esc(def.label)
+        + '…</div>');
+  const grid = el.querySelector('#cat-grid');
+  const countEl = el.querySelector('.cat-count b');
+  const drawMore = () => {
+    const slice = entry.items.slice(shown, shown + 60)
+      .map(it => ptPrepare(Object.assign({}, it)));
+    if (!slice.length) return 0;
+    slice.forEach(it => {
+      itemByKey[it.type + '|' + it.id] = it;
+    });
+    grid.insertAdjacentHTML('beforeend',
+      slice.map(cardHtml).join(''));
+    shown += slice.length;
+    bindCards(grid);
+    if (countEl) countEl.textContent = entry.items.length;
+    return slice.length;
+  };
+  drawMore();
+  let filling = false;
+  const ensure = async () => {
+    if (filling) return;
+    filling = true;
+    try {
+      const before = entry.items.length;
+      await catFill(def, Math.max(320, shown + 180),
+        before === 0 ? false : false);
+      if (token !== feedToken || view !== 'cine') return;
+      const loading = el.querySelector('.loading');
+      if (loading && entry.items.length) loading.remove();
+      drawMore();
+    } catch (e) {} finally { filling = false; }
+  };
+  ensure();
+  el.onscroll = () => {
+    if (token !== feedToken) return;
+    if (el.scrollTop + el.clientHeight
+        > el.scrollHeight - 900) {
+      if (!drawMore()) ensure();
+      else if (shown > entry.items.length - 120) ensure();
+    }
+  };
+}
+
+/* ---------- categoria 4K ----------
+   So entra filme com fonte 2160p/4K confirmada nos addons
+   (rotulo da fonte). A conferencia comeca ao abrir o app, por
+   tras, sem mostrar nada; apertar em 4K abre de cara com os
+   confirmados (semente embutida + cache deste PC). */
+const SEED_4K = [{"id":"tt4154796","type":"movie","title":"Avengers: Endgame","origTitle":"Avengers: Endgame","poster":"https://images.metahub.space/poster/small/tt4154796/img","backdrop":"https://images.metahub.space/background/medium/tt4154796/img","genres":["Action","Adventure","Sci-Fi"],"year":"2019","rating":8.4,"imdbId":"tt4154796","syn":"After the devastating events of Avengers: Infinity War (2018), the universe is in ruins. With the help of remaining allies, the Avengers assemble once more in order to reverse Thanos' actions and restore balance to the u","has4k":true},{"id":"tt26657236","type":"movie","title":"Backrooms","origTitle":"Backrooms","poster":"https://images.metahub.space/poster/small/tt26657236/img","backdrop":"https://images.metahub.space/background/medium/tt26657236/img","genres":["Horror","Sci-Fi","Thriller"],"year":"2026","rating":6.7,"imdbId":"tt26657236","syn":"Clark, an angry architect, chases the source of impossible power failures when a glowing gap opens in his basement, but the yellow maze beyond it threatens his sanity, his friends, and Mary.","has4k":true},{"id":"tt4481414","type":"movie","title":"Gifted","origTitle":"Gifted","poster":"https://images.metahub.space/poster/small/tt4481414/img","backdrop":"https://images.metahub.space/background/medium/tt4481414/img","genres":["Drama"],"year":"2017","rating":7.6,"imdbId":"tt4481414","syn":"Frank, a single man raising his child prodigy niece Mary, is drawn into a custody battle with his mother.","has4k":true},{"id":"tt32261958","type":"movie","title":"Verity","origTitle":"Verity","poster":"https://images.metahub.space/poster/small/tt32261958/img","backdrop":"https://images.metahub.space/background/medium/tt32261958/img","genres":["Crime","Drama","Mystery"],"year":"2026","rating":0,"imdbId":"tt32261958","syn":"Lowen Ashleigh gets hired by Jeremy Crawford to ghostwrite novels for his bestselling author wife Verity, who's unable to finish after an accident. Lowen uncovers Verity's disturbing truths while residing at the Crawford","has4k":true},{"id":"tt14413964","type":"movie","title":"Steps","origTitle":"Steps","poster":"https://images.metahub.space/poster/small/tt14413964/img","backdrop":"https://images.metahub.space/background/medium/tt14413964/img","genres":["Animation","Adventure","Comedy"],"year":"2026","rating":0,"imdbId":"tt14413964","syn":"Blamed for magical mischief at the Royal Ball, stepsister Lilith turns her sister into a frog. She must work with Cinderella and a troll to save the kingdom and prove villains deserve happy endings too.","has4k":true},{"id":"tt20969586","type":"movie","title":"Thunderbolts*","origTitle":"Thunderbolts*","poster":"https://images.metahub.space/poster/small/tt20969586/img","backdrop":"https://images.metahub.space/background/medium/tt20969586/img","genres":["Action","Adventure","Crime"],"year":"2025","rating":7.1,"imdbId":"tt20969586","syn":"After finding themselves ensnared in a death trap, an unconventional team of antiheroes must go on a dangerous mission that will force them to confront the darkest corners of their pasts.","has4k":true},{"id":"tt4729430","type":"movie","title":"Klaus","origTitle":"Klaus","poster":"https://images.metahub.space/poster/small/tt4729430/img","backdrop":"https://images.metahub.space/background/medium/tt4729430/img","genres":["Animation","Adventure","Comedy"],"year":"2019","rating":8.2,"imdbId":"tt4729430","syn":"A simple act of kindness always sparks another, even in a frozen, faraway place. When Smeerensburg's new postman, Jesper, befriends toymaker Klaus, their gifts melt an age-old feud and deliver a sleigh full of holiday tr","has4k":true},{"id":"tt0338348","type":"movie","title":"The Polar Express","origTitle":"The Polar Express","poster":"https://images.metahub.space/poster/small/tt0338348/img","backdrop":"https://images.metahub.space/background/medium/tt0338348/img","genres":["Animation","Adventure","Family"],"year":"2004","rating":6.6,"imdbId":"tt0338348","syn":"On Christmas Eve, a young boy embarks on a magical adventure to the North Pole on the Polar Express, while learning about friendship, bravery, and the spirit of Christmas.","has4k":true},{"id":"tt34379051","type":"movie","title":"By Any Means","origTitle":"By Any Means","poster":"https://images.metahub.space/poster/small/tt34379051/img","backdrop":"https://images.metahub.space/background/medium/tt34379051/img","genres":["Action","Crime","Thriller"],"year":"2026","rating":0,"imdbId":"tt34379051","syn":"A notorious mafia hitman and a young Black FBI agent team up to investigate the murders of civil rights leaders in 1966 Mississippi.","has4k":true},{"id":"tt0111161","type":"movie","title":"The Shawshank Redemption","origTitle":"The Shawshank Redemption","poster":"https://images.metahub.space/poster/small/tt0111161/img","backdrop":"https://images.metahub.space/background/medium/tt0111161/img","genres":["Drama"],"year":"1994","rating":9.3,"imdbId":"tt0111161","syn":"After a banker is sentenced to life in Shawshank Prison, he forms an unlikely friendship with a seasoned inmate and clings to hope amid cruelty and corruption.","has4k":true},{"id":"tt3850590","type":"movie","title":"Krampus","origTitle":"Krampus","poster":"https://images.metahub.space/poster/small/tt3850590/img","backdrop":"https://images.metahub.space/background/medium/tt3850590/img","genres":["Comedy","Fantasy","Horror"],"year":"2015","rating":6.2,"imdbId":"tt3850590","syn":"A boy who has a bad Christmas accidentally summons a festive demon to his family home.","has4k":true},{"id":"tt14849194","type":"movie","title":"The Holdovers","origTitle":"The Holdovers","poster":"https://images.metahub.space/poster/small/tt14849194/img","backdrop":"https://images.metahub.space/background/medium/tt14849194/img","genres":["Comedy","Drama"],"year":"2023","rating":7.9,"imdbId":"tt14849194","syn":"In 1970, a curmudgeonly history teacher at a New England boarding school remains on campus during Christmas break to supervise held over students, and ends up forming an unlikely bond with a brainy but damaged troublemak","has4k":true},{"id":"tt32547691","type":"movie","title":"Pressure","origTitle":"Pressure","poster":"https://images.metahub.space/poster/small/tt32547691/img","backdrop":"https://images.metahub.space/background/medium/tt32547691/img","genres":["Drama","History","Thriller"],"year":"2026","rating":7.3,"imdbId":"tt32547691","syn":"In the tense 72 hours before D-Day, General Dwight D. Eisenhower and Captain James Stagg face an impossible choice--launch the most dangerous seaborne invasion in history or risk losing the war altogether.","has4k":true},{"id":"tt1951264","type":"movie","title":"The Hunger Games: Catching Fire","origTitle":"The Hunger Games: Catching Fire","poster":"https://images.metahub.space/poster/small/tt1951264/img","backdrop":"https://images.metahub.space/background/medium/tt1951264/img","genres":["Action","Adventure","Romance"],"year":"2013","rating":7.5,"imdbId":"tt1951264","syn":"Katniss Everdeen and Peeta Mellark become targets of the Capitol after their victory in the 74th Hunger Games sparks a rebellion in the Districts of Panem.","has4k":true},{"id":"tt0241527","type":"movie","title":"Harry Potter and the Sorcerer's Stone","origTitle":"Harry Potter and the Sorcerer's Stone","poster":"https://images.metahub.space/poster/small/tt0241527/img","backdrop":"https://images.metahub.space/background/medium/tt0241527/img","genres":["Adventure","Family","Fantasy"],"year":"2001","rating":7.7,"imdbId":"tt0241527","syn":"An orphaned boy enrolls in a school of wizardry, where he learns the truth about himself, his family and the terrible evil that haunts the magical world.","has4k":true},{"id":"tt33071426","type":"movie","title":"The Drama","origTitle":"The Drama","poster":"https://images.metahub.space/poster/small/tt33071426/img","backdrop":"https://images.metahub.space/background/medium/tt33071426/img","genres":["Comedy","Drama","Romance"],"year":"2026","rating":7.1,"imdbId":"tt33071426","syn":"A happily-engaged couple is put to the test when an unexpected turn sends their wedding week off the rails.","has4k":true},{"id":"tt11378946","type":"movie","title":"Michael","origTitle":"Michael","poster":"https://images.metahub.space/poster/small/tt11378946/img","backdrop":"https://images.metahub.space/background/medium/tt11378946/img","genres":["Biography","Drama","History"],"year":"2026","rating":7.3,"imdbId":"tt11378946","syn":"The early life of musician Michael Jackson, from the discovery of his talent as the lead of the Jackson Five to the artist whose creative ambition fueled a pursuit to become the biggest entertainer in the world.","has4k":true},{"id":"tt27369017","type":"movie","title":"Hope","origTitle":"Hope","poster":"https://images.metahub.space/poster/small/tt27369017/img","backdrop":"https://images.metahub.space/background/medium/tt27369017/img","genres":["Action","Drama","Horror"],"year":"2026","rating":6.9,"imdbId":"tt27369017","syn":"A mysterious discovery is made on the outskirts of the remote harbor town. The residents find themselves in a desperate fight for survival against something they have never encountered before.","has4k":true},{"id":"tt34385689","type":"movie","title":"Paper Tiger","origTitle":"Paper Tiger","poster":"https://images.metahub.space/poster/small/tt34385689/img","backdrop":"https://images.metahub.space/background/medium/tt34385689/img","genres":["Crime","Drama","Thriller"],"year":"2026","rating":7,"imdbId":"tt34385689","syn":"Two brothers pursue the American Dream but get entangled in a dangerous Russian mafia scheme that terrorizes their family, testing their bond as betrayal becomes possible.","has4k":true},{"id":"tt0120737","type":"movie","title":"The Lord of the Rings: The Fellowship of the Ring","origTitle":"The Lord of the Rings: The Fellowship of the Ring","poster":"https://images.metahub.space/poster/small/tt0120737/img","backdrop":"https://images.metahub.space/background/medium/tt0120737/img","genres":["Adventure","Drama","Fantasy"],"year":"2001","rating":8.9,"imdbId":"tt0120737","syn":"A meek Hobbit from the Shire and eight companions set out on a journey to destroy the powerful One Ring and save Middle-earth from the Dark Lord Sauron.","has4k":true},{"id":"tt37267166","type":"movie","title":"The Hunchback, Soul of Paris","origTitle":"The Hunchback, Soul of Paris","poster":"https://images.metahub.space/poster/small/tt37267166/img","backdrop":"https://images.metahub.space/background/medium/tt37267166/img","genres":["Drama"],"year":"2026","rating":0,"imdbId":"tt37267166","syn":"As cholera threatens to ravage the city of Paris in 1830, a hunchback hunted for medical experiments is caught between political turmoil and impossible love.","has4k":true},{"id":"tt0816692","type":"movie","title":"Interstellar","origTitle":"Interstellar","poster":"https://images.metahub.space/poster/small/tt0816692/img","backdrop":"https://images.metahub.space/background/medium/tt0816692/img","genres":["Adventure","Sci-Fi"],"year":"2014","rating":8.7,"imdbId":"tt0816692","syn":"In a dystopian future where Earth has become near-uninhabitable, a team of astronauts embark on a mission to find a new home for humanity.","has4k":true},{"id":"tt37281055","type":"movie","title":"Buddy","origTitle":"Buddy","poster":"https://images.metahub.space/poster/small/tt37281055/img","backdrop":"https://images.metahub.space/background/medium/tt37281055/img","genres":["Fantasy","Horror","Thriller"],"year":"2026","rating":6.6,"imdbId":"tt37281055","syn":"A brave girl and her friends must escape a kids television show.","has4k":true},{"id":"tt33095251","type":"movie","title":"Tony","origTitle":"Tony","poster":"https://images.metahub.space/poster/small/tt33095251/img","backdrop":"https://images.metahub.space/background/medium/tt33095251/img","genres":["Biography","Comedy","Drama"],"year":"2026","rating":7.6,"imdbId":"tt33095251","syn":"A 19-year-old Anthony Bourdain travels to Provincetown and stumbles into the chaotic world of a restaurant kitchen, setting off a summer that will shape the course of his life.","has4k":true}];
+let fourKCache = {};
+try { fourKCache = JSON.parse(
+  localStorage.getItem('pc_4k_cache') || '{}'); } catch (e) {}
+let fourKItems = [];
+try { fourKItems = JSON.parse(
+  localStorage.getItem('pc_4k_items') || '[]'); } catch (e) {}
+if (!Array.isArray(fourKItems)) fourKItems = [];
+SEED_4K.forEach(it => {
+  if (!fourKItems.some(x => itemDedupeKey(x)
+      === itemDedupeKey(it))) fourKItems.push(it);
+  fourKCache[it.imdbId || it.id] = { ok: true, at: Date.now() };
+});
+function save4kCache() {
+  const keys = Object.keys(fourKCache);
+  if (keys.length > 900) keys.slice(0, keys.length - 900)
+    .forEach(k => delete fourKCache[k]);
+  try {
+    localStorage.setItem('pc_4k_cache',
+      JSON.stringify(fourKCache));
+    localStorage.setItem('pc_4k_items',
+      JSON.stringify(fourKItems.slice(0, 240)));
+  } catch (e) {}
+}
+async function has4k(it) {
+  const id = it.imdbId || it.id;
+  const hit = fourKCache[id];
+  if (hit && Date.now() - hit.at
+      < (hit.ok ? 7 : 1) * 24 * 3600 * 1000)
+    return !!hit.ok;
+  /* HdHub primeiro (rotula 4K de verdade) e corrida: o
+     primeiro addon que confirmar encerra, sem esperar todos. */
+  const addons = addonList()
+    .filter(a => a.name !== 'AnimesFHD')
+    .sort((a, b) => (b.name === 'HdHub') - (a.name === 'HdHub'));
+  let answered = 0;
+  const jobs = addons.map(async addon => {
+    const o = await getJson(addon.base + '/stream/movie/'
+      + encodeURIComponent(id) + '.json', 8000);
+    if (o) answered++;
+    const ok = ((o && o.streams) || []).some(st => st.url
+      && /(2160p?|4k|uhd)/.test(norm((st.name || '') + ' '
+        + (st.title || '') + ' ' + (st.description || ''))));
+    if (ok) return true;
+    throw new Error('sem 4k');
+  });
+  let ok = false;
+  try { ok = await Promise.any(jobs); } catch (e) { ok = false; }
+  if (ok || answered > 0) {
+    fourKCache[id] = { ok, at: Date.now() };
+    save4kCache();
+  }
+  return ok;
+}
+let fourKPreloadStarted = false, fourKSkip = 0;
+async function preload4k(target) {
+  target = target || 72;
+  if (fourKItems.length >= target && fourKPreloadStarted)
+    return;
+  fourKPreloadStarted = true;
+  const seen = new Set(fourKItems.map(itemDedupeKey));
+  while (fourKItems.length < target && fourKSkip <= 600) {
+    while (mediaBusy()) await idleWait(1500);
+    const pool = (await catalog('movie', '', fourKSkip)
+      .catch(() => []))
+      .filter(it => !seen.has(itemDedupeKey(it)));
+    fourKSkip += 50;
+    if (!pool.length) break;
+    /* Seis conferencias por vez, cedendo pra interface. */
+    for (let i = 0; i < pool.length
+        && fourKItems.length < target; i += 6) {
+      const batch = pool.slice(i, i + 6);
+      const oks = await Promise.all(batch.map(has4k));
+      batch.forEach((it, j) => {
+        if (!oks[j]) return;
+        it.has4k = true;
+        seen.add(itemDedupeKey(it));
+        fourKItems.push(compactItem(it));
+      });
+      save4kCache();
+      await idleWait(120);
+    }
+  }
+}
+async function render4k(el) {
+  const token = ++feedToken;
+  view = 'cine';
+  document.querySelectorAll('.nav').forEach(b =>
+    b.classList.toggle('on', b.dataset.view === 'cine'));
+  closeSearch();
+  el.onscroll = null;
+  el.scrollTop = 0;
+  let shown = 0;
+  el.innerHTML = catHeadHtml('Filmes em 4K',
+      'Só filmes com fonte 4K (2160p) confirmada nas fontes',
+      fourKItems.length)
+    + '<div class="cine-grid cat-grid" id="k4-grid"></div>';
+  const grid = el.querySelector('#k4-grid');
+  const countEl = el.querySelector('.cat-count b');
+  const drawMore = () => {
+    const slice = fourKItems.slice(shown, shown + 60)
+      .map(it => ptPrepare(Object.assign({}, it,
+        { has4k: true })));
+    if (!slice.length) return 0;
+    slice.forEach(it => {
+      itemByKey[it.type + '|' + it.id] = it;
+    });
+    grid.insertAdjacentHTML('beforeend',
+      slice.map(cardHtml).join(''));
+    shown += slice.length;
+    bindCards(grid);
+    if (countEl) countEl.textContent = fourKItems.length;
+    return slice.length;
+  };
+  drawMore();
+  preload4k(120).then(() => {
+    if (token === feedToken && view === 'cine') drawMore();
+  }).catch(() => {});
+  el.onscroll = () => {
+    if (token !== feedToken) return;
+    if (el.scrollTop + el.clientHeight
+        > el.scrollHeight - 900) {
+      if (!drawMore())
+        preload4k(fourKItems.length + 48).then(() => {
+          if (token === feedToken) drawMore();
+        }).catch(() => {});
+    }
+  };
 }
 
 /* ---------- detalhe ---------- */
@@ -1155,13 +1714,16 @@ async function openDetail(it, autoplay) {
   localize(it, () => { if (detailItem === it) draw(); });
   if (it.type === 'series') {
     const metaId = it.imdbId || it.id;
-    const o = await getJson(
-      'https://v3-cinemeta.strem.io/meta/series/'
-      + encodeURIComponent(metaId) + '.json', 15000);
+    const metaUrl = String(it.id || '').startsWith('afhd:')
+      ? 'https://animesfhd.net/stremio/meta/series/'
+        + encodeURIComponent(it.id) + '.json'
+      : 'https://v3-cinemeta.strem.io/meta/series/'
+        + encodeURIComponent(metaId) + '.json';
+    const o = await getJson(metaUrl, 15000);
     const vids = (o && o.meta && o.meta.videos) || [];
     detailEps = vids.map(v => ({
-      season: v.season, episode: v.episode || v.number,
-      name: v.name || '', thumb: v.thumbnail || '',
+      season: v.season || 1, episode: v.episode || v.number,
+      name: v.name || v.title || '', thumb: v.thumbnail || '',
       overview: looksPt(v.overview || v.description)
         ? (v.overview || v.description) : '',
     })).filter(e => e.season > 0 && e.episode > 0)
@@ -1227,41 +1789,116 @@ function watchChoice(it, season, episode) {
 }
 
 /* ---------- fontes (addons PT-BR + addons da conta) ---------- */
+/* Fontes embutidas: entram sozinhas, ocultas nos Ajustes.
+   AnimesFHD (17/12): manifest publico sem conta, anime dublado
+   conferido; IDs proprios afhd:, casa por titulo em fetchSources. */
+const BUILTIN_ADDONS = [
+  { name: 'King Cine', base: 'https://king-cine.onrender.com' },
+  { name: 'AnimesFHD', base: 'https://animesfhd.net/stremio' },
+  { name: 'FenixFlix', base: 'https://fenixflix.fenixhub.online',
+    dubbedOnly: true },
+  { name: 'Kydra Web',
+    base: 'https://kydra-web-addon-ljv0.onrender.com' },
+  { name: 'Nika (anime dublado)',
+    base: 'https://b4b91c1c2864-nika.baby-beamup.club',
+    dubbedOnly: true },
+  { name: 'HdHub', base: 'https://hdhub.thevolecitor.qzz.io' },
+  { name: 'Brazuca',
+    base: 'https://94c8cb9f702d-brazuca-torrents.baby-beamup.club' },
+  { name: 'MediaFusion', base: 'https://mediafusion.elfhosted.com' },
+];
+/* Addons que exigem link pessoal: nao da pra embutir. */
+const PERSONAL_ADDONS = [
+  { name: 'FrostStream', desc: 'Filmes e séries dublados PT-BR',
+    get: 'https://froststream.cc', dubbedOnly: true },
+  { name: 'Sessão Fechada',
+    desc: 'Filmes e séries dublados, acesso grátis',
+    get: 'https://sessaofechada.duckdns.org', dubbedOnly: true },
+  { name: 'BXStream', desc: 'Filmes e séries em português',
+    get: 'https://bxstream.fun/configure' },
+  { name: 'PenguPlay', desc: 'Reserva legendada/original',
+    get: 'https://pengu.uk/configure' },
+  { name: 'Flix-Streams', desc: 'Reserva legendada/original',
+    get: 'https://flixnest.app/flix-streams/configure' },
+  { name: 'NoirPlus', desc: 'Filme, série, anime e dorama' },
+  { name: 'FastCine', desc: 'Filmes e séries dublados PT-BR',
+    dubbedOnly: true },
+];
+function addonBase(u) {
+  return String(u || '').replace(/\/manifest\.json$/, '')
+    .replace(/\/+$/, '');
+}
 function addonList() {
   const out = [];
   const rd = String(P.get('rd_token', '') || '').trim();
   if (rd) out.push({ name: 'Torrentio/RD',
     base: 'https://torrentio.strem.fun/realdebrid=' + rd });
   const fromAccount = P.getJson('addons_v2', null);
-  if (Array.isArray(fromAccount) && fromAccount.length) {
-    fromAccount.filter(a => a && a.base && a.enabled !== false)
-      .forEach(a => out.push({ name: a.name || 'Addon',
-        base: String(a.base).replace(/\/manifest\.json$/, '')
-          .replace(/\/+$/, ''),
-        dubbedOnly: !!a.dubbedOnly }));
-  } else {
-    out.push(
-      { name: 'King Cine', base: 'https://king-cine.onrender.com' },
-      { name: 'FenixFlix', base: 'https://fenixflix.fenixhub.online',
-        dubbedOnly: true },
-      { name: 'Kydra Web',
-        base: 'https://kydra-web-addon-ljv0.onrender.com' },
-      { name: 'Nika (anime dublado)',
-        base: 'https://b4b91c1c2864-nika.baby-beamup.club',
-        dubbedOnly: true },
-      { name: 'HdHub', base: 'https://hdhub.thevolecitor.qzz.io' },
-      { name: 'Brazuca',
-        base: 'https://94c8cb9f702d-brazuca-torrents.baby-beamup.club' },
-      { name: 'MediaFusion',
-        base: 'https://mediafusion.elfhosted.com' });
-  }
+  const account = Array.isArray(fromAccount) ? fromAccount : [];
+  const disabledBases = new Set(account
+    .filter(a => a && a.builtin && a.enabled === false)
+    .map(a => addonBase(a.base)));
+  BUILTIN_ADDONS.forEach(a => {
+    if (!disabledBases.has(a.base)) out.push({ ...a });
+  });
+  account.filter(a => a && a.base && !a.builtin
+      && a.enabled !== false)
+    .forEach(a => out.push({ name: a.name || 'Addon',
+      base: addonBase(a.base), dubbedOnly: !!a.dubbedOnly }));
   const extraRaw = String(P.get('extra_manifests', '')
     || P.get('pc_extra_addon', '') || '');
-  extraRaw.split(/[\n,]/).map(s => s.trim()).filter(Boolean)
-    .forEach((u, i) => out.push({ name: 'Addon extra' + (i ? ' ' + (i + 1) : ''),
-      base: u.replace(/\/manifest\.json$/, '').replace(/\/+$/, '') }));
+  extraRaw.split(/[\n,]/).map(x => x.trim()).filter(Boolean)
+    .forEach((u, i) => out.push({
+      name: 'Addon extra' + (i ? ' ' + (i + 1) : ''),
+      base: addonBase(u) }));
   const seen = new Set();
   return out.filter(a => !seen.has(a.base) && seen.add(a.base));
+}
+/* Instala addon colado (generico ou de link pessoal), conferindo
+   o manifest antes. Embutido nao instala de novo. */
+async function installAddonLink(raw, forced) {
+  const base = addonBase(String(raw || '').trim()
+    .replace(/^stremio:\/\//, 'https://'));
+  if (!/^https?:\/\//.test(base)) {
+    toast('Cole o link inteiro do addon.'); return false;
+  }
+  toast('Conferindo addon…');
+  const m = await getJson(base + '/manifest.json', 20000);
+  if (!m || !m.name) {
+    toast(forced ? 'Link do ' + forced.name
+        + ' não respondeu. Gere de novo e cole inteiro.'
+      : 'Esse link não respondeu. Confira e tente de novo.');
+    return false;
+  }
+  if (m.behaviorHints && m.behaviorHints.configurationRequired) {
+    toast(forced ? 'Esse é o link público do ' + forced.name
+        + '. Gere seu link pessoal configurado e cole ele aqui.'
+      : 'Esse addon pede configuração: gere o link configurado '
+        + 'na página dele e cole aqui.');
+    return false;
+  }
+  if (BUILTIN_ADDONS.some(a => a.base === base)) {
+    toast('Esse já vem no app, não precisa instalar.');
+    return false;
+  }
+  const list = P.getJson('addons_v2', []);
+  const arr = Array.isArray(list) ? list : [];
+  const name = forced ? forced.name : m.name;
+  const entry = { name, base, enabled: true,
+    updatedAt: Date.now(),
+    dubbedOnly: !!(forced && forced.dubbedOnly),
+    version: m.version || '',
+    catalogs: (m.catalogs || []).length,
+    types: (m.types || []).join(','),
+    logo: m.logo || '' };
+  const idx = arr.findIndex(a => a && !a.builtin
+    && (addonBase(a.base) === base
+      || (forced && a.name === forced.name)));
+  if (idx >= 0) arr[idx] = entry; else arr.push(entry);
+  P.set('addons_v2', arr);
+  toast(name + (idx >= 0
+    ? ' atualizado com seu novo link' : ' instalado'));
+  return true;
 }
 function sourceInfo(st, addon) {
   const label = norm((st.name || '') + ' ' + (st.title || '')
@@ -1274,6 +1911,9 @@ function sourceInfo(st, addon) {
     || (!dubbed && !spanish);
   let s = 0;
   if (dubbed) s += 100;
+  const org = norm(addon.name || '');
+  if (org.includes('king')) s += 30;
+  else if (org.includes('animesfhd')) s += 28;
   if (/2160|4k/.test(label)) s += 12;
   else if (/1080/.test(label)) s += 16;
   else if (/720/.test(label)) s += 8;
@@ -1283,6 +1923,59 @@ function sourceInfo(st, addon) {
   if (/\.m3u8|hls/.test(label)) s += 6;
   if (/cam|tsrip|hdcam/.test(label)) s -= 60;
   return { score: spanish ? -999 : s, dubbed, subbed };
+}
+/* AnimesFHD usa IDs proprios (afhd:): casa o titulo no catalogo
+   dele (dublado primeiro), pega o episodio no meta e a fonte. */
+async function animesFhdSources(it, season, episode, mode) {
+  const base = 'https://animesfhd.net/stremio';
+  const addon = { name: 'AnimesFHD' };
+  const toSrc = o => ((o && o.streams) || [])
+    .filter(st => st.url && /^https?:/.test(st.url))
+    .map(st => {
+      const info = sourceInfo(st, addon);
+      return { url: st.url, origin: 'AnimesFHD',
+        label: String(st.name || 'AnimesFHD').replace(/\n/g, ' ')
+          + (st.title ? ' · ' + String(st.title).split('\n')[0] : ''),
+        score: info.score, dubbed: info.dubbed,
+        subbed: info.subbed };
+    }).filter(x => x.score > -900);
+  try {
+    let metaId = String(it.id || '').startsWith('afhd:')
+      ? it.id : null;
+    if (!metaId) {
+      const titles = [it.origTitle, it.title].filter(Boolean);
+      const cat = it.type === 'series' ? 'afhd-populares'
+        : 'afhd-filmes';
+      for (const t of titles) {
+        const o = await getJson(base + '/catalog/' + it.type + '/'
+          + cat + '/search=' + encodeURIComponent(t) + '.json',
+          15000);
+        const metas = (o && o.metas) || [];
+        const clean = x => norm(String(x || '')
+          .replace(/\((dublado|legendado)\)/gi, ''));
+        const want = clean(t);
+        const matches = metas.filter(m => clean(m.name) === want);
+        const pick = matches.find(m => mode === 'subbed'
+            ? /legendado/i.test(m.name || '')
+            : /dublado/i.test(m.name || ''))
+          || matches[0];
+        if (pick) { metaId = pick.id; break; }
+      }
+      if (!metaId) return [];
+    }
+    if (it.type !== 'series')
+      return toSrc(await getJson(base + '/stream/movie/'
+        + encodeURIComponent(metaId) + '.json', 20000));
+    const meta = await getJson(base + '/meta/series/'
+      + encodeURIComponent(metaId) + '.json', 20000);
+    const vids = (meta && meta.meta && meta.meta.videos) || [];
+    const ep = vids.find(v => (v.season || 1) === season
+      && (v.episode || v.number) === episode)
+      || vids.find(v => (v.episode || v.number) === episode);
+    if (!ep || !ep.id) return [];
+    return toSrc(await getJson(base + '/stream/series/'
+      + encodeURIComponent(ep.id) + '.json', 20000));
+  } catch (e) { return []; }
 }
 async function fetchSources(it, season, episode, mode) {
   await localize(it);
@@ -1303,6 +1996,7 @@ async function fetchSources(it, season, episode, mode) {
           subbed: info.subbed };
       }).filter(s => s.score > -900);
   });
+  jobs.push(animesFhdSources(it, season, episode, mode));
   let all = (await Promise.all(jobs)).flat();
   if (mode === 'dubbed') {
     const d = all.filter(s => s.dubbed);
@@ -1766,83 +2460,250 @@ function closePlayer() {
   playCtx = null;
   $('#player').classList.add('hidden');
   if (document.fullscreenElement) document.exitFullscreen();
-  if (view === 'home' || view === 'library' || view === 'cine')
+  if (view === 'library' || view === 'cine')
     setView(view);
 }
 
-/* ---------- TV ao vivo ---------- */
+/* ---------- TV ao vivo (desktop) ----------
+   Mesmas fontes do Android: Brasil, Portugues e Portugal
+   (iptv-org), Samsung TV Plus Brasil, LG Channels Brasil (so
+   os BR da lista mundial) e Pluto TV Brasil. Todos os canais
+   aparecem: nada de corte em 300. Menu pensado pra desktop:
+   categorias a esquerda com contagem, busca e ordenacao no
+   topo, grade de canais a direita. */
 const TV_LISTS = [
-  ['Brasil', 'https://iptv-org.github.io/iptv/countries/br.m3u'],
-  ['Samsung TV Plus Brasil', 'https://apsattv.com/ssungbra.m3u'],
-  ['LG Channels', 'https://apsattv.com/lg.m3u'],
-  ['Português', 'https://iptv-org.github.io/iptv/languages/por.m3u'],
+  { label: 'Brasil', group: '',
+    url: 'https://iptv-org.github.io/iptv/countries/br.m3u' },
+  { label: 'Português', group: '',
+    url: 'https://iptv-org.github.io/iptv/languages/por.m3u' },
+  { label: 'Portugal', group: '',
+    url: 'https://iptv-org.github.io/iptv/countries/pt.m3u' },
+  { label: 'Samsung TV Plus Brasil',
+    group: 'Samsung TV Plus Brasil',
+    url: 'https://apsattv.com/ssungbra.m3u' },
+  { label: 'LG Channels Brasil', group: 'LG Channels Brasil',
+    url: 'https://apsattv.com/lg.m3u', filterBr: true },
 ];
-let tvChannels = null;
-function parseM3u(text, source) {
+const TV_CAT_PT = { General: 'Geral', Undefined: 'Geral',
+  Movies: 'Filmes', Entertainment: 'Variedades', News: 'Notícias',
+  Series: 'Séries', Kids: 'Infantil', Religious: 'Religioso',
+  Sports: 'Esportes', Education: 'Educação',
+  Documentary: 'Documentários', Music: 'Música',
+  Animation: 'Animação', Legislative: 'Legislativo',
+  Outdoor: 'Natureza', Lifestyle: 'Estilo de vida',
+  Comedy: 'Comédia', Business: 'Negócios', Cooking: 'Culinária',
+  Culture: 'Cultura', Family: 'Família', Travel: 'Viagem',
+  Weather: 'Tempo', Shop: 'Compras', Science: 'Ciência' };
+const tvCatPt = g => TV_CAT_PT[g] || g || 'Geral';
+function parseM3u(text, def) {
   const out = [];
   let name = '', logo = '', group = '';
-  text.split('\n').forEach(line => {
-    line = line.trim();
+  String(text || '').split('\n').forEach(raw => {
+    const line = raw.trim();
     if (line.startsWith('#EXTINF')) {
       name = line.slice(line.lastIndexOf(',') + 1).trim();
       logo = (line.match(/tvg-logo="([^"]*)"/) || [])[1] || '';
       group = (line.match(/group-title="([^"]*)"/) || [])[1] || '';
     } else if (/^https?:/.test(line) && name) {
-      out.push({ name, logo, group, url: line, source });
+      const isBr = name.includes('(BR)');
+      if (!def.filterBr || isBr) {
+        let clean = name.replace(/\s*\(\d+p\)/g, '')
+          .replace(/\s*\[[^\]]*\]/g, '')
+          .replace(/\s*\(BR\)\s*$/, '').trim();
+        if (def.group.startsWith('Samsung'))
+          clean = clean.replace(/^\d{3,5}\s+/, '');
+        if (clean === 'TV Globo Brasilia') clean = 'Globo';
+        out.push({ name: clean, logo,
+          group: def.group || tvCatPt(group.split(';')[0].trim()),
+          url: line.replace(
+            'cdn.live.br1.jmvstream.com/w/LVW-10801/LVW10801_Xvg4R0u57n/chunklist.m3u8',
+            'cdn.jmvstream.com/w/LVW-10801/LVW10801_Xvg4R0u57n/playlist.m3u8'),
+          source: def.label });
+      }
       name = ''; logo = ''; group = '';
     }
   });
   return out;
 }
-async function renderTv(el) {
-  el.innerHTML = '<h2 class="sec">TV ao vivo</h2>'
-    + '<div class="loading">Carregando canais…</div>';
-  if (!tvChannels) {
-    const lists = await Promise.all(TV_LISTS.map(async ([label, url]) =>
-      parseM3u(await getText(url, 25000), label)));
-    const seen = new Set();
-    tvChannels = lists.flat().filter(c => {
-      const k = norm(c.name) + '|' + c.url;
-      if (seen.has(k)) return false;
-      seen.add(k); return true;
+let plutoSess = null;
+async function plutoSessionPc() {
+  if (plutoSess && Date.now() < plutoSess.expiry - 300000)
+    return plutoSess;
+  const cid = P.get('pluto_client_id', '')
+    || (crypto.randomUUID ? crypto.randomUUID()
+      : String(Date.now()) + Math.random());
+  P.set('pluto_client_id', cid);
+  const q = new URLSearchParams({ appName: 'web',
+    appVersion: '9.0.0', deviceVersion: 'unknown',
+    deviceModel: 'web', deviceMake: 'chrome', deviceType: 'web',
+    clientID: cid, clientModelNumber: '1.0.0',
+    serverSideAds: 'false', constraints: '',
+    drmCapabilities: 'widevine:L3', blockingMode: '',
+    advertisingId: '',
+    sessionID: crypto.randomUUID ? crypto.randomUUID()
+      : String(Date.now()), userId: '' });
+  const boot = await getJson('https://boot.pluto.tv/v4/start?' + q,
+    20000);
+  if (!boot || !boot.sessionToken) throw new Error('pluto');
+  const srv = boot.servers || {};
+  plutoSess = { token: boot.sessionToken,
+    stitcher: srv.stitcher || '',
+    params: boot.stitcherParams || '',
+    channels: srv.channels
+      || 'https://service-channels.clusters.pluto.tv',
+    expiry: Date.now()
+      + Math.min(28800, boot.refreshInSec || 28800) * 1000 };
+  return plutoSess;
+}
+async function plutoChannelsPc() {
+  const sess = await plutoSessionPc();
+  const c = new AbortController();
+  const to = setTimeout(() => c.abort(), 20000);
+  try {
+    const r = await fetch(sess.channels + '/v2/guide/channels',
+      { signal: c.signal,
+        headers: { Authorization: 'Bearer ' + sess.token } });
+    if (!r.ok) return [];
+    const d = await r.json();
+    return (d.data || []).filter(o => o.id && o.name).map(o => {
+      let logo = '';
+      (o.images || []).forEach(im => {
+        if (im.url && !im.url.endsWith('.svg')
+            && (im.type === 'colorLogoPNG' || im.type === 'logo'))
+          logo = im.url;
+      });
+      return { name: o.name, logo, group: 'Pluto TV Brasil',
+        url: 'pluto-tv:' + o.id, source: 'Pluto TV Brasil' };
     });
-  }
+  } catch (e) { return []; } finally { clearTimeout(to); }
+}
+async function plutoChannelUrl(id) {
+  const sess = await plutoSessionPc();
+  return sess.stitcher + '/v2/stitch/hls/channel/'
+    + encodeURIComponent(id) + '/master.m3u8?'
+    + (sess.params ? sess.params + '&' : '')
+    + 'jwt=' + encodeURIComponent(sess.token)
+    + '&masterJWTPassthrough=true&includeExtendedEvents=true';
+}
+const TV_TOP = ['Globo', 'GloboNews', 'SBT', 'Record', 'Band',
+  'TV Cultura', 'Cultura', 'TV Brasil', 'CNN', 'Jovem Pan',
+  'RedeTV', 'Gazeta', 'Futura', 'Senado', 'Câmara'];
+const tvRank = c => {
+  const n = norm(c.name);
+  for (let i = 0; i < TV_TOP.length; i++)
+    if (n.includes(norm(TV_TOP[i]))) return i;
+  return 100;
+};
+let tvChannels = null, tvCat = 'Todos', tvSort = 'destaque';
+async function loadTvChannels() {
+  if (tvChannels) return tvChannels;
+  const lists = await Promise.all(TV_LISTS.map(async def =>
+    parseM3u(await getText(def.url, 25000), def))
+    .concat([plutoChannelsPc().catch(() => [])]));
+  const seen = new Set();
+  tvChannels = lists.flat().filter(c => {
+    if (!c.name || seen.has(c.url)) return false;
+    seen.add(c.url); return true;
+  });
+  return tvChannels;
+}
+async function renderTv(el) {
+  el.innerHTML = '<div class="view-head"><h2 class="sec">TV ao vivo</h2>'
+    + searchBtn('tv', 'Buscar canal') + '</div>'
+    + '<div class="loading">Carregando canais…</div>';
+  const all = await loadTvChannels();
   if (view !== 'tv') return;
-  const favs = P.getJson('tv_favorites', []);
   const draw = q => {
-    let items = tvChannels.filter(c =>
-      !q || norm(c.name + ' ' + c.group).includes(norm(q)));
-    items.sort((a, b) => (favs.includes(b.name) ? 1 : 0)
-      - (favs.includes(a.name) ? 1 : 0));
-    items = items.slice(0, 300);
-    el.innerHTML = '<h2 class="sec">TV ao vivo · '
-      + tvChannels.length + ' canais</h2>'
-      + '<div class="chan-grid">' + items.map(c =>
-        '<div class="chan" data-name="' + esc(c.name) + '">'
-        + (c.logo ? '<img loading="lazy" src="' + esc(c.logo)
-          + '" alt="" onerror="this.remove()">' : '')
-        + '<div><div class="ct">' + esc(c.name) + '</div>'
-        + '<div class="cs">' + esc(c.group || c.source)
-        + '</div></div>'
-        + '<button class="round-btn' + (favs.includes(c.name) ? ' on' : '')
-        + '" data-fav="1" title="Favoritar" style="margin-left:auto">'
+    const favs = P.getJson('tv_favorites', []);
+    const cats = new Map();
+    all.forEach(c => cats.set(c.group,
+      (cats.get(c.group) || 0) + 1));
+    const catNames = [...cats.keys()].sort((a, b) =>
+      cats.get(b) - cats.get(a) || a.localeCompare(b, 'pt-BR'));
+    let items = all.filter(c =>
+      (tvCat === 'Todos' || (tvCat === 'Favoritos'
+        ? favs.includes(c.name) : c.group === tvCat))
+      && (!q || norm(c.name + ' ' + c.group + ' ' + c.source)
+        .includes(norm(q))));
+    items = items.slice().sort((a, b) => tvSort === 'az'
+      ? a.name.localeCompare(b.name, 'pt-BR')
+      : (favs.includes(b.name) ? 1 : 0)
+        - (favs.includes(a.name) ? 1 : 0)
+        || tvRank(a) - tvRank(b)
+        || a.name.localeCompare(b.name, 'pt-BR'));
+    const sideBtn = (name, count) =>
+      '<button class="tv-cat' + (tvCat === name ? ' on' : '')
+      + '" data-cat="' + esc(name) + '"><span>' + esc(name)
+      + '</span><b>' + count + '</b></button>';
+    el.innerHTML = '<div class="tv-head"><h2 class="sec">TV ao vivo'
+      + '</h2><span class="muted">' + all.length
+      + ' canais</span>' + searchBtn('tv', 'Buscar canal')
+      + '<input id="tv-q" type="search" placeholder="Buscar canal…"'
+      + ' value="' + esc(q || '') + '">'
+      + '<select id="tv-sort"><option value="destaque"'
+      + (tvSort === 'destaque' ? ' selected' : '')
+      + '>Em destaque</option><option value="az"'
+      + (tvSort === 'az' ? ' selected' : '')
+      + '>A–Z</option></select></div>'
+      + '<div class="tv-layout"><aside class="tv-side">'
+      + sideBtn('Todos', all.length)
+      + (favs.length ? sideBtn('Favoritos',
+          all.filter(c => favs.includes(c.name)).length) : '')
+      + catNames.map(n => sideBtn(n, cats.get(n))).join('')
+      + '</aside><div class="tv-main">'
+      + '<div class="muted tv-count">' + items.length
+      + (items.length === 1 ? ' canal' : ' canais')
+      + (tvCat !== 'Todos' ? ' em ' + esc(tvCat) : '') + '</div>'
+      + '<div class="chan-grid">' + items.map((c, i) =>
+        '<div class="chan" data-i="' + i + '">'
+        + (c.logo ? '<img loading="lazy" decoding="async" src="'
+          + esc(c.logo) + '" alt="" onerror="this.remove()">'
+          : '<div class="chan-noimg">'
+            + esc(c.name.slice(0, 1).toUpperCase()) + '</div>')
+        + '<div class="chan-meta"><div class="ct">' + esc(c.name)
+        + '</div><div class="cs">' + esc(c.group) + ' · '
+        + esc(c.source) + '</div></div>'
+        + '<button class="round-btn'
+        + (favs.includes(c.name) ? ' on' : '')
+        + '" data-fav="1" title="Favoritar">'
         + icon(favs.includes(c.name) ? 'heartFill' : 'heart')
         + '</button></div>').join('') + '</div>'
       + (items.length ? '' : '<p class="muted">Nenhum canal '
-        + 'com esse nome.</p>');
+        + 'com esse nome.</p>')
+      + '</div></div>';
+    const input = el.querySelector('#tv-q');
+    input.oninput = () => {
+      const v = input.value, pos = input.selectionStart;
+      draw(v);
+      const n = el.querySelector('#tv-q');
+      n.focus(); n.setSelectionRange(pos, pos);
+    };
+    el.querySelector('#tv-sort').onchange = e => {
+      tvSort = e.target.value; draw(q);
+    };
+    el.querySelectorAll('.tv-cat').forEach(b =>
+      b.onclick = () => { tvCat = b.dataset.cat; draw(q); });
     el.querySelectorAll('.chan').forEach(ch => {
-      const c = tvChannels.find(x => x.name === ch.dataset.name);
-      ch.onclick = e => {
+      const c = items[Number(ch.dataset.i)];
+      ch.onclick = async e => {
         if (e.target.closest('[data-fav]')) {
           let f = P.getJson('tv_favorites', []);
           f = f.includes(c.name) ? f.filter(x => x !== c.name)
             : f.concat(c.name);
           P.set('tv_favorites', f);
-          renderTv(el);
+          draw(q);
           return;
         }
+        let url = c.url;
+        if (url.startsWith('pluto-tv:')) {
+          try { url = await plutoChannelUrl(url.slice(9)); }
+          catch (err) {
+            toast('Pluto TV não respondeu agora. Tente de novo.');
+            return;
+          }
+        }
         playCtx = { it: null, title: c.name, sources: [{
-          url: c.url, origin: c.source, label: c.name }],
+          url, origin: c.source, label: c.name }],
           at: 0, resume: 0, season: 0, episode: 0 };
         $('#player-src').innerHTML = '';
         openPlayerUi(c.name);
@@ -1862,6 +2723,7 @@ let shuffleOn = false, repeatMode = 0;
 let clipMode = false, onlyClips = false, clipUrl = '';
 let sleepAtMs = 0, sleepEndOfTrack = false, sleepTimerUi = 0;
 let crossfading = false, fadeNextAt = -1;
+let musicWantPlay = false; // intencao, igual Android
 const audios = () => [$('#audio-a'), $('#audio-b')];
 let activeAudio = 0;
 const audio = () => audios()[activeAudio];
@@ -1872,7 +2734,7 @@ const songImage = s => s.image || s.cover
 function songRow(s, i) {
   const playing = currentSong() && currentSong().id === s.id;
   return '<div class="song' + (playing ? ' playing' : '')
-    + '" data-i="' + i + '"><img loading="lazy" src="'
+    + '" data-i="' + i + '" data-song-id="' + esc(s.id) + '"><img loading="lazy" decoding="async" src="'
     + esc(songImage(s)) + '" alt=""><div><div class="st">'
     + esc(s.title) + '</div><div class="sa">' + esc(s.artist)
     + (s.album ? ' · ' + esc(s.album) : '') + '</div></div>'
@@ -1887,7 +2749,8 @@ function songRow(s, i) {
 function bindSongs(root, songs) {
   if (!root) return;
   root._songs = songs;
-  root.querySelectorAll('.song').forEach(row => {
+  root.querySelectorAll('.song:not([data-bound])').forEach(row => {
+    row.dataset.bound = '1';
     const s = songs[Number(row.dataset.i)];
     if (!s) return;
     row.onclick = e => {
@@ -1972,72 +2835,554 @@ async function musicForYou(limit, seenExtra) {
     { seen, limit: limit || 20, knownIds });
   return ranked;
 }
+/* ---------- musica estilo Spotify (opcao 1) ---------- */
+let musicTab = 'tudo', musicData = null, musicViewSeq = 0;
+const MUSIC_TABS = [['tudo', 'Tudo'], ['musica', 'Música'],
+  ['playlists', 'Playlists'], ['artistas', 'Artistas']];
+const MUSIC_GENRES = [
+  ['Hits Brasil', 'O que tá tocando agora', '#14532d'],
+  ['Trap brasileiro', 'Só as pesadas', '#1e3a5f'],
+  ['Funk', 'Pra agitar', '#7a1f3d'],
+  ['Sertanejo', 'Modão e universitário', '#8a5a12'],
+  ['Pagode', 'Roda de samba e pagode', '#7c2d12'],
+  ['Rock clássico', 'Pra variar', '#4c1d95']];
+function greeting() {
+  const h = new Date().getHours();
+  return h < 12 ? 'Bom dia' : h < 18 ? 'Boa tarde' : 'Boa noite';
+}
+const GRADS = ['#14532d', '#7a1f3d', '#1e3a5f', '#4c1d95',
+  '#8a5a12', '#7c2d12', '#0e5c36', '#123a6d'];
+function gradFor(name) {
+  let n = 0;
+  String(name || '').split('').forEach(c => { n += c.charCodeAt(0); });
+  return GRADS[n % GRADS.length];
+}
+function coverHtml(songs, name, cls) {
+  const imgs = [];
+  (songs || []).forEach(s => {
+    const u = songImage(s);
+    if (u && !imgs.includes(u)) imgs.push(u);
+  });
+  if (imgs.length >= 4 && !(cls || '').includes('tile'))
+    return '<div class="mcov collage ' + (cls || '') + '">'
+      + imgs.slice(0, 4).map(u => '<img loading="lazy" '
+        + 'decoding="async" src="' + esc(u) + '" alt="">').join('')
+      + '</div>';
+  if (imgs.length)
+    return '<div class="mcov ' + (cls || '') + '"><img loading="lazy" '
+      + 'decoding="async" src="' + esc(imgs[0]) + '" alt=""></div>';
+  return '<div class="mcov grad ' + (cls || '')
+    + '" style="background:linear-gradient(140deg,'
+    + gradFor(name) + ',#0b0b10)"><span class="mcov-ico">'
+    + esc(String(name || '?').split(' ').filter(Boolean)
+      .slice(0, 2).map(w => w[0]).join('').toUpperCase())
+    + '</span></div>';
+}
+function playBtnHtml() {
+  return '<button class="mplay" data-act="play" title="Tocar" '
+    + 'aria-label="Tocar">' + icon('play') + '</button>';
+}
+function songCard(s, i) {
+  const cur = currentSong();
+  const playing = cur && cur.id === s.id;
+  return '<article class="mcard' + (playing ? ' playing' : '')
+    + '" data-i="' + i + '" data-song-id="' + esc(s.id) + '">'
+    + '<div class="mcov-wrap">' + coverHtml([s], s.title)
+    + '<span class="eq" aria-hidden="true"><i></i><i></i><i></i></span>'
+    + playBtnHtml()
+    + '<button class="mmenu" data-act="menu" title="Mais opções" '
+    + 'aria-label="Mais opções">' + icon('queue') + '</button></div>'
+    + '<div class="mt" title="' + esc(s.title) + '">' + esc(s.title)
+    + '</div><div class="ma" title="' + esc(s.artist) + '">'
+    + esc(s.artist) + '</div></article>';
+}
+function bindSongCards(root, songs) {
+  if (!root) return;
+  root._songs = songs;
+  root.querySelectorAll('.mcard:not([data-bound])').forEach(card => {
+    card.dataset.bound = '1';
+    const s = songs[Number(card.dataset.i)];
+    if (!s) return;
+    card.onclick = e => {
+      const act = e.target.closest('[data-act]');
+      if (act && act.dataset.act === 'menu') { songMenu(s); return; }
+      const cur = currentSong();
+      if (cur && cur.id === s.id) { toggleMusicPlay(); return; }
+      playQueue(songs, Number(card.dataset.i), 'radio');
+    };
+  });
+  updateMusicUi();
+}
+function collectionCard(c, i) {
+  return '<article class="mcard pcard" data-ci="' + i
+    + '" data-key="' + esc(c.key || '') + '">'
+    + '<div class="mcov-wrap">' + coverHtml(c.songs, c.title)
+    + playBtnHtml() + '</div>'
+    + '<div class="mt" title="' + esc(c.title) + '">' + esc(c.title)
+    + '</div><div class="ma">' + esc(c.desc || '') + '</div></article>';
+}
+function artistCard(a, i) {
+  return '<article class="mcard acard2" data-ai="' + i + '">'
+    + '<div class="mcov-wrap round">'
+    + (a.image
+      ? '<div class="mcov round"><img loading="lazy" decoding="async" '
+        + 'src="' + esc(a.image) + '" alt=""></div>'
+      : '<div class="mcov grad round" style="background:'
+        + 'linear-gradient(140deg,' + gradFor(a.name)
+        + ',#0b0b10)"><span class="mcov-ico">' + icon('mic')
+        + '</span></div>')
+    + playBtnHtml() + '</div>'
+    + '<div class="mt" title="' + esc(a.name) + '">' + esc(a.name)
+    + '</div><div class="ma">Artista</div></article>';
+}
+function musicSection(title, inner, moreIdx) {
+  if (!inner) return '';
+  return '<section class="msec"><div class="msec-head"><h2 class="sec">'
+    + esc(title) + '</h2>'
+    + (moreIdx != null
+      ? '<button class="mmore" data-more="' + moreIdx
+        + '">Mostrar tudo</button>' : '')
+    + '</div>' + inner + '</section>';
+}
+const songRowCards = (songs, id) =>
+  '<div class="mrow" id="' + id + '">'
+  + songs.map((s, i) => songCard(s, i)).join('') + '</div>';
+const songGridCards = (songs, id) =>
+  '<div class="mgrid" id="' + id + '">'
+  + songs.map((s, i) => songCard(s, i)).join('') + '</div>';
+
+function musicArtists(data) {
+  const map = new Map();
+  const add = (s, w) => {
+    if (!s || !s.artist) return;
+    const name = R.cleanArtist(s.artist);
+    const k = norm(name);
+    if (!k || k.length < 2) return;
+    const cur = map.get(k) || { name, image: songImage(s), n: 0 };
+    cur.n += w;
+    if (!cur.image) cur.image = songImage(s);
+    map.set(k, cur);
+  };
+  data.liked.forEach(s => add(s, 3));
+  data.recent.forEach(s => add(s, 2));
+  Object.values(data.pls).flat().forEach(s => add(s, 2));
+  data.forYou.forEach(s => add(s, 1));
+  data.because.forEach(s => add(s, 1));
+  R.topKeys(activeTaste().artists, 8).forEach(name => {
+    const k = norm(name);
+    if (!map.has(k)) map.set(k, { name, image: '', n: 2 });
+  });
+  return [...map.values()].sort((a, b) => b.n - a.n).slice(0, 24);
+}
+function musicCollections(data) {
+  const cols = [];
+  if (data.forYou.length) cols.push({ key: 'foryou',
+    title: 'Feito pra você', songs: data.forYou,
+    desc: 'Do seu gosto, pra agora' });
+  if (data.because.length) cols.push({ key: 'because',
+    title: 'Porque você ouve ' + data.topArtist,
+    songs: data.because, desc: 'Na mesma vibe' });
+  cols.push({ key: 'discover', title: 'Descobertas',
+    songs: musicFeedSongs.slice(),
+    desc: 'Rádio do seu gosto', fetch: 'discover' });
+  if (data.liked.length) cols.push({ key: 'liked', title: 'Curtidas',
+    songs: data.liked, desc: data.liked.length + ' músicas · Suas favoritas' });
+  if (data.recent.length) cols.push({ key: 'recent',
+    title: 'Tocadas recentemente', songs: data.recent,
+    desc: data.recent.length + ' músicas' });
+  Object.keys(data.pls).forEach(name => cols.push({
+    key: 'pl:' + name, title: name, songs: data.pls[name] || [],
+    desc: (data.pls[name] || []).length + ' músicas · Sua playlist',
+    mine: true }));
+  MUSIC_GENRES.forEach(g => cols.push({ key: 'genre:' + g[0],
+    title: g[0], songs: [], desc: g[1] + ' · Coleção',
+    fetch: g[0] }));
+  return cols;
+}
+async function collectionSongs(c) {
+  if (c.songs && c.songs.length) return c.songs;
+  if (c.fetch === 'discover') {
+    const songs = await musicForYou(24, new Set());
+    c.songs = songs;
+    return songs;
+  }
+  if (c.fetch) {
+    const songs = R.rankSongs(await musicSearch(c.fetch),
+      activeTaste(), { limit: 30 });
+    c.songs = songs;
+    return songs;
+  }
+  return [];
+}
+async function openCollection(c, play) {
+  const out = $('#music-out');
+  if (!out) return;
+  const seq = ++musicViewSeq;
+  out.innerHTML = '<div class="loading">Carregando “'
+    + esc(c.title) + '”…</div>';
+  let songs = [];
+  try { songs = await collectionSongs(c); } catch (e) {}
+  if (seq !== musicViewSeq || view !== 'music' || !$('#music-out'))
+    return;
+  if (play && songs.length) playQueue(songs, 0, 'radio');
+  const out2 = $('#music-out');
+  out2.innerHTML = '<button class="mback" id="m-back">'
+    + icon('back') + ' Voltar</button>'
+    + '<div class="mcoll-head">' + coverHtml(songs, c.title, 'big')
+    + '<div class="mcoll-info"><div class="mcoll-kind">'
+    + (c.mine ? 'Sua playlist' : 'Playlist') + '</div>'
+    + '<h1>' + esc(c.title) + '</h1><p class="muted">'
+    + esc(c.desc || '') + (songs.length
+      ? ' · ' + songs.length + ' músicas' : '') + '</p>'
+    + (songs.length
+      ? '<button class="btn green mcoll-play" id="m-coll-play">'
+        + icon('play') + ' Tocar</button>' : '')
+    + '</div></div>'
+    + (songs.length ? songGridCards(songs, 'm-coll-grid')
+      : '<div class="mempty"><b>Nada por aqui ainda</b>'
+        + '<p>Adicione músicas pelo menu de cada música e elas '
+        + 'aparecem nesta playlist.</p></div>');
+  $('#m-back').onclick = () => drawMusicTab();
+  const pb = $('#m-coll-play');
+  if (pb) pb.onclick = () => playQueue(songs, 0, 'radio');
+  bindSongCards($('#m-coll-grid'), songs);
+  $('#view').scrollTop = 0;
+}
+function bindCollectionCards(root, cols) {
+  if (!root) return;
+  root.querySelectorAll('.pcard:not([data-bound])').forEach(card => {
+    card.dataset.bound = '1';
+    const c = cols[Number(card.dataset.ci)];
+    if (!c) return;
+    card.onclick = e => {
+      const act = e.target.closest('[data-act]');
+      openCollection(c, !!(act && act.dataset.act === 'play')
+        || !!(c.songs && c.songs.length) || !!c.fetch);
+    };
+  });
+}
+function bindArtistCards(root, artists) {
+  if (!root) return;
+  root.querySelectorAll('.acard2:not([data-bound])').forEach(card => {
+    card.dataset.bound = '1';
+    const a = artists[Number(card.dataset.ai)];
+    if (!a) return;
+    card.onclick = e => {
+      const act = e.target.closest('[data-act]');
+      musicInto(a.name, !!(act && act.dataset.act === 'play'));
+    };
+  });
+}
+function dedupeSongs(songs, seen) {
+  const out = [];
+  (songs || []).forEach(s => {
+    if (!s || !s.id || seen.has(s.id)) return;
+    seen.add(s.id);
+    out.push(s);
+  });
+  return out;
+}
+function drawMusicTab() {
+  const out = $('#music-out');
+  if (!out || !musicData) return;
+  const sug = $('#music-suggest');
+  if (sug) { sug.classList.add('hidden'); sug.innerHTML = ''; }
+  musicViewSeq++;
+  document.querySelectorAll('.mtab').forEach(b =>
+    b.classList.toggle('on', b.dataset.tab === musicTab));
+  const d = musicData;
+  const cols = musicCollections(d);
+  const artists = musicArtists(d);
+  const seen = new Set();
+  const recent = dedupeSongs(d.recent.slice(0, 12), seen);
+  const forYou = dedupeSongs(d.forYou, seen).slice(0, 12);
+  const because = dedupeSongs(d.because, seen).slice(0, 12);
+  const liked = dedupeSongs(d.liked.slice(0, 12), seen);
+  let html = '';
+  const binds = [];
+  const feedHtml = musicSection('Descobertas pra você',
+    '<div class="mgrid" id="music-feed">'
+    + musicFeedSongs.map((s, i) => songCard(s, i)).join('')
+    + '</div><div id="music-more" class="loading">Continue rolando '
+    + 'pra descobrir mais</div>');
+  const quick = cols.filter(c => c.songs && c.songs.length)
+    .slice(0, 8);
+  if (musicTab === 'tudo' || musicTab === 'musica') {
+    if (musicTab === 'tudo' && quick.length) {
+      html += '<div class="mquick">' + quick.map((c, i) =>
+        '<button class="mquick-tile" data-qi="' + i + '">'
+        + coverHtml(c.songs, c.title, 'tile')
+        + '<span>' + esc(c.title) + '</span>'
+        + '<span class="mquick-play">' + icon('play')
+        + '</span></button>').join('') + '</div>';
+      binds.push(() => {
+        out.querySelectorAll('.mquick-tile').forEach(t => {
+          t.onclick = () => {
+            const c = quick[Number(t.dataset.qi)];
+            if (c && c.songs.length) playQueue(c.songs, 0, 'radio');
+          };
+        });
+      });
+    }
+    if (musicTab === 'tudo') {
+      const feat = cols.slice(0, 12);
+      html += musicSection('Feito pra você',
+        '<div class="mrow" id="m-feat">'
+        + feat.map((c, i) => collectionCard(c, i)).join('') + '</div>');
+      binds.push(() => bindCollectionCards($('#m-feat'), feat));
+    }
+    if (recent.length) {
+      html += musicSection('Tocadas recentemente',
+        songRowCards(recent, 'm-recent'));
+      binds.push(() => bindSongCards($('#m-recent'), recent));
+    }
+    if (forYou.length) {
+      html += musicSection('Pra você agora',
+        songRowCards(forYou, 'm-foryou'));
+      binds.push(() => bindSongCards($('#m-foryou'), forYou));
+    }
+    if (because.length) {
+      html += musicSection('Porque você ouve ' + d.topArtist,
+        songRowCards(because, 'm-because'));
+      binds.push(() => bindSongCards($('#m-because'), because));
+    }
+    if (musicTab === 'tudo' && artists.length) {
+      const top = artists.slice(0, 12);
+      html += musicSection('Artistas que você ouve',
+        '<div class="mrow" id="m-artists">'
+        + top.map((a, i) => artistCard(a, i)).join('') + '</div>');
+      binds.push(() => bindArtistCards($('#m-artists'), top));
+    }
+    if (liked.length && musicTab === 'musica') {
+      html += musicSection('Curtidas',
+        songRowCards(liked, 'm-liked'));
+      binds.push(() => bindSongCards($('#m-liked'), liked));
+    }
+    if (!recent.length && !forYou.length && !because.length
+        && !liked.length && musicTab === 'musica')
+      html += '<div class="mempty"><b>Nenhuma música ainda</b>'
+        + '<p>Busque uma música ou artista no topo, ou explore '
+        + 'as descobertas aqui embaixo.</p></div>';
+    html += feedHtml;
+  } else if (musicTab === 'playlists') {
+    const mine = cols.filter(c => c.mine);
+    html += '<div class="msec-head"><h2 class="sec">Suas playlists</h2>'
+      + '<button class="btn green" id="m-new-pl">+ Nova playlist</button>'
+      + '</div>';
+    if (!mine.length)
+      html += '<div class="mempty"><b>Você ainda não criou playlists</b>'
+        + '<p>Crie uma e adicione músicas pelo menu de cada música. '
+        + 'Enquanto isso, as coleções abaixo já estão prontas.</p></div>';
+    html += musicSection('Playlists e coleções',
+      '<div class="mgrid" id="m-cols">'
+      + cols.map((c, i) => collectionCard(c, i)).join('') + '</div>');
+    binds.push(() => {
+      bindCollectionCards($('#m-cols'), cols);
+      const nb = $('#m-new-pl');
+      if (nb) nb.onclick = () => promptModal('Nova playlist',
+        'Nome da playlist', name => {
+          const all = playlists();
+          if (all[name]) {
+            toast('Já existe uma playlist com esse nome.');
+            return;
+          }
+          all[name] = [];
+          P.set('playlists', all);
+          renderMusic($('#view'));
+        });
+    });
+  } else if (musicTab === 'artistas') {
+    if (!artists.length) {
+      html += '<div class="mempty"><b>Nenhum artista ainda</b>'
+        + '<p>Ouça e curta algumas músicas que os artistas que '
+        + 'você ouve aparecem aqui.</p></div>';
+    } else {
+      html += musicSection('Artistas que você ouve',
+        '<div class="mgrid" id="m-artists">'
+        + artists.map((a, i) => artistCard(a, i)).join('') + '</div>');
+      binds.push(() => bindArtistCards($('#m-artists'), artists));
+    }
+  }
+  out.innerHTML = html;
+  binds.forEach(f => f());
+  bindSongCards($('#music-feed'), musicFeedSongs);
+  hydrateGenreCovers(cols);
+  armMusicFeed();
+}
+const musicGenreCache = {};
+async function hydrateGenreCovers(cols) {
+  const targets = (cols || []).filter(c =>
+    c.fetch && c.fetch !== 'discover'
+    && !(c.songs && c.songs.length));
+  await Promise.all(targets.map(async c => {
+    try {
+      if (!musicGenreCache[c.fetch])
+        musicGenreCache[c.fetch] = R.rankSongs(
+          await musicSearch(c.fetch), activeTaste(), { limit: 12 });
+      c.songs = musicGenreCache[c.fetch];
+    } catch (e) { return; }
+    if (view !== 'music' || !c.songs.length) return;
+    document.querySelectorAll(
+      '.pcard[data-key="' + CSS.escape(c.key) + '"] .mcov-wrap')
+      .forEach(wrap => {
+        const play = wrap.querySelector('.mplay');
+        wrap.innerHTML = coverHtml(c.songs, c.title)
+          + (play ? playBtnHtml() : '');
+      });
+  }));
+}
+let musicFeedCheck = null;
+function armMusicFeed() {
+  const el = $('#view');
+  if (!el) return;
+  let queued = false, lastLoad = 0;
+  const check = () => {
+    if (view !== 'music' || musicFeedLoading) return;
+    const sentinel = $('#music-more');
+    if (!sentinel) return;
+    const wait = 700 - (Date.now() - lastLoad);
+    if (wait > 0) { setTimeout(check, wait); return; }
+    if (sentinel.getBoundingClientRect().top
+        < window.innerHeight + 700) {
+      lastLoad = Date.now();
+      loadMoreMusic(feedToken);
+    }
+  };
+  musicFeedCheck = check;
+  el.onscroll = () => {
+    if (queued) return;
+    queued = true;
+    requestAnimationFrame(() => { queued = false; check(); });
+  };
+  check();
+}
 async function renderMusic(el) {
   const token = ++feedToken;
   musicFeedSongs = []; musicFeedSeen = new Set();
   musicSeedAt = 0;
-  const taste = activeTaste();
-  const chips = [...new Set(R.topKeys(taste.artists, 3)
-    .concat(R.topKeys(taste.terms, 3),
-      ['Hits Brasil', 'Trap brasileiro', 'Funk', 'Sertanejo',
-       'Pop internacional', 'Pagode', 'Rock clássico']))]
-    .slice(0, 10);
-  el.innerHTML = '<h2 class="sec">Música</h2><div class="chips">'
-    + chips.map(c => '<button class="chip">' + esc(c)
-      + '</button>').join('')
-    + '</div><div id="music-out"><div class="loading">'
-    + 'Carregando…</div></div>';
-  el.querySelectorAll('.chip').forEach(c =>
-    c.onclick = () => musicInto(c.textContent));
+  musicData = null;
+  el.innerHTML =
+    '<div class="msearch-wrap"><div class="msearch">'
+    + icon('search')
+    + '<input id="music-q" type="text" autocomplete="off" '
+    + 'placeholder="Buscar música ou artista…">'
+    + '<kbd>Ctrl K</kbd></div>'
+    + '<div id="music-suggest" class="hidden"></div></div>'
+    + '<h1 class="mgreet">' + greeting() + '</h1>'
+    + '<div class="chips mtabs">'
+    + MUSIC_TABS.map(t => '<button class="chip mtab'
+      + (t[0] === musicTab ? ' on' : '') + '" data-tab="' + t[0]
+      + '">' + t[1] + '</button>').join('')
+    + '</div><div id="music-out">'
+    + '<div class="mgrid mskel">'
+    + '<div class="mskel-card"></div>'.repeat(12)
+    + '</div><div class="loading">Carregando suas músicas…</div></div>';
+  bindMusicSearch();
+  el.querySelectorAll('.mtab').forEach(b => {
+    b.onclick = () => { musicTab = b.dataset.tab; drawMusicTab(); };
+  });
   const liked = likedSongs();
-  const forYou = await musicForYou(20, musicFeedSeen);
-  if (view !== 'music' || token !== feedToken) return;
-  forYou.forEach(s => musicFeedSeen.add(s.id));
-  let html = '';
-  if (forYou.length) {
-    html += '<h2 class="sec">Feito pra você</h2>'
-      + '<div id="music-foryou">' + forYou
-        .map((s, i) => songRow(s, i)).join('') + '</div>';
-  }
-  const topArtist = R.topKeys(taste.artists, 1)[0];
-  if (topArtist) {
-    const seed = musicSeeds().find(s =>
-      norm(R.cleanArtist(s.artist)) === norm(topArtist));
-    if (seed) {
-      const more = R.rankSongs(await radioOf(seed), taste,
-        { seen: musicFeedSeen, limit: 12 });
-      if (view !== 'music' || token !== feedToken) return;
-      if (more.length) {
-        html += '<h2 class="sec">Porque você ouve '
-          + esc(topArtist) + '</h2><div id="music-because">'
-          + more.map((s, i) => songRow(s, i)).join('') + '</div>';
-        window._musicBecause = more;
+  const recent = historySongs().slice(0, 20);
+  recent.forEach(s => musicFeedSeen.add(s.id));
+  liked.slice(0, 24).forEach(s => musicFeedSeen.add(s.id));
+  let forYou = [], because = [], topArtist = '';
+  try {
+    forYou = await musicForYou(20, musicFeedSeen);
+    if (view !== 'music' || token !== feedToken) return;
+    forYou.forEach(s => musicFeedSeen.add(s.id));
+    topArtist = R.topKeys(activeTaste().artists, 1)[0] || '';
+    if (!topArtist) {
+      const counts = {};
+      liked.concat(recent).forEach(x => {
+        const n = R.cleanArtist(x.artist);
+        if (n) counts[n] = (counts[n] || 0) + 1;
+      });
+      topArtist = Object.keys(counts)
+        .sort((a, b) => counts[b] - counts[a])[0] || '';
+    }
+    if (topArtist) {
+      const seed = musicSeeds().find(s =>
+        norm(R.cleanArtist(s.artist)) === norm(topArtist));
+      if (seed) {
+        because = R.rankSongs(await radioOf(seed), activeTaste(),
+          { seen: musicFeedSeen, limit: 14 });
+        because.forEach(s => musicFeedSeen.add(s.id));
       }
     }
+  } catch (e) {}
+  if (view !== 'music' || token !== feedToken) return;
+  musicData = { liked, recent, forYou, because, topArtist,
+    pls: playlists() };
+  if (!forYou.length && !recent.length && !liked.length
+      && !Object.keys(musicData.pls).length) {
+    const out = $('#music-out');
+    if (out) {
+      out.innerHTML = '<div class="mempty"><b>Não carregou agora</b>'
+        + '<p>Confira a internet e tente de novo. Suas curtidas e '
+        + 'playlists continuam salvas.</p>'
+        + '<button class="btn green" id="m-retry">Tentar de novo</button>'
+        + '</div>';
+      $('#m-retry').onclick = () => renderMusic($('#view'));
+    }
+    return;
   }
-  if (liked.length)
-    html += '<h2 class="sec">Curtidas</h2><div id="music-liked">'
-      + liked.slice(0, 20).map((s, i) => songRow(s, i)).join('')
-      + '</div>';
-  html += '<h2 class="sec">Descobertas pra você</h2>'
-    + '<div id="music-feed"></div>'
-    + '<div id="music-more" class="loading">Continue rolando '
-    + 'pra descobrir mais</div>';
-  $('#music-out').innerHTML = html;
-  bindSongs($('#music-foryou'), forYou);
-  if (window._musicBecause)
-    bindSongs($('#music-because'), window._musicBecause);
-  bindSongs($('#music-liked'), liked.slice(0, 20));
-  const check = () => {
-    if (view !== 'music' || token !== feedToken) return;
-    const sentinel = $('#music-more');
-    if (!sentinel) return;
-    if (sentinel.getBoundingClientRect().top
-        < window.innerHeight + 900)
-      loadMoreMusic(token).then(check);
+  drawMusicTab();
+}
+function bindMusicSearch() {
+  const input = $('#music-q'), box = $('#music-suggest');
+  if (!input || !box) return;
+  let timer = 0, seq = 0;
+  const hide = () => { box.classList.add('hidden'); box.innerHTML = ''; };
+  const show = async q => {
+    const my = ++seq;
+    if (!q || q.length < 2) { hide(); return; }
+    const local = MUSIC_GENRES.map(g => g[0])
+      .concat(musicData ? musicArtists(musicData).map(a => a.name) : [],
+        recentSearches())
+      .filter(x => norm(x).startsWith(norm(q)) && norm(x) !== norm(q));
+    let remote = [];
+    try { remote = await window.lilhub.ytmSuggest(q); } catch (e) {}
+    if (my !== seq || document.activeElement !== input) return;
+    const seen = new Set();
+    const all = local.concat(remote || []).filter(x => {
+      const k = norm(x);
+      if (!k || seen.has(k) || k === norm(q)) return false;
+      seen.add(k); return true;
+    }).slice(0, 4);
+    if (!all.length) { hide(); return; }
+    box.innerHTML = all.map(x => {
+      const starts = norm(x).startsWith(norm(q));
+      const label = starts
+        ? esc(x.slice(0, q.length)) + '<b>' + esc(x.slice(q.length))
+          + '</b>'
+        : esc(x);
+      return '<div data-q="' + esc(x) + '">' + icon('search')
+        + '<span>' + label + '</span></div>';
+    }).join('');
+    box.classList.remove('hidden');
+    box.querySelectorAll('div').forEach(d => {
+      d.onclick = () => {
+        input.value = d.dataset.q;
+        hide();
+        saveRecentSearch(d.dataset.q);
+        musicInto(d.dataset.q);
+      };
+    });
   };
-  el.onscroll = check;
-  check();
+  input.oninput = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => show(input.value.trim()), 180);
+  };
+  input.onkeydown = e => {
+    if (e.key === 'Enter') {
+      const q = input.value.trim();
+      if (!q) return;
+      hide();
+      saveRecentSearch(q);
+      musicInto(q);
+    } else if (e.key === 'Escape') { hide(); input.blur(); }
+  };
+  input.onblur = () => setTimeout(hide, 180);
 }
 async function loadMoreMusic(token) {
   if (musicFeedLoading || view !== 'music'
@@ -2069,27 +3414,64 @@ async function loadMoreMusic(token) {
       sentinel.textContent = 'Continue rolando pra descobrir mais';
       return;
     }
+    ranked.forEach(s => musicFeedSeen.add(s.id));
     const at = musicFeedSongs.length;
     musicFeedSongs = musicFeedSongs.concat(ranked);
-    feed.insertAdjacentHTML('beforeend',
-      ranked.map((s, i) => songRow(s, at + i)).join(''));
-    bindSongs(feed, musicFeedSongs);
-    sentinel.textContent = 'Continue rolando pra descobrir mais';
-  } finally { musicFeedLoading = false; }
+    const liveFeed = $('#music-feed');
+    if (liveFeed) {
+      liveFeed.insertAdjacentHTML('beforeend',
+        ranked.map((s, i) => songCard(s, at + i)).join(''));
+      bindSongCards(liveFeed, musicFeedSongs);
+    }
+    const liveSentinel = $('#music-more');
+    if (liveSentinel)
+      liveSentinel.textContent = 'Continue rolando pra descobrir mais';
+  } catch (e) {
+    const s2 = $('#music-more');
+    if (s2) s2.textContent = 'Não carregou agora. Continue rolando pra tentar de novo.';
+  } finally {
+    musicFeedLoading = false;
+    if (musicFeedCheck) setTimeout(musicFeedCheck, 750);
+  }
 }
-async function musicInto(q) {
+async function musicInto(q, autoplay) {
   const out = $('#music-out');
   if (!out) return;
+  const seq = ++musicViewSeq;
+  const input = $('#music-q');
+  if (input && input.value !== q) input.value = q;
   out.innerHTML = '<div class="loading">Buscando “' + esc(q)
     + '”…</div>';
-  const songs = R.rankSongs(await musicSearch(q), activeTaste(),
-    { limit: 30 });
-  if (!$('#music-out')) return;
-  out.innerHTML = '<h2 class="sec">' + esc(q) + '</h2>'
-    + (songs.length ? songs.map((s, i) => songRow(s, i)).join('')
-      : '<p class="muted">Nada encontrado.</p>');
-  bindSongs(out, songs);
+  let songs = [];
+  try {
+    songs = R.rankSongs(await musicSearch(q), activeTaste(),
+      { limit: 30 });
+  } catch (e) {}
+  if (seq !== musicViewSeq || view !== 'music' || !$('#music-out'))
+    return;
+  if (autoplay && songs.length) playQueue(songs, 0, 'radio');
+  const out2 = $('#music-out');
+  out2.innerHTML = '<button class="mback" id="m-back">'
+    + icon('back') + ' Voltar</button>'
+    + '<div class="msec-head"><h2 class="sec">' + esc(q) + '</h2>'
+    + (songs.length
+      ? '<button class="btn green" id="m-search-play">'
+        + icon('play') + ' Tocar</button>' : '')
+    + '</div>'
+    + (songs.length ? songGridCards(songs, 'm-search-grid')
+      : '<div class="mempty"><b>Nada encontrado para “' + esc(q)
+        + '”</b><p>Tente outro nome de música ou artista.</p>'
+        + '<button class="btn green" id="m-search-retry">'
+        + 'Tentar de novo</button></div>');
+  $('#m-back').onclick = () => drawMusicTab();
+  const pb = $('#m-search-play');
+  if (pb) pb.onclick = () => playQueue(songs, 0, 'radio');
+  const rb = $('#m-search-retry');
+  if (rb) rb.onclick = () => musicInto(q, autoplay);
+  bindSongCards($('#m-search-grid'), songs);
+  $('#view').scrollTop = 0;
 }
+
 function songMenu(s) {
   openModal('<h1 style="text-align:left;font-size:21px">'
     + esc(s.title) + '</h1><p class="sub" style="text-align:left">'
@@ -2165,6 +3547,7 @@ function addToPlaylistDialog(s) {
 const sessionPlayed = [];
 let queueBusy = false;
 async function fillQueue() {
+  if (musicFollowerFresh()) return; // lider enche a fila
   const seed = currentSong();
   if (!seed || queueBusy || queue.length - queueAt > 14) return;
   queueBusy = true;
@@ -2232,7 +3615,7 @@ async function fillQueue() {
       titleSeen.add(R.songTitleKey(s));
       queue.push(s); added++;
     });
-    if (added) saveQueueState();
+    if (added) { saveQueueState(); drawSidePanel(); }
   } finally { queueBusy = false; }
 }
 function saveQueueState() {
@@ -2240,10 +3623,19 @@ function saveQueueState() {
   const slice = queue.slice(from, from + 80)
     .map(s => window.LilData.songJson(s));
   const a = audio();
+  const cur = currentSong();
+  // Posicao so da faixa atual (v2.0.9): minuto guardado de outra
+  // faixa ou currentTime da faixa anterior nao viram posicao
+  // desta -- era a musica nova comecando no minuto da antiga.
+  let posMs = 0;
+  if (cur && loadedSongId === cur.id)
+    posMs = Math.floor((a.currentTime || 0) * 1000);
+  else if (cur && queueResumeSongId === cur.id)
+    posMs = Math.floor((queueResumeSec || 0) * 1000);
   P.set('queue_state', slice);
   P.set('queue_index', queueAt - from);
-  P.set('queue_pos', Math.floor((a.currentTime || 0) * 1000), 'l');
-  P.set('queue_song_id', currentSong() ? currentSong().id : '');
+  P.set('queue_pos', posMs, 'l');
+  P.set('queue_song_id', cur ? cur.id : '');
   P.set('queue_updated_at', Date.now(), 'l');
   P.set('queue_shuffle', shuffleOn);
   P.set('queue_repeat', repeatMode);
@@ -2259,22 +3651,300 @@ function restoreQueueState() {
   const s = currentSong();
   if (s && s.id === P.get('queue_song_id', '')) {
     queueResumeSec = (P.get('queue_pos', 0) || 0) / 1000;
+    queueResumeSongId = s.id;
     showMusicBar(s);
   }
 }
 let queueResumeSec = 0;
+let queueResumeSongId = '';
+let loadedSongId = '';
+function clearMusicResume() {
+  queueResumeSec = 0; queueResumeSongId = '';
+}
+function setMusicResume(sec, songId) {
+  queueResumeSec = Math.max(0, sec || 0);
+  queueResumeSongId = songId || '';
+}
+
+/* ---------- musica sincronizada em tempo real ----------
+   Mesma musica e mesmo minuto no PC, celular e TV, nos dois
+   sentidos: documento pequeno da conta (state/music_now),
+   lider publica play/pause/seek/troca na hora + heartbeat de
+   8s; os outros consultam a cada 2,5s, extrapolam a posicao
+   e corrigem deriva > 2,5s. Acao em qualquer aparelho vira
+   lideranca. Fechar libera sem pausar os outros; abrir depois
+   pega pausado no mesmo minuto. Filme tocando nao e
+   interrompido. Igual ao Android (HubFeatures). */
+let msLeader = '', msLastRemoteAt = 0, msLastPollAt = 0;
+let msLastPublishAt = 0, msApplyingUntil = 0, msSeq = 0;
+let msPolling = false, msPublishing = false, msPublishAgain = false;
+let msPrevSongId = null, msPrevQueueSig = null, msPrevWant = false;
+let msPrevPos = 0, msPrevPosAt = 0, msPublishedQueueSig = '';
+let msPending = null, msFirstApply = true, msTimer = 0;
+function msDeviceId() {
+  let id = P.get('sync_device_id', '');
+  if (!id) {
+    id = 'pc-' + Math.random().toString(16).slice(2)
+      + Date.now().toString(16);
+    P.setQuiet('sync_device_id', id);
+  }
+  return id;
+}
+function musicLiveOn() {
+  return window.Account.state().logged
+    && P.get('fb_sync_auto', true)
+    && P.get('sync_music_live', true);
+}
+function musicFollowerFresh() {
+  return musicLiveOn() && msLeader && msLeader !== msDeviceId()
+    && Date.now() - msLastRemoteAt < 20000;
+}
+function msQueueSig() {
+  return queueAt + '|' + shuffleOn + '|' + repeatMode + '|'
+    + queue.map(x => x.id).join('|');
+}
+function msUpcomingSig() {
+  return shuffleOn + '|' + repeatMode + '|'
+    + queue.slice(Math.max(0, queueAt)).map(x => x.id).join('|');
+}
+function msRemoteUpcomingSig(q) {
+  if (!q || !Array.isArray(q.songs)) return '';
+  return !!q.shuffle + '|' + (q.repeat || 0) + '|'
+    + q.songs.slice(Math.max(0, q.index || 0))
+      .map(x => x.id).join('|');
+}
+async function msPublish(released) {
+  if (!musicLiveOn() || !currentSong()) return;
+  if (msPublishing) { msPublishAgain = true; return; }
+  const a = audio(), cur = currentSong();
+  const sig = msQueueSig();
+  const now = {
+    v: 1, device: msDeviceId(), kind: 'pc',
+    song: window.LilData.songJson(cur),
+    posMs: Math.floor(((loadedSongId === cur.id
+      ? a.currentTime : queueResumeSongId === cur.id
+        ? queueResumeSec : 0) || 0) * 1000),
+    durMs: Math.floor((a.duration || cur.duration || 0) * 1000),
+    playing: musicWantPlay, released: !!released,
+    profile: window.Profiles.active().id,
+    updatedAt: Date.now(), seq: ++msSeq,
+  };
+  let queueJ = null;
+  if (sig !== msPublishedQueueSig) {
+    const from = Math.max(0, queueAt - 5);
+    queueJ = {
+      songs: queue.slice(from, from + 80)
+        .map(x => window.LilData.songJson(x)),
+      index: queueAt - from, shuffle: shuffleOn,
+      repeat: repeatMode, at: Date.now(), device: msDeviceId(),
+    };
+  }
+  msLeader = msDeviceId();
+  msLastPublishAt = Date.now();
+  msPublishing = true;
+  let ok = false;
+  try { ok = await window.lilhub.musicNowPut(now, queueJ); }
+  catch (e) {}
+  msPublishing = false;
+  if (ok && queueJ) msPublishedQueueSig = sig;
+  if (!ok) msLastPublishAt = Date.now() - 5000;
+  if (msPublishAgain) { msPublishAgain = false; msPublish(false); }
+}
+async function msPoll() {
+  if (msPolling || !musicLiveOn()) return;
+  msPolling = true;
+  msLastPollAt = Date.now();
+  let r = null;
+  try { r = await window.lilhub.musicNowGet(); } catch (e) {}
+  msPolling = false;
+  if (r && r.now) msApply(r.now, r.queue);
+  else if (r && r.empty && currentSong() && musicWantPlay
+      && !msLeader) msPublish(false);
+}
+function msVideoBusy() {
+  const v = $('#video');
+  return v && !$('#player').classList.contains('hidden')
+    && !v.paused;
+}
+function msAdoptQueue(queueJ, song) {
+  let list = (queueJ && Array.isArray(queueJ.songs))
+    ? queueJ.songs.filter(x => x && x.id) : [];
+  if (!list.length) list = [song];
+  let idx = Math.max(0, Math.min((queueJ && queueJ.index) || 0,
+    list.length - 1));
+  if (list[idx].id !== song.id) {
+    const found = list.findIndex(x => x.id === song.id);
+    if (found >= 0) idx = found;
+    else { list = [song]; idx = 0; }
+  }
+  queue = list; queueAt = idx;
+  if (queueJ) {
+    shuffleOn = !!queueJ.shuffle;
+    repeatMode = queueJ.repeat || 0;
+  }
+  const from = Math.max(0, queueAt - 5);
+  P.setQuiet('queue_state', queue.slice(from, from + 80)
+    .map(x => window.LilData.songJson(x)));
+  P.setQuiet('queue_index', queueAt - from);
+  P.setQuiet('queue_song_id', song.id);
+  P.setQuiet('queue_shuffle', shuffleOn);
+  P.setQuiet('queue_repeat', repeatMode);
+}
+function msApply(nowJ, queueJ) {
+  try {
+    const device = nowJ.device || '';
+    const updatedAt = Number(nowJ.updatedAt) || 0;
+    if (!device || !updatedAt) return;
+    const now = Date.now();
+    if (device === msDeviceId()) {
+      msLeader = device;
+      msLastRemoteAt = Math.max(msLastRemoteAt, updatedAt);
+      msFirstApply = false;
+      return;
+    }
+    if (updatedAt <= msLastRemoteAt && device === msLeader) return;
+    const age = now - updatedAt;
+    if (msFirstApply && age > 45000
+        && (P.get('queue_updated_at', 0) || 0) > updatedAt) {
+      msFirstApply = false;
+      return;
+    }
+    msFirstApply = false;
+    const song = nowJ.song;
+    if (!song || !song.id) return;
+    const playing = !!nowJ.playing;
+    const released = !!nowJ.released;
+    msLeader = device; msLastRemoteAt = updatedAt;
+    const cur = currentSong();
+    const same = !!(cur && cur.id === song.id);
+    if (released && playing && same && musicWantPlay) {
+      msPublish(false); // assume sem pausar
+      return;
+    }
+    if (msVideoBusy()) { msPending = { nowJ, queueJ }; return; }
+    const effPlaying = playing && !released && age <= 45000;
+    let target = (Number(nowJ.posMs) || 0)
+      + (effPlaying ? Math.max(0, age) : 0);
+    const dur = Number(nowJ.durMs) || 0;
+    if (dur > 0) target = Math.min(target, Math.max(0, dur - 1000));
+    target = Math.max(0, target);
+    const targetSec = target / 1000;
+    msApplyingUntil = now + 1800;
+    const a = audio();
+    if (!same) {
+      msAdoptQueue(queueJ, song);
+      setMusicResume(targetSec, song.id);
+      P.setQuiet('queue_pos', target, 'l');
+      showMusicBar(currentSong());
+      if (effPlaying) {
+        playSong();
+      } else {
+        musicWantPlay = false;
+        loadedSongId = '';
+        audios().forEach(x => {
+          x.pause(); x.removeAttribute('src'); x.load();
+        });
+        updateMusicUi();
+      }
+    } else {
+      if (queueJ && msUpcomingSig() !== msRemoteUpcomingSig(queueJ))
+        msAdoptQueue(queueJ, song);
+      if (effPlaying) {
+        if (!musicWantPlay) {
+          musicWantPlay = true;
+          if (!a.src) { setMusicResume(targetSec, song.id); playSong(); }
+          else {
+            a.play().catch(() => {});
+            if (a.readyState >= 2
+                && Math.abs(a.currentTime - targetSec) > 2.5)
+              a.currentTime = targetSec;
+          }
+        } else if (a.readyState >= 2 && !crossfading
+            && Math.abs(a.currentTime - targetSec) > 2.5) {
+          a.currentTime = targetSec;
+        }
+      } else {
+        musicWantPlay = false;
+        audios().forEach(x => x.pause());
+        if (a.src && Math.abs(a.currentTime - targetSec) > 1.5)
+          a.currentTime = targetSec;
+        setMusicResume(targetSec, song.id);
+        P.setQuiet('queue_pos', target, 'l');
+      }
+      showMusicBar(currentSong());
+      updateMusicUi();
+    }
+    drawSidePanel();
+    if (!$('#nowplaying').classList.contains('hidden'))
+      drawNowPlaying();
+    msPrevSongId = song.id; msPrevWant = effPlaying;
+    msPrevPos = target; msPrevPosAt = now;
+    msPrevQueueSig = msQueueSig();
+  } catch (e) {}
+}
+function msTick() {
+  if (!musicLiveOn()) return;
+  const now = Date.now();
+  if (msPending && !msVideoBusy()) {
+    const p = msPending; msPending = null;
+    msApply(p.nowJ, p.queueJ);
+  }
+  if (now - msLastPollAt >= 2500) msPoll();
+  const cur = currentSong();
+  if (!cur) { msPrevSongId = null; msPrevQueueSig = null; return; }
+  const a = audio();
+  const want = musicWantPlay;
+  const pos = Math.floor(((loadedSongId === cur.id
+    ? a.currentTime : queueResumeSongId === cur.id
+      ? queueResumeSec : 0) || 0) * 1000);
+  const sig = msQueueSig();
+  let changed = false;
+  if (msPrevSongId !== null
+      && (cur.id !== msPrevSongId || want !== msPrevWant))
+    changed = true;
+  if (!changed && msPrevSongId !== null
+      && cur.id === msPrevSongId && want === msPrevWant
+      && a.readyState >= 2 && !crossfading) {
+    const expected = msPrevPos + (msPrevWant ? now - msPrevPosAt : 0);
+    if (Math.abs(pos - expected) > 3500) changed = true;
+  }
+  const queueChanged = msPrevQueueSig !== null
+    && sig !== msPrevQueueSig;
+  msPrevSongId = cur.id; msPrevWant = want;
+  msPrevPos = pos; msPrevPosAt = now; msPrevQueueSig = sig;
+  if ((changed || queueChanged) && now > msApplyingUntil) {
+    msPublish(false);
+    return;
+  }
+  if (want && msLeader === msDeviceId()
+      && now - msLastPublishAt >= 8000) {
+    msPublish(false);
+    return;
+  }
+  if (want && msLeader && msLeader !== msDeviceId()
+      && msLastRemoteAt > 0 && now - msLastRemoteAt > 20000)
+    msPublish(false);
+}
+function msStart() {
+  if (msTimer) return;
+  msTimer = setInterval(msTick, 1000);
+  msPoll();
+}
+
 function playQueue(songs, at, mode) {
   queue = songs.slice();
   queueAt = at;
   queueMode = mode || 'radio';
-  playSong();
+  npSideWanted = true;
+  // Clicou numa musica: do comeco, sem minuto guardado.
+  playSong({ fresh: true });
 }
 const proxyUrl = cand => 'lhmedia://s/?u='
   + encodeURIComponent(cand.url)
   + (cand.ua ? '&ua=' + encodeURIComponent(cand.ua) : '');
 let resolveCache = {};
-async function resolveSong(s) {
-  if (resolveCache[s.id]) return resolveCache[s.id];
+async function resolveSong(s, fresh) {
+  if (!fresh && resolveCache[s.id]) return resolveCache[s.id];
   const dl = downloadedEntry('music', s.id);
   const res = await window.lilhub.ytmResolve(s.id);
   if (dl) res.audio.unshift({ url: dl.url, label: 'offline',
@@ -2283,11 +3953,21 @@ async function resolveSong(s) {
   setTimeout(() => { delete resolveCache[s.id]; }, 30 * 60 * 1000);
   return res;
 }
+/* Pre-busca a proxima da fila enquanto a atual toca: apertar
+   proxima (ou acabar) nao espera resolver do zero. */
+function prefetchNextSong() {
+  const next = queue[queueAt + 1];
+  if (next && !resolveCache[next.id])
+    resolveSong(next).catch(() => {});
+}
 let playGen = 0;
 async function playSong(opts) {
   opts = opts || {};
   const s = currentSong();
   if (!s) return;
+  if (opts.fresh) clearMusicResume();
+  else if (queueResumeSongId !== s.id) clearMusicResume();
+  musicWantPlay = true;
   const gen = ++playGen;
   crossfading = false;
   clipMode = false; clipUrl = '';
@@ -2300,33 +3980,75 @@ async function playSong(opts) {
   detectClip(s);
   const a = opts.intoOther ? otherAudio() : audio();
   if (opts.intoOther) activeAudio = 1 - activeAudio;
-  const res = await resolveSong(s);
+  let res = await resolveSong(s);
   if (gen !== playGen) return;
-  let tried = 0;
-  const tryCand = () => {
+  let tried = 0, freshTried = false, candSeq = 0;
+  const tryCand = async () => {
     if (gen !== playGen) return;
     const cand = res.audio[tried++];
     if (!cand) {
+      // Todas falharam: re-resolve do zero uma vez (URL vencida/
+      // fonte intermitente) antes de pular a musica.
+      if (!freshTried) {
+        freshTried = true;
+        delete resolveCache[s.id];
+        res = await resolveSong(s, true).catch(() => res);
+        if (gen !== playGen) return;
+        tried = 0;
+        if (res.audio.length) { tryCand(); return; }
+      }
       toast('Não tocou agora, pulando…');
-      setTimeout(() => nextSong(true), 500);
+      setTimeout(() => { if (gen === playGen) nextSong(true); },
+        500);
       return;
     }
+    const mySeq = ++candSeq;
+    let advanced = false;
+    const fail = () => {
+      // onerror + play() rejeitado disparam juntos: avancar uma
+      // vez so (antes pulava o candidato bom seguinte).
+      if (advanced || gen !== playGen || mySeq !== candSeq) return;
+      advanced = true;
+      tryCand();
+    };
+    loadedSongId = s.id;
     a.src = cand.direct ? cand.url : proxyUrl(cand);
     a.volume = volumeLevel;
     const onMeta = () => {
       a.removeEventListener('loadedmetadata', onMeta);
-      if (queueResumeSec > 5 && a.duration > queueResumeSec + 10)
+      if (queueResumeSongId === s.id && queueResumeSec > 0.7
+          && a.duration > queueResumeSec + 2)
         a.currentTime = queueResumeSec;
-      queueResumeSec = 0;
+      clearMusicResume();
     };
     a.addEventListener('loadedmetadata', onMeta);
-    a.play().catch(() => tryCand());
+    // Watchdog: fonte que nao comeca em 12s cai pra proxima.
+    setTimeout(() => {
+      if (gen === playGen && mySeq === candSeq && !advanced
+          && a.paused && a.currentTime < 0.5
+          && a.readyState < 3) fail();
+    }, 12000);
+    a.onerror = fail;
+    a.play().then(() => {
+      if (gen === playGen && mySeq === candSeq) {
+        advanced = true; // tocando: erro tardio nao troca a fonte
+        a.onerror = () => {
+          // Cortou no meio (fonte morreu): tenta a proxima
+          // retomando na posicao, sem recomecar a musica.
+          if (gen !== playGen || a.currentTime < 3) return;
+          setMusicResume(a.currentTime, s.id);
+          advanced = false;
+          fail();
+        };
+        prefetchNextSong();
+      }
+    }).catch(fail);
   };
-  a.onerror = () => { if (gen === playGen) tryCand(); };
   tryCand();
   saveQueueState();
   fillQueue();
   updateMusicUi();
+  drawSidePanel();
   if (!$('#nowplaying').classList.contains('hidden'))
     drawNowPlaying();
 }
@@ -2339,6 +4061,7 @@ function showMusicBar(s) {
 }
 let volumeLevel = 0.9;
 function pauseMusic() {
+  musicWantPlay = false;
   audios().forEach(a => a.pause());
   updateMusicUi();
 }
@@ -2347,9 +4070,10 @@ function toggleMusicPlay() {
   if (!currentSong()) return;
   ensureEq();
   if (a.paused) {
+    musicWantPlay = true;
     if (!a.src) playSong();
     else a.play().catch(() => {});
-  } else a.pause();
+  } else { musicWantPlay = false; a.pause(); }
   updateMusicUi();
 }
 async function nextSong(auto) {
@@ -2382,13 +4106,13 @@ async function nextSong(auto) {
     } else at = queueAt + 1;
   }
   queueAt = at;
-  playSong();
+  playSong({ fresh: true });
   if (onlyClips) setTimeout(() => setClipMode(true), 600);
 }
 function prevSong() {
   const a = audio();
   if (a.currentTime > 4) { a.currentTime = 0; return; }
-  if (queueAt > 0) { queueAt--; playSong(); }
+  if (queueAt > 0) { queueAt--; playSong({ fresh: true }); }
 }
 function updateMusicUi() {
   const s = currentSong();
@@ -2397,13 +4121,27 @@ function updateMusicUi() {
   $('#mb-like').innerHTML = icon(s && isLiked(s)
     ? 'heartFill' : 'heart');
   $('#mb-like').classList.toggle('on', !!(s && isLiked(s)));
-  document.querySelectorAll('.song').forEach(row => {
-    const st = row.querySelector('.st');
-    row.classList.toggle('playing',
-      !!(s && st && st.textContent === s.title));
+  const sideBtn = $('#mb-side');
+  if (sideBtn) sideBtn.classList.toggle('on', npSideWanted && !!s);
+  document.querySelectorAll('.song[data-song-id], '
+    + '.mcard[data-song-id]').forEach(row => {
+    const isCur = !!(s && row.dataset.songId === s.id);
+    row.classList.toggle('playing', isCur);
+    row.classList.toggle('paused', isCur && a.paused);
+    const pb = row.querySelector('.mplay');
+    if (pb) pb.innerHTML = icon(isCur && !a.paused
+      ? 'pause' : 'play');
   });
   const npPlay = $('#np-play');
   if (npPlay) npPlay.innerHTML = icon(a.paused ? 'play' : 'pause');
+  if (npSideWanted) {
+    const like = $('#side-like');
+    if (s && like) {
+      like.classList.toggle('on', isLiked(s));
+      like.innerHTML = icon(isLiked(s) ? 'heartFill' : 'heart')
+        + (isLiked(s) ? 'Curtida' : 'Curtir');
+    }
+  }
 }
 
 /* ---------- letra karaoke (LRCLIB, igual Android) ---------- */
@@ -2451,6 +4189,7 @@ async function fetchLyrics(s) {
       plainLines = o.plainLyrics.split('\n')
         .map(x => x.trim()).filter(Boolean);
   }
+  drawSidePanel();
   if (!$('#nowplaying').classList.contains('hidden'))
     drawNowPlaying();
 }
@@ -2607,6 +4346,7 @@ async function maybeCrossfade() {
     if (at >= queue.length) return;
   }
   crossfading = true;
+  clearMusicResume();
   fadeNextAt = at;
   ensureEq();
   const from = activeAudio;
@@ -2618,10 +4358,19 @@ async function maybeCrossfade() {
   detectClip(next);
   const res = await resolveSong(next);
   const b = otherAudio();
-  let tried = 0;
+  let tried = 0, candSeq = 0;
   const startNext = () => {
     const cand = res.audio[tried++];
     if (!cand) { crossfading = false; return; }
+    const mySeq = ++candSeq;
+    let advanced = false;
+    const failNext = () => {
+      if (advanced || mySeq !== candSeq) return;
+      advanced = true;
+      startNext();
+    };
+    b.onerror = failNext;
+    loadedSongId = next.id;
     b.src = cand.direct ? cand.url : proxyUrl(cand);
     b.volume = volumeLevel;
     setGain(1 - from, 0);
@@ -2646,7 +4395,7 @@ async function maybeCrossfade() {
         }
       };
       step();
-    }).catch(() => startNext());
+    }).catch(failNext);
   };
   startNext();
 }
@@ -2873,6 +4622,13 @@ function accountModal() {
       + '<p>Guarda e busca suas coisas automaticamente.</p></div>'
       + '<button class="switch' + (auto ? ' on' : '')
       + '" id="ac-auto"></button></div>'
+      + '<div class="set-line">'
+      + '<div class="grow"><b>Música sincronizada entre aparelhos</b>'
+      + '<p>Mesma música e mesmo minuto no PC, celular e '
+      + 'projetor, em tempo real.</p></div>'
+      + '<button class="switch'
+      + (P.get('sync_music_live', true) ? ' on' : '')
+      + '" id="ac-music-live"></button></div>'
       + '<button class="link" id="ac-logout">Sair da conta</button>'
       + '<button class="link" onclick="closeModal()">Fechar</button>');
     $('#ac-sync').onclick = async () => {
@@ -2885,6 +4641,12 @@ function accountModal() {
       e.currentTarget.classList.toggle('on', on);
       if (on) window.Account.syncNow(false);
     };
+    $('#ac-music-live').onclick = e => {
+      const on = !P.get('sync_music_live', true);
+      P.setQuiet('sync_music_live', on);
+      e.currentTarget.classList.toggle('on', on);
+      if (on) { msLastPollAt = 0; msPoll(); }
+    };
     $('#ac-logout').onclick = () => confirmModal('Sair da conta?',
       'Antes de sair, o app guarda tudo na sua conta. Depois, '
       + 'limpa este PC (downloads inclusive). Ao entrar de novo, '
@@ -2893,7 +4655,7 @@ function accountModal() {
         closePlayer();
         if (await window.Account.logout()) {
           drawProfileChip();
-          setView('home');
+          setView('cine');
         }
       });
     return;
@@ -3178,10 +4940,95 @@ function bindQueueDrawer() {
         return;
       }
       queueAt = Number(row.dataset.at);
-      playSong();
+      playSong({ fresh: true });
     };
   });
 }
+
+/* ---------- painel Tocando agora (lado direito) ---------- */
+let npSideWanted = false;
+function sideLyricHtml() {
+  const a = audio();
+  const pos = a.currentTime || 0;
+  if (lyricLines.length) {
+    let i = -1;
+    for (let k = 0; k < lyricTimes.length; k++)
+      if (pos >= lyricTimes[k]) i = k;
+    const lines = [i > 0 ? lyricLines[i - 1] : '',
+      i >= 0 ? lyricLines[i] : '♪',
+      lyricLines[i + 1] || '', lyricLines[i + 2] || ''];
+    return lines.map((l, idx) => '<div class="side-lyr'
+      + (idx === 1 ? ' now' : '') + '">' + esc(l) + '</div>')
+      .join('');
+  }
+  if (plainLines.length)
+    return plainLines.slice(0, 6).map(l =>
+      '<div class="side-lyr">' + esc(l) + '</div>').join('');
+  return '<div class="side-lyr mut">Letra não encontrada '
+    + 'para esta música.</div>';
+}
+function drawSidePanel() {
+  const panel = $('#np-side');
+  if (!panel) return;
+  const s = currentSong();
+  if (!s || !npSideWanted) {
+    panel.classList.add('hidden');
+    return;
+  }
+  const wasHidden = panel.classList.contains('hidden');
+  const body = panel.querySelector('.side-body');
+  const scroll = body ? body.scrollTop : 0;
+  panel.classList.remove('hidden');
+  const next = queue.slice(queueAt + 1, queueAt + 13);
+  panel.innerHTML =
+    '<div class="side-head"><b>Tocando agora</b>'
+    + '<button class="side-x" id="side-close" title="Fechar painel" '
+    + 'aria-label="Fechar painel">' + icon('x') + '</button></div>'
+    + '<div class="side-body">'
+    + '<img class="side-cover" src="' + esc(songImage(s)) + '" alt="">'
+    + '<div class="side-meta"><div class="side-title">'
+    + esc(s.title) + '</div><div class="side-artist">'
+    + esc(s.artist) + (s.album ? ' · ' + esc(s.album) : '')
+    + '</div></div>'
+    + '<div class="side-actions">'
+    + '<button class="tool' + (isLiked(s) ? ' on' : '')
+    + '" id="side-like">' + icon(isLiked(s) ? 'heartFill' : 'heart')
+    + (isLiked(s) ? 'Curtida' : 'Curtir') + '</button>'
+    + '<button class="tool" id="side-menu">' + icon('queue')
+    + 'Mais opções</button>'
+    + '<button class="tool" id="side-expand">' + icon('expand')
+    + 'Tela cheia</button></div>'
+    + '<div class="side-box"><h3>Letra</h3>'
+    + '<div id="side-lyric">' + sideLyricHtml() + '</div></div>'
+    + '<div class="side-box"><h3>A seguir</h3>'
+    + (next.length
+      ? next.map((n, i) => '<div class="side-next" data-at="'
+        + (queueAt + 1 + i) + '"><img loading="lazy" src="'
+        + esc(songImage(n)) + '" alt=""><div><div class="st">'
+        + esc(n.title) + '</div><div class="sa">' + esc(n.artist)
+        + '</div></div><span class="dur">'
+        + fmtT(n.duration || n.dur) + '</span></div>').join('')
+      : '<p class="muted side-empty">A fila continua com o rádio '
+        + 'do seu gosto.</p>')
+    + '</div></div>';
+  const newBody = panel.querySelector('.side-body');
+  if (newBody && !wasHidden) newBody.scrollTop = scroll;
+  $('#side-close').onclick = () => {
+    npSideWanted = false;
+    drawSidePanel();
+    updateMusicUi();
+  };
+  $('#side-like').onclick = () => { toggleLike(s); };
+  $('#side-menu').onclick = () => songMenu(s);
+  $('#side-expand').onclick = openNowPlaying;
+  panel.querySelectorAll('.side-next').forEach(row => {
+    row.onclick = () => {
+      queueAt = Number(row.dataset.at);
+      playSong({ fresh: true });
+    };
+  });
+}
+
 function soundModal() {
   ensureEq();
   const preset = P.get('set_eq_preset', 0);
@@ -3269,11 +5116,14 @@ function bindSwitches(root, after) {
 }
 function renderSettings(el) {
   const account = window.Account.state();
-  const addons = addonList();
-  const accountAddons = P.getJson('addons_v2', null);
+  const accountRaw = P.getJson('addons_v2', null);
+  const accountAddons = (Array.isArray(accountRaw)
+    ? accountRaw : []).map((a, i) => ({ a, i }))
+    .filter(x => x.a && !x.a.builtin);
   const dlSongs = downloadIndex('music').length;
   const dlMovies = downloadIndex('movie').length;
-  el.innerHTML = '<h2 class="sec">Ajustes</h2>'
+  el.innerHTML = '<div class="view-head"><h2 class="sec">Ajustes</h2>'
+    + searchBtn('settings', 'Buscar') + '</div>'
     + '<div class="set-row"><h3>Sua conta</h3><p>'
     + (account.logged
       ? 'Você está dentro como ' + esc(account.email)
@@ -3303,28 +5153,45 @@ function renderSettings(el) {
       'Perto do fim, mostra o cartão do próximo episódio com '
       + 'contagem e emenda sozinho.')
     + '</div>'
-    + '<div class="set-row"><h3>Addons e fontes</h3><p>Fontes '
-    + 'dubladas PT-BR vêm embutidas. Espanhol é recusado sempre. '
-    + 'Token e addon pessoal, quando você está logado, ficam '
-    + 'guardados só na sua conta, igual no Android.</p>'
-    + (Array.isArray(accountAddons) && accountAddons.length
-      ? accountAddons.map((a, i) =>
+    + '<div class="set-row"><h3>Addons e fontes</h3><p>As fontes '
+    + 'que já vêm no app entram sozinhas, com dublado PT-BR '
+    + 'primeiro, e não aparecem aqui. Espanhol é recusado sempre. '
+    + 'Seu link pessoal, quando você está logado, fica guardado '
+    + 'só na sua conta, igual no Android.</p>'
+    + '<button class="btn" id="set-addon-add">+ Instalar addon'
+    + '</button></div>'
+    + '<div class="set-row"><h3>Addons de link pessoal</h3><p>'
+    + 'Esses precisam do seu link pessoal: pegue no site, cole '
+    + 'aqui e pronto.</p>'
+    + PERSONAL_ADDONS.map((pa, i) => {
+        const installed = accountAddons.some(x => x.a.name === pa.name);
+        return '<div class="set-line"><div class="grow"><b>'
+          + esc(pa.name) + (installed ? ' · instalado' : '')
+          + '</b><p>' + esc(pa.desc) + '</p></div>'
+          + (pa.get ? '<button class="btn" data-pa-get="' + i
+            + '">Pegar meu link</button> ' : '')
+          + '<button class="btn" data-pa-add="' + i + '">'
+          + (installed ? 'Trocar meu link' : 'Colar meu link')
+          + '</button></div>';
+      }).join('')
+    + '</div>'
+    + '<div class="set-row"><h3>Seus addons · '
+    + accountAddons.length + '</h3><p>Só os que você adicionou.</p>'
+    + (accountAddons.length
+      ? accountAddons.map(({ a, i }) =>
         '<div class="set-line"><div class="grow"><b>'
         + esc(a.name || 'Addon') + '</b><p>' + esc(a.base || '')
         + '</p></div><button class="switch'
         + (a.enabled !== false ? ' on' : '')
-        + '" data-addon="' + i + '"></button></div>').join('')
-      : addons.map(a => '<div class="set-line"><div class="grow"><b>'
-        + esc(a.name) + '</b><p>Embutido</p></div></div>').join(''))
+        + '" data-addon="' + i + '"></button> '
+        + '<button class="btn" data-addon-rm="' + i
+        + '">Remover</button></div>').join('')
+      : '<p>Nenhum addon seu ainda. Cole um link pessoal acima '
+        + 'ou instale um addon pelo link.</p>')
     + '<label style="display:block;font-weight:700;margin:14px 0 6px">'
     + 'Real-Debrid (token)</label>'
     + '<input type="text" id="set-rd" placeholder="Cole seu token" '
     + 'value="' + esc(P.get('rd_token', '')) + '">'
-    + '<label style="display:block;font-weight:700;margin:14px 0 6px">'
-    + 'Addon extra (link do manifest)</label>'
-    + '<input type="text" id="set-extra" '
-    + 'placeholder="https://…/manifest.json" value="'
-    + esc(P.get('pc_extra_addon', '')) + '">'
     + '<button class="btn green" id="set-sources">Salvar fontes'
     + '</button></div>'
     + '<div class="set-row"><h3>Backup e downloads</h3><p>'
@@ -3355,15 +5222,54 @@ function renderSettings(el) {
       const a = list[Number(b.dataset.addon)];
       if (!a) return;
       a.enabled = a.enabled === false;
+      a.updatedAt = Date.now();
       P.set('addons_v2', list);
       b.classList.toggle('on', a.enabled);
     };
   });
   $('#set-sources').onclick = () => {
     P.set('rd_token', $('#set-rd').value.trim());
-    P.set('pc_extra_addon', $('#set-extra').value.trim());
     toast('Fontes salvas.');
   };
+  $('#set-addon-add').onclick = () => promptModal(
+    'Link do addon', 'Cole o link do addon', async v => {
+      if (await installAddonLink(v, null)) renderSettings(el);
+    });
+  el.querySelectorAll('[data-pa-get]').forEach(b => {
+    b.onclick = () => {
+      const pa = PERSONAL_ADDONS[Number(b.dataset.paGet)];
+      if (pa && pa.get && window.lilhub && window.lilhub.openExternal)
+        window.lilhub.openExternal(pa.get);
+    };
+  });
+  el.querySelectorAll('[data-pa-add]').forEach(b => {
+    b.onclick = () => {
+      const pa = PERSONAL_ADDONS[Number(b.dataset.paAdd)];
+      promptModal('Seu link do ' + pa.name,
+        'Cole seu link pessoal do ' + pa.name, async v => {
+          if (await installAddonLink(v, pa)) renderSettings(el);
+        });
+    };
+  });
+  el.querySelectorAll('[data-addon-rm]').forEach(b => {
+    b.onclick = () => {
+      const list = P.getJson('addons_v2', []);
+      const a = list[Number(b.dataset.addonRm)];
+      confirmModal('Remover ' + ((a && a.name) || 'addon') + '?',
+        'Ele sai da lista. Dá pra instalar de novo pelo link.',
+        'Remover', () => {
+          const removed = list[Number(b.dataset.addonRm)];
+          list.splice(Number(b.dataset.addonRm), 1);
+          if (removed) {
+            const tomb = P.getJson('addons_deleted', {});
+            tomb[window.LilMerge.addonKey(removed)] = Date.now();
+            P.set('addons_deleted', tomb);
+          }
+          P.set('addons_v2', list);
+          renderSettings(el);
+        });
+    };
+  });
   $('#set-export').onclick = () => {
     const data = window.LilMerge.exportData(P.all(), false, false);
     const blob = new Blob([JSON.stringify(
@@ -3435,7 +5341,7 @@ function hideSuggest() {
 function submitSearch(q) {
   q = String(q || '').trim();
   if (!q) return;
-  hideSuggest();
+  closeSearch();
   saveRecentSearch(q);
   if (view === 'music') musicInto(q);
   else if (view === 'tv' && window.__tvDraw) window.__tvDraw(q);
@@ -3497,6 +5403,9 @@ function onAudioTick(e) {
   }
   const lyr = $('#np-lyrics');
   const tick = Math.floor((a.currentTime || 0) * 2);
+  const sideLyr = $('#side-lyric');
+  if (sideLyr && tick !== lastLyricTick)
+    sideLyr.innerHTML = sideLyricHtml();
   if (lyr && tick !== lastLyricTick) {
     lastLyricTick = tick;
     lyr.innerHTML = karaokeHtml(a.currentTime || 0);
@@ -3529,6 +5438,18 @@ function bindEvents() {
     if (googleWaiting) window.lilhub.googleCancel();
     closeModal();
   };
+  document.addEventListener('click', e => {
+    const btn = e.target.closest('.search-open');
+    if (btn) {
+      if (btn.dataset.searchPos === 'tv' && $('#tv-q')) {
+        $('#tv-q').focus(); $('#tv-q').select();
+      } else openSearch(btn.dataset.searchPos);
+      return;
+    }
+    const pop = $('#search-pop');
+    if (pop && !pop.classList.contains('hidden')
+        && !e.target.closest('#search-pop')) closeSearch();
+  });
   const search = $('#search');
   search.oninput = () => {
     clearTimeout(suggestTimer);
@@ -3537,7 +5458,7 @@ function bindEvents() {
   };
   search.onkeydown = e => {
     if (e.key === 'Enter') submitSearch(search.value);
-    else if (e.key === 'Escape') { hideSuggest(); search.blur(); }
+    else if (e.key === 'Escape') { closeSearch(); search.blur(); }
   };
   search.onblur = () => setTimeout(hideSuggest, 180);
   /* player de video */
@@ -3580,6 +5501,7 @@ function bindEvents() {
   $('#mb-like').innerHTML = icon('heart');
   $('#mb-queue').innerHTML = icon('queue');
   $('#mb-expand').innerHTML = icon('expand');
+  $('#mb-side').innerHTML = icon('panel');
   $('#mb-play').onclick = toggleMusicPlay;
   $('#mb-prev').onclick = prevSong;
   $('#mb-next').onclick = () => nextSong(false);
@@ -3591,6 +5513,12 @@ function bindEvents() {
     queueDrawerOpen = true; openNowPlaying();
   };
   $('#mb-expand').onclick = openNowPlaying;
+  $('#mb-side').onclick = () => {
+    if (!currentSong()) return;
+    npSideWanted = !npSideWanted;
+    drawSidePanel();
+    updateMusicUi();
+  };
   $('#mb-cover').onclick = openNowPlaying;
   $('#mb-meta').onclick = openNowPlaying;
   $('#mb-seek').oninput = e => {
@@ -3644,7 +5572,9 @@ function bindEvents() {
     const typing = tag === 'input' || tag === 'textarea'
       || tag === 'select';
     if (e.key === 'Escape') {
-      if (!$('#modal').classList.contains('hidden')) {
+      if (!$('#search-pop').classList.contains('hidden'))
+        closeSearch();
+      else if (!$('#modal').classList.contains('hidden')) {
         if (googleWaiting) window.lilhub.googleCancel();
         closeModal();
       } else if (!$('#detail').classList.contains('hidden'))
@@ -3654,6 +5584,9 @@ function bindEvents() {
       else if (!$('#player').classList.contains('hidden'))
         closePlayer();
       return;
+    }
+    if ((e.ctrlKey || e.metaKey) && (e.key === 'k' || e.key === 'K')) {
+      e.preventDefault(); openSearch(view); return;
     }
     if (typing) return;
     const playerOpen = !$('#player').classList.contains('hidden');
@@ -3678,14 +5611,17 @@ function bindEvents() {
   window.addEventListener('beforeunload', () => {
     saveVideoProgress();
     if (queue.length) saveQueueState();
+    if (msLeader === msDeviceId() && currentSong())
+      msPublish(true);
   });
 }
 function onRemoteApplied() {
+  msLastPollAt = 0;
   drawProfileChip();
   drawAccountChip(window.Account.state());
   if (!currentSong()) restoreQueueState();
   updateMusicUi();
-  if (['home', 'cine', 'library', 'downloads', 'settings']
+  if (['cine', 'library', 'downloads', 'settings']
       .includes(view))
     setView(view);
   if (!$('#nowplaying').classList.contains('hidden'))
@@ -3700,7 +5636,13 @@ async function init() {
   drawAccountChip(window.Account.state());
   restoreQueueState();
   updateMusicUi();
-  setView('home');
+  msStart();
+  setView('cine');
+  /* Categorias + 4K enchendo por tras, sem mostrar nada e
+     sem pesar na abertura: apertar depois abre de cara. */
+  setTimeout(() => {
+    preloadCategories().catch(() => {});
+  }, 1200);
   window.lilhub.version().then(v => {
     if (v) $('#ver').textContent = 'v' + v;
   }).catch(() => {});

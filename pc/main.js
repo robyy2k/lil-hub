@@ -7,7 +7,7 @@
    assets/firebase-config.json do Android); sessao cifrada com
    safeStorage do sistema quando disponivel. */
 const { app, BrowserWindow, Menu, shell, ipcMain, protocol,
-  safeStorage, Notification, dialog } = require('electron');
+  safeStorage, Notification, dialog, session } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const { Firebase } = require('./firebase');
@@ -59,7 +59,8 @@ const sessionStore = {
 
 let win = null;
 const firebase = new Firebase(loadConfig(), sessionStore);
-const ytm = new Ytm();
+const netFetch = (...a) => session.defaultSession.fetch(...a);
+const ytm = new Ytm(netFetch);
 
 function send(channel, payload) {
   if (win && !win.isDestroyed()) win.webContents.send(channel, payload);
@@ -75,7 +76,7 @@ const safeName = s => String(s || 'arquivo')
   .replace(/[^\w\- ]+/g, '').trim().slice(0, 80) || 'arquivo';
 async function downloadOne(url, dest, minBytes, onProgress) {
   const c = new AbortController();
-  const r = await fetch(url, {
+  const r = await netFetch(url, {
     signal: c.signal, redirect: 'follow',
     headers: { 'User-Agent': UA, Accept: '*/*' },
   });
@@ -178,6 +179,14 @@ function registerIpc() {
     try { return { ok: true, updatedAt: await firebase.upload(data) }; }
     catch (e) { return { ok: false, error: e.message }; }
   });
+  ipcMain.handle('music-now-get', async () => {
+    try { return await firebase.musicNowGet(); }
+    catch (e) { return null; }
+  });
+  ipcMain.handle('music-now-put', async (_e, now, queue) => {
+    try { return await firebase.musicNowPut(now, queue); }
+    catch (e) { return false; }
+  });
   ipcMain.handle('ytm-search', (_e, q, n) => ytm.searchSongs(q, n));
   ipcMain.handle('ytm-suggest', (_e, q) => ytm.suggestions(q));
   ipcMain.handle('ytm-radio', (_e, id, artist) => ytm.radio(id, artist));
@@ -215,7 +224,7 @@ function registerMediaProxy() {
       const headers = { 'User-Agent': u.searchParams.get('ua') || UA };
       const range = req.headers.get('range');
       if (range) headers.Range = range;
-      const r = await fetch(target, { headers, redirect: 'follow' });
+      const r = await netFetch(target, { headers, redirect: 'follow' });
       const out = new Headers();
       ['content-type', 'content-length', 'content-range',
        'accept-ranges'].forEach(h => {
@@ -259,6 +268,9 @@ function createWindow() {
     win.webContents.on('did-finish-load', () => {
       setTimeout(async () => {
         try {
+          if (process.env.LILHUB_SMOKE_JS)
+            console.log('[smoke-js]', await win.webContents
+              .executeJavaScript(process.env.LILHUB_SMOKE_JS));
           const img = await win.webContents.capturePage();
           fs.writeFileSync(process.env.LILHUB_SMOKE, img.toPNG());
           console.log('[smoke] captura salva');

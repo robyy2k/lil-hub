@@ -65,9 +65,46 @@ const prefs = { liked: S([]), fb_uid: S('u'), taste_profile: S('p1'),
   addons_v2: S([]), queue_state: S([]) };
 const exp = exportData(prefs, true, true);
 assert.ok(exp.liked && exp.rd_token && exp.addons_v2 && exp.queue_state);
-assert.ok(!exp.fb_uid && !exp.taste_profile && !exp.movie_downloads
+assert.ok(exp.taste_profile);
+assert.ok(!exp.fb_uid && !exp.movie_downloads
   && !exp.spotify_token);
 assert.ok(deviceKey('pc_volume') && !deviceKey('set_karaoke'));
+assert.ok(!deviceKey('taste_profile'));
+// addons: uniao entre aparelhos, recente vence, lapide remove,
+// reinstalar depois da lapide volta
+m = mergeData(
+  { addons_v2: S([{ name: 'A', base: 'https://a', enabled: true,
+        updatedAt: 100 },
+      { name: 'B', base: 'https://b', enabled: false,
+        updatedAt: 300 }]),
+    addons_deleted: S({ 'https://c': 500 }) },
+  { addons_v2: S([{ name: 'A', base: 'https://a/manifest.json',
+        enabled: false, updatedAt: 200 },
+      { name: 'C', base: 'https://c', enabled: true,
+        updatedAt: 100 },
+      { name: 'D', base: 'https://d', enabled: true,
+        updatedAt: 600 }]) }, true);
+let adds = JSON.parse(m.addons_v2.v);
+assert.deepStrictEqual(adds.map(a => a.name).sort(),
+  ['A', 'B', 'D']);
+assert.strictEqual(adds.find(a => a.name === 'A').enabled, false);
+m = mergeData(
+  { addons_v2: S([{ name: 'C', base: 'https://c', enabled: true,
+      updatedAt: 900 }]),
+    addons_deleted: S({ 'https://c': 500 }) },
+  { addons_v2: S([]) }, false);
+assert.strictEqual(JSON.parse(m.addons_v2.v).length, 1);
+// timestamp por chave: mexer numa chave nao apaga a outra
+m = mergeData(
+  { rd_token: S('novo'), set_karaoke: { t: 'b', v: true },
+    lilhub_key_at: S({ rd_token: 900, set_karaoke: 100 }) },
+  { rd_token: S('velho'), set_karaoke: { t: 'b', v: false },
+    lilhub_key_at: S({ rd_token: 100, set_karaoke: 800 }) },
+  true);
+assert.strictEqual(m.rd_token.v, 'novo');
+assert.strictEqual(m.set_karaoke.v, false);
+assert.deepStrictEqual(JSON.parse(m.lilhub_key_at.v),
+  { rd_token: 900, set_karaoke: 800 });
 
 // pular abertura: bases exatas, aprendizado e merge entre aparelhos
 let segs = SS.parseIntroDb({ intro: { start_sec: 274.5, end_sec: 324 },
@@ -169,6 +206,20 @@ assert.strictEqual(songs.length, 2);
   const down = await fb.download();
   assert.strictEqual(down.data.liked.v.length, CHUNK + 10);
   assert.strictEqual(down.updatedAt, at);
+  // musica sincronizada: documento pequeno state/music_now
+  assert.deepStrictEqual(await fb.musicNowGet(), { empty: true });
+  const nowJ = { v: 1, device: 'pc-1', kind: 'pc',
+    song: { id: 'abc', title: 'Nonstop', artist: 'Drake' },
+    posMs: 61000, durMs: 238000, playing: true,
+    updatedAt: 123456, seq: 3 };
+  const queueJ = { songs: [nowJ.song], index: 0,
+    shuffle: false, repeat: 0, at: 123456, device: 'pc-1' };
+  assert.strictEqual(await fb.musicNowPut(nowJ, queueJ), true);
+  assert.ok(docs['users/uid9/state/music_now']);
+  const mn = await fb.musicNowGet();
+  assert.strictEqual(mn.now.song.id, 'abc');
+  assert.strictEqual(mn.now.posMs, 61000);
+  assert.strictEqual(mn.queue.songs[0].id, 'abc');
   fb.logout();
   assert.ok(!fb.logged());
 

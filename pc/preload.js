@@ -12,6 +12,9 @@ contextBridge.exposeInMainWorld('lilhub', {
   logout: () => ipcRenderer.invoke('account-logout'),
   syncDownload: () => ipcRenderer.invoke('sync-download'),
   syncUpload: data => ipcRenderer.invoke('sync-upload', data),
+  musicNowGet: () => ipcRenderer.invoke('music-now-get'),
+  musicNowPut: (now, queue) =>
+    ipcRenderer.invoke('music-now-put', now, queue),
   ytmSearch: (q, n) => ipcRenderer.invoke('ytm-search', q, n),
   ytmSuggest: q => ipcRenderer.invoke('ytm-suggest', q),
   ytmRadio: (id, artist) => ipcRenderer.invoke('ytm-radio', id, artist),

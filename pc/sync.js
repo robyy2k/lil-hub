@@ -1,8 +1,8 @@
 'use strict';
 /* Dados + conta no PC, no mesmo formato do Android:
    prefs = { chave: {t, v} } em localStorage; sincroniza com
-   celular/projetor pela mesma conta (merge.js). Perfil ativo e
-   downloads sao so deste PC, igual no Android. */
+   celular/projetor pela mesma conta (merge.js), inclusive
+   perfil ativo e addons. Downloads sao so deste PC. */
 (function () {
   const M = window.LilMerge;
   const KEY = 'lilhub_prefs_v2';
@@ -95,10 +95,17 @@
     listeners.forEach(fn => { try { fn(key); } catch (e) {} });
     if (applyingRemote) return;
     if (key === 'lilhub_tombstones' || key === 'lilhub_readded'
-        || key === 'taste_profiles_deleted') return;
+        || key === 'taste_profiles_deleted'
+        || key === 'addons_deleted' || key === 'lilhub_key_at')
+      return;
     if (M.UNION_KEYS.includes(key) || key === 'playlists')
       recordListDiff(key);
     if (M.deviceKey(key)) return;
+    /* Timestamp por chave: no merge vence quem mexeu por
+       ultimo naquela chave, nao o pacote inteiro. */
+    const keyAt = getJson('lilhub_key_at', {});
+    keyAt[key] = Date.now();
+    prefs.lilhub_key_at = { t: 's', v: JSON.stringify(keyAt) };
     prefs.fb_data_changed_at = { t: 'l', v: Date.now() };
     persist();
     if (account.logged && get('fb_sync_auto', true)) {
@@ -235,11 +242,31 @@
   }
   function exportAccount() { return M.exportData(prefs, true, true); }
   function applyMerged(merged) {
+    const beforeList = profiles();
+    const localOnlyDefaults = beforeList.every(p =>
+      p.id === 'convidado'
+      || (p.id === 'perfil1' && !(Number(p.updatedAt) > 0)));
     applyingRemote = true;
     try {
       Object.keys(merged).forEach(k => {
         if (!M.deviceKey(k)) prefs[k] = merged[k];
       });
+      /* Perfil ativo sincroniza: se o da conta nao existe aqui,
+         cai pro primeiro perfil real. PC recem-logado (so o
+         Perfil 1 padrao) adota o perfil da conta de cara. */
+      const list = profiles();
+      const active = get('taste_profile', '');
+      const real = list.filter(p => p.id !== 'convidado');
+      if (!list.some(p => p.id === active) && real.length)
+        prefs.taste_profile = { t: 's', v: real[0].id };
+      else if (localOnlyDefaults && real.length
+          && (active === 'perfil1' || !active)
+          && real.some(p => p.id !== 'perfil1'
+            || Number(p.updatedAt) > 0)) {
+        const adopted = (real.find(p => p.id !== 'perfil1')
+          || real[0]).id;
+        prefs.taste_profile = { t: 's', v: adopted };
+      }
       persist();
     } finally { applyingRemote = false; }
     snapshotLists();
@@ -319,8 +346,18 @@
     }, 2 * 60 * 1000);
   }
 
-  window.Prefs = { get, getJson, set, del, all: () => prefs,
-    onChange: fn => listeners.push(fn) };
+  /* Grava sem carimbar nem agendar sync: estado que veio de
+     outro aparelho (fila da musica sincronizada) nao precisa
+     subir de volta no pacote inteiro. */
+  function setQuiet(key, value, forceType) {
+    const t = forceType || typeOf(value);
+    const v = t === 's' && typeof value !== 'string'
+      ? JSON.stringify(value) : value;
+    prefs[key] = { t, v };
+    persist();
+  }
+  window.Prefs = { get, getJson, set, setQuiet, del,
+    all: () => prefs, onChange: fn => listeners.push(fn) };
   window.Account = { init, state: () => account, refreshAccount,
     syncNow, afterLogin, logout, exportAccount };
   window.Profiles = { list: profiles, active: activeProfile,

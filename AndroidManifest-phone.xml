@@ -3,10 +3,18 @@
      Package .phone pra instalar no celular sem conflito com a versao TV. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.lilgoat.jammifytv.phone"
-    android:versionCode="122"
-    android:versionName="2.37.4">
+    android:versionCode="134"
+    android:versionName="2.37.16">
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- Sem isto o WifiLock do WAKE_MODE_NETWORK nunca e adquirido -->
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <!-- WifiLock do WAKE_MODE_NETWORK exige CHANGE_WIFI_STATE;
+         sem ela o Wi-Fi dormia e a musica caia em segundo plano -->
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <!-- Pedir isencao da economia de bateria (Samsung fecha app
+         em segundo plano mesmo com servico de musica) -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
@@ -30,6 +38,11 @@
             <data android:mimeType="video/*" />
         </intent>
     </queries>
+    <!-- usesCleartextTraffic: necessario SO pra rede local (login
+         por QR, Jellyfin/Plex/resolvedor no PC, sincronizacao com
+         a TV), que nao tem HTTPS e o Android nao libera por faixa
+         de IP. Endereco publico nunca sai em HTTP: a camada
+         NetGuard forca HTTPS fora da rede local (v2.37.16). -->
     <application
         android:label="Lil Hub"
         android:icon="@mipmap/ic_launcher"

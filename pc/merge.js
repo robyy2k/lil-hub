@@ -12,7 +12,7 @@
     'fb_id_token_enc', 'fb_refresh_token_enc', 'spotify_token',
     'spotify_refresh', 'yt_token', 'yt_refresh', 'yt_client_secret',
     'frost_manifest', 'fastcine_manifest', 'extra_manifests',
-    'addons_v2', 'resolver_url', 'jelly_url', 'plex_url',
+    'addons_v2', 'addons_deleted', 'resolver_url', 'jelly_url', 'plex_url',
     'vod_m3u_url', 'tv_custom_m3u']);
   const NEVER_ACCOUNT_KEYS = new Set(['spotify_token',
     'spotify_refresh', 'yt_token', 'yt_refresh', 'yt_client_secret',
@@ -24,7 +24,7 @@
       || k.startsWith('upd_') || k.startsWith('goodsrc_')
       || k.startsWith('addons_defaults_') || k.startsWith('pc_')
       || k.startsWith('skip_cache_')
-      || k === 'taste_profile' || k === 'tv_dead_urls'
+      || k === 'tv_dead_urls'
       || k === 'movie_downloads' || k === 'music_downloads'
       || k === 'pluto_client_id' || k === 'sc_client_id'
       || k === 'epg_cache_at' || k === 'sleep_deadline';
@@ -157,6 +157,43 @@
       color: 3, updatedAt: 0 });
     return out;
   }
+
+  const addonKey = a => String((a && a.base) || '')
+    .replace(/\/manifest\.json$/, '').replace(/\/+$/, '')
+    || ('name:' + ((a && a.name) || ''));
+  /* Addons: uniao entre aparelhos (adicionar no PC aparece na
+     TV/Android e vice-versa), entrada mais recente vence,
+     remocao vira lapide addons_deleted {base: ts}. */
+  function mergeAddons(local, remote, remoteNewer) {
+    const la = entryJson(local, 'addons_v2', null);
+    const ra = entryJson(remote, 'addons_v2', null);
+    if (!Array.isArray(la) && !Array.isArray(ra)) return null;
+    const tomb = mergeFlatStamps(local, remote,
+      'addons_deleted') || {};
+    const byKey = new Map();
+    (remoteNewer ? [la, ra] : [ra, la]).forEach(arr => {
+      (arr || []).forEach(o => {
+        if (!o || (!o.base && !o.name)) return;
+        const k = addonKey(o);
+        const cur = byKey.get(k);
+        if (!cur || (Number(o.updatedAt) || 0)
+            >= (Number(cur.updatedAt) || 0)) byKey.set(k, o);
+      });
+    });
+    const order = [];
+    const first = remoteNewer ? ra : la;
+    const second = remoteNewer ? la : ra;
+    [first, second].forEach(arr => (arr || []).forEach(o => {
+      const k = addonKey(o || {});
+      if (byKey.has(k) && !order.includes(k)) order.push(k);
+    }));
+    return order.map(k => byKey.get(k)).filter(o =>
+      (Number(tomb[addonKey(o)]) || 0)
+        <= (Number(o.updatedAt) || 0));
+  }
+  function mergeKeyAt(local, remote) {
+    return mergeFlatStamps(local, remote, 'lilhub_key_at');
+  }
   function mergeContinue(local, remote) {
     const la = entryJson(local, 'jam_continue', null);
     const ra = entryJson(remote, 'jam_continue', null);
@@ -187,6 +224,23 @@
     const top = remoteNewer ? remote : local;
     Object.keys(base).forEach(k => { out[k] = base[k]; });
     Object.keys(top).forEach(k => { out[k] = top[k]; });
+    /* Chave generica vence quem mexeu por ultimo NAQUELA chave
+       (lilhub_key_at), nao o pacote inteiro: mexer num addon no
+       PC nao apaga token/config mexido no celular. */
+    const keyAtL = entryJson(local, 'lilhub_key_at', null) || {};
+    const keyAtR = entryJson(remote, 'lilhub_key_at', null) || {};
+    new Set([...Object.keys(local), ...Object.keys(remote)])
+      .forEach(k => {
+        if (k === 'lilhub_key_at') return;
+        const lt = Number(keyAtL[k]) || 0;
+        const rt = Number(keyAtR[k]) || 0;
+        if (lt === rt) return;
+        const winner = lt > rt ? local : remote;
+        if (winner[k]) out[k] = winner[k];
+        else delete out[k];
+      });
+    const keyAt = mergeKeyAt(local, remote);
+    if (keyAt) out.lilhub_key_at = strEntry(keyAt);
     const tomb = mergeStampMap(local, remote, 'lilhub_tombstones');
     const readded = mergeStampMap(local, remote, 'lilhub_readded');
     if (tomb) out.lilhub_tombstones = strEntry(tomb);
@@ -208,6 +262,11 @@
     }
     const profs = mergeProfiles(local, remote, remoteNewer);
     if (profs) out.taste_profiles_v2 = strEntry(profs);
+    const addons = mergeAddons(local, remote, remoteNewer);
+    if (addons) out.addons_v2 = strEntry(addons);
+    const addonTomb = mergeFlatStamps(local, remote,
+      'addons_deleted');
+    if (addonTomb) out.addons_deleted = strEntry(addonTomb);
     const profTomb = mergeFlatStamps(local, remote,
       'taste_profiles_deleted');
     if (profTomb) {
@@ -247,7 +306,8 @@
     return data;
   }
   const api = { UNION_KEYS, SECRET_KEYS, NEVER_ACCOUNT_KEYS,
-    deviceKey, mergeData, exportData, itemKey, entryJson };
+    deviceKey, mergeData, exportData, itemKey, entryJson,
+    addonKey };
   if (typeof module !== 'undefined' && module.exports)
     module.exports = api;
   root.LilMerge = api;
