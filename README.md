@@ -16,6 +16,7 @@ simples.
 | Aparelho | Como instalar |
 | --- | --- |
 | 📺 TV / projetor Android | Baixe o `LilHub-TV.apk` da release — ou, no app Downloader da TV, use o código **3728665** |
+| 🛡️ Android TV com alerta de segurança | Baixe o `LilHub-AndroidTV-Segura.apk` — edição separada, só HTTPS fora da rede de casa |
 | 📱 Celular Android | Baixe o `LilHub-celular.apk` da release |
 | 💻 PC Windows / Linux | Versão portátil: extraia e abra, sem instalar nada |
 
@@ -35,9 +36,11 @@ simples.
   no celular no mesmo ponto. Começou no PC, termina na TV.
 - **Grátis e aberto** — código-fonte público, sem conta obrigatória
   e sem prender você a nenhum serviço.
-- **Conexão protegida** — fora da sua rede, o app força HTTPS em
-  tudo: filme, música, capa e fonte. HTTP só continua dentro de
-  casa, para conversar com sua TV e seus servidores locais.
+- **Edição segura para Android TV** — se a sua TV tem scanner de
+  segurança alertando sobre tráfego sem criptografia, baixe a
+  edição separada `LilHub-AndroidTV-Segura.apk`: fora da sua rede
+  ela força HTTPS em tudo. A versão TV normal continua como
+  sempre, compatível com todas as fontes e servidores locais.
 
 ---
 

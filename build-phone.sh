@@ -48,6 +48,14 @@ VERSION_NAME=$(grep -oP 'android:versionName="\K[^"]+' AndroidManifest-phone.xml
 echo "Lil Hub CELULAR v$VERSION_NAME (versionCode $VERSION_CODE)"
 rm -rf build && mkdir -p build/gen build/classes build/dex
 
+# Edicao normal: NetGuard desligado (HTTP como sempre foi).
+mkdir -p build/gen/com/lilgoat/jammifytv
+cat > build/gen/com/lilgoat/jammifytv/Edition.java <<'EOF'
+package com.lilgoat.jammifytv;
+/** Gerado pelo build: versao normal (TV/celular). */
+final class Edition { static final boolean SECURE_ONLY = false; }
+EOF
+
 "$BT/aapt2" compile --dir res -o build/res.zip
 "$BT/aapt2" link -o build/base.apk -I "$AJ" --manifest AndroidManifest-phone.xml \
   --java build/gen --min-sdk-version 28 --target-sdk-version 30 \

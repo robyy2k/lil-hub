@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.lilgoat.jammifytv"
-    android:versionCode="128"
-    android:versionName="2.37.16">
+    android:versionCode="129"
+    android:versionName="2.37.17">
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
@@ -24,11 +24,11 @@
             <data android:mimeType="video/*" />
         </intent>
     </queries>
-    <!-- usesCleartextTraffic: necessario SO pra rede local (login
-         por QR, Jellyfin/Plex/resolvedor no PC, sincronizacao com
-         a TV), que nao tem HTTPS e o Android nao libera por faixa
-         de IP. Endereco publico nunca sai em HTTP: a camada
-         NetGuard forca HTTPS fora da rede local (v2.37.16). -->
+    <!-- usesCleartextTraffic: versao normal, como sempre foi:
+         fontes e servidores locais em HTTP continuam tocando.
+         Quem tem Android TV com scanner de seguranca alertando
+         usa a edicao separada Lil Hub Android TV Segura
+         (AndroidManifest-androidtv-segura.xml), nao esta. -->
     <application
         android:label="Lil Hub"
         android:icon="@mipmap/ic_launcher"

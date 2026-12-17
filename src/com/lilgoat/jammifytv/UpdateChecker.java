@@ -301,8 +301,12 @@ class UpdateChecker {
     private String pickDownload(JSONArray assets, String pageUrl) {
         if (assets == null) return pageUrl;
         boolean phone = a.getPackageName().endsWith(".phone") || a.PHONE;
-        String exact = phone ? "lilhub-celular.apk" : "lilhub-tv.apk";
-        String word = phone ? "celular" : "tv";
+        // Edicao Android TV Segura baixa o APK dela, nunca o da
+        // TV normal (pacote diferente, nao instala por cima).
+        String exact = Edition.SECURE_ONLY ? "lilhub-androidtv-segura.apk"
+            : phone ? "lilhub-celular.apk" : "lilhub-tv.apk";
+        String word = Edition.SECURE_ONLY ? "androidtv"
+            : phone ? "celular" : "tv";
         String otherWord = phone ? "tv" : "celular";
         String byWord = "", onlyApk = "";
         int apkCount = 0;

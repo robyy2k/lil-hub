@@ -5,7 +5,14 @@ import java.net.URL;
 import java.util.Locale;
 
 /**
- * Restricao esperta de HTTP (v2.37.16):
+ * Restricao esperta de HTTP -- SO na edicao Android TV Segura
+ * (Edition.SECURE_ONLY, build-androidtv-segura.sh).
+ *
+ * Nas versoes normais (TV/projetor e celular) secure() devolve a
+ * URL intacta, como sempre foi: fonte publica em HTTP continua
+ * tocando. A restricao nasceu pra Android TV com scanner de
+ * seguranca alertando sobre trafego sem criptografia, entao ela
+ * vive so naquela edicao separada, sem mexer nas normais.
  *
  * - Endereco publico em http:// e forcado para https:// antes de
  *   qualquer conexao (API, capa, addon, fonte de filme/TV/musica,
@@ -23,17 +30,21 @@ import java.util.Locale;
  *   HttpURLConnection (protocolos diferentes), entao nao ha
  *   rebaixamento silencioso.
  *
- * O manifesto mantem usesCleartextTraffic="true" porque o
- * Android nao permite liberar HTTP por faixa de IP da rede local
- * no networkSecurityConfig -- sem a declaracao, o QR e os
- * servidores locais param. A protecao de verdade e esta camada:
- * nenhum endereco publico sai em HTTP.
+ * Na edicao segura o manifesto declara
+ * usesCleartextTraffic="false" + networkSecurityConfig com
+ * excecao so pra nomes locais (localhost, *.local, *.lan,
+ * *.home, *.internal, *.ts.net): e isso que silencia o scanner.
+ * Servidor local por IP numerico (Jellyfin/Plex em
+ * http://192.168...) nao passa nessa edicao -- limite conhecido,
+ * quem precisa disso usa a versao TV normal.
  */
 final class NetGuard {
     private NetGuard() {}
 
-    /** Forca HTTPS em endereco publico; mantem HTTP so no local. */
+    /** Edicao segura: forca HTTPS fora da rede local.
+     *  Versoes normais: devolve a URL intacta. */
     static String secure(String url) {
+        if (!Edition.SECURE_ONLY) return url;
         if (url == null) return null;
         String u = url.trim();
         if (u.length() < 7 || !u.regionMatches(true, 0, "http://", 0, 7))

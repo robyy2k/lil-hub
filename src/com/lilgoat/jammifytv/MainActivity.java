@@ -7850,9 +7850,9 @@ public class MainActivity extends Activity {
         }
         return mediaCache;
     }
-    // NetGuard no player: toda URI (filme, canal, musica, clipe e
-    // cada segmento HLS) passa pela regra -- publico em HTTP vira
-    // HTTPS, rede local continua HTTP (Jellyfin/Plex/projetor).
+    // NetGuard no player (so edicao Android TV Segura): toda URI
+    // passa pela regra -- publico em HTTP vira HTTPS. Nas versoes
+    // normais secure() devolve a URI intacta.
     androidx.media3.datasource.DataSource.Factory guardedFactory(
             androidx.media3.datasource.DataSource.Factory upstream) {
         return new androidx.media3.datasource.ResolvingDataSource.Factory(
@@ -7891,7 +7891,7 @@ public class MainActivity extends Activity {
         }
         DefaultHttpDataSource.Factory http = new DefaultHttpDataSource.Factory()
             .setUserAgent(effUa != null && !effUa.isEmpty() ? effUa : "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36")
-            .setAllowCrossProtocolRedirects(false) // NetGuard: sem downgrade https->http
+            .setAllowCrossProtocolRedirects(!Edition.SECURE_ONLY) // edicao segura: sem downgrade https->http; normal: como sempre
             .setConnectTimeoutMs(6000).setReadTimeoutMs(25000);
         if (hdrs != null && !hdrs.isEmpty())
             http.setDefaultRequestProperties(hdrs);
@@ -7945,7 +7945,7 @@ public class MainActivity extends Activity {
         }
         DefaultHttpDataSource.Factory http = new DefaultHttpDataSource.Factory()
             .setUserAgent(effUa != null && !effUa.isEmpty() ? effUa : "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36")
-            .setAllowCrossProtocolRedirects(false) // NetGuard: sem downgrade https->http
+            .setAllowCrossProtocolRedirects(!Edition.SECURE_ONLY) // edicao segura: sem downgrade https->http; normal: como sempre
             .setConnectTimeoutMs(4000).setReadTimeoutMs(20000); // stitcher frio demora
         if (hdrs != null && !hdrs.isEmpty())
             http.setDefaultRequestProperties(hdrs);
