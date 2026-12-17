@@ -1,3 +1,13 @@
+# Lil Hub - release publica para todos.
+# Gera e publica na release da tag:
+#   LilHub-TV.apk                 (Android TV / Fire TV)
+#   LilHub-AndroidTV-Segura.apk   (Android TV Segura)
+#   LilHub-celular.apk            (celular Android)
+#   LilHub-PC-Windows.zip         (PC Windows)
+#   LilHub-PC-Linux.tar.gz        (PC Linux)
+# A configuracao de login vem do segredo do Actions
+# LILHUB_FIREBASE_CONFIG_JSON e nunca e impressa nos logs.
+
 name: Release
 
 on:
@@ -31,9 +41,10 @@ jobs:
             echo "::error::Segredo LILHUB_FIREBASE_CONFIG_JSON nao configurado."
             exit 1
           fi
-          mkdir -p assets
+          mkdir -p assets pc
           printf '%s' "$LILHUB_FIREBASE_CONFIG_JSON" > assets/firebase-config.json
-          chmod 600 assets/firebase-config.json
+          printf '%s' "$LILHUB_FIREBASE_CONFIG_JSON" > pc/firebase-config.json
+          chmod 600 assets/firebase-config.json pc/firebase-config.json
           python3 - <<'PYEOF'
           import json, sys
           d = json.load(open("assets/firebase-config.json"))
@@ -60,6 +71,11 @@ jobs:
           bash build.sh
           cp build/LilHub-TV.apk LilHub-TV.apk
 
+      - name: Build Android TV Segura
+        run: |
+          bash build-androidtv-segura.sh
+          cp build/LilHub-AndroidTV-Segura.apk LilHub-AndroidTV-Segura.apk
+
       - name: Build celular
         run: |
           bash build-phone.sh
@@ -69,22 +85,67 @@ jobs:
         run: |
           BT="$ANDROID_HOME/build-tools/35.0.0"
           "$BT/aapt2" dump badging LilHub-TV.apk | head -n 1
+          "$BT/aapt2" dump badging LilHub-AndroidTV-Segura.apk | head -n 1
           "$BT/aapt2" dump badging LilHub-celular.apk | head -n 1
           "$BT/apksigner" verify LilHub-TV.apk
+          "$BT/apksigner" verify LilHub-AndroidTV-Segura.apk
           "$BT/apksigner" verify LilHub-celular.apk
-          sha256sum LilHub-TV.apk LilHub-celular.apk
-          ls -l LilHub-TV.apk LilHub-celular.apk
-          for apk in LilHub-TV.apk LilHub-celular.apk; do
+          sha256sum LilHub-TV.apk LilHub-AndroidTV-Segura.apk LilHub-celular.apk
+          ls -l LilHub-TV.apk LilHub-AndroidTV-Segura.apk LilHub-celular.apk
+          for apk in LilHub-TV.apk LilHub-AndroidTV-Segura.apk LilHub-celular.apk; do
             if ! unzip -l "$apk" | grep -q "assets/firebase-config.json"; then
-              echo "::error::$apk saiu sem a configuracao de login."
+              echo "::error::$apk sem assets/firebase-config.json (login Google/e-mail nao funcionaria)"
+              exit 1
+            fi
+            if ! unzip -l "$apk" | grep -q "assets/pular.js"; then
+              echo "::error::$apk sem assets/pular.js"
               exit 1
             fi
           done
-          echo "Login Google/e-mail presente nos dois APKs da release."
+          echo "Login Google/e-mail presente nos tres APKs da release."
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: pc/package-lock.json
+
+      - name: Instalar Wine (empacotar Windows no Linux)
+        run: |
+          if ! command -v wine >/dev/null 2>&1 && ! command -v wine64 >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y wine64
+          fi
+          wine --version || wine64 --version || true
+
+      - name: Testes e build PC (Windows e Linux)
+        run: |
+          cd pc
+          npm ci --ignore-scripts
+          npm test
+          for f in icon.png icon.ico; do
+            if [ ! -f "$f" ] && [ -f "$f.b64" ]; then
+              base64 -d "$f.b64" > "$f"
+            fi
+          done
+          ls -l icon.png icon.ico || true
+          npm run pack:linux
+          npm run pack:win
+          ls -lh dist
+          test -s dist/LilHub-linux-x64/resources/app/firebase-config.json
+          test -s dist/LilHub-win32-x64/resources/app/firebase-config.json
+          test -s dist/LilHub-linux-x64/resources/app/skip.js
+          test -s dist/LilHub-win32-x64/resources/app/skip.js
+          echo "Pacotes PC conferidos: firebase-config.json e skip.js presentes."
+          cd dist
+          zip -qr ../../LilHub-PC-Windows.zip LilHub-win32-x64
+          tar -czf ../../LilHub-PC-Linux.tar.gz LilHub-linux-x64
+          cd ../..
+          ls -lh LilHub-PC-Windows.zip LilHub-PC-Linux.tar.gz
 
       - name: Apagar configuração injetada
         if: always()
-        run: rm -f assets/firebase-config.json
+        run: rm -f assets/firebase-config.json pc/firebase-config.json
 
       - name: Publicar release
         uses: softprops/action-gh-release@v2
@@ -96,17 +157,23 @@ jobs:
           body: |
             ## Baixar
 
-            - **TV, projetor e TV box:** baixe `LilHub-TV.apk`
+            - **TV, projetor ou TV Box:** baixe `LilHub-TV.apk`
+            - **Android TV Segura:** baixe `LilHub-AndroidTV-Segura.apk`
             - **Celular:** baixe `LilHub-celular.apk`
+            - **PC Windows:** baixe `LilHub-PC-Windows.zip`, extraia e abra `LilHub.exe`
+            - **PC Linux:** baixe `LilHub-PC-Linux.tar.gz`, extraia e abra `LilHub`
 
-            Abra o arquivo baixado e confirme a instalação (permita
-            "instalar apps desconhecidos" se o Android pedir). Quem já
-            tem o Lil Hub instala por cima, sem perder suas coisas.
+            Abra o arquivo baixado e toque em **Instalar** (se o aparelho perguntar, permita instalar apps deste navegador/Downloader).
+            Se já tiver uma versão instalada, esta instala **por cima** e mantém seu login e progresso.
+            TV, Android TV Segura e celular são apps separados: dá para ter os três no mesmo aparelho, e cada um guarda o próprio login.
 
-            A partir da v2.25.0, o próprio app avisa quando sair uma
-            versão nova — dentro do app e, no celular, por notificação —
-            com botão direto para baixar a atualização. Para procurar
-            na hora: **Ajustes → Sobre → Procurar atualização**.
+            A partir da v2.25.0 o app avisa quando sai versão nova: um cartão no menu inicial e um aviso na tela de login.
+            A notificação “Lil Hub: atualização disponível” só aparece se você ligar o aviso em **Configurações → Atualizações**.
+            Na TV o aviso abre a página de download para atualizar com o controle, sem digitar endereço nenhum.
+            Dá para adiar tocando em **Mais tarde**.
           files: |
             LilHub-TV.apk
+            LilHub-AndroidTV-Segura.apk
             LilHub-celular.apk
+            LilHub-PC-Windows.zip
+            LilHub-PC-Linux.tar.gz
