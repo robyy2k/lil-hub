@@ -1,0 +1,21 @@
+{
+  "name": "lil-hub-pc",
+  "version": "2.0.1",
+  "description": "Lil Hub para PC (Windows e Linux): filmes, series, doramas, musica e TV ao vivo",
+  "main": "main.js",
+  "author": "Lil Goat",
+  "license": "MIT",
+  "scripts": {
+    "start": "electron .",
+    "pack:linux": "electron-packager . LilHub --platform=linux --arch=x64 --out=dist --overwrite --icon=icon.png --ignore='^/dist' --ignore='^/data.json' --ignore='^/test-pc.js'",
+    "pack:win": "electron-packager . LilHub --platform=win32 --arch=x64 --out=dist --overwrite --icon=icon.ico --ignore='^/dist' --ignore='^/data.json' --ignore='^/test-pc.js'",
+    "test": "node test-pc.js"
+  },
+  "dependencies": {
+    "hls.js": "^1.7.5"
+  },
+  "devDependencies": {
+    "@electron/packager": "^18.4.4",
+    "electron": "^35.7.5"
+  }
+}

@@ -71,7 +71,7 @@ systemctl --user status lil-hub-sync
 ## Como os aparelhos acessam
 
 - **Mesma rede Wi-Fi:** use o IP do PC na rede local, ex.:
-  `http://IP-DO-SEU-PC:8798` (troque pelo IP real do seu PC).
+  `http://192.168.1.50:8798` (troque pelo IP real do seu PC).
 - **Fora de casa / rede privada:** use o nome ou IP do PC na sua rede
   privada (ex.: o endereço Tailscale dele), ex.: `http://meu-pc:8798`.
 - **Não abra a porta 8798 direto para a internet.** O servidor fala HTTP

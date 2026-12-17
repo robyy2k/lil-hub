@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>Lil Hub</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+  <aside id="side">
+    <div class="logo"><span class="logo-dot"></span>Lil&nbsp;Hub</div>
+    <button id="profile-chip" title="Trocar de perfil"></button>
+    <nav>
+      <button data-view="home" class="nav on">Início</button>
+      <button data-view="cine" class="nav">Lil Cine</button>
+      <button data-view="music" class="nav">Música</button>
+      <button data-view="tv" class="nav">TV ao vivo</button>
+      <button data-view="library" class="nav">Biblioteca</button>
+      <button data-view="downloads" class="nav">Downloads</button>
+      <button data-view="settings" class="nav">Ajustes</button>
+    </nav>
+    <div class="side-foot">
+      <button id="account-chip"></button>
+      <div class="ver">PC · <span id="ver">v2.0.1</span><br>Windows e Linux</div>
+    </div>
+  </aside>
+  <main id="main">
+    <header id="top">
+      <div id="searchbox">
+        <input id="search" type="text" autocomplete="off"
+          placeholder="Buscar filme, série, dorama, música ou canal…">
+        <div id="suggest"></div>
+      </div>
+      <div id="sync-state" title="Sincronização da conta"></div>
+    </header>
+    <section id="view"></section>
+  </main>
+</div>
+
+<div id="detail" class="overlay hidden"></div>
+<div id="modal" class="overlay hidden"></div>
+
+<div id="player" class="overlay hidden">
+  <video id="video"></video>
+  <div id="player-top">
+    <button id="player-close" class="pbtn" title="Voltar"></button>
+    <div id="player-title"></div>
+    <select id="player-src" title="Fonte"></select>
+  </div>
+  <div id="player-msg"></div>
+  <button id="skip-intro" class="hidden">Pular abertura</button>
+  <div id="next-ep" class="hidden"></div>
+  <div id="player-bottom">
+    <div id="seek-wrap">
+      <span id="v-cur">0:00</span>
+      <input id="v-seek" type="range" min="0" max="1000" value="0">
+      <span id="v-dur">0:00</span>
+    </div>
+    <div id="player-controls"></div>
+  </div>
+</div>
+
+<div id="nowplaying" class="overlay hidden"></div>
+
+<footer id="musicbar" class="hidden">
+  <img id="mb-cover" alt="">
+  <div id="mb-meta"><div id="mb-title"></div><div id="mb-artist"></div></div>
+  <button id="mb-like" class="mbtn" title="Curtir"></button>
+  <button id="mb-prev" class="mbtn" title="Anterior"></button>
+  <button id="mb-play" class="mbtn big" title="Tocar/pausar"></button>
+  <button id="mb-next" class="mbtn" title="Próxima"></button>
+  <span id="mb-cur">0:00</span>
+  <input id="mb-seek" type="range" min="0" max="1000" value="0">
+  <span id="mb-dur">0:00</span>
+  <button id="mb-queue" class="mbtn" title="Fila"></button>
+  <button id="mb-expand" class="mbtn" title="Tela cheia"></button>
+  <input id="mb-vol" type="range" min="0" max="100" value="90" title="Volume">
+</footer>
+<audio id="audio-a" crossorigin="anonymous"></audio>
+<audio id="audio-b" crossorigin="anonymous"></audio>
+<div id="dl-pill" class="hidden"></div>
+<div id="toast" class="hidden"></div>
+
+<script src="node_modules/hls.js/dist/hls.min.js"></script>
+<script src="data.js"></script>
+<script src="skip.js"></script>
+<script src="merge.js"></script>
+<script src="sync.js"></script>
+<script src="reco.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

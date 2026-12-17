@@ -106,3 +106,26 @@ e o mesmo caminho.
   consentimento e se Client ID/Secret são do mesmo projeto do Firebase.
 - **Conta criada num aparelho não entra no outro**: confira se os dois
   APKs foram buildados com o mesmo `assets/firebase-config.json`.
+
+## 6. Login funcionando na release pública (GitHub Actions)
+
+Para quem baixa a release entrar com Google/e-mail sem configurar
+nada, a configuração entra no APK só durante o build oficial,
+a partir de um segredo do repositório — nunca commitada:
+
+1. No GitHub: **Settings → Secrets and variables → Actions →
+   New repository secret**.
+2. Nome: `LILHUB_FIREBASE_CONFIG_JSON`
+3. Valor: o conteúdo inteiro do seu `assets/firebase-config.json`
+   (os 4 campos: `apiKey`, `projectId`, `googleOAuthClientId`,
+   `googleOAuthClientSecret`).
+4. Rode o workflow **Release** (Actions → Release → Run workflow)
+   com a tag da versão. Ele injeta o arquivo, confere que os dois
+   APKs saíram com login, apaga o arquivo no fim e **falha** se o
+   segredo faltar ou estiver incompleto.
+
+Aviso honesto: qualquer configuração dentro de um APK distribuído
+pode ser extraída por quem baixa o arquivo. Isso vale para todo
+app com login Google desse tipo; quem protege os dados de cada
+pessoa são o login dela e as regras do Firestore. Nunca coloque
+nesse arquivo senha da sua conta Google nem chave de serviço.

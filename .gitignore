@@ -17,3 +17,9 @@ sync-server/data.json.corrompido-*
 __pycache__/
 *.pyc
 .DS_Store
+pc/firebase-config.json
+pc/dist/
+pc/node_modules/
+pc/icon.png
+pc/icon.ico
+pc/data.json

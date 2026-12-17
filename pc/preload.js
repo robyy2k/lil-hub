@@ -1,0 +1,30 @@
+'use strict';
+/* Ponte minima e tipada entre interface e processo principal. */
+const { contextBridge, ipcRenderer } = require('electron');
+
+contextBridge.exposeInMainWorld('lilhub', {
+  accountState: () => ipcRenderer.invoke('account-state'),
+  login: (email, pass, register) =>
+    ipcRenderer.invoke('account-login', email, pass, register),
+  resetPassword: email => ipcRenderer.invoke('account-reset', email),
+  googleLogin: () => ipcRenderer.invoke('account-google'),
+  googleCancel: () => ipcRenderer.invoke('account-google-cancel'),
+  logout: () => ipcRenderer.invoke('account-logout'),
+  syncDownload: () => ipcRenderer.invoke('sync-download'),
+  syncUpload: data => ipcRenderer.invoke('sync-upload', data),
+  ytmSearch: (q, n) => ipcRenderer.invoke('ytm-search', q, n),
+  ytmSuggest: q => ipcRenderer.invoke('ytm-suggest', q),
+  ytmRadio: (id, artist) => ipcRenderer.invoke('ytm-radio', id, artist),
+  ytmResolve: id => ipcRenderer.invoke('ytm-resolve', id),
+  downloadStart: job => ipcRenderer.invoke('download-start', job),
+  downloadDelete: file => ipcRenderer.invoke('download-delete', file),
+  downloadClear: () => ipcRenderer.invoke('download-clear'),
+  openExternal: url => ipcRenderer.invoke('open-external', url),
+  version: () => ipcRenderer.invoke('app-version'),
+  onGoogleCode: cb => ipcRenderer.on('google-code',
+    (_e, code) => cb(code)),
+  onDownloadProgress: cb => ipcRenderer.on('download-progress',
+    (_e, p) => cb(p)),
+  onDownloadDone: cb => ipcRenderer.on('download-done',
+    (_e, p) => cb(p)),
+});
