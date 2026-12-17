@@ -121,8 +121,8 @@ jobs:
               echo "::error::$apk sem assets/firebase-config.json (login Google/e-mail nao funcionaria)"
               exit 1
             fi
-            if ! unzip -l "$apk" | grep -q "assets/pular.js"; then
-              echo "::error::$apk sem assets/pular.js"
+            if ! unzip -l "$apk" | grep -q "assets/po_token.html"; then
+              echo "::error::$apk sem assets/po_token.html"
               exit 1
             fi
           done
