@@ -33,6 +33,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Restaurar arquivos binários (.b64)
+        run: |
+          find . -type f -name '*.b64' -not -path './.git/*' -print0 |
+          while IFS= read -r -d '' f; do
+            out="${f%.b64}"
+            if [ ! -f "$out" ]; then
+              base64 -d "$f" > "$out"
+              echo "restaurado: $out"
+            fi
+          done
+          ls -l res/drawable-nodpi/ pc/icon.png pc/icon.ico
+
       - name: Injetar configuração de login (segredo do Actions)
         env:
           LILHUB_FIREBASE_CONFIG_JSON: ${{ secrets.LILHUB_FIREBASE_CONFIG_JSON }}
