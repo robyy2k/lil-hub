@@ -48,7 +48,7 @@ jobs:
           base=https://repo1.maven.org/maven2/com/google/guava
           curl -fsSL "$base/guava/33.3.1-android/guava-33.3.1-android.jar" -o libs/guava.jar
           curl -fsSL "$base/failureaccess/1.0.2/failureaccess-1.0.2.jar" -o libs/failureaccess.jar
-          curl -fsSL "$base/listenablefuture/1.0/listenablefuture-1.0.jar" -o libs/listenablefuture.jar
+          curl -fsSL "$base/listenablefuture/9999.0-empty-to-avoid-conflict-with-guava/listenablefuture-9999.0-empty-to-avoid-conflict-with-guava.jar" -o libs/listenablefuture.jar
           ls -lh libs/guava.jar libs/failureaccess.jar libs/listenablefuture.jar
 
       - name: Injetar configuração de login (segredo do Actions)
