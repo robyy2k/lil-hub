@@ -119,6 +119,14 @@
     });
     return out;
   }
+  /* Perfil generico de fabrica ("Perfil 1" sem foto) nunca
+     vence o personalizado da conta, mesmo carimbado depois. */
+  function profileGeneric(o) {
+    if (!o) return true;
+    const name = String(o.name || '').trim();
+    return !String(o.avatar || '').trim()
+      && (!name || /^Perfil \d+$/.test(name));
+  }
   function mergeProfiles(local, remote, remoteNewer) {
     const la = entryJson(local, 'taste_profiles_v2', null);
     const ra = entryJson(remote, 'taste_profiles_v2', null);
@@ -131,15 +139,21 @@
         if (!o || !o.id) return;
         const cur = byId.get(o.id);
         if (!cur) { byId.set(o.id, o); order.push(o.id); }
-        else if ((Number(o.updatedAt) || 0)
-            >= (Number(cur.updatedAt) || 0)) byId.set(o.id, o);
+        else if (profileGeneric(cur) && !profileGeneric(o))
+          byId.set(o.id, o);
+        else if (!profileGeneric(o) || profileGeneric(cur)) {
+          if ((Number(o.updatedAt) || 0)
+              >= (Number(cur.updatedAt) || 0)) byId.set(o.id, o);
+        }
       });
     });
     const out = [];
-    let guest = null, real = 0;
+    let real = 0;
     order.forEach(id => {
       const o = byId.get(id);
-      if (id === 'convidado') { guest = o; return; }
+      /* Sem perfil "Convidado" pronto (19/12): some da lista;
+         entrar como convidado e sessao, nao perfil. */
+      if (id === 'convidado') return;
       if ((Number(tomb[id]) || 0) > (Number(o.updatedAt) || 0)) return;
       out.push(o); real++;
     });
@@ -153,8 +167,6 @@
       });
       if (best) out.push(best);
     }
-    out.push(guest || { id: 'convidado', name: 'Convidado',
-      color: 3, updatedAt: 0 });
     return out;
   }
 
@@ -347,6 +359,38 @@
     }
     const profs = mergeProfiles(local, remote, remoteNewer);
     if (profs) out.taste_profiles_v2 = strEntry(profs);
+    /* Perfil ATIVO sincroniza igual Android: aparelho so com
+       perfil generico adota o personalizado da conta sozinho
+       (entrou na conta e ficou "Perfil 1" era o bug). */
+    {
+      const la = entryJson(local, 'taste_profiles_v2', null) || [];
+      const ra = entryJson(remote, 'taste_profiles_v2', null) || [];
+      const lAct = (local.taste_profile || {}).v || '';
+      const rAct = (remote.taste_profile || {}).v || '';
+      const lGen = profileGeneric(la.find(p => p.id === lAct));
+      const rGen = profileGeneric(ra.find(p => p.id === rAct));
+      const lDef = la.every(p => p.id === 'convidado'
+        || profileGeneric(p));
+      const rDef = ra.every(p => p.id === 'convidado'
+        || profileGeneric(p));
+      let pick = null;
+      if (lDef && !rDef && rAct) pick = rAct;
+      else if (rDef && !lDef && lAct) pick = lAct;
+      else if (lGen && !rGen && rAct && rAct !== 'convidado')
+        pick = rAct;
+      else if (rGen && !lGen && lAct && lAct !== 'convidado')
+        pick = lAct;
+      else {
+        const lt = Number(keyAtL.taste_profile) || 0;
+        const rt = Number(keyAtR.taste_profile) || 0;
+        if (lt !== rt) pick = lt > rt ? lAct : rAct;
+        else pick = remoteNewer ? (rAct || lAct) : (lAct || rAct);
+      }
+      const ids = (profs || []).map(p => p.id);
+      if (pick && ids.length && !ids.includes(pick))
+        pick = ids[0];
+      if (pick) out.taste_profile = strEntry(pick);
+    }
     const addons = mergeAddons(local, remote, remoteNewer);
     if (addons) out.addons_v2 = strEntry(addons);
     const addonTomb = mergeFlatStamps(local, remote,

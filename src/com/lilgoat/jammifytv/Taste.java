@@ -156,9 +156,11 @@ public class Taste {
     private long updatedAt;
 
     // Perfis dinamicos: [{id,name,color}] em PREF_PROFILES. Sem nome
-    // pessoal embutido: nasce "Perfil 1" + Convidado, cada pessoa cria
-    // o seu. Migracao: gosto dos perfis fixos antigos vira Perfil 1..N
-    // (na ordem, ativo primeiro) sem perder aprendizado.
+    // pessoal embutido: nasce UM perfil so ("Perfil 1"); perfil extra
+    // so existe se a pessoa criar (pedido dele 19/12: nada de segundo
+    // perfil pronto, o "Convidado" da lista saiu -- entrar como
+    // convidado e sessao, nao perfil). Migracao: gosto dos perfis
+    // fixos antigos vira Perfil 1..N (na ordem, ativo primeiro).
     private final List<String[]> profiles = new ArrayList<String[]>();
 
     public Taste(SharedPreferences prefs) {
@@ -208,7 +210,7 @@ public class Taste {
                 }
             } catch (Exception ignored) { profiles.clear(); }
         }
-        if (!profiles.isEmpty()) { ensureGuest(); return; }
+        if (!profiles.isEmpty()) { dropGuestProfile(); return; }
         // Migracao generica dos perfis antigos (sem ids pessoais
         // embutidos): qualquer chave taste_<id> com gosto vira
         // Perfil 1..N, ativo primeiro, sem perder aprendizado.
@@ -262,14 +264,25 @@ public class Taste {
         if (profiles.isEmpty())
             profiles.add(new String[]{"perfil1", "Perfil 1", "0", "0", ""});
         ed.apply();
-        ensureGuest();
+        dropGuestProfile();
         saveProfiles();
         prefs.edit().putString(PREF_PROFILE, profileId).apply();
     }
 
-    private void ensureGuest() {
-        if (indexOfProfile(GUEST_ID) < 0)
-            profiles.add(new String[]{GUEST_ID, "Convidado", "3", "0", ""});
+    // Tira o perfil "Convidado" que versoes antigas criavam
+    // sozinhas: ele era o segundo perfil pronto que ele mandou
+    // remover. O gosto guardado dele nao e apagado; se era o
+    // ativo, cai pro primeiro perfil de verdade.
+    private void dropGuestProfile() {
+        int at = indexOfProfile(GUEST_ID);
+        if (at < 0) return;
+        profiles.remove(at);
+        if (profiles.isEmpty())
+            profiles.add(new String[]{"perfil1", "Perfil 1", "0", "0", ""});
+        if (GUEST_ID.equals(profileId)) profileId = profiles.get(0)[0];
+        saveProfiles();
+        if (prefs != null)
+            prefs.edit().putString(PREF_PROFILE, profileId).apply();
     }
 
     private void saveProfiles() {
@@ -322,16 +335,14 @@ public class Taste {
 
     public synchronized String createProfile(String name, int color) {
         String clean = name == null ? "" : name.trim();
-        if (clean.isEmpty()) clean = "Perfil " + (profiles.size());
+        if (clean.isEmpty()) clean = "Perfil " + (profiles.size() + 1);
         if (clean.length() > 24) clean = clean.substring(0, 24);
         String id = "p" + System.currentTimeMillis();
         int c = color < 0 || color >= PROFILE_COLORS.length
             ? profiles.size() % PROFILE_COLORS.length : color;
-        // Insere antes do Convidado.
-        int at = indexOfProfile(GUEST_ID);
         String[] p = new String[]{id, clean, String.valueOf(c),
             String.valueOf(System.currentTimeMillis()), ""};
-        if (at >= 0) profiles.add(at, p); else profiles.add(p);
+        profiles.add(p);
         saveProfiles();
         setProfile(id);
         return id;
@@ -384,9 +395,9 @@ public class Taste {
         return true;
     }
 
-    /** Apaga perfil + gosto dele. Convidado e o ultimo perfil nao apagam. */
+    /** Apaga perfil + gosto dele. O ultimo perfil nao apaga. */
     public synchronized boolean deleteProfile(String id) {
-        if (GUEST_ID.equals(id) || profiles.size() <= 2) return false;
+        if (GUEST_ID.equals(id) || profiles.size() <= 1) return false;
         int i = indexOfProfile(id);
         if (i < 0) return false;
         profiles.remove(i);

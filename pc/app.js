@@ -6609,9 +6609,8 @@ function profilesModal() {
     + list.map(p => '<div class="profile-pick'
       + (p.id === active.id ? ' on' : '') + '" data-id="' + esc(p.id)
       + '">' + avatarHtml(p) + '<div>' + esc(p.name) + '</div>'
-      + (p.id !== 'convidado'
-        ? '<button class="link" data-edit="' + esc(p.id)
-          + '" style="margin-top:4px">Editar</button>' : '')
+      + '<button class="link" data-edit="' + esc(p.id)
+        + '" style="margin-top:4px">Editar</button>' 
       + '</div>').join('')
     + '<button class="profile-pick" id="pf-new">'
     + '<span class="avatar" style="background:var(--card2)">+</span>'
@@ -6754,8 +6753,7 @@ function editProfileModal(id) {
         drawProfileChip();
         setView(view);
         toast('Perfil apagado.');
-      } else toast('Precisa ficar pelo menos um perfil além '
-        + 'do Convidado.');
+      } else toast('Precisa ficar pelo menos um perfil.');
     });
   $('#pf-back').onclick = profilesModal;
 }

@@ -8617,6 +8617,7 @@ public class MainActivity extends Activity {
                         settingsFocusTag = "set_profile_photo";
                         showAvatarPicker();
                     }}));
+                if (taste.profiles().size() > 1)
                 addSettingsRow(page, settingsValueRow("set_profile_delete",
                     "Apagar perfil ativo", "Apagar",
                     "Apaga " + taste.profileName() + " e o gosto aprendido dele. Sem volta.",
@@ -9160,17 +9161,17 @@ public class MainActivity extends Activity {
         name.setMaxLines(2);
         name.setEllipsize(android.text.TextUtils.TruncateAt.END);
         panel.addView(name, lpM(-1, -2, 0, 18, 0, 0));
-        TextView sub = tv(logged ? "Conta conectada" : "Sem conta neste aparelho",
+        // Card limpo (varredura do print 19/12): sem repetir o
+        // nome embaixo, sem e-mail inteiro exposto na tela do
+        // perfil e sem "Suas coisas" vago duplicando o titulo
+        // da lista. Uma linha so diz o estado da conta.
+        TextView sub = tv(logged
+            ? "Sincronizado nos seus aparelhos"
+            : "Neste aparelho, sem conta",
             14, MUT, false);
         sub.setGravity(Gravity.CENTER);
-        panel.addView(sub, lpM(-1, -2, 0, 7, 0, 26));
-        panel.addView(settingsInfoPill("Perfil", pn));
-        panel.addView(settingsInfoPill("E-mail",
-            logged && email != null && !email.isEmpty() ? email : "Sem conta"),
-            lpM(-1, -2, 0, 13, 0, 0));
-        panel.addView(settingsInfoPill("Suas coisas",
-            logged ? "Nos seus aparelhos" : "Neste aparelho"),
-            lpM(-1, -2, 0, 13, 0, 0));
+        sub.setMaxLines(2);
+        panel.addView(sub, lpM(-1, -2, 0, 7, 0, 4));
         if (!PHONE) {
             View spacer = new View(this);
             panel.addView(spacer, lpM(-1, 0, 0, 0, 0, 0));
@@ -9379,13 +9380,16 @@ public class MainActivity extends Activity {
         View home;
         if (PHONE) {
             LinearLayout inner = col();
-            pad(inner, 36, 14, 36, 190);
+            // Folga embaixo maior que miniplayer + navegacao:
+            // ultimo item da lista nunca fica cortado atras do
+            // player (print 19/12, "Radio de humor" coberto).
+            pad(inner, 36, 14, 36, 320);
             inner.addView(settingsAccountPanel(logged, email));
             // Atalhos pessoais na area de perfil (celular):
             // biblioteca, favoritos, playlists, comunidade e
             // radios. Busca e Ajustes nao entram aqui porque ja
             // tem lugar proprio no topo e nesta mesma tela.
-            inner.addView(tv("Suas coisas", 21, TXT, true),
+            inner.addView(tv("Atalhos", 21, TXT, true),
                 lpM(-1, -2, 2, 24, 0, 13));
             String[][] shortcuts = {
                 {"library", "Biblioteca", "library"},
@@ -9395,8 +9399,24 @@ public class MainActivity extends Activity {
                 {"radio", "R\u00e1dio mundial", "radio"},
                 {"moodHappy", "R\u00e1dio de humor", "mood"}};
             for (final String[] sc : shortcuts) {
-                LinearLayout b = iconLabel(sc[0], sc[1], 19, TXT, true);
-                pad(b, 24, 18, 24, 18);
+                // Icone em chip de tamanho fixo, todos no mesmo
+                // grid/tamanho optico (print 19/12: cada um num
+                // tamanho). Rotulo alinhado na mesma coluna.
+                LinearLayout b = row();
+                b.setGravity(Gravity.CENTER_VERTICAL);
+                FrameLayout chip = new FrameLayout(this);
+                chip.setBackground(round(0x2EFFFFFF, 18));
+                chip.addView(new PlayerIcon(this, sc[0], TXT),
+                    new FrameLayout.LayoutParams(s(42), s(42),
+                        Gravity.CENTER));
+                b.addView(chip, lp(s(64), s(64)));
+                TextView lab = tv(sc[1], 19, TXT, true);
+                lab.setMaxLines(1);
+                lab.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                b.addView(lab, lpM(0, -2, 18, 0, 0, 0));
+                ((LinearLayout.LayoutParams) lab.getLayoutParams())
+                    .weight = 1;
+                pad(b, 24, 16, 24, 16);
                 b.setBackground(glass(22));
                 focusable(b, CARD, 14);
                 b.setOnClickListener(new View.OnClickListener() {

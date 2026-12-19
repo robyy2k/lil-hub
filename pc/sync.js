@@ -178,9 +178,22 @@
   function profiles() {
     let list = getJson('taste_profiles_v2', null);
     if (!Array.isArray(list) || !list.length) {
-      list = [{ id: 'perfil1', name: 'Perfil 1', color: 0, updatedAt: 0 },
-        { id: 'convidado', name: 'Convidado', color: 3, updatedAt: 0 }];
+      /* Nasce UM perfil so; extra so se a pessoa criar. */
+      list = [{ id: 'perfil1', name: 'Perfil 1', color: 0,
+        updatedAt: 0 }];
       prefs.taste_profiles_v2 = { t: 's', v: JSON.stringify(list) };
+      persist();
+      return list;
+    }
+    /* Tira o "Convidado" que versoes antigas criavam sozinhas
+       (segundo perfil pronto, removido a pedido dele). */
+    if (list.some(p => p.id === 'convidado')) {
+      list = list.filter(p => p.id !== 'convidado');
+      if (!list.length) list = [{ id: 'perfil1', name: 'Perfil 1',
+        color: 0, updatedAt: 0 }];
+      prefs.taste_profiles_v2 = { t: 's', v: JSON.stringify(list) };
+      if (get('taste_profile', '') === 'convidado')
+        prefs.taste_profile = { t: 's', v: list[0].id };
       persist();
     }
     return list;
@@ -198,12 +211,11 @@
   function createProfile(name, color) {
     const list = profiles().slice();
     const clean = String(name || '').trim().slice(0, 24)
-      || 'Perfil ' + list.length;
+      || 'Perfil ' + (list.length + 1);
     const p = { id: 'p' + Date.now(), name: clean,
       color: color == null ? list.length % PROFILE_COLORS.length
         : color, updatedAt: Date.now() };
-    const at = list.findIndex(x => x.id === 'convidado');
-    if (at >= 0) list.splice(at, 0, p); else list.push(p);
+    list.push(p);
     saveProfiles(list);
     setActiveProfile(p.id);
     return p;
@@ -232,7 +244,7 @@
   }
   function deleteProfile(id) {
     const list = profiles();
-    if (id === 'convidado' || list.length <= 2) return false;
+    if (id === 'convidado' || list.length <= 1) return false;
     const tomb = getJson('taste_profiles_deleted', {});
     tomb[id] = Date.now();
     prefs.taste_profiles_deleted = { t: 's', v: JSON.stringify(tomb) };
@@ -255,9 +267,10 @@
   function exportAccount() { return M.exportData(prefs, true, true); }
   function applyMerged(merged) {
     const beforeList = profiles();
-    const localOnlyDefaults = beforeList.every(p =>
-      p.id === 'convidado'
-      || (p.id === 'perfil1' && !(Number(p.updatedAt) > 0)));
+    const generic = p => !p || (!String(p.avatar || '').trim()
+      && (!String(p.name || '').trim()
+        || /^Perfil \d+$/.test(String(p.name).trim())));
+    const localOnlyDefaults = beforeList.every(generic);
     applyingRemote = true;
     try {
       Object.keys(merged).forEach(k => {
@@ -268,16 +281,16 @@
          Perfil 1 padrao) adota o perfil da conta de cara. */
       const list = profiles();
       const active = get('taste_profile', '');
-      const real = list.filter(p => p.id !== 'convidado');
-      if (!list.some(p => p.id === active) && real.length)
-        prefs.taste_profile = { t: 's', v: real[0].id };
-      else if (localOnlyDefaults && real.length
-          && (active === 'perfil1' || !active)
-          && real.some(p => p.id !== 'perfil1'
-            || Number(p.updatedAt) > 0)) {
-        const adopted = (real.find(p => p.id !== 'perfil1')
-          || real[0]).id;
-        prefs.taste_profile = { t: 's', v: adopted };
+      const activeProf = list.find(p => p.id === active);
+      if (!activeProf && list.length)
+        prefs.taste_profile = { t: 's', v: list[0].id };
+      else if ((localOnlyDefaults || generic(activeProf))
+          && list.some(p => !generic(p))) {
+        /* Adota o perfil personalizado da conta sozinho, sem
+           a pessoa trocar na mao. */
+        const adopted = list.find(p => !generic(p)).id;
+        if (generic(activeProf))
+          prefs.taste_profile = { t: 's', v: adopted };
       }
       persist();
     } finally { applyingRemote = false; }

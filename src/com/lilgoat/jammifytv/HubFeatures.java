@@ -834,7 +834,8 @@ class HubFeatures {
         boolean coverBgBefore =
             a.prefs.getBoolean("set_music_cover_bg", true);
         int clipQBefore = a.prefs.getInt("set_clip_quality", 0);
-        String profilesBefore = a.prefs.getString("taste_profiles_v2", "");
+        String profilesBefore = a.prefs.getString("taste_profiles_v2", "")
+            + "|" + a.prefs.getString("taste_profile", "");
         String queueBefore = a.prefs.getString("queue_state", "")
             + a.prefs.getLong("queue_updated_at", 0);
         applyingRemote = true;
@@ -842,7 +843,8 @@ class HubFeatures {
         finally { applyingRemote = false; }
         snapshotLists();
         boolean profilesChanged = !profilesBefore.equals(
-            a.prefs.getString("taste_profiles_v2", ""));
+            a.prefs.getString("taste_profiles_v2", "")
+            + "|" + a.prefs.getString("taste_profile", ""));
         boolean queueChanged = !queueBefore.equals(
             a.prefs.getString("queue_state", "")
             + a.prefs.getLong("queue_updated_at", 0));
@@ -867,9 +869,14 @@ class HubFeatures {
             a.applySkinLive();
             if ("music".equals(a.screen)) a.applyMusicHomePalette();
         }
+        // Perfil vindo da conta aparece na hora onde a pessoa
+        // esta (foto dele 19/12: entrou na conta e a tela Perfil
+        // continuou "Perfil 1" porque o sync chegou depois e
+        // nada redesenhava): avatar do topo + tela atual.
+        if (profilesChanged) a.fillHeaderAvatar();
         if ("settings".equals(a.screen)) a.showSettings();
-        else if (skinChanged) a.redrawCurrentScreen();
-        else if (profilesChanged && "home".equals(a.screen)) a.showHome();
+        else if (skinChanged || profilesChanged)
+            a.redrawCurrentScreen();
     }
     void applyDataInner(JSONObject data, boolean replace) {
         SharedPreferences.Editor ed = a.prefs.edit();
@@ -1119,8 +1126,17 @@ class HubFeatures {
             return o == null ? null : o.optString("v", null);
         } catch (Exception e) { return null; }
     }
-    // So padroes de fabrica: nenhum perfil real alem do
-    // "perfil1" intocado (updatedAt 0) e o Convidado.
+    // Perfil generico de fabrica: "Perfil 1" sem foto, mesmo que
+    // algum toque tenha carimbado updatedAt nele. Generico nunca
+    // vence perfil personalizado da conta (nome/foto de verdade).
+    static boolean profileGeneric(JSONObject o) {
+        if (o == null) return true;
+        String name = o.optString("name").trim();
+        String avatar = o.optString("avatar").trim();
+        return avatar.isEmpty()
+            && (name.isEmpty() || name.matches("Perfil \\d+"));
+    }
+    // So padroes de fabrica: nenhum perfil personalizado.
     boolean profilesDefaultOnly(JSONArray profs) {
         if (profs == null) return true;
         for (int i = 0; i < profs.length(); i++) {
@@ -1128,11 +1144,18 @@ class HubFeatures {
             if (o == null) continue;
             String id = o.optString("id");
             if (id.isEmpty() || id.equals("convidado")) continue;
-            if (id.equals("perfil1")
-                    && o.optLong("updatedAt", 0) == 0) continue;
+            if (profileGeneric(o)) continue;
             return false;
         }
         return true;
+    }
+    JSONObject profileById(JSONArray profs, String id) {
+        if (profs == null || id == null) return null;
+        for (int i = 0; i < profs.length(); i++) {
+            JSONObject o = profs.optJSONObject(i);
+            if (o != null && id.equals(o.optString("id"))) return o;
+        }
+        return null;
     }
     String mergeActiveProfile(JSONObject local, JSONObject remote,
             boolean remoteNewer, JSONArray mergedProfs,
@@ -1144,10 +1167,21 @@ class HubFeatures {
                 songArray(local, "taste_profiles_v2"));
             boolean rDef = profilesDefaultOnly(
                 songArray(remote, "taste_profiles_v2"));
+            // Ativo generico ("Perfil 1" sem foto) de um lado nao
+            // segura o aparelho quando o outro lado tem o perfil
+            // personalizado da conta ativo: adota o da conta.
+            boolean lGen = profileGeneric(profileById(
+                songArray(local, "taste_profiles_v2"), la));
+            boolean rGen = profileGeneric(profileById(
+                songArray(remote, "taste_profiles_v2"), ra));
             String pick;
             if (lDef && !rDef && ra != null && !ra.isEmpty()) pick = ra;
             else if (rDef && !lDef && la != null && !la.isEmpty())
                 pick = la;
+            else if (lGen && !rGen && ra != null && !ra.isEmpty()
+                    && !"convidado".equals(ra)) pick = ra;
+            else if (rGen && !lGen && la != null && !la.isEmpty()
+                    && !"convidado".equals(la)) pick = la;
             else if (la == null || la.isEmpty()) pick = ra;
             else if (ra == null || ra.isEmpty()) pick = la;
             else {
@@ -1517,16 +1551,22 @@ class HubFeatures {
                     String id = o.optString("id");
                     JSONObject cur = byId.get(id);
                     if (cur == null) { byId.put(id, o); order.add(id); }
-                    else if (o.optLong("updatedAt", 0)
-                            >= cur.optLong("updatedAt", 0)) byId.put(id, o);
+                    else if (profileGeneric(cur) && !profileGeneric(o))
+                        byId.put(id, o);
+                    else if (!profileGeneric(o) || profileGeneric(cur)) {
+                        if (o.optLong("updatedAt", 0)
+                                >= cur.optLong("updatedAt", 0))
+                            byId.put(id, o);
+                    }
                 }
             }
             JSONArray out = new JSONArray();
-            JSONObject guest = null;
             int real = 0;
             for (String id : order) {
                 JSONObject o = byId.get(id);
-                if (id.equals("convidado")) { guest = o; continue; }
+                // Sem perfil "Convidado" pronto (19/12): some da
+                // lista mesclada; convidado e sessao, nao perfil.
+                if (id.equals("convidado")) continue;
                 long del = tomb == null ? 0 : tomb.optLong(id, 0);
                 if (del > o.optLong("updatedAt", 0)) continue;
                 out.put(o); real++;
@@ -1541,13 +1581,6 @@ class HubFeatures {
                             > best.optLong("updatedAt", 0)) best = o;
                 }
                 if (best != null) out.put(best);
-            }
-            if (guest != null) out.put(guest);
-            else {
-                JSONObject g = new JSONObject();
-                g.put("id", "convidado"); g.put("name", "Convidado");
-                g.put("color", 3); g.put("updatedAt", 0);
-                out.put(g);
             }
             return out;
         } catch (Exception e) { return null; }

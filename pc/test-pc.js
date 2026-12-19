@@ -29,7 +29,8 @@ assert.ok(JSON.parse(m.liked.v).some(x => x.id === 'b'));
 m = mergeData({ jam_favorites: S(['tt1']) },
   { jam_favorites: S(['tt2', 'tt1']) }, false);
 assert.deepStrictEqual(JSON.parse(m.jam_favorites.v), ['tt1', 'tt2']);
-// perfis: uniao por id, exclusao vence edicao antiga, convidado fica
+// perfis: uniao por id, exclusao vence edicao antiga, sem
+// perfil Convidado pronto (19/12: extra so se a pessoa criar)
 m = mergeData(
   { taste_profiles_v2: S([{ id: 'p1', name: 'Um', color: 0, updatedAt: 10 },
       { id: 'convidado', name: 'Convidado', color: 3, updatedAt: 0 }]),
@@ -37,7 +38,33 @@ m = mergeData(
   { taste_profiles_v2: S([{ id: 'p2', name: 'Dois', color: 1, updatedAt: 50 },
       { id: 'p3', name: 'Tres', color: 2, updatedAt: 5 }]) }, true);
 assert.deepStrictEqual(JSON.parse(m.taste_profiles_v2.v)
-  .map(p => p.id), ['p1', 'p3', 'convidado']);
+  .map(p => p.id), ['p1', 'p3']);
+// perfil da conta adota sozinho: aparelho so com "Perfil 1"
+// generico (mesmo carimbado depois) entra no personalizado
+m = mergeData(
+  { taste_profiles_v2: S([{ id: 'perfil1', name: 'Perfil 1',
+        color: 0, updatedAt: 9999 },
+      { id: 'convidado', name: 'Convidado', color: 3,
+        updatedAt: 0 }]),
+    taste_profile: S('perfil1') },
+  { taste_profiles_v2: S([{ id: 'perfil1', name: 'Robyy',
+        color: 1, updatedAt: 100, avatar: 'preset:goat' }]),
+    taste_profile: S('perfil1') }, false);
+assert.strictEqual(JSON.parse(m.taste_profiles_v2.v)[0].name,
+  'Robyy');
+assert.strictEqual(JSON.parse(m.taste_profiles_v2.v).length, 1);
+m = mergeData(
+  { taste_profiles_v2: S([{ id: 'perfil1', name: 'Perfil 1',
+        color: 0, updatedAt: 9999 }]),
+    taste_profile: S('perfil1') },
+  { taste_profiles_v2: S([{ id: 'p9', name: 'Robyy', color: 1,
+        updatedAt: 100, avatar: 'preset:goat' }]),
+    taste_profile: S('p9') }, false);
+assert.strictEqual(m.taste_profile.v, 'p9');
+// conta nova: um perfil so, nenhum segundo pronto
+m = mergeData({}, { taste_profiles_v2: S([{ id: 'perfil1',
+  name: 'Perfil 1', color: 0, updatedAt: 0 }]) }, true);
+assert.strictEqual(JSON.parse(m.taste_profiles_v2.v).length, 1);
 // fila: lado mais recente vence inteiro
 m = mergeData(
   { queue_state: S([{ id: 'x' }]), queue_updated_at: L(100),
