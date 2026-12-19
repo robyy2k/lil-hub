@@ -1280,6 +1280,18 @@ async function renderCine(el) {
   }, 12000);
   const loading = el.querySelector('.loading');
   if (loading) loading.remove();
+  if (!rows.flat().length && !heroItems.length) {
+    const hero = el.querySelector('#hero');
+    if (hero) {
+      hero.innerHTML = '<div class="mempty"><b>Não carregou agora</b>'
+        + '<p>Confira a internet e tente de novo. Sua lista e '
+        + 'seu progresso continuam salvos.</p>'
+        + '<button class="btn green" id="cine-retry">'
+        + 'Tentar de novo</button></div>';
+      const rb = el.querySelector('#cine-retry');
+      if (rb) rb.onclick = () => renderCine(el);
+    }
+  }
   const cont = continueItems();
   const mine = myList();
   if (mine.length) markSeen(mine);
@@ -6549,6 +6561,13 @@ function drawAccountChip(account, phase) {
     st.textContent = '';
     return;
   }
+  if (!account.logged && typeof guestActive === 'function'
+      && guestActive()) {
+    chip.innerHTML = '<span class="dot on"></span>'
+      + 'Convidado neste PC';
+    st.textContent = 'Entre pra sincronizar';
+    return;
+  }
   if (account.logged) {
     chip.innerHTML = '<span class="dot on"></span>' + esc(account.email);
     st.className = phase === 'ok' ? 'ok' : '';
@@ -7403,16 +7422,23 @@ function renderSettings(el) {
       ? 'Você está dentro como ' + esc(account.email)
         + '. Perfis, curtidas, playlists, continuar assistindo e '
         + 'fila sincronizam com celular e projetor.'
-      : 'Entre com a mesma conta do celular e do projetor pra '
-        + 'ter perfis, curtidas, playlists e continuar assistindo '
-        + 'iguais em tudo.')
+      : guestActive()
+        ? 'Você está como convidado neste PC. Suas coisas ficam '
+          + 'só aqui: entre com sua conta pra sincronizar e não '
+          + 'perder ao trocar de aparelho. Ao entrar, tudo se '
+          + 'junta à conta.'
+        : 'Entre com a mesma conta do celular e do projetor pra '
+          + 'ter perfis, curtidas, playlists e continuar assistindo '
+          + 'iguais em tudo.')
     + '</p><button class="btn green" id="set-account">'
-    + (account.logged ? 'Ver conta' : 'Entrar') + '</button></section>'
+    + (account.logged ? 'Ver conta'
+      : guestActive() ? 'Entrar com minha conta' : 'Entrar')
+    + '</button></section>'
     + '<section class="set-row set-wide set-update">'
     + setHead('download', 'Atualização',
       'Versão nova sem sair do app')
     + '<p id="set-update-status">Lil Hub PC v'
-    + '<span id="set-update-ver">2.0.24</span>. '
+    + '<span id="set-update-ver">…</span>. '
     + 'Verifique se tem versão nova e baixe o instalador '
     + 'certo deste sistema sem sair do app.</p>'
     + '<button class="btn green" id="set-update">'
@@ -7516,12 +7542,18 @@ function renderSettings(el) {
     + '<section class="set-row">'
     + setHead('panel', 'Sobre', 'Versão e limites honestos')
     + '<p>Lil Hub PC v'
-    + '<span id="set-ver">2.0.24</span> · Windows e Linux.<br>'
+    + '<span id="set-ver">…</span> · Windows e Linux.<br>'
     + 'Mesma conta do Android. Limitação honesta: fonte só em '
     + 'HEVC/MKV pode não tocar no navegador do app; nesse caso '
     + 'troque a fonte na lista do player ou baixe o título.</p>'
     + '</section></div></div>';
   bindSwitches(el);
+  window.lilhub.version().then(v => {
+    if (!v) return;
+    const a = $('#set-update-ver'), b = $('#set-ver');
+    if (a) a.textContent = v;
+    if (b) b.textContent = v;
+  }).catch(() => {});
   $('#set-skin').onclick = () => {
     P.set('set_skin', ((Number(P.get('set_skin', 0)) || 0) + 1) % 4);
     applySkinPc(); renderSettings(el);
