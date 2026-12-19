@@ -88,11 +88,20 @@ async function downloadOne(url, dest, minBytes, onProgress) {
   if (total > 0 && total < minBytes) throw new Error('pequeno demais');
   const part = dest + '.part';
   const out = fs.createWriteStream(part);
+  let outError = null;
+  out.on('error', e => { outError = e; });
   const reader = r.body.getReader();
   let done = 0, lastPct = -1, head = Buffer.alloc(0);
   try {
     for (;;) {
-      const { done: end, value } = await reader.read();
+      if (outError) throw outError;
+      let stallTimer = 0;
+      const chunk = await Promise.race([
+        reader.read(),
+        new Promise((_res, rej) => { stallTimer = setTimeout(
+          () => rej(new Error('download travou')), 60000); }),
+      ]).finally(() => clearTimeout(stallTimer));
+      const { done: end, value } = chunk;
       if (end) break;
       const buf = Buffer.from(value);
       if (head.length < 16) head = Buffer.concat([head, buf]).subarray(0, 16);
@@ -102,8 +111,18 @@ async function downloadOne(url, dest, minBytes, onProgress) {
       const pct = total ? Math.floor(done / total * 100) : 0;
       if (pct !== lastPct) { lastPct = pct; onProgress(pct, done, total); }
     }
-  } finally { out.end(); }
-  await new Promise(res => out.on('finish', res));
+  } catch (e) {
+    c.abort();
+    out.destroy();
+    fs.rmSync(part, { force: true });
+    throw e;
+  }
+  out.end();
+  await new Promise((res, rej) => {
+    if (outError) { rej(outError); return; }
+    out.on('finish', res);
+    out.on('error', rej);
+  });
   if (head.toString('utf8').startsWith('#EXTM3U')
       || done < minBytes) {
     fs.rmSync(part, { force: true });
@@ -132,7 +151,7 @@ async function startDownload(job) {
             { id: job.id, title: job.title, pct, done, total }));
         send('download-done', { id: job.id, title: job.title, ok: true });
         if (Notification.isSupported())
-          new Notification({ title: 'Baixado ✓',
+          new Notification({ title: 'Baixado',
             body: job.title }).show();
         return { ok: true, file, size,
           url: 'file://' + dest.replace(/\\/g, '/') };
@@ -188,8 +207,14 @@ function registerIpc() {
     catch (e) { return false; }
   });
   ipcMain.handle('ytm-search', (_e, q, n) => ytm.searchSongs(q, n));
+  ipcMain.handle('ytm-albums', (_e, q, n) => ytm.searchAlbums(q, n));
   ipcMain.handle('ytm-suggest', (_e, q) => ytm.suggestions(q));
   ipcMain.handle('ytm-radio', (_e, id, artist) => ytm.radio(id, artist));
+  ipcMain.handle('ytm-artist', (_e, id) => ytm.artistPage(id));
+  ipcMain.handle('ytm-collection', (_e, id) =>
+    ytm.collectionPage(id));
+  ipcMain.handle('ytm-discography', (_e, id, params) =>
+    ytm.discography(id, params));
   ipcMain.handle('ytm-resolve', (_e, id) => ytm.resolve(id));
   ipcMain.handle('download-start', (_e, job) => startDownload(job));
   ipcMain.handle('download-delete', (_e, file) => {
@@ -224,13 +249,29 @@ function registerMediaProxy() {
       const headers = { 'User-Agent': u.searchParams.get('ua') || UA };
       const range = req.headers.get('range');
       if (range) headers.Range = range;
-      const r = await netFetch(target, { headers, redirect: 'follow' });
+      /* Abort do cliente (troca de faixa/fonte) propaga pra
+         rede; timeout de 20s so ate a resposta comecar. */
+      const ctl = new AbortController();
+      const onAbort = () => ctl.abort();
+      if (req.signal) {
+        if (req.signal.aborted) ctl.abort();
+        else req.signal.addEventListener('abort', onAbort,
+          { once: true });
+      }
+      const to = setTimeout(() => ctl.abort(), 20000);
+      let r;
+      try {
+        r = await netFetch(target, { headers, redirect: 'follow',
+          signal: ctl.signal });
+      } finally { clearTimeout(to); }
       const out = new Headers();
       ['content-type', 'content-length', 'content-range',
        'accept-ranges'].forEach(h => {
         const v = r.headers.get(h);
         if (v) out.set(h, v);
       });
+      if (!out.has('cache-control'))
+        out.set('Cache-Control', 'private, max-age=3600');
       out.set('Access-Control-Allow-Origin', '*');
       return new Response(r.body, { status: r.status, headers: out });
     } catch (e) {

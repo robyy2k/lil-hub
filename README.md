@@ -18,7 +18,8 @@ simples.
 | 📺 TV / projetor Android | Baixe o `LilHub-TV.apk` da release — ou, no app Downloader da TV, use o código **3728665** |
 | 🛡️ Android TV com alerta de segurança | Baixe o `LilHub-AndroidTV-Segura.apk` — edição separada, só HTTPS fora da rede de casa |
 | 📱 Celular Android | Baixe o `LilHub-celular.apk` da release |
-| 💻 PC Windows / Linux | Versão portátil: extraia e abra, sem instalar nada |
+| 💻 PC Windows | Instalador `LilHub-PC-Windows-Setup.exe` — ou a versão portátil em `.zip` |
+| 🐧 PC Linux | `LilHub-PC-Linux.AppImage`, pacote `.deb` — ou a versão portátil em `.tar.gz` |
 
 ---
 

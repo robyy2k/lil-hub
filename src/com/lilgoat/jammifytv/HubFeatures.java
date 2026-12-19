@@ -91,6 +91,18 @@ class HubFeatures {
     String fadeSongId = "";
     long lastReminderCheck = 0;
     volatile boolean fbSyncing = false;
+    // Fila/coalescencia do sync: pedido durante um sync em
+    // andamento nao e mais descartado (logout inclusive) --
+    // vira UMA rodada seguinte com todos os callbacks.
+    static class SyncReq {
+        boolean announce, localWins;
+        final java.util.List<Runnable> onOk = new ArrayList<>();
+        final java.util.List<Runnable> onFail = new ArrayList<>();
+    }
+    SyncReq fbSyncPending;
+    long lastSessionToastAt = 0;
+    final java.util.Set<String> downloadingMovies =
+        java.util.Collections.synchronizedSet(new java.util.HashSet<String>());
     volatile boolean googleAuthCancel = false;
     // Login pelo celular (QR): sessao temporaria de uso unico.
     volatile String qrSession = "", qrKey = "";
@@ -111,6 +123,7 @@ class HubFeatures {
     void init() {
         // Conta agora e so Firebase: servidor proprio e pareamento
         // local sairam da interface e nao sobem mais em segundo plano.
+        reconcileDownloads();
         applyEqualizer();
         snapshotLists();
         prefsListener = new SharedPreferences.OnSharedPreferenceChangeListener() {
@@ -515,7 +528,7 @@ class HubFeatures {
             msApplyingUntil = now + 1800;
             if (!same) {
                 adoptRemoteQueue(queueJ, song);
-                a.nowKind = "music"; a.nowItem = null;
+                a.setNowKind("music"); a.nowItem = null;
                 a.queueRestored = true;
                 a.setMusicResume(target, song.id);
                 applyingRemote = true;
@@ -646,7 +659,7 @@ class HubFeatures {
             || k.equals("epg_cache_at") || k.equals("sleep_deadline");
     }
     static final String[] UNION_KEYS = {"liked", "history",
-        "jam_mylist", "jam_favorites"};
+        "jam_mylist", "jam_favorites", "tv_favorites"};
     void snapshotLists() {
         for (String k : UNION_KEYS)
             lastKnownLists.put(k, a.prefs.getString(k, "[]"));
@@ -716,6 +729,10 @@ class HubFeatures {
                     JSONObject o = arr.optJSONObject(i);
                     if (o != null) out.add(o.optString("id") + "|"
                         + o.optString("title"));
+                    else {
+                        String str = arr.optString(i);
+                        if (!str.isEmpty()) out.add(str);
+                    }
                 }
             }
         } catch (Exception ignored) {}
@@ -805,6 +822,11 @@ class HubFeatures {
     }
     void applyData(JSONObject data, boolean replace) {
         if (data == null) return;
+        int skinBefore = a.prefs.getInt("set_skin", 0);
+        int accentBefore = a.prefs.getInt("set_accent", 0);
+        boolean coverBgBefore =
+            a.prefs.getBoolean("set_music_cover_bg", true);
+        int clipQBefore = a.prefs.getInt("set_clip_quality", 0);
         String profilesBefore = a.prefs.getString("taste_profiles_v2", "");
         String queueBefore = a.prefs.getString("queue_state", "")
             + a.prefs.getLong("queue_updated_at", 0);
@@ -823,14 +845,35 @@ class HubFeatures {
             a.restoreQueueState();
             a.refreshPlayerBar();
         }
+        // Qualidade do clipe vinda da conta: fonte resolvida na
+        // qualidade antiga nao fica em cache.
+        if (a.prefs.getInt("set_clip_quality", 0) != clipQBefore)
+            a.clipSrcCache.clear();
+        // Skin/destaque/fundo-segue-capa vindos da conta aplicam
+        // na hora (antes so no proximo abrir do app).
+        boolean skinChanged =
+            a.prefs.getInt("set_skin", 0) != skinBefore
+            || a.prefs.getInt("set_accent", 0) != accentBefore
+            || a.prefs.getBoolean("set_music_cover_bg", true)
+                != coverBgBefore;
+        if (skinChanged) {
+            a.applySkinLive();
+            if ("music".equals(a.screen)) a.applyMusicHomePalette();
+        }
         if ("settings".equals(a.screen)) a.showSettings();
+        else if (skinChanged) a.redrawCurrentScreen();
         else if (profilesChanged && "home".equals(a.screen)) a.showHome();
     }
     void applyDataInner(JSONObject data, boolean replace) {
         SharedPreferences.Editor ed = a.prefs.edit();
         if (replace) {
-            for (String k : new ArrayList<>(a.prefs.getAll().keySet()))
-                if (!deviceKey(k) && !data.has(k)) ed.remove(k);
+            for (String k : new ArrayList<>(a.prefs.getAll().keySet())) {
+                if (deviceKey(k) || data.has(k)) continue;
+                // Backup sem segredos nao apaga addons/tokens/links
+                // pessoais que ja estao neste aparelho.
+                if (SECRET_KEYS.contains(k)) continue;
+                ed.remove(k);
+            }
         }
         Iterator<String> it = data.keys();
         while (it.hasNext()) {
@@ -1051,6 +1094,15 @@ class HubFeatures {
                 o.put("t", "s"); o.put("v", cont.toString());
                 out.put("jam_continue", o);
             }
+            // Destaque do dia: merge próprio (não LWW na chave
+            // inteira, que fazia o histórico de 30 dias regredir
+            // e o destaque trocar no meio do dia).
+            JSONObject hero = mergeHeroSeen(local, remote);
+            if (hero != null) {
+                JSONObject o = new JSONObject();
+                o.put("t", "s"); o.put("v", hero.toString());
+                out.put("hero_seen", o);
+            }
         } catch (Exception ignored) {}
         return out;
     }
@@ -1260,6 +1312,158 @@ class HubFeatures {
         } catch (Exception ignored) {}
         return out;
     }
+    // FNV-1a 32-bit, mesma conta do PC (hashStr em pc/app.js e
+    // pc/merge.js): desempate determinístico igual nos dois.
+    static int fnv1a(String str) {
+        int h = 0x811c9dc5;
+        String t = str == null ? "" : str;
+        for (int i = 0; i < t.length(); i++) {
+            h ^= t.charAt(i);
+            h *= 16777619;
+        }
+        return h;
+    }
+    static String heroPicksKey(JSONArray picks) {
+        StringBuilder b = new StringBuilder();
+        if (picks != null) for (int i = 0; i < picks.length(); i++) {
+            JSONObject o = picks.optJSONObject(i);
+            if (b.length() > 0) b.append('|');
+            b.append(o == null ? "" : o.optString("id"));
+        }
+        return b.toString();
+    }
+    static int heroValidPicks(JSONArray picks) {
+        int n = 0;
+        if (picks != null) for (int i = 0; i < picks.length(); i++) {
+            JSONObject o = picks.optJSONObject(i);
+            if (o != null && !o.optString("id").isEmpty()
+                    && !o.optString("backdrop").isEmpty()) n++;
+        }
+        return n;
+    }
+    // hero_seen {profiles:{<perfil>:{day,picks,seen{id:ms}}}}:
+    // seen une por id com o maior timestamp (histórico de 30
+    // dias nunca regride); picks vencem pelo dia mais recente
+    // e, no mesmo dia, pelo menor hash dos ids — os dois
+    // aparelhos convergem pro mesmo destaque sem trocar no
+    // meio do dia a cada sync. Chaves desconhecidas preservadas.
+    JSONObject mergeHeroSeen(JSONObject local, JSONObject remote) {
+        JSONObject lo = stampObj(local, "hero_seen");
+        JSONObject ro = stampObj(remote, "hero_seen");
+        if (lo == null && ro == null) return null;
+        try {
+            JSONObject out = new JSONObject();
+            JSONObject[] both = {lo, ro};
+            for (JSONObject src : both) {
+                if (src == null) continue;
+                Iterator<String> it = src.keys();
+                while (it.hasNext()) {
+                    String k = it.next();
+                    if (!k.equals("profiles") && !out.has(k))
+                        out.put(k, src.opt(k));
+                }
+            }
+            JSONObject lProf = lo == null ? null
+                : lo.optJSONObject("profiles");
+            JSONObject rProf = ro == null ? null
+                : ro.optJSONObject("profiles");
+            Set<String> profIds = new HashSet<>();
+            if (lProf != null) {
+                Iterator<String> it = lProf.keys();
+                while (it.hasNext()) profIds.add(it.next());
+            }
+            if (rProf != null) {
+                Iterator<String> it = rProf.keys();
+                while (it.hasNext()) profIds.add(it.next());
+            }
+            JSONObject profiles = new JSONObject();
+            long cutoff = System.currentTimeMillis()
+                - 30L * 86400000L;
+            for (String pid : profIds) {
+                JSONObject lp = lProf == null ? null
+                    : lProf.optJSONObject(pid);
+                JSONObject rp = rProf == null ? null
+                    : rProf.optJSONObject(pid);
+                // seen: união, maior timestamp por id.
+                Map<String, Long> seenMap = new HashMap<>();
+                JSONObject[] profs = {lp, rp};
+                for (JSONObject pr : profs) {
+                    JSONObject seen = pr == null ? null
+                        : pr.optJSONObject("seen");
+                    if (seen == null) continue;
+                    Iterator<String> it = seen.keys();
+                    while (it.hasNext()) {
+                        String id = it.next();
+                        long ts = seen.optLong(id, 0);
+                        Long cur = seenMap.get(id);
+                        if (cur == null || ts > cur)
+                            seenMap.put(id, ts);
+                    }
+                }
+                List<String> seenIds = new ArrayList<>();
+                for (Map.Entry<String, Long> e
+                        : seenMap.entrySet())
+                    if (e.getValue() >= cutoff)
+                        seenIds.add(e.getKey());
+                Collections.sort(seenIds,
+                    new Comparator<String>() {
+                        public int compare(String a, String b) {
+                            return Long.compare(seenMap.get(b),
+                                seenMap.get(a));
+                        }});
+                JSONObject seenOut = new JSONObject();
+                for (int i = 0; i < seenIds.size() && i < 400; i++)
+                    seenOut.put(seenIds.get(i),
+                        seenMap.get(seenIds.get(i)));
+                // picks: dia mais recente; mesmo dia, menor hash
+                // dos ids. Picks inválidos (<3 com backdrop) não
+                // derrubam picks válidos do outro aparelho.
+                JSONObject winner = lp;
+                if (lp == null) winner = rp;
+                else if (rp != null) {
+                    String ld = lp.optString("day");
+                    String rd = rp.optString("day");
+                    boolean lOk = heroValidPicks(
+                        lp.optJSONArray("picks")) >= 3;
+                    boolean rOk = heroValidPicks(
+                        rp.optJSONArray("picks")) >= 3;
+                    if (lOk != rOk) winner = lOk ? lp : rp;
+                    else if (!ld.equals(rd))
+                        winner = ld.compareTo(rd) > 0 ? lp : rp;
+                    else {
+                        int lh = fnv1a(heroPicksKey(
+                            lp.optJSONArray("picks")));
+                        int rh = fnv1a(heroPicksKey(
+                            rp.optJSONArray("picks")));
+                        winner = Integer.compareUnsigned(lh, rh) <= 0
+                            ? lp : rp;
+                    }
+                }
+                JSONObject profOut = new JSONObject();
+                // Desconhecidas dos dois lados, depois o vencedor
+                // manda em day/picks.
+                for (JSONObject pr : profs) {
+                    if (pr == null) continue;
+                    Iterator<String> it = pr.keys();
+                    while (it.hasNext()) {
+                        String k = it.next();
+                        if (!k.equals("seen") && !profOut.has(k))
+                            profOut.put(k, pr.opt(k));
+                    }
+                }
+                if (winner != null) {
+                    profOut.put("day", winner.optString("day"));
+                    JSONArray picks = winner.optJSONArray("picks");
+                    profOut.put("picks",
+                        picks == null ? new JSONArray() : picks);
+                }
+                profOut.put("seen", seenOut);
+                profiles.put(pid, profOut);
+            }
+            out.put("profiles", profiles);
+            return out;
+        } catch (Exception e) { return null; }
+    }
     JSONArray filterTombstoned(JSONArray arr, String key,
             JSONObject tomb, JSONObject readded) {
         try {
@@ -1269,11 +1473,16 @@ class HubFeatures {
             JSONArray out = new JSONArray();
             for (int i = 0; i < arr.length(); i++) {
                 JSONObject o = arr.optJSONObject(i);
-                if (o == null) continue;
-                String id = o.optString("id") + "|" + o.optString("title");
+                String id;
+                if (o != null) id = o.optString("id") + "|"
+                    + o.optString("title");
+                else {
+                    id = arr.optString(i);
+                    if (id.isEmpty()) continue;
+                }
                 long del = tk.optLong(id, 0);
                 long add = rk == null ? 0 : rk.optLong(id, 0);
-                if (del <= add) out.put(o);
+                if (del <= add) out.put(arr.opt(i));
             }
             return out;
         } catch (Exception e) { return arr; }
@@ -1353,9 +1562,14 @@ class HubFeatures {
             if (arr == null) continue;
             for (int i = 0; i < arr.length(); i++) {
                 JSONObject o = arr.optJSONObject(i);
-                if (o == null) continue;
-                String id = o.optString("id") + "|" + o.optString("title");
-                if (seen.add(id)) out.put(o);
+                String id;
+                if (o != null) id = o.optString("id") + "|"
+                    + o.optString("title");
+                else {
+                    id = arr.optString(i);
+                    if (id.isEmpty()) continue;
+                }
+                if (seen.add(id)) out.put(arr.opt(i));
             }
         }
         return out;
@@ -1458,9 +1672,16 @@ class HubFeatures {
             r.code = c.getResponseCode();
             InputStream in = r.code >= 400 ? c.getErrorStream() : c.getInputStream();
             if (in != null) {
+                // Teto de leitura: resposta gigante/hostil nao
+                // estoura a memoria (chunk do sync tem 400 mil).
                 BufferedReader br = new BufferedReader(new InputStreamReader(in, "UTF-8"));
-                StringBuilder sb = new StringBuilder(); String line;
-                while ((line = br.readLine()) != null) sb.append(line).append('\n');
+                StringBuilder sb = new StringBuilder();
+                char[] buf = new char[16384]; int n;
+                while ((n = br.read(buf)) > 0) {
+                    if (sb.length() + n > 20 * 1024 * 1024)
+                        throw new Exception("resposta grande demais");
+                    sb.append(buf, 0, n);
+                }
                 br.close(); r.body = sb.toString();
             }
         } catch (Exception e) { r.code = -1; r.body = String.valueOf(e.getMessage()); }
@@ -1561,7 +1782,7 @@ class HubFeatures {
                     long at = parseIso(new JSONObject(p.body).optString("updatedAt"));
                     a.prefs.edit().putLong("sync_updated_at",
                         at > 0 ? at : System.currentTimeMillis()).apply();
-                    if (announce) toast("Sincronizado ✓");
+          if (announce) toast("Sincronizado");
                 } else if (announce) toast("Baixei, mas não consegui enviar (servidor " + p.code + ").");
             } catch (Exception e) {
                 if (announce) toast("Sync falhou: servidor não respondeu.");
@@ -1725,8 +1946,16 @@ class HubFeatures {
         String email = o.optString("email");
         if (!email.isEmpty()) ed.putString("fb_email", email);
         if (!provider.isEmpty()) ed.putString("fb_provider", provider);
-        if (!idToken.isEmpty()) ed.putString("fb_id_token_enc", fbEncrypt(idToken));
-        if (!refresh.isEmpty()) ed.putString("fb_refresh_token_enc", fbEncrypt(refresh));
+        // Criptografia falhou (vazio): mantem o token guardado,
+        // nunca sobrescreve sessao boa com vazio.
+        if (!idToken.isEmpty()) {
+            String enc = fbEncrypt(idToken);
+            if (!enc.isEmpty()) ed.putString("fb_id_token_enc", enc);
+        }
+        if (!refresh.isEmpty()) {
+            String enc = fbEncrypt(refresh);
+            if (!enc.isEmpty()) ed.putString("fb_refresh_token_enc", enc);
+        }
         ed.putLong("fb_token_expires_at",
             System.currentTimeMillis() + Math.max(60, expires - 120) * 1000L);
         ed.apply();
@@ -1740,17 +1969,17 @@ class HubFeatures {
         android.widget.FrameLayout fr = new android.widget.FrameLayout(a);
         fr.setBackgroundColor(0xB3000000);
         LinearLayout panel = a.col();
-        panel.setBackground(a.settingsGrad(0xFF0E3325, 0xFF07130C, 26));
+        panel.setBackground(a.settingsGrad(MainActivity.CARD2, MainActivity.BG, 26));
         if (a.PHONE) a.pad(panel, 40, 34, 40, 36);
         else a.pad(panel, 54, 40, 54, 44);
         // topo: marca + fechar
         LinearLayout top = a.row();
         top.setGravity(Gravity.CENTER_VERTICAL);
-        top.addView(a.tv("LIL HUB ●", 13, MainActivity.GREEN, true));
+        top.addView(a.tv("LIL HUB {dot}", 13, MainActivity.GREEN, true));
         LinearLayout tsp = a.col();
         top.addView(tsp, a.lpM(0, 1, 0, 0, 0, 0));
         ((LinearLayout.LayoutParams) tsp.getLayoutParams()).weight = 1;
-        TextView close = a.tv("✕", 20, MainActivity.MUT, true);
+        TextView close = a.tv("{close}", 20, MainActivity.MUT, true);
         close.setGravity(Gravity.CENTER);
         a.pad(close, 18, 10, 18, 10);
         a.focusable(close, MainActivity.CARD2, 40);
@@ -1851,7 +2080,7 @@ class HubFeatures {
         if (!a.PHONE) {
             LinearLayout qrOpt = a.col();
             qrOpt.setGravity(Gravity.CENTER_HORIZONTAL);
-            TextView qIcon = a.tv("▦", 24, MainActivity.TXT, true);
+            TextView qIcon = a.tv("{qr}", 24, MainActivity.TXT, true);
             qIcon.setGravity(Gravity.CENTER);
             qIcon.setBackground(a.roundStroke(0x1FFFFFFF, 100,
                 MainActivity.GREEN, 3));
@@ -1971,7 +2200,7 @@ class HubFeatures {
     LinearLayout qrPanel(String title, String subtitle, String qrContent,
             int qrSize) {
         LinearLayout panel = a.col();
-        panel.setBackground(a.settingsGrad(0xFF0E3325, 0xFF07130C, 26));
+        panel.setBackground(a.settingsGrad(MainActivity.CARD2, MainActivity.BG, 26));
         if (a.PHONE) a.pad(panel, 40, 34, 40, 36);
         else a.pad(panel, 54, 36, 54, 40);
         panel.setGravity(Gravity.CENTER_HORIZONTAL);
@@ -2037,7 +2266,7 @@ class HubFeatures {
     }
     void showGooglePhoneModal(final String link, String userCode) {
         LinearLayout panel = a.col();
-        panel.setBackground(a.settingsGrad(0xFF0E3325, 0xFF07130C, 26));
+        panel.setBackground(a.settingsGrad(MainActivity.CARD2, MainActivity.BG, 26));
         a.pad(panel, 40, 34, 40, 36);
         panel.setGravity(Gravity.CENTER_HORIZONTAL);
         TextView t = a.tv("Entrar com Google", 28, MainActivity.TXT, true);
@@ -2202,7 +2431,7 @@ class HubFeatures {
         }
         final String fName = name;
         LinearLayout panel = a.col();
-        panel.setBackground(a.settingsGrad(0xFF0E3325, 0xFF07130C, 26));
+        panel.setBackground(a.settingsGrad(MainActivity.CARD2, MainActivity.BG, 26));
         a.pad(panel, 44, 38, 44, 40);
         panel.setGravity(Gravity.CENTER_HORIZONTAL);
         TextView t = a.tv("Entrar em " + fName + "?", 26,
@@ -2289,7 +2518,7 @@ class HubFeatures {
                         + ". Mesmo Wi-Fi e código ainda na tela?");
                 }
             } catch (Exception e) {
-                toast("Não consegui entrar em " + name
+                    toast("Não consegui entrar em " + name
                     + ". Mesmo Wi-Fi e código ainda na tela?");
             }
         }});
@@ -2334,7 +2563,7 @@ class HubFeatures {
             toast("O login ainda não está liberado nesta versão.");
             return;
         }
-        toast(register ? "Criando conta…" : "Entrando…");
+                toast(register ? "Criando conta…" : "Entrando…");
         a.net.execute(new Runnable() { public void run() {
             try {
                 JSONObject body = new JSONObject();
@@ -2458,7 +2687,7 @@ class HubFeatures {
                         JSONObject fo = new JSONObject(fr.body);
                         if (fr.code == 200 && !fo.optString("idToken").isEmpty()) {
                             firebaseSaveSession(fo, "google.com");
-                            toast("Bem-vindo de volta!");
+                toast("Bem-vindo de volta!");
                             closeLoginModal();
                             firebaseSyncNow(true);
                         } else toast(firebaseError(fr));
@@ -2551,7 +2780,14 @@ class HubFeatures {
             return;
         }
         synchronized (this) {
-            if (fbSyncing) { if (onFail != null) a.ui.post(onFail); return; }
+            if (fbSyncing) {
+                if (fbSyncPending == null) fbSyncPending = new SyncReq();
+                fbSyncPending.announce |= announce;
+                fbSyncPending.localWins |= localWins;
+                if (onOk != null) fbSyncPending.onOk.add(onOk);
+                if (onFail != null) fbSyncPending.onFail.add(onFail);
+                return;
+            }
             fbSyncing = true;
         }
         if (announce) toast("Atualizando suas coisas…");
@@ -2559,9 +2795,22 @@ class HubFeatures {
             boolean ok = false;
             try { ok = firebaseSyncBody(announce, localWins); }
             catch (Exception ignored) {}
-            synchronized (HubFeatures.this) { fbSyncing = false; }
             final Runnable cb = ok ? onOk : onFail;
             if (cb != null) a.ui.post(cb);
+            SyncReq next;
+            synchronized (HubFeatures.this) {
+                next = fbSyncPending; fbSyncPending = null;
+                fbSyncing = false;
+            }
+            if (next != null) {
+                final java.util.List<Runnable> oks = next.onOk;
+                final java.util.List<Runnable> fails = next.onFail;
+                firebaseSyncInternal(next.announce, next.localWins,
+                    new Runnable() { public void run() {
+                        for (Runnable r : oks) r.run(); }},
+                    new Runnable() { public void run() {
+                        for (Runnable r : fails) r.run(); }});
+            }
         }});
     }
     boolean firebaseSyncBody(final boolean announce, final boolean localWins) {
@@ -2569,47 +2818,78 @@ class HubFeatures {
             try {
                 String token = firebaseIdToken();
                 if (token.isEmpty()) {
-                    toast("Sua sessão venceu. Entre de novo."); refreshSettings(); return false;
+                    long nowMs = System.currentTimeMillis();
+                    if (announce || nowMs - lastSessionToastAt > 10 * 60 * 1000L) {
+                        lastSessionToastAt = nowMs;
+                        toast("Sua sessão venceu. Entre de novo.");
+                    }
+                    refreshSettings(); return false;
                 }
                 String uid = a.prefs.getString("fb_uid", "");
                 String base = "users/" + a.enc(uid);
-                Resp metaResp = http(firestoreDocUrl(base + "/state/lilhub"),
-                    "GET", null, null, bearer(token));
-                JSONObject remoteData = null;
-                long remoteAt = 0;
-                if (metaResp.code == 200) {
-                    JSONObject meta = new JSONObject(metaResp.body);
-                    remoteAt = fsFieldInt(meta, "updatedAt");
-                    String direct = fsFieldString(meta, "dataJson");
-                    if (!direct.isEmpty()) {
-                        remoteData = new JSONObject(direct);
-                    } else {
-                        String generation = fsFieldString(meta, "generation");
-                        long chunks = fsFieldInt(meta, "chunks");
-                        if (chunks < 0 || chunks > 50) throw new Exception("chunks");
-                        StringBuilder sb = new StringBuilder();
-                        for (int i = 0; i < chunks; i++) {
-                            Resp cr = http(firestoreDocUrl(base + "/chunks/" + i),
-                                "GET", null, null, bearer(token));
-                            if (cr.code != 200) throw new Exception("chunk " + i);
-                            JSONObject chunk = new JSONObject(cr.body);
-                            if (!generation.equals(fsFieldString(chunk, "generation")))
-                                throw new Exception("generation");
-                            sb.append(fsFieldString(chunk, "data"));
-                        }
-                        if (sb.length() > 0) remoteData = new JSONObject(sb.toString());
-                    }
-                } else if (metaResp.code != 404) {
-                    toast("Não consegui atualizar agora. Tente de novo.");
-                    return false;
-                }
+                // Snapshot local ANTES de baixar: alteracao feita
+                // durante o download nao entra neste merge nem e
+                // sobrescrita por ele (re-mescla ao aplicar e
+                // agenda rodada seguinte).
+                final long syncStartAt = System.currentTimeMillis();
                 long localAt = a.prefs.getLong("fb_data_changed_at", 0);
                 JSONObject local = exportAccountData();
+                JSONObject remoteData = null;
+                long remoteAt = 0;
+                // Reparo de generation: outro aparelho escrevendo
+                // no meio gera mismatch de chunk; tenta de novo e,
+                // se persistir, repara subindo o merge local (nova
+                // generation inteira) em vez de falhar sempre.
+                for (int attempt = 0; attempt < 3; attempt++) {
+                    Resp metaResp = http(firestoreDocUrl(base + "/state/lilhub"),
+                        "GET", null, null, bearer(token));
+                    if (metaResp.code == 404) { remoteData = null; break; }
+                    if (metaResp.code != 200) {
+                        if (announce) toast("Não consegui atualizar agora. Tente de novo.");
+                        return false;
+                    }
+                    try {
+                        JSONObject meta = new JSONObject(metaResp.body);
+                        remoteAt = fsFieldInt(meta, "updatedAt");
+                        String direct = fsFieldString(meta, "dataJson");
+                        if (!direct.isEmpty()) {
+                            remoteData = new JSONObject(direct);
+                        } else {
+                            String generation = fsFieldString(meta, "generation");
+                            long chunks = fsFieldInt(meta, "chunks");
+                            if (chunks < 0 || chunks > 50) throw new Exception("chunks");
+                            StringBuilder sb = new StringBuilder();
+                            for (int i = 0; i < chunks; i++) {
+                                Resp cr = http(firestoreDocUrl(base + "/chunks/" + i),
+                                    "GET", null, null, bearer(token));
+                                if (cr.code != 200) throw new Exception("chunk " + i);
+                                JSONObject chunk = new JSONObject(cr.body);
+                                if (!generation.equals(fsFieldString(chunk, "generation")))
+                                    throw new Exception("generation");
+                                sb.append(fsFieldString(chunk, "data"));
+                                if (sb.length() > 24 * 1024 * 1024)
+                                    throw new Exception("grande demais");
+                            }
+                            if (sb.length() > 0) remoteData = new JSONObject(sb.toString());
+                        }
+                        break;
+                    } catch (Exception e) {
+                        remoteData = null;
+                        android.util.Log.i("LilHub", "sync leitura tentativa "
+                            + (attempt + 1) + " falhou: " + e.getMessage());
+                        if (attempt < 2) Thread.sleep(700L * (attempt + 1));
+                        else android.util.Log.i("LilHub",
+                            "sync reparando generation com merge local");
+                    }
+                }
                 final JSONObject merged = remoteData == null ? local
                     : mergeData(local, remoteData,
                         !localWins && remoteAt > localAt);
                 if (!localWins)
-                    a.ui.post(new Runnable() { public void run() { applyData(merged, false); }});
+                    a.ui.post(new Runnable() { public void run() {
+                        JSONObject nowLocal = exportAccountData();
+                        applyData(mergeData(nowLocal, merged, false), false);
+                    }});
                 String json = merged.toString();
                 int chunkSize = 400000;
                 int chunks = Math.max(1, (json.length() + chunkSize - 1) / chunkSize);
@@ -2647,7 +2927,10 @@ class HubFeatures {
                 if (mr.code == 200) {
                     success = true;
                     a.prefs.edit().putLong("fb_sync_updated_at", now).apply();
-                    if (announce) toast("Tudo atualizado ✓");
+                    if (a.prefs.getLong("fb_data_changed_at", 0) > syncStartAt
+                            && a.prefs.getBoolean("fb_sync_auto", true))
+                        syncPendingAt = System.currentTimeMillis() + 3000;
+          if (announce) toast("Tudo atualizado");
                 } else if (announce) {
                     toast("Não consegui concluir agora. Tente de novo.");
                 }
@@ -2711,7 +2994,7 @@ class HubFeatures {
         try {
             if (a.player != null) { a.player.stop(); a.player.clearMediaItems(); }
         } catch (Exception ignored) {}
-        a.queue.clear(); a.qIndex = -1; a.nowKind = ""; a.nowItem = null;
+        a.queue.clear(); a.qIndex = -1; a.setNowKind(""); a.nowItem = null;
         a.likedIdCache = null;
         a.tvAll = null;
         deleteDir(new File(a.getExternalFilesDir(null), "filmes"));
@@ -2821,7 +3104,7 @@ class HubFeatures {
                     final JSONObject merged = mergeData(exportData(false), remoteData, true);
                     a.ui.post(new Runnable() { public void run() {
                         applyData(merged, false);
-                        toast("Sincronizado pela rede local ✓");
+            toast("Sincronizado pela rede local");
                     }});
                     out = "{\"ok\":true}";
                 } else { status = 400; out = "{\"error\":\"sem data\"}"; }
@@ -2908,7 +3191,7 @@ class HubFeatures {
                 JSONObject put = new JSONObject(); put.put("data", merged);
                 Resp p = http(base + "/sync?code=" + code, "POST",
                     put.toString(), "application/json", null);
-                toast(p.code == 200 ? "Sincronizado com o projetor ✓"
+        toast(p.code == 200 ? "Sincronizado com o projetor "
                     : "Baixei do projetor, mas não consegui enviar de volta.");
             } catch (Exception e) { toast("Sync local falhou."); }
             refreshSettings();
@@ -2939,11 +3222,11 @@ class HubFeatures {
             + " · mesma rede Wi-Fi, app aberto no projetor",
             14, MainActivity.MUT, false), a.lpM(-1, -2, 0, 8, 0, 22));
         String[][] rows = {
-            {"", "▲", ""},
-            {"◀", "OK", "▶"},
-            {"", "▼", ""},
+            {"", "{chevronUp}", ""},
+            {"{chevronLeft}", "OK", "{chevronRight}"},
+            {"", "{chevronDown}", ""},
             {"Voltar", "Início", "Play/Pause"},
-            {"Anterior", "Próxima", "Vol −"},
+            {"Anterior", "Próxima", "Vol -"},
             {"Vol +", "", ""}};
         String[][] keys = {
             {"", "UP", ""},
@@ -3048,7 +3331,7 @@ class HubFeatures {
                         .putString("spotify_refresh", o.optString("refresh_token"))
                         .putLong("spotify_token_at", System.currentTimeMillis())
                         .apply();
-                    toast("Spotify conectado ✓ Importando biblioteca…");
+          toast("Spotify conectado Importando biblioteca…");
                     importSpotifyLibrary();
                 } else toast("Spotify recusou: " + o.optString("error_description",
                     o.optString("error", "resposta " + r.code)));
@@ -3205,7 +3488,7 @@ class HubFeatures {
                             .putString("yt_refresh", to.optString("refresh_token"))
                             .putLong("yt_token_at", System.currentTimeMillis())
                             .apply();
-                        toast("YouTube conectado ✓ Importando biblioteca…");
+            toast("YouTube conectado Importando biblioteca…");
                         importYoutubeLibrary();
                         refreshSettings();
                         return;
@@ -3285,7 +3568,7 @@ class HubFeatures {
                         }
                     }
                 }
-                toast(imported > 0 ? "YouTube: " + imported + " listas importadas ✓"
+        toast(imported > 0 ? "YouTube: " + imported + " listas importadas "
                     : "YouTube conectado, mas nenhuma lista veio.");
             } catch (Exception e) { toast("Importação do YouTube falhou."); }
             refreshSettings();
@@ -3374,7 +3657,7 @@ class HubFeatures {
             try { a.player.pause(); } catch (Exception ignored) {}
             a.hideLoading();
             a.refreshPlayerBar();
-            toast("Sleep timer: reprodução pausada. Boa noite 🌙");
+      toast("Sleep timer: reprodução pausada. Boa noite");
         }
     }
     void applyEqualizer() {
@@ -3478,6 +3761,40 @@ class HubFeatures {
     void saveMovieIndex(JSONArray arr) {
         a.prefs.edit().putString("movie_downloads", arr.toString()).apply();
     }
+    // Ao abrir: download "downloading" de processo anterior
+    // esta preso -- marca falhou e limpa temporarios, sem
+    // apagar arquivo pronto.
+    void reconcileDownloads() {
+        try {
+            JSONArray idx = movieIndex(); boolean changed = false;
+            for (int i = 0; i < idx.length(); i++) {
+                JSONObject o = idx.optJSONObject(i);
+                if (o != null && "downloading".equals(o.optString("state"))) {
+                    o.put("state", "failed"); changed = true;
+                }
+            }
+            if (changed) saveMovieIndex(idx);
+            JSONArray midx = new JSONArray(
+                a.prefs.getString("music_downloads", "[]"));
+            changed = false;
+            for (int i = 0; i < midx.length(); i++) {
+                JSONObject o = midx.optJSONObject(i);
+                if (o != null && "downloading".equals(o.optString("state"))) {
+                    o.put("state", "failed"); changed = true;
+                }
+            }
+            if (changed) a.prefs.edit().putString("music_downloads",
+                midx.toString()).apply();
+            String[] dirs = {"filmes", "musicas"};
+            for (String d : dirs) {
+                File[] fs = new File(a.getExternalFilesDir(null), d)
+                    .listFiles();
+                if (fs != null) for (File f : fs)
+                    if (f.getName().endsWith(".tmp")
+                            || f.getName().endsWith(".part")) f.delete();
+            }
+        } catch (Exception ignored) {}
+    }
     void downloadCurrentMovie() {
         MainActivity.CineSource src = a.cineSourceIdx >= 0
             && a.cineSourceIdx < a.cineSources.size()
@@ -3538,6 +3855,9 @@ class HubFeatures {
                 + "que não baixa como arquivo. Tente Assistir.");
             return;
         }
+        if (!downloadingMovies.add(title)) {
+            toast("Já está baixando: " + title); return;
+        }
         saveMovieProgress(title, "", image, "downloading", 0, 0);
         a.showDownloadProgress(title, 0);
         a.net.execute(new Runnable() { public void run() {
@@ -3553,6 +3873,7 @@ class HubFeatures {
                     long done = attemptDownload(title, c, image);
                     android.util.Log.i("LilHub", "download ok fonte="
                         + nz(c.origin) + " bytes=" + done);
+                    downloadingMovies.remove(title);
                     a.showDownloadDone(title, true);
                     refreshSettings();
                     return;
@@ -3563,6 +3884,7 @@ class HubFeatures {
                         + e.getMessage());
                 }
             }
+            downloadingMovies.remove(title);
             saveMovieProgress(title, "", image, "failed", 0, 0);
             a.showDownloadDone(title, false);
             toast("Não consegui baixar este título agora. "
@@ -3585,7 +3907,8 @@ class HubFeatures {
         String safe = title.replaceAll("[^A-Za-z0-9 _-]", "_").trim();
         if (safe.isEmpty()) safe = "filme";
         File out = new File(movieDir(), safe + ext);
-        File tmp = new File(out.getAbsolutePath() + ".tmp");
+        File tmp = new File(out.getAbsolutePath() + "."
+            + System.nanoTime() + ".tmp");
         HttpURLConnection c = null;
         InputStream in = null;
         FileOutputStream fos = null;
@@ -3647,6 +3970,9 @@ class HubFeatures {
             }
             fos.close(); fos = null;
             in.close(); in = null;
+            if (total > 0 && done < total)
+                throw new Exception("download truncado (" + done
+                    + "/" + total + ")");
             if (done < 1000000)
                 throw new Exception("arquivo pequeno demais (" + done + ")");
             if (out.exists()) out.delete();
@@ -3686,7 +4012,7 @@ class HubFeatures {
         it.image = o.optString("image");
         it.url = Uri.fromFile(f).toString();
         it.sub = "Download offline";
-        a.nowKind = "cine"; a.nowItem = it;
+        a.setNowKind("cine"); a.nowItem = it;
         a.cineItem = it;
         a.playStreamItem(it, "cine");
         a.showJamPlayer();
@@ -3729,7 +4055,7 @@ class HubFeatures {
                     String json = exportBundle(secrets).toString(2);
                     OutputStream os = a.getContentResolver().openOutputStream(uri, "wt");
                     os.write(json.getBytes("UTF-8")); os.close();
-                    toast("Backup exportado ✓" + (secrets
+          toast("Backup exportado " + (secrets
                         ? " (com tokens: guarde o arquivo com cuidado)" : ""));
                 } catch (Exception e) { toast("Exportar backup falhou."); }
             }});
@@ -3739,8 +4065,13 @@ class HubFeatures {
                     InputStream in = a.getContentResolver().openInputStream(uri);
                     BufferedReader br = new BufferedReader(
                         new InputStreamReader(in, "UTF-8"));
-                    StringBuilder sb = new StringBuilder(); String line;
-                    while ((line = br.readLine()) != null) sb.append(line).append('\n');
+                    StringBuilder sb = new StringBuilder();
+                    char[] buf = new char[16384]; int n;
+                    while ((n = br.read(buf)) > 0) {
+                        if (sb.length() + n > 32 * 1024 * 1024)
+                            throw new Exception("backup grande demais");
+                        sb.append(buf, 0, n);
+                    }
                     br.close();
                     JSONObject root = new JSONObject(sb.toString());
                     JSONObject dataObj = root.optJSONObject("data");
@@ -3755,7 +4086,7 @@ class HubFeatures {
                             .setPositiveButton("Importar", new DialogInterface.OnClickListener() {
                                 public void onClick(DialogInterface d, int w) {
                                     applyData(fData, true);
-                                    toast("Backup importado ✓");
+                  toast("Backup importado");
                                     refreshSettings();
                                 }
                             })
@@ -3785,17 +4116,23 @@ class HubFeatures {
                 if (c.getResponseCode() >= 400) throw new Exception("HTTP " + c.getResponseCode());
                 InputStream in = c.getInputStream();
                 if (epgUrl().endsWith(".gz")) in = new GZIPInputStream(in);
-                File tmp = new File(epgFile().getAbsolutePath() + ".tmp");
+                File tmp = new File(epgFile().getAbsolutePath() + "."
+                    + System.nanoTime() + ".tmp");
                 FileOutputStream out = new FileOutputStream(tmp);
                 byte[] buf = new byte[65536]; int n; long total = 0;
-                while ((n = in.read(buf)) > 0) { out.write(buf, 0, n); total += n; }
+                while ((n = in.read(buf)) > 0) {
+                    total += n;
+                    if (total > 64L * 1024 * 1024)
+                        throw new Exception("grade grande demais");
+                    out.write(buf, 0, n);
+                }
                 out.close(); in.close();
                 if (total < 10000) throw new Exception("grade vazia");
                 if (epgFile().exists()) epgFile().delete();
                 tmp.renameTo(epgFile());
                 a.prefs.edit().putLong("epg_cache_at", System.currentTimeMillis()).apply();
                 epgProgrammes = null;
-                if (announce) toast("Grade de programação atualizada ✓");
+        if (announce) toast("Grade de programação atualizada");
             } catch (Exception e) {
                 if (announce) toast("Não consegui baixar a grade: " + e.getMessage());
             }
@@ -4000,7 +4337,7 @@ class HubFeatures {
                 if (start - now <= 2 * 60000 && start - now > -10 * 60000) {
                     String msg = "Começando: " + o.optString("title")
                         + " em " + o.optString("channel");
-                    toast("🔔 " + msg);
+          toast(msg);
                     notifyUser("Lil Hub · TV ao vivo", msg);
                 } else if (start > now) kept.put(o);
             }
@@ -4022,7 +4359,7 @@ class HubFeatures {
                 ? new android.app.Notification.Builder(a, "lilhub_epg")
                 : new android.app.Notification.Builder(a);
             b.setSmallIcon(android.R.drawable.ic_dialog_info)
-                .setContentTitle(title).setContentText(text)
+        .setContentTitle(title).setContentText(text)
                 .setAutoCancel(true);
             nm.notify((int) (System.currentTimeMillis() % 100000), b.build());
         } catch (Exception ignored) {}

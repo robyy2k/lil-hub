@@ -55,6 +55,21 @@ final class NetGuard {
         return "https://" + u.substring(7);
     }
 
+    /** Capa/imagem: sobe http->https SO em host publico, em
+     *  qualquer edicao. Servidor local (Jellyfin/Plex em
+     *  http://192.168...) fica como esta -- forcar HTTPS nele
+     *  quebrava a capa. */
+    static String upgradePublicHttp(String url) {
+        if (url == null) return null;
+        String u = url.trim();
+        if (u.length() < 7 || !u.regionMatches(true, 0, "http://", 0, 7))
+            return url;
+        String host = hostOf(u.substring(7));
+        if (host == null || host.isEmpty() || isLocalHost(host))
+            return url;
+        return "https://" + u.substring(7);
+    }
+
     /** Abre conexao ja com a regra aplicada. */
     static HttpURLConnection open(String url) throws Exception {
         return (HttpURLConnection) new URL(secure(url)).openConnection();

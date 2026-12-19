@@ -53,6 +53,17 @@ public class PoToken {
 
     public PoToken(Activity activity) { this.activity = activity; }
 
+    /** Pre-aquece BotGuard/minter em segundo plano na abertura:
+     *  quando a cascata precisar, o mint nao paga a partida. */
+    public void warmUp() {
+        Thread th = new Thread(new Runnable() { public void run() {
+            synchronized (PoToken.this) {
+                try { ensureReady(); } catch (Exception ignored) {}
+            }
+        }});
+        th.setDaemon(true); th.start();
+    }
+
     /** Mint bloqueante (chamar de thread de rede). Retorna null se falhar. */
     public synchronized String mint(String identifier) {
         try {
@@ -315,7 +326,11 @@ public class PoToken {
         if (in == null) return "";
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         byte[] buf = new byte[8192]; int n;
-        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+        while ((n = in.read(buf)) > 0) {
+            if (out.size() + n > 4 * 1024 * 1024)
+                throw new Exception("resposta grande demais");
+            out.write(buf, 0, n);
+        }
         in.close();
         return new String(out.toByteArray(), "UTF-8");
     }

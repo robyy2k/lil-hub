@@ -35,9 +35,15 @@ class PtMeta {
     }
 
     static class Info {
-        String title = "", syn = "", genres = "", imdbId = "";
+        String title = "", detailTitle = "", syn = "", genres = "", imdbId = "";
         JSONArray videos;
         boolean complete; // sinopse real em PT (nao gerada)
+        boolean anime;    // origem anime comprovada/marcada
+        boolean titleOk;  // titulo PT/BR resolvido (anime)
+        // Pronto de verdade: sinopse PT e, se anime, titulo
+        // resolvido. Anime sem titulo PT = incompleto (cache
+        // curto, tenta de novo), nao congela por 180 dias.
+        boolean ready() { return complete && (!anime || titleOk); }
     }
 
     // Titulos PT-BR conhecidos (Netflix/Brasil), principalmente
@@ -168,6 +174,114 @@ class PtMeta {
             {"friends", "Friends"},
             {"the office", "The Office"},
             {"clayface", "Cara de Barro"},
+            // Animes: nome usado no Brasil (chaves em ingles e
+            // romanizado apontam pro mesmo nome daqui).
+            {"attack on titan", "Attack on Titan"},
+            {"shingeki no kyojin", "Attack on Titan"},
+            {"demon slayer", "Demon Slayer: Kimetsu no Yaiba"},
+            {"demon slayer kimetsu no yaiba", "Demon Slayer: Kimetsu no Yaiba"},
+            {"kimetsu no yaiba", "Demon Slayer: Kimetsu no Yaiba"},
+            {"jujutsu kaisen", "Jujutsu Kaisen"},
+            {"frieren beyond journeys end", "Frieren e a Jornada para o Além"},
+            {"sousou no frieren", "Frieren e a Jornada para o Além"},
+            {"solo leveling", "Solo Leveling"},
+            {"one piece", "One Piece"}, {"naruto", "Naruto"},
+            {"naruto shippuden", "Naruto Shippuden"},
+            {"boruto naruto next generations", "Boruto: Naruto Next Generations"},
+            {"dragon ball", "Dragon Ball"}, {"dragon ball z", "Dragon Ball Z"},
+            {"dragon ball super", "Dragon Ball Super"},
+            {"dragon ball daima", "Dragon Ball Daima"},
+            {"death note", "Death Note"},
+            {"fullmetal alchemist brotherhood", "Fullmetal Alchemist: Brotherhood"},
+            {"fullmetal alchemist", "Fullmetal Alchemist"},
+            {"hunter x hunter", "Hunter x Hunter"},
+            {"bleach", "Bleach"},
+            {"bleach thousand year blood war", "Bleach: A Guerra Sangrenta de Mil Anos"},
+            {"tokyo ghoul", "Tokyo Ghoul"},
+            {"my hero academia", "My Hero Academia"},
+            {"boku no hero academia", "My Hero Academia"},
+            {"chainsaw man", "Chainsaw Man"},
+            {"spy x family", "Spy x Family"},
+            {"one punch man", "One Punch Man"},
+            {"mob psycho 100", "Mob Psycho 100"},
+            {"vinland saga", "Vinland Saga"}, {"berserk", "Berserk"},
+            {"cowboy bebop", "Cowboy Bebop"},
+            {"neon genesis evangelion", "Neon Genesis Evangelion"},
+            {"code geass", "Code Geass"}, {"steins gate", "Steins;Gate"},
+            {"re zero starting life in another world", "Re:Zero - Começando uma Vida em Outro Mundo"},
+            {"re zero kara hajimeru isekai seikatsu", "Re:Zero - Começando uma Vida em Outro Mundo"},
+            {"sword art online", "Sword Art Online"},
+            {"fairy tail", "Fairy Tail"}, {"black clover", "Black Clover"},
+            {"haikyu", "Haikyu!!"}, {"haikyuu", "Haikyu!!"},
+            {"slam dunk", "Slam Dunk"}, {"yu yu hakusho", "Yu Yu Hakusho"},
+            {"saint seiya", "Os Cavaleiros do Zodíaco"},
+            {"knights of the zodiac", "Os Cavaleiros do Zodíaco"},
+            {"sailor moon", "Sailor Moon"}, {"pokemon", "Pokémon"},
+            {"digimon adventure", "Digimon Adventure"},
+            {"yu gi oh", "Yu-Gi-Oh!"}, {"doraemon", "Doraemon"},
+            {"detective conan", "Detetive Conan"},
+            {"case closed", "Detetive Conan"}, {"gintama", "Gintama"},
+            {"jojos bizarre adventure", "JoJo's Bizarre Adventure"},
+            {"kaguya sama love is war", "Kaguya-sama: O Amor é Guerra"},
+            {"the promised neverland", "The Promised Neverland"},
+            {"yakusoku no neverland", "The Promised Neverland"},
+            {"dr stone", "Dr. Stone"}, {"fire force", "Fire Force"},
+            {"enen no shouboutai", "Fire Force"},
+            {"that time i got reincarnated as a slime", "That Time I Got Reincarnated as a Slime"},
+            {"tensei shitara slime datta ken", "That Time I Got Reincarnated as a Slime"},
+            {"mushoku tensei jobless reincarnation", "Mushoku Tensei"},
+            {"overlord", "Overlord"},
+            {"classroom of the elite", "Classroom of the Elite"},
+            {"youkoso jitsuryoku shijou shugi no kyoushitsu e", "Classroom of the Elite"},
+            {"horimiya", "Horimiya"},
+            {"your lie in april", "Your Lie in April"},
+            {"shigatsu wa kimi no uso", "Your Lie in April"},
+            {"a silent voice", "A Voz do Silêncio"},
+            {"koe no katachi", "A Voz do Silêncio"},
+            {"weathering with you", "O Tempo com Você"},
+            {"tenki no ko", "O Tempo com Você"},
+            {"suzume", "Suzume"}, {"suzume no tojimari", "Suzume"},
+            {"howls moving castle", "O Castelo Animado"},
+            {"my neighbor totoro", "Meu Amigo Totoro"},
+            {"princess mononoke", "Princesa Mononoke"},
+            {"grave of the fireflies", "Túmulo dos Vagalumes"},
+            {"ponyo", "Ponyo"},
+            {"arrietty", "O Mundo dos Pequeninos"},
+            {"the wind rises", "Vidas ao Vento"},
+            {"demon slayer kimetsu no yaiba the movie mugen train", "Demon Slayer: Mugen Train - O Filme"},
+            {"kaiju no 8", "Kaiju No. 8"}, {"dandadan", "Dandadan"},
+            {"sakamoto days", "Sakamoto Days"}, {"blue lock", "Blue Lock"},
+            {"wind breaker", "Wind Breaker"}, {"mashle", "Mashle"},
+            {"the apothecary diaries", "Diários de uma Apotecária"},
+            {"kusuriya no hitorigoto", "Diários de uma Apotecária"},
+            {"delicious in dungeon", "Delicious in Dungeon"},
+            {"dungeon meshi", "Delicious in Dungeon"},
+            {"tower of god", "Tower of God"},
+            {"parasyte the maxim", "Parasyte: The Maxim"},
+            {"kiseijuu sei no kakuritsu", "Parasyte: The Maxim"},
+            {"made in abyss", "Made in Abyss"},
+            {"violet evergarden", "Violet Evergarden"},
+            {"a place further than the universe", "Um Lugar Além do Universo"},
+            {"sora yori mo tooi basho", "Um Lugar Além do Universo"},
+            {"the rising of the shield hero", "The Rising of the Shield Hero"},
+            {"tate no yuusha no nariagari", "The Rising of the Shield Hero"},
+            {"konosuba", "KonoSuba"},
+            {"kono subarashii sekai ni shukufuku wo", "KonoSuba"},
+            {"no game no life", "No Game No Life"},
+            {"the quintessential quintuplets", "As Quíntuplas"},
+            {"gotoubun no hanayome", "As Quíntuplas"},
+            {"rent a girlfriend", "Rent-A-Girlfriend"},
+            {"kanojo okarishimasu", "Rent-A-Girlfriend"},
+            {"tokyo revengers", "Tokyo Revengers"},
+            {"jujutsu kaisen 0", "Jujutsu Kaisen 0"},
+            {"one piece film red", "One Piece Film: Red"},
+            {"dragon ball super super hero", "Dragon Ball Super: Super Hero"},
+            {"spy x family code white", "Spy x Family: Código Branco"},
+            {"the boy and the heron", "O Menino e a Garça"},
+            {"kimi tachi wa dou ikiru ka", "O Menino e a Garça"},
+            {"look back", "Look Back"},
+            {"chainsaw man the movie reze arc", "Chainsaw Man: O Filme - Arco da Reze"},
+
         };
         for (String[] p : pairs) KNOWN.put(p[0], p[1]);
     }
@@ -181,8 +295,164 @@ class PtMeta {
     }
 
     static String knownTitle(String orig) {
-        String k = KNOWN.get(norm(orig));
-        return k == null ? "" : k;
+        // "Journey's" vira "journey s" no norm; a chave e
+        // "journeys": tenta tambem colando o possessivo.
+        String base = norm(orig).replace(" s ", "s ")
+            .replaceAll(" (dublado|legendado|dub|sub)$", "").trim();
+        String k = KNOWN.get(base);
+        if (k != null) return k;
+        // Sem sufixo de temporada/arco: "Attack on Titan
+        // Season 4", "... The Final Season", "... Parte 2",
+        // "... Swordsmith Village Arc" casam com a obra.
+        String t = base;
+        for (int i = 0; i < 4; i++) {
+            String stripped = t
+                .replaceAll(" (the )?(final )?season( \\d+)?$", "")
+                .replaceAll(" temporada( \\d+)?$", "")
+                .replaceAll(" (part|parte|cour)( \\d+)?$", "")
+                .replaceAll(" \\d+(st|nd|rd|th) season$", "")
+                .trim();
+            if (stripped.equals(t)) break;
+            t = stripped;
+            k = KNOWN.get(t);
+            if (k != null) return k;
+        }
+        if (t.endsWith(" arc")) {
+            String[] words = t.split(" ");
+            for (int drop = 2; drop <= 5 && drop < words.length;
+                    drop++) {
+                StringBuilder b = new StringBuilder();
+                for (int i = 0; i < words.length - drop; i++) {
+                    if (b.length() > 0) b.append(' ');
+                    b.append(words[i]);
+                }
+                k = KNOWN.get(b.toString());
+                if (k != null) return k;
+            }
+        }
+        return "";
+    }
+
+    // Anime pelo genero/origem/id da fonte. Nome conhecido no
+    // mapa tambem conta (fileira generica sem genero).
+    static boolean isAnime(MainActivity.Item it) {
+        if (it == null) return false;
+        String g = norm(it.extra), id = nz(it.id).toLowerCase(Locale.ROOT);
+        String sub = norm(it.sub);
+        return g.contains("animation") || g.contains("animacao")
+            || g.contains("anime") || sub.contains("anime")
+            || id.startsWith("afhd:") || id.startsWith("anilist:")
+            || id.startsWith("kitsu:") || id.startsWith("mal:")
+            || id.startsWith("nikaanime")
+            || !knownTitle(nz(it.origTitle).isEmpty()
+                ? it.title : it.origTitle).isEmpty();
+    }
+
+    // Traducao literal so pro detalhe, quando nao ha nome
+    // brasileiro conhecido: grade mantem o original.
+    static String translateTitle(Host h, String title) {
+        if (title == null) return "";
+        String t = title.trim();
+        if (t.length() < 4 || !t.contains(" ")) return "";
+        if (looksPortugueseName(t)) return "";
+        String out = translateChunkGoogle(h, t);
+        if (out.isEmpty()) out = translateChunkMyMemory(h, t);
+        out = out.trim();
+        if (out.isEmpty() || norm(out).equals(norm(t))) return "";
+        return Character.toUpperCase(out.charAt(0)) + out.substring(1);
+    }
+
+    // Nomes de episodio em lote (uma chamada): so aceita se a
+    // quantidade de linhas voltar igual, senao mantem original.
+    // Anime de verdade (nao animacao ocidental): so aqui a
+    // traducao literal entra no detalhe/episodios.
+    static boolean isStrongAnime(MainActivity.Item it) {
+        if (it == null) return false;
+        String g = norm(it.extra), sub = norm(it.sub);
+        String id = nz(it.id).toLowerCase(Locale.ROOT);
+        if (g.contains("anime") || sub.contains("anime")
+            || id.startsWith("afhd:") || id.startsWith("anilist:")
+            || id.startsWith("kitsu:") || id.startsWith("mal:")
+            || id.startsWith("nikaanime")) return true;
+        // Caminho Cinemeta/TMDB: genero Animacao sozinho pode
+        // ser animacao ocidental (protegida); vira anime com
+        // nome conhecido no mapa, escrita japonesa no titulo
+        // ou origem japonesa marcada na categoria/fonte.
+        String orig = nz(it.origTitle).isEmpty()
+            ? nz(it.title) : it.origTitle;
+        if (!knownTitle(orig).isEmpty()) return true;
+        if (orig.matches(".*[\\u3040-\\u30ff\\u3400-\\u9fff].*"))
+            return true;
+        boolean anim = g.contains("animation")
+            || g.contains("animacao");
+        return anim && (g.contains("japan") || g.contains("japones")
+            || sub.contains("japan") || sub.contains("japones"));
+    }
+    // Nome curto ja em portugues (episodio/titulo): acento ou
+    // palavras portuguesas bastam pra nao mandar traduzir.
+    static boolean looksPortugueseName(String t) {
+        if (t == null || t.trim().isEmpty()) return false;
+        if (looksPortuguese(t)) return true;
+        String x = " " + norm(t) + " ";
+        String[] pt = {" de ", " do ", " da ", " dos ", " das ",
+            " em ", " no ", " na ", " nos ", " nas ", " um ",
+            " uma ", " que ", " para ", " com ", " sem ", " ao ",
+            " os ", " as ", " meu ", " minha ", " seu ", " sua ",
+            " volta ", " retorno ", " comeco ", " fim ", " noite ",
+            " amor ", " coracao ", " segredo ", " verdade ",
+            " mundo ", " cidade ", " escola ", " amizade ",
+            " grande ", " pequeno ", " ultima ", " primeiro ",
+            " batalha ", " poder ", " destino ", " sonho "};
+        int hits = 0;
+        for (String w : pt) if (x.contains(w)) hits++;
+        boolean accent = t.matches(".*[áàâãéêíóôõúçÁÀÂÃÉÊÍÓÔÕÚÇ].*");
+        return hits >= 2 || (accent && hits >= 1);
+    }
+    static void translateEpisodeNames(Host h, Info info) {
+        if (info == null || info.videos == null) return;
+        java.util.List<Integer> idx = new java.util.ArrayList<>();
+        java.util.List<String> names = new java.util.ArrayList<>();
+        for (int i = 0; i < info.videos.length() && idx.size() < 240;
+                i++) {
+            JSONObject v = info.videos.optJSONObject(i);
+            if (v == null) continue;
+            String name = v.optString("name").trim();
+            if (name.isEmpty() || looksPortugueseName(name)
+                    || name.toLowerCase(Locale.ROOT).startsWith("episode"))
+                continue;
+            idx.add(i);
+            names.add(name.replace("\n", " "));
+        }
+        // Lotes de ate ~3000 chars: lote grande nao desiste
+        // inteiro e um lote que falha nao derruba os outros.
+        int at = 0;
+        while (at < idx.size()) {
+            StringBuilder batch = new StringBuilder();
+            int end = at;
+            while (end < idx.size()
+                    && batch.length() + names.get(end).length() + 1
+                        <= 3000) {
+                if (batch.length() > 0) batch.append("\n");
+                batch.append(names.get(end));
+                end++;
+            }
+            if (end == at) end = at + 1; // nome gigante sozinho
+            String out = translateChunkGoogle(h, batch.toString());
+            if (!out.isEmpty()) {
+                String[] lines = out.split("\n");
+                if (lines.length == end - at) {
+                    try {
+                        for (int j = at; j < end; j++) {
+                            String t = lines[j - at].trim();
+                            if (!t.isEmpty())
+                                info.videos.optJSONObject(idx.get(j))
+                                    .put("name", t);
+                        }
+                    } catch (Exception ignored) {}
+                }
+            }
+            at = end;
+        }
     }
 
     // Heuristica simples e conservadora: portugues de verdade tem
@@ -558,6 +828,18 @@ class PtMeta {
             if (!pt.isEmpty()) { info.syn = pt; info.complete = true; }
         }
         if (info.title.isEmpty()) info.title = knownTitle(it.origTitle);
+        info.anime = isStrongAnime(it);
+        if (info.anime) {
+            if (info.title.isEmpty()
+                    || norm(info.title).equals(norm(it.origTitle)))
+                info.detailTitle = translateTitle(h, it.origTitle);
+            translateEpisodeNames(h, info);
+        }
+        info.titleOk = !knownTitle(it.origTitle).isEmpty()
+            || !nz(info.detailTitle).isEmpty()
+            || (!info.title.isEmpty()
+                && !norm(info.title).equals(norm(it.origTitle)))
+            || looksPortugueseName(info.title);
         if (info.syn.isEmpty()) info.syn = fallbackSyn(h, it);
         return info;
     }
@@ -566,12 +848,15 @@ class PtMeta {
         if (b == null) return a;
         if (a == null) return b;
         if (a.title.isEmpty()) a.title = b.title;
+        if (a.detailTitle.isEmpty()) a.detailTitle = b.detailTitle;
         if (a.syn.isEmpty() && !b.syn.isEmpty()) {
             a.syn = b.syn; a.complete = b.complete;
         }
         if (a.genres.isEmpty()) a.genres = b.genres;
         if (a.imdbId.isEmpty()) a.imdbId = b.imdbId;
         if (a.videos == null) a.videos = b.videos;
+        a.anime = a.anime || b.anime;
+        a.titleOk = a.titleOk || b.titleOk;
         return a;
     }
 }

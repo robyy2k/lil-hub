@@ -2,6 +2,31 @@
 
 Registro de desenvolvimento do Lil Hub (mais recente primeiro).
 
+## Atualização dentro do app, busca/home novas e instaladores PC (v2.37.29 / PC v2.0.19)
+
+- **Atualização dentro do app**: quando sai versão nova, o Lil Hub
+  avisa, baixa em segundo plano e já mostra a tela de instalar, sem
+  abrir o GitHub (celular, TV/projetor e Android TV, inclusive a
+  edição Segura).
+- **Busca**: nome de álbum mostra o álbum primeiro, com as músicas
+  depois; sugestões enquanto digita e resultado mais rápido.
+- **Início pelo seu gosto**: home de Música e do Lil Cine montadas
+  pelo que você ouve e assiste, saudação conforme a hora, rolagem
+  infinita sem repetir; destaque do cinema com o que está em alta e
+  lançamentos, renovando todo dia e com deslize lateral.
+- **TV ao vivo**: favoritos sincronizados no topo, grade revisada
+  com mais canais funcionando e interface confortável no celular.
+- **Personalização**: skins prontas (incluindo Preto AMOLED) e
+  cores de destaque em Ajustes; Perfil na barra inferior; foto de
+  perfil pronta ou da galeria, sincronizada entre aparelhos.
+- **Artista e álbum**: página completa do artista (história,
+  álbuns, populares, playlists com participação, rádio do artista)
+  e página do álbum com salvar na biblioteca.
+- **Videoclipe** com os controles do player de música adaptados ao
+  vídeo; animes com nome em português na grade.
+- **PC v2.0.19**: instalador Windows, AppImage e .deb para Linux,
+  além dos pacotes portáteis.
+
 ## Modo Só Clipe + videoclipe sem tela preta (v2.26.0)
 
 - Novo Modo Só Clipe no player em tela cheia (botão 📺 Só

@@ -352,8 +352,8 @@ public class MusicService extends Service {
         Notification.Builder b = Build.VERSION.SDK_INT >= 26
             ? new Notification.Builder(this, "musica")
             : new Notification.Builder(this);
-        b.setContentTitle(curTitle)
-            .setContentText(curArtist)
+    b.setContentTitle(curTitle)
+      .setContentText(curArtist)
             .setSubText(curAlbum.isEmpty() ? null : curAlbum)
             .setSmallIcon(resId("ic_notif_small"))
             .setContentIntent(openPi)

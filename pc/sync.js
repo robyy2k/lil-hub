@@ -218,6 +218,16 @@
       ? Object.assign({}, p, { color, updatedAt: Date.now() }) : p);
     saveProfiles(list);
   }
+  /* Foto do perfil: "" (inicial), "preset:goat" etc. (foto
+     pronta do app) ou data URI jpeg 256px (foto da pessoa).
+     Vai dentro do objeto do perfil: o merge preserva o objeto
+     inteiro por updatedAt, entao sincroniza com Android/TV. */
+  function avatarProfile(id, avatar) {
+    const list = profiles().map(p => p.id === id
+      ? Object.assign({}, p, { avatar: String(avatar || ''),
+          updatedAt: Date.now() }) : p);
+    saveProfiles(list);
+  }
   function deleteProfile(id) {
     const list = profiles();
     if (id === 'convidado' || list.length <= 2) return false;
@@ -291,7 +301,7 @@
       prefs.fb_sync_updated_at = { t: 'l', v: up.updatedAt };
       persist();
       onSyncUi(account, 'ok');
-      if (announce && window.toast) window.toast('Tudo atualizado ✓');
+      if (announce && window.toast) window.toast('Tudo atualizado');
       return true;
     } catch (e) {
       onSyncUi(account, 'error');
@@ -363,6 +373,7 @@
   window.Profiles = { list: profiles, active: activeProfile,
     setActive: setActiveProfile, create: createProfile,
     rename: renameProfile, color: colorProfile,
+    avatar: avatarProfile,
     remove: deleteProfile, COLORS: PROFILE_COLORS };
   window.LilData = { songJson, itemJson };
 })();

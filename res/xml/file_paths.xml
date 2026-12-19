@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- So a pasta interna de atualizacoes e compartilhada, e so
+     com o instalador do sistema via URI content temporaria. -->
+<paths>
+    <files-path name="updates" path="updates/" />
+</paths>

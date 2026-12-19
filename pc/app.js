@@ -1,5 +1,5 @@
 'use strict';
-/* Lil Hub PC v2.0.7 - Windows/Linux, no nivel do Android.
+/* Lil Hub PC v2.0.19 - Windows/Linux, no nivel do Android.
    Mesma conta/perfis/curtidas/playlists/continuar/fila do
    celular e do projetor (sync.js + merge.js), titulo/sinopse
    PT-BR, fontes dubladas, musica com radio do YouTube Music,
@@ -21,23 +21,33 @@ window.toast = function (msg) {
   toastTimer = setTimeout(() => t.classList.add('hidden'), 3400);
 };
 const toast = window.toast;
-async function getJson(url, ms) {
+async function fetchTimed(url, ms, signal) {
   const c = new AbortController();
   const to = setTimeout(() => c.abort(), ms || 15000);
+  const onAbort = () => c.abort();
+  if (signal) {
+    if (signal.aborted) c.abort();
+    else signal.addEventListener('abort', onAbort, { once: true });
+  }
+  try { return await fetch(url, { signal: c.signal }); }
+  finally {
+    clearTimeout(to);
+    if (signal) signal.removeEventListener('abort', onAbort);
+  }
+}
+async function getJson(url, ms, signal) {
   try {
-    const r = await fetch(url, { signal: c.signal });
+    const r = await fetchTimed(url, ms || 15000, signal);
     if (!r.ok) return null;
     return await r.json();
-  } catch (e) { return null; } finally { clearTimeout(to); }
+  } catch (e) { return null; }
 }
-async function getText(url, ms) {
-  const c = new AbortController();
-  const to = setTimeout(() => c.abort(), ms || 20000);
+async function getText(url, ms, signal) {
   try {
-    const r = await fetch(url, { signal: c.signal });
+    const r = await fetchTimed(url, ms || 20000, signal);
     if (!r.ok) return '';
     return await r.text();
-  } catch (e) { return ''; } finally { clearTimeout(to); }
+  } catch (e) { return ''; }
 }
 const fmtT = s => {
   s = Math.max(0, Math.floor(s || 0));
@@ -79,6 +89,8 @@ const ICONS = {
   search: '<circle cx="11" cy="11" r="6.5"/><path d="M16 16l5 5"/>',
   layers: '<path d="M12 3l9 5-9 5-9-5z"/><path d="M3 13l9 5 9-5"/>',
   panel: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M15 5v14"/>',
+  star: '<path class="fill" d="M12 3.6l2.5 5.2 5.7.8-4.1 4 1 5.7-5.1-2.7-5.1 2.7 1-5.7-4.1-4 5.7-.8z"/>',
+  note: '<path d="M9 18V6l10-2v11"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="15" r="2.5"/>',
 };
 const icon = name => '<svg class="icon" viewBox="0 0 24 24">'
   + (ICONS[name] || '') + '</svg>';
@@ -90,7 +102,7 @@ const searchBtn = (pos, label) =>
   + esc(label || 'Buscar') + '">' + icon('search') + '</button>';
 const SEARCH_PLACEHOLDER = {
   cine: 'Buscar filme, série ou dorama…',
-  music: 'Buscar música ou artista…',
+  music: 'Buscar música, artista ou álbum…',
   tv: 'Buscar canal…',
   library: 'Buscar na biblioteca e no Lil Hub…',
   downloads: 'Buscar filme, série ou música…',
@@ -129,7 +141,12 @@ const GENRE_PT = { Action: 'Ação', Adventure: 'Aventura',
   Thriller: 'Suspense', War: 'Guerra', Western: 'Faroeste',
   Reality: 'Reality', Talk: 'Talk show', News: 'Notícias',
   Kids: 'Infantil', Biography: 'Biografia', Sport: 'Esporte' };
-const genrePt = g => GENRE_PT[g] || g;
+const genrePt = g => {
+  const name = String(g || '').trim();
+  if (!name || /^undefined$/i.test(name) || /^null$/i.test(name))
+    return 'Outros';
+  return GENRE_PT[name] || name;
+};
 const TMDB_HOSTS = [
   'https://tmdb.elfhosted.com',
   'https://94c8cb9f702d-tmdb-addon.baby-beamup.club'];
@@ -151,6 +168,79 @@ function looksPt(t) {
   const accent = /[áàâãéêíóôõúç]/i.test(t || '');
   return (p >= 3 && p >= e) || (accent && p >= 2 && p > e);
 }
+const ANIME_KNOWN = {"attack on titan": "Attack on Titan", "shingeki no kyojin": "Attack on Titan", "demon slayer": "Demon Slayer: Kimetsu no Yaiba", "demon slayer kimetsu no yaiba": "Demon Slayer: Kimetsu no Yaiba", "kimetsu no yaiba": "Demon Slayer: Kimetsu no Yaiba", "jujutsu kaisen": "Jujutsu Kaisen", "frieren beyond journeys end": "Frieren e a Jornada para o Além", "sousou no frieren": "Frieren e a Jornada para o Além", "solo leveling": "Solo Leveling", "one piece": "One Piece", "naruto": "Naruto", "naruto shippuden": "Naruto Shippuden", "boruto naruto next generations": "Boruto: Naruto Next Generations", "dragon ball": "Dragon Ball", "dragon ball z": "Dragon Ball Z", "dragon ball super": "Dragon Ball Super", "dragon ball daima": "Dragon Ball Daima", "death note": "Death Note", "fullmetal alchemist brotherhood": "Fullmetal Alchemist: Brotherhood", "fullmetal alchemist": "Fullmetal Alchemist", "hunter x hunter": "Hunter x Hunter", "bleach": "Bleach", "bleach thousand year blood war": "Bleach: A Guerra Sangrenta de Mil Anos", "tokyo ghoul": "Tokyo Ghoul", "my hero academia": "My Hero Academia", "boku no hero academia": "My Hero Academia", "chainsaw man": "Chainsaw Man", "spy x family": "Spy x Family", "one punch man": "One Punch Man", "mob psycho 100": "Mob Psycho 100", "vinland saga": "Vinland Saga", "berserk": "Berserk", "cowboy bebop": "Cowboy Bebop", "neon genesis evangelion": "Neon Genesis Evangelion", "code geass": "Code Geass", "steins gate": "Steins;Gate", "re zero starting life in another world": "Re:Zero - Começando uma Vida em Outro Mundo", "re zero kara hajimeru isekai seikatsu": "Re:Zero - Começando uma Vida em Outro Mundo", "sword art online": "Sword Art Online", "fairy tail": "Fairy Tail", "black clover": "Black Clover", "haikyu": "Haikyu!!", "haikyuu": "Haikyu!!", "slam dunk": "Slam Dunk", "yu yu hakusho": "Yu Yu Hakusho", "saint seiya": "Os Cavaleiros do Zodíaco", "knights of the zodiac": "Os Cavaleiros do Zodíaco", "sailor moon": "Sailor Moon", "pokemon": "Pokémon", "digimon adventure": "Digimon Adventure", "yu gi oh": "Yu-Gi-Oh!", "doraemon": "Doraemon", "detective conan": "Detetive Conan", "case closed": "Detetive Conan", "gintama": "Gintama", "jojos bizarre adventure": "JoJo's Bizarre Adventure", "kaguya sama love is war": "Kaguya-sama: O Amor é Guerra", "the promised neverland": "The Promised Neverland", "yakusoku no neverland": "The Promised Neverland", "dr stone": "Dr. Stone", "fire force": "Fire Force", "enen no shouboutai": "Fire Force", "that time i got reincarnated as a slime": "That Time I Got Reincarnated as a Slime", "tensei shitara slime datta ken": "That Time I Got Reincarnated as a Slime", "mushoku tensei jobless reincarnation": "Mushoku Tensei", "overlord": "Overlord", "classroom of the elite": "Classroom of the Elite", "youkoso jitsuryoku shijou shugi no kyoushitsu e": "Classroom of the Elite", "horimiya": "Horimiya", "your lie in april": "Your Lie in April", "shigatsu wa kimi no uso": "Your Lie in April", "a silent voice": "A Voz do Silêncio", "koe no katachi": "A Voz do Silêncio", "weathering with you": "O Tempo com Você", "tenki no ko": "O Tempo com Você", "suzume": "Suzume", "suzume no tojimari": "Suzume", "howls moving castle": "O Castelo Animado", "my neighbor totoro": "Meu Amigo Totoro", "princess mononoke": "Princesa Mononoke", "grave of the fireflies": "Túmulo dos Vagalumes", "ponyo": "Ponyo", "arrietty": "O Mundo dos Pequeninos", "the wind rises": "Vidas ao Vento", "demon slayer kimetsu no yaiba the movie mugen train": "Demon Slayer: Mugen Train - O Filme", "kaiju no 8": "Kaiju No. 8", "dandadan": "Dandadan", "sakamoto days": "Sakamoto Days", "blue lock": "Blue Lock", "wind breaker": "Wind Breaker", "mashle": "Mashle", "the apothecary diaries": "Diários de uma Apotecária", "kusuriya no hitorigoto": "Diários de uma Apotecária", "delicious in dungeon": "Delicious in Dungeon", "dungeon meshi": "Delicious in Dungeon", "tower of god": "Tower of God", "parasyte the maxim": "Parasyte: The Maxim", "kiseijuu sei no kakuritsu": "Parasyte: The Maxim", "made in abyss": "Made in Abyss", "violet evergarden": "Violet Evergarden", "a place further than the universe": "Um Lugar Além do Universo", "sora yori mo tooi basho": "Um Lugar Além do Universo", "the rising of the shield hero": "The Rising of the Shield Hero", "tate no yuusha no nariagari": "The Rising of the Shield Hero", "konosuba": "KonoSuba", "kono subarashii sekai ni shukufuku wo": "KonoSuba", "no game no life": "No Game No Life", "the quintessential quintuplets": "As Quíntuplas", "gotoubun no hanayome": "As Quíntuplas", "rent a girlfriend": "Rent-A-Girlfriend", "kanojo okarishimasu": "Rent-A-Girlfriend", "tokyo revengers": "Tokyo Revengers", "jujutsu kaisen 0": "Jujutsu Kaisen 0", "one piece film red": "One Piece Film: Red", "dragon ball super super hero": "Dragon Ball Super: Super Hero", "spy x family code white": "Spy x Family: Código Branco", "the boy and the heron": "O Menino e a Garça", "kimi tachi wa dou ikiru ka": "O Menino e a Garça", "look back": "Look Back", "chainsaw man the movie reze arc": "Chainsaw Man: O Filme - Arco da Reze"};
+/* Nome brasileiro conhecido (mapa geral + animes), casando
+   tambem sem sufixo de temporada/arco, igual Android. */
+function knownTitle(orig) {
+  const lookup = k => DATA.known[k] || ANIME_KNOWN[k] || '';
+  let t = norm(orig).replace(/ s /g, 's ');
+  let k = lookup(t);
+  if (k) return k;
+  for (let i = 0; i < 4; i++) {
+    const stripped = t
+      .replace(/ (the )?(final )?season( \d+)?$/, '')
+      .replace(/ temporada( \d+)?$/, '')
+      .replace(/ (part|parte|cour)( \d+)?$/, '')
+      .replace(/ \d+(st|nd|rd|th) season$/, '').trim();
+    if (stripped === t) break;
+    t = stripped;
+    k = lookup(t);
+    if (k) return k;
+  }
+  if (t.endsWith(' arc')) {
+    const words = t.split(' ');
+    for (let drop = 2; drop <= 5 && drop < words.length; drop++) {
+      k = lookup(words.slice(0, words.length - drop).join(' '));
+      if (k) return k;
+    }
+  }
+  return '';
+}
+function looksPtName(t) {
+  if (!t || !String(t).trim()) return false;
+  if (looksPt(t)) return true;
+  const x = ' ' + norm(t) + ' ';
+  const pt = [' de ', ' do ', ' da ', ' dos ', ' das ', ' em ',
+    ' no ', ' na ', ' nos ', ' nas ', ' um ', ' uma ', ' que ',
+    ' para ', ' com ', ' sem ', ' ao ', ' os ', ' as ', ' meu ',
+    ' minha ', ' seu ', ' sua ', ' volta ', ' retorno ',
+    ' comeco ', ' fim ', ' noite ', ' amor ', ' coracao ',
+    ' segredo ', ' verdade ', ' mundo ', ' cidade ', ' escola ',
+    ' amizade ', ' grande ', ' pequeno ', ' ultima ',
+    ' primeiro ', ' batalha ', ' poder ', ' destino ', ' sonho '];
+  let hits = 0;
+  pt.forEach(w => { if (x.includes(w)) hits++; });
+  return hits >= 2
+    || (/[áàâãéêíóôõúç]/i.test(t) && hits >= 1);
+}
+/* Anime comprovado/marcado; Animacao sozinha pode ser
+   ocidental e nao entra na traducao literal. */
+function isStrongAnimePc(it) {
+  if (!it) return false;
+  const gs = (it.genres || []).join(' ').toLowerCase();
+  const id = String(it.id || '').toLowerCase();
+  if (it.animeOrigin || gs.includes('anime')
+      || id.startsWith('afhd:') || id.startsWith('anilist:')
+      || id.startsWith('kitsu:') || id.startsWith('mal:')
+      || id.startsWith('nikaanime')) return true;
+  const orig = it.origTitle || it.title || '';
+  if (knownTitle(orig)) return true;
+  if (/[\u3040-\u30ff\u3400-\u9fff]/.test(orig)) return true;
+  return /anim/.test(gs)
+    && (gs.includes('japan') || gs.includes('japones'));
+}
+async function translateTextPc(text) {
+  try {
+    const r = await fetchTimed(
+      'https://translate.googleapis.com/translate_a/single'
+      + '?client=gtx&sl=auto&tl=pt-BR&dt=t&q='
+      + encodeURIComponent(text), 12000);
+    if (!r.ok) return '';
+    const a = await r.json();
+    return ((a && a[0]) || []).map(p => p && p[0] || '')
+      .join('').trim();
+  } catch (e) { return ''; }
+}
 function fallbackSyn(it) {
   const series = it.type === 'series';
   const gs = (it.genres || []).slice(0, 3).map(genrePt)
@@ -170,24 +260,79 @@ function fallbackSyn(it) {
   return s + 'Disponível dublado e legendado no Lil Cine.';
 }
 let ptCache = {};
-try { ptCache = JSON.parse(localStorage.getItem('ptmeta') || '{}'); }
-catch (e) {}
+try {
+  ptCache = JSON.parse(localStorage.getItem('ptmeta2') || 'null')
+    || JSON.parse(localStorage.getItem('ptmeta') || '{}');
+} catch (e) {}
 function ptPrepare(it) {
   it.origTitle = it.origTitle || it.title;
-  const known = DATA.known[norm(it.origTitle)];
+  const known = knownTitle(it.origTitle);
   if (known) it.title = known;
   if (!looksPt(it.syn)) it.syn = fallbackSyn(it);
   const c = ptCache[it.type + '|' + it.id];
   if (c) {
     if (c.title) it.title = c.title;
+    if (c.detailTitle) it.detailTitle = c.detailTitle;
     if (c.syn) it.syn = c.syn;
     if (c.imdbId) it.imdbId = c.imdbId;
-    it.ptDone = !!c.complete;
+    if (c.videos) it.ptVideos = c.videos;
+    const anime = c.anime != null ? !!c.anime
+      : isStrongAnimePc(it);
+    const titleOk = c.titleOk != null ? !!c.titleOk
+      : !!known || !!c.detailTitle
+        || (!!c.title && norm(c.title) !== norm(it.origTitle));
+    /* Anime sem titulo PT = incompleto: nao congela. */
+    it.ptDone = !!c.complete && (!anime || titleOk);
   }
   return it;
 }
-async function localize(it, refresh) {
-  if (!it || it.ptDone || it.ptBusy) return;
+/* Localize com fila (max. 4 por vez) e dedupe por titulo:
+   antes cada card disparava o seu e callbacks se perdiam
+   quando ja havia um em andamento. Prioridade (detalhe/
+   fontes) fura a fila. Falha nao repete por 5 min. */
+const localizeJobs = new Map(), localizeQueue = [];
+let localizeActive = 0;
+const localizeFailAt = new Map();
+function localize(it, refresh, priority) {
+  if (!it || (it.ptDone
+      && !(priority && it.type === 'series' && !it.ptVideos)))
+    return Promise.resolve(it);
+  const key = it.type + '|' + it.id;
+  const failAt = localizeFailAt.get(key) || 0;
+  if (!priority && Date.now() - failAt < 5 * 60 * 1000)
+    return Promise.resolve(it);
+  let job = localizeJobs.get(key);
+  if (job) {
+    if (refresh && !job.callbacks.includes(refresh))
+      job.callbacks.push(refresh);
+    // mesmo titulo, objeto novo (card re-renderizado): o
+    // resultado tambem vale pra ele
+    if (job.it !== it && !job.also.includes(it)) job.also.push(it);
+    return job.promise;
+  }
+  job = { it, also: [], callbacks: refresh ? [refresh] : [] };
+  job.promise = new Promise(resolve => { job.resolve = resolve; });
+  localizeJobs.set(key, job);
+  if (priority) localizeQueue.unshift(job);
+  else localizeQueue.push(job);
+  pumpLocalize();
+  return job.promise;
+}
+function pumpLocalize() {
+  while (localizeActive < 4 && localizeQueue.length) {
+    const job = localizeQueue.shift();
+    localizeActive++;
+    runLocalize(job).catch(() => {}).finally(() => {
+      localizeActive--;
+      localizeJobs.delete(job.it.type + '|' + job.it.id);
+      job.resolve(job.it);
+      pumpLocalize();
+    });
+  }
+}
+async function runLocalize(job) {
+  const it = job.it;
+  if (it.ptDone && !(it.type === 'series' && !it.ptVideos)) return;
   it.ptBusy = true;
   try {
     let info = null;
@@ -195,7 +340,7 @@ async function localize(it, refresh) {
     for (const id of ids) {
       for (const host of TMDB_HOSTS) {
         const o = await getJson(tmdbBase(host) + '/meta/'
-          + it.type + '/' + encodeURIComponent(id) + '.json', 12000);
+          + it.type + '/' + encodeURIComponent(id) + '.json', 8000);
         const m = o && o.meta;
         if (!m) continue;
         const syn = String(m.description || m.overview || '')
@@ -209,20 +354,91 @@ async function localize(it, refresh) {
       }
       if (info) break;
     }
+    const anime = isStrongAnimePc(it);
+    if (!info && anime)
+      info = { title: knownTitle(it.origTitle), syn: '',
+        imdbId: '', videos: null };
     if (info) {
-      if (info.title) it.title = info.title;
-      if (info.syn) it.syn = info.syn;
-      if (info.imdbId) it.imdbId = info.imdbId;
-      if (info.videos) it.ptVideos = info.videos;
-      it.ptDone = !!info.syn;
+      if (!info.title) info.title = knownTitle(it.origTitle);
+      info.anime = anime;
+      info.detailTitle = '';
+      if (anime) {
+        if (!knownTitle(it.origTitle)
+            && (!info.title
+              || norm(info.title) === norm(it.origTitle))) {
+          const t = String(it.origTitle || '').trim();
+          if (t.length >= 4 && t.includes(' ')
+              && !looksPtName(t)) {
+            const out = await translateTextPc(t);
+            if (out && norm(out) !== norm(t))
+              info.detailTitle = out.charAt(0).toUpperCase()
+                + out.slice(1);
+          }
+        }
+        if (info.videos && info.videos.length) {
+          const idx = [], names = [];
+          info.videos.forEach((v, i) => {
+            const name = String((v && v.name) || '').trim();
+            if (!name || looksPtName(name)
+                || /^episode/i.test(name) || idx.length >= 240)
+              return;
+            idx.push(i); names.push(name.replace(/\n/g, ' '));
+          });
+          let at = 0;
+          while (at < idx.length) {
+            let batch = '', end = at;
+            while (end < idx.length
+                && batch.length + names[end].length + 1 <= 3000) {
+              batch += (batch ? '\n' : '') + names[end];
+              end++;
+            }
+            if (end === at) end = at + 1;
+            const out = await translateTextPc(batch);
+            const lines = out ? out.split('\n') : [];
+            if (lines.length === end - at)
+              for (let j = at; j < end; j++) {
+                const t = lines[j - at].trim();
+                if (t) info.videos[idx[j]].name = t;
+              }
+            at = end;
+          }
+        }
+      }
+      info.titleOk = !!knownTitle(it.origTitle)
+        || !!info.detailTitle
+        || (!!info.title
+          && norm(info.title) !== norm(it.origTitle))
+        || looksPtName(info.title);
+      if (!info.videos) info.videos = [];
+      const apply = x => {
+        if (info.title) x.title = info.title;
+        if (info.detailTitle) x.detailTitle = info.detailTitle;
+        if (info.syn) x.syn = info.syn;
+        if (info.imdbId) x.imdbId = info.imdbId;
+        x.ptVideos = info.videos;
+        x.ptDone = !!info.syn && (!info.anime || info.titleOk);
+      };
+      apply(it);
+      job.also.forEach(apply);
       ptCache[it.type + '|' + it.id] = {
-        title: it.title, syn: info.syn || '', imdbId: it.imdbId || '',
-        complete: it.ptDone, at: Date.now() };
+        title: it.title, detailTitle: info.detailTitle || '',
+        syn: info.syn || '', imdbId: it.imdbId || '',
+        anime: info.anime, titleOk: info.titleOk,
+        videos: (info.videos || []).map(v => ({
+          season: v.season, episode: v.episode || v.number,
+          name: v.name || '',
+          overview: String(v.overview || v.description || '')
+            .slice(0, 400) })),
+        complete: !!info.syn, at: Date.now() };
       const keys = Object.keys(ptCache);
-      if (keys.length > 900) delete ptCache[keys[0]];
-      try { localStorage.setItem('ptmeta', JSON.stringify(ptCache)); }
+      if (keys.length > 900)
+        keys.slice(0, keys.length - 900)
+          .forEach(k => delete ptCache[k]);
+      try { localStorage.setItem('ptmeta2', JSON.stringify(ptCache)); }
       catch (e) {}
-      if (refresh) refresh(it);
+      job.callbacks.forEach(cb => { try { cb(it); } catch (e) {} });
+    } else {
+      localizeFailAt.set(it.type + '|' + it.id, Date.now());
     }
   } finally { it.ptBusy = false; }
 }
@@ -243,17 +459,28 @@ function parseMeta(m, type) {
   if (!it.poster || !it.title) return null;
   return ptPrepare(it);
 }
+const catalogCache = new Map();
 async function catalog(type, spec, skip) {
+  const key = type + '|' + (spec || '') + '|' + (skip || 0);
+  const hit = catalogCache.get(key);
+  if (hit && Date.now() - hit.at < 10 * 60 * 1000)
+    return hit.promise;
   const extra = [spec, skip ? 'skip=' + skip : '']
     .filter(Boolean).join('&');
-  const o = await getJson('https://v3-cinemeta.strem.io/catalog/'
-    + type + '/top' + (extra ? '/' + extra : '') + '.json', 15000);
-  const out = [], seen = new Set();
-  ((o && o.metas) || []).forEach(m => {
-    const it = parseMeta(m, type);
-    if (it && !seen.has(it.id)) { seen.add(it.id); out.push(it); }
-  });
-  return out;
+  const promise = (async () => {
+    const o = await getJson('https://v3-cinemeta.strem.io/catalog/'
+      + type + '/top' + (extra ? '/' + extra : '') + '.json', 15000);
+    const out = [], seen = new Set();
+    ((o && o.metas) || []).forEach(m => {
+      const it = parseMeta(m, type);
+      if (it && !seen.has(it.id)) { seen.add(it.id); out.push(it); }
+    });
+    if (!out.length) catalogCache.delete(key);
+    return out;
+  })();
+  catalogCache.set(key, { at: Date.now(), promise });
+  if (catalogCache.size > 80) catalogCache.clear();
+  return promise;
 }
 async function curatedRow(titles) {
   const found = await Promise.all(titles.slice(0, 24).map(async t => {
@@ -265,9 +492,10 @@ async function curatedRow(titles) {
   const seen = new Set();
   return found.filter(i => i && !seen.has(i.id) && seen.add(i.id));
 }
-const metaLine = it => [it.year,
-  it.rating > 0 ? '★ ' + it.rating.toFixed(1).replace('.', ',') : '',
-  (it.genres || []).slice(0, 3).map(genrePt).join(', ')]
+const metaLineHtml = it => [it.year ? esc(it.year) : '',
+  it.rating > 0 ? '<span class="meta-rating">' + icon('star')
+    + esc(it.rating.toFixed(1).replace('.', ',')) + '</span>' : '',
+  esc((it.genres || []).slice(0, 3).map(genrePt).join(', '))]
   .filter(Boolean).join('  ·  ');
 const itemByKey = {};
 function cardHtml(it) {
@@ -283,10 +511,10 @@ function cardHtml(it) {
     + (pct ? '<div class="prog"><i style="width:' + pct
       + '%"></i></div>' : '') + '</div>'
     + '<div class="t">' + esc(it.title) + '</div>'
-    + '<div class="s">' + esc(cont && it.type === 'series'
-      ? 'T' + cont.season + ':E' + cont.episode + ' · faltam '
-        + fmtT(Math.max(0, (cont.dur - cont.pos) / 1000))
-      : metaLine(it)) + '</div></div>';
+    + '<div class="s">' + (cont && it.type === 'series'
+      ? esc('T' + cont.season + ':E' + cont.episode + ' · faltam '
+        + fmtT(Math.max(0, (cont.dur - cont.pos) / 1000)))
+      : metaLineHtml(it)) + '</div></div>';
 }
 function rowHtml(title, items) {
   if (!items.length) return '';
@@ -352,6 +580,61 @@ function recordVideoTaste(it, weight) {
   if (!P.get('taste_enabled', true) || !it) return;
   saveTaste(R.recordVideo(activeTaste(), it, weight));
 }
+/* Semente do dia (data + perfil): a home renova todo dia, mas
+   fica estavel nas reaberturas do mesmo dia e igual nos
+   aparelhos com o mesmo perfil/gosto sincronizado. */
+function dayKey(d) {
+  const x = d || new Date();
+  return x.getFullYear() + '-'
+    + String(x.getMonth() + 1).padStart(2, '0') + '-'
+    + String(x.getDate()).padStart(2, '0');
+}
+function hashStr(str) {
+  let h = 2166136261;
+  const t = String(str || '');
+  for (let i = 0; i < t.length; i++) {
+    h ^= t.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+function daySeed(salt) {
+  let prof = '';
+  try { prof = window.Profiles.active().id; } catch (e) {}
+  return hashStr(dayKey() + '|' + prof + '|' + (salt || ''));
+}
+function seededShuffle(arr, salt) {
+  const out = (arr || []).slice();
+  let seed = daySeed(salt) || 1;
+  const rnd = () => {
+    seed = (seed + 0x6D2B79F5) >>> 0;
+    let t = seed;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  for (let i = out.length - 1; i > 0; i--) {
+    const j = Math.floor(rnd() * (i + 1));
+    [out[i], out[j]] = [out[j], out[i]];
+  }
+  return out;
+}
+function dailyRotate(arr, salt) {
+  const list = arr || [];
+  if (list.length < 2) return list.slice();
+  const at = daySeed(salt) % list.length;
+  return list.slice(at).concat(list.slice(0, at));
+}
+function dailySkip(salt, pages) {
+  const list = pages && pages.length ? pages : [0];
+  return list[daySeed(salt) % list.length];
+}
+function tasteWeight(map, key) {
+  const n = norm(key);
+  for (const k of Object.keys(map || {}))
+    if (norm(k) === n) return Number(map[k]) || 0;
+  return 0;
+}
 function markSeen(items) {
   (items || []).forEach(it => {
     feedSeen.add(R.itemKey(it)); feedSeen.add(it.id);
@@ -361,7 +644,7 @@ function markSeen(items) {
 function rankedRow(title, items, limit) {
   const ranked = R.rankItems(items, activeTaste(),
     { seen: feedSeen, limit: limit || 24, explore: true,
-      seed: feedToken });
+      seed: daySeed('row|' + title) });
   return rowHtml(title, ranked);
 }
 function ownRow(title, items) {
@@ -379,24 +662,37 @@ function resetFeed(viewName) {
   const taste = activeTaste();
   const topGenres = R.topKeys(taste.videoGenres, 4)
     .map(g => R.GENRE_EN[g]).filter(Boolean);
-  const genres = [...new Set(topGenres.concat(FEED_GENRES))];
+  // Favoritos na frente; o resto renova de ordem todo dia.
+  const restGenres = seededShuffle(FEED_GENRES
+    .filter(g => !topGenres.includes(g)), 'feed-genres');
+  const genres = topGenres.concat(restGenres);
   feedTopics = [];
+  const exploreTopics = [];
   // Genero favorito entra mais vezes no ciclo (sem repetir titulo:
-  // cada volta pagina mais fundo no catalogo).
+  // cada volta pagina mais fundo no catalogo). O skip inicial
+  // gira por dia pra nao comecar sempre na mesma pagina.
   genres.forEach((g, i) => {
-    feedTopics.push({ type: i % 2 ? 'series' : 'movie',
-      spec: 'genre=' + encodeURIComponent(g), skip: 50,
-      title: 'Mais de ' + genrePt(g).toLowerCase() });
-    if (i < topGenres.length)
+    const fav = i < topGenres.length;
+    const topic = { type: i % 2 ? 'series' : 'movie',
+      spec: 'genre=' + encodeURIComponent(g),
+      skip: 50 + dailySkip('feed|' + g, [0, 50, 100]),
+      title: (fav ? 'Do seu estilo: ' : 'Mais de ')
+        + genrePt(g).toLowerCase() };
+    if (fav) {
+      feedTopics.push(topic);
       feedTopics.push({ type: i % 2 ? 'movie' : 'series',
-        spec: 'genre=' + encodeURIComponent(g), skip: 50,
-        title: 'Do seu estilo: ' + genrePt(g).toLowerCase() });
+        spec: 'genre=' + encodeURIComponent(g),
+        skip: 50 + dailySkip('feed2|' + g, [0, 50, 100]),
+        title: 'Mais de ' + genrePt(g).toLowerCase() });
+    } else exploreTopics.push(topic);
   });
-  feedTopics.push(
+  exploreTopics.push(
     { type: 'movie', spec: '', skip: 100, title: 'Filmes pra descobrir' },
     { type: 'series', spec: '', skip: 100, title: 'Séries pra descobrir' },
     { type: 'series', spec: 'genre=Animation', skip: 100,
       title: 'Animes e animações' });
+  feedTopics = feedTopics.concat(
+    seededShuffle(exploreTopics, 'feed-topics'));
   feedTopicAt = 0;
   return feedToken;
 }
@@ -491,21 +787,33 @@ async function personalizedRows() {
     .slice(0, 3);
   genres.forEach((g, i) => {
     jobs.push(catalog(i % 2 ? 'series' : 'movie',
-      'genre=' + encodeURIComponent(g), 0));
+      'genre=' + encodeURIComponent(g),
+      dailySkip('pers|' + g, [0, 0, 50])));
     jobs.push(catalog(i % 2 ? 'movie' : 'series',
-      'genre=' + encodeURIComponent(g), 50));
+      'genre=' + encodeURIComponent(g),
+      dailySkip('pers2|' + g, [50, 100, 0])));
   });
   const rows = jobs.length ? await Promise.all(jobs) : [];
   const pool = rows.flat();
   let html = '';
   if (pool.length)
     html += rankedRow('Feito pra você', pool, 24);
+  // Uma fileira por genero do gosto (mesmas buscas, sem rede
+  // extra; o dedupe da tela garante titulos diferentes).
+  genres.forEach((g, i) => {
+    html += rankedRow('Do seu estilo: '
+      + genrePt(g).toLowerCase(),
+      (rows[i * 2] || []).concat(rows[i * 2 + 1] || []), 18);
+  });
   if (cont.length && genres.length) {
     const last = cont[0];
-    const g = genres[0];
+    const lastGenres = String(last.extra || '').split(',')
+      .map(x => R.GENRE_EN[R.parseGenres([x])[0]]).filter(Boolean);
+    const g = genres.find(x => lastGenres.includes(x)) || genres[0];
     const similar = await catalog(
       last.type === 'series' ? 'series' : 'movie',
-      'genre=' + encodeURIComponent(g), 100);
+      'genre=' + encodeURIComponent(g),
+      dailySkip('because-video', [50, 100, 150]));
     html += rankedRow('Porque você assistiu ' + last.title,
       similar, 18);
   }
@@ -546,7 +854,7 @@ function toggleFavorite(it) {
   const now = fav.length === favorites().length;
   if (now) fav.push(it.id);
   P.set('jam_favorites', fav);
-  toast(now ? 'Favoritado ♥' : 'Removido dos favoritos');
+  toast(now ? 'Favoritado' : 'Removido dos favoritos');
   return now;
 }
 function continueEntries() {
@@ -612,7 +920,7 @@ function toggleLike(s) {
   if (!had) list.unshift(window.LilData.songJson(s));
   P.set('liked', list.slice(0, 500));
   recordSongTaste(s, had ? -2 : 2, had ? 'unlike' : 'like');
-  toast(had ? 'Removida das curtidas' : 'Adicionada às curtidas ♥');
+  toast(had ? 'Removida das curtidas' : 'Adicionada às curtidas');
   updateMusicUi();
 }
 function addHistory(s) {
@@ -648,9 +956,10 @@ function drawHero() {
   box.innerHTML = '<img class="bg" src="' + esc(it.backdrop) + '" alt="">'
     + '<div class="shade"></div><div class="info">'
     + '<div class="tag">DESTAQUE</div><h1>' + esc(it.title) + '</h1>'
-    + '<div class="meta">' + esc(metaLine(it)) + '</div>'
+    + '<div class="meta">' + metaLineHtml(it) + '</div>'
     + '<p>' + esc(it.syn) + '</p>'
-    + '<button class="btn green" id="hero-play">▶ Assistir</button>'
+    + '<button class="btn green" id="hero-play">' + icon('play')
+    + 'Assistir</button>'
     + '<button class="btn" id="hero-info">Detalhes</button></div>'
     + '<div class="hero-dots">' + heroItems.map((_, i) =>
       '<span data-i="' + i + '" class="' + (i === heroIdx ? 'on' : '')
@@ -673,6 +982,172 @@ const CINE_ROWS = [
   ['Ficção científica', 'movie', 'genre=Science Fiction'],
   ['Drama', 'series', 'genre=Drama'],
 ];
+/* Fileiras do Cine ordenadas pelo gosto: genero ouvido sobe,
+   nao ouvido desce pra exploracao (nao some). */
+function orderedCineRows() {
+  const taste = activeTaste();
+  const head = CINE_ROWS.slice(0, 2);
+  const rest = CINE_ROWS.slice(2).map((r, i) => {
+    const m = /genre=(.+)/.exec(r[2] || '');
+    const w = m ? tasteWeight(taste.videoGenres,
+      genrePt(decodeURIComponent(m[1]))) : 0;
+    return { r, i, score: w * 2
+      + ((daySeed('cine-row|' + r[0]) % 100) / 100 - 0.5) * 0.2 };
+  }).sort((a, b) => b.score - a.score || a.i - b.i)
+    .map(x => x.r);
+  return head.concat(rest);
+}
+/* hero_seen: { profiles: { <perfil>: { day, picks, seen } } }.
+   Pref generica: sem login fica no aparelho; com login sobe
+   pela conta com merge proprio (merge.js mergeHeroSeen: seen
+   une por id, picks do dia com desempate deterministico) e o
+   outro aparelho reaproveita os picks do dia. A escolha tambem e deterministica
+   (semente do dia + gosto sincronizado), entao mesmo abrindo os
+   dois aparelhos antes do sync, o destaque tende a ser o mesmo. */
+function heroState() {
+  let raw = P.getJson('hero_seen', {});
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw))
+    raw = {};
+  if (!raw.profiles || typeof raw.profiles !== 'object')
+    raw.profiles = {};
+  const profId = window.Profiles.active().id;
+  let prof = raw.profiles[profId];
+  if (!prof || typeof prof !== 'object')
+    prof = { day: '', picks: [], seen: {} };
+  if (!Array.isArray(prof.picks)) prof.picks = [];
+  if (!prof.seen || typeof prof.seen !== 'object'
+      || Array.isArray(prof.seen)) prof.seen = {};
+  raw.profiles[profId] = prof;
+  return { raw, prof };
+}
+function heroSave(state) {
+  const cutoff = Date.now() - 30 * 86400000;
+  Object.keys(state.prof.seen).forEach(id => {
+    if (!(Number(state.prof.seen[id]) >= cutoff))
+      delete state.prof.seen[id];
+  });
+  const ids = Object.keys(state.prof.seen)
+    .sort((a, b) => state.prof.seen[b] - state.prof.seen[a]);
+  ids.slice(400).forEach(id => delete state.prof.seen[id]);
+  P.set('hero_seen', state.raw);
+}
+function heroPickItem(it) {
+  return { id: it.id, type: it.type, title: it.title,
+    origTitle: it.origTitle || it.title, poster: it.poster,
+    backdrop: it.backdrop, syn: it.syn || '',
+    genres: it.genres || [], year: it.year || '',
+    rating: it.rating || 0, imdbId: it.imdbId || '' };
+}
+/* Pool do destaque: o que esta em alta de verdade nas fontes do
+   app (top do catalogo = popularidade, filmes e series, pagina
+   1 e 2) + generos do gosto. Pontuacao prioriza posicao no top
+   (em alta), lancamento recente (ano atual/anterior) e boa
+   nota; gosto entra como empurrao, nao como dono do destaque.
+   Nao ha fonte de bilheteria/estreia de streaming no app: titulo
+   futuro (ano > atual) fica fora, e recente sem nota perde
+   forca ate ter avaliacao. */
+async function pickHeroItems(extraItems) {
+  const state = heroState();
+  const today = dayKey();
+  const stored = state.prof.picks
+    .filter(x => x && x.id && x.backdrop)
+    .map(x => ptPrepare(Object.assign({}, x)));
+  if (state.prof.day === today && stored.length >= 3) {
+    let dirty = false;
+    stored.forEach(it => {
+      if (!state.prof.seen[it.id]) {
+        state.prof.seen[it.id] = Date.now(); dirty = true;
+      }
+    });
+    if (dirty) heroSave(state);
+    return stored.slice(0, 6);
+  }
+  const taste = activeTaste();
+  const favGenres = R.topKeys(taste.videoGenres, 2)
+    .map(g => R.GENRE_EN[g]).filter(Boolean);
+  const jobs = [
+    catalog('movie', '', 0).then(x => [x, 1]),
+    catalog('series', '', 0).then(x => [x, 1]),
+    catalog('movie', '', 50).then(x => [x, 0.55]),
+    catalog('series', '', 50).then(x => [x, 0.55]),
+  ];
+  favGenres.forEach((g, i) => jobs.push(
+    catalog(i % 2 ? 'series' : 'movie',
+      'genre=' + encodeURIComponent(g), 0).then(x => [x, 0.7])));
+  let sources = [];
+  try { sources = await Promise.all(jobs); } catch (e) {}
+  sources.push([extraItems || [], 0.4]);
+  const nowYear = new Date().getFullYear();
+  const pool = new Map();
+  sources.forEach(([items, weight]) => {
+    (items || []).forEach((it, pos) => {
+      if (!it || !it.id || !it.backdrop) return;
+      const year = parseInt(it.year, 10) || 0;
+      if (year > nowYear) return; // ainda nao lancou
+      let score = weight * 2 + Math.max(0, 1.2 - pos * 0.02);
+      const age = year ? nowYear - year : 99;
+      score += age === 0 ? 1.6 : age === 1 ? 1.2
+        : age === 2 ? 0.7 : age === 3 ? 0.35
+        : age <= 5 ? 0.15 : 0;
+      if (it.rating >= 7) score += (it.rating - 6.5) * 0.45;
+      else if (it.rating > 0 && it.rating < 5.5) score -= 0.6;
+      else if (!it.rating) score -= 0.5;
+      if (it.backdrop === it.poster) score -= 0.4;
+      score += 1.1 * R.scoreVideo(taste, it);
+      // Jitter alinhado com o Android: mesma formula
+      // data|perfil|hero|id (FNV-1a % 1000), mesmo empurrao
+      // nos dois aparelhos pro mesmo titulo no mesmo dia.
+      score += ((hashStr(today + '|'
+          + window.Profiles.active().id + '|hero|' + it.id)
+          % 1000) / 1000 - 0.5) * 0.5;
+      const old = pool.get(it.id);
+      if (!old || score > old.score) pool.set(it.id, { it, score });
+    });
+  });
+  const all = [...pool.values()]
+    .sort((a, b) => b.score - a.score);
+  if (!all.length) return stored.slice(0, 6); // sem rede: ontem
+  const cutoff = Date.now() - 30 * 86400000;
+  const fresh = all.filter(x =>
+    !(Number(state.prof.seen[x.it.id]) >= cutoff));
+  // Pool fresco curto: recicla o destaque mais antigo da janela,
+  // nunca o de ontem se houver alternativa.
+  const recycled = all.filter(x => !fresh.includes(x))
+    .sort((a, b) => (Number(state.prof.seen[a.it.id]) || 0)
+      - (Number(state.prof.seen[b.it.id]) || 0));
+  // Reciclado so entra se faltar fresco, e o mais antigo primeiro.
+  const ranked = fresh.concat(recycled.map(x => ({ it: x.it,
+    score: -100 + (Date.now()
+      - (Number(state.prof.seen[x.it.id]) || 0)) / 86400000 })));
+  const picked = [], genreCount = {};
+  const take = type => {
+    let best = null, bestScore = -Infinity;
+    ranked.forEach(x => {
+      if (picked.includes(x)) return;
+      if (type && x.it.type !== type) return;
+      let v = x.score;
+      (x.it.genres || []).forEach(g =>
+        { v -= (genreCount[g] || 0) * 0.25; });
+      if (v > bestScore) { bestScore = v; best = x; }
+    });
+    if (!best) return false;
+    picked.push(best);
+    (best.it.genres || []).forEach(g =>
+      { genreCount[g] = (genreCount[g] || 0) + 1; });
+    return true;
+  };
+  // Filme e serie em alta no mesmo destaque (4 + 2 quando der).
+  ['movie', 'series', 'movie', 'movie', 'series', 'movie']
+    .forEach(t => { if (!take(t)) take(null); });
+  const items = picked.map(x => x.it);
+  if (items.length) {
+    state.prof.day = today;
+    state.prof.picks = items.map(heroPickItem);
+    items.forEach(it => { state.prof.seen[it.id] = Date.now(); });
+    heroSave(state);
+  }
+  return items;
+}
 async function renderCine(el) {
   const token = resetFeed('cine');
   el.innerHTML = '<h2 class="sec">Lil Cine</h2>'
@@ -692,12 +1167,15 @@ async function renderCine(el) {
         renderCategory(el, CAT_LABEL_KEY[norm(label)]);
       else runSearch(label, true);
     });
-  const rows = await Promise.all(CINE_ROWS.slice(0, 4)
-    .map(r => catalog(r[1], r[2])));
+  const cineRows = orderedCineRows();
+  const rowSkip = r => dailySkip('cine-skip|' + r[0],
+    r[2] ? [0, 50, 100, 50] : [0, 0, 0, 50]);
+  const rows = await Promise.all(cineRows.slice(0, 4)
+    .map(r => catalog(r[1], r[2], rowSkip(r))));
   if (view !== 'cine' || token !== feedToken) return;
-  heroItems = R.rankItems(rows.flat().filter(i => i.backdrop),
-    activeTaste(), { seen: new Set(), limit: 6, explore: true,
-      seed: token });
+  heroItems = await pickHeroItems(rows.flat());
+  if (view !== 'cine' || token !== feedToken) return;
+  heroIdx = 0;
   markSeen(heroItems);
   drawHero();
   heroTimer = setInterval(() => {
@@ -716,15 +1194,17 @@ async function renderCine(el) {
   const [personal, dor, cdr, rest] = await Promise.all([
     personalizedRows(), curatedRow(DATA.doramas),
     curatedRow(DATA.cdramas),
-    Promise.all(CINE_ROWS.slice(4).map(r => catalog(r[1], r[2])))]);
+    Promise.all(cineRows.slice(4)
+      .map(r => catalog(r[1], r[2], rowSkip(r))))]);
   if (view !== 'cine' || token !== feedToken) return;
   let more = personal;
-  CINE_ROWS.slice(0, 4).forEach((r, i) => {
+  cineRows.slice(0, 4).forEach((r, i) => {
     more += rankedRow(r[0], rows[i], 24);
   });
-  more += rankedRow('Doramas e K-dramas', dor, 24);
-  more += rankedRow('C-dramas', cdr, 24);
-  CINE_ROWS.slice(4).forEach((r, i) => {
+  more += rankedRow('Doramas e K-dramas',
+    seededShuffle(dor, 'doramas'), 24);
+  more += rankedRow('C-dramas', seededShuffle(cdr, 'cdramas'), 24);
+  cineRows.slice(4).forEach((r, i) => {
     more += rankedRow(r[0], rest[i], 24);
   });
   if (mine.length) more += rowHtml('Minha lista', mine);
@@ -856,7 +1336,7 @@ async function downloadSong(s) {
   toast('Baixando ' + s.title + '…');
   upsertDownload('music', Object.assign(
     window.LilData.songJson(s), { state: 'downloading', pct: 0 }));
-  const res = await window.lilhub.ytmResolve(s.id);
+  const res = await resolveSong(s);
   const r = await window.lilhub.downloadStart({
     id: s.id, title: s.title, kind: 'music', urls: res.audio });
   upsertDownload('music', Object.assign(
@@ -1114,7 +1594,11 @@ async function runSearch(rawQ, cineOnly) {
   let sections = [];
   const songJob = cineOnly
     ? Promise.resolve(['Músicas', [], 'songs'])
-    : musicSearch(q).then(songs => ['Músicas', songs, 'songs']);
+    : musicSearch(q).then(songs => ['Músicas',
+        sortSongsForQuery(R.rankSongs(songs, activeTaste(),
+          { limit: 30 }), q), 'songs']);
+  const albumJob = cineOnly ? Promise.resolve([])
+    : window.lilhub.ytmAlbums(q, 12).catch(() => []);
   if (special === 'dorama' || special === 'cdrama') {
     let items = await curatedRow(
       special === 'cdrama' ? DATA.cdramas : DATA.doramas);
@@ -1149,7 +1633,17 @@ async function runSearch(rawQ, cineOnly) {
         + '&genre=Animation').then(items => ['Animes', items]));
     sections = await Promise.all(jobs);
   }
-  sections.push(await songJob);
+  const songSection = await songJob;
+  sections.push(songSection);
+  const searchAlbums = cineOnly ? []
+    : sortAlbumsForQuery(
+        mergeSongAlbums(await albumJob, songSection[1]), q)
+        .slice(0, 12);
+  const bestAlbum = exactAlbumForQuery(searchAlbums, q);
+  const restAlbums = bestAlbum
+    ? searchAlbums.filter(a => a !== bestAlbum) : searchAlbums;
+  const artistHit = cineOnly ? null
+    : artistHitForQuery(songSection[1], q);
   if (view !== (cineOnly ? 'cine-search' : 'search')) return;
   const seen = new Set();
   let html = cineOnly ? cineSearchHead(q)
@@ -1158,8 +1652,35 @@ async function runSearch(rawQ, cineOnly) {
     + '</div>';
   let any = false;
   const songSections = [];
+  if (bestAlbum || artistHit) {
+    any = true;
+    if (bestAlbum)
+      html += '<button class="artist-hit" id="s-album-open">'
+        + (bestAlbum.image
+          ? '<img style="border-radius:8px" src="'
+            + esc(bestAlbum.image) + '" alt="">' : '')
+        + '<span><b>' + esc(bestAlbum.title) + '</b>'
+        + '<small>Melhor resultado · '
+        + esc(bestAlbum.subtitle
+          || ('Álbum · ' + albumArtistName(bestAlbum)))
+        + '</small></span>' + icon('fwd') + '</button>';
+    if (artistHit)
+      html += '<button class="artist-hit" id="s-artist-open">'
+        + '<img src="' + esc(songImage(artistHit)) + '" alt="">'
+        + '<span><b>' + esc(R.cleanArtist(artistHit.artist))
+        + '</b><small>Artista · ver página com álbuns, '
+        + 'populares e história</small></span>'
+        + icon('fwd') + '</button>';
+  }
   sections.forEach(([title, items, kind]) => {
     if (kind === 'songs') {
+      if (restAlbums.length) {
+        any = true;
+        html += musicSection('Álbuns',
+          '<div class="mrow" id="s-albums">'
+          + restAlbums.map((a, i) => browseCard(a, i)).join('')
+          + '</div>');
+      }
       if (items.length) {
         any = true;
         songSections.push(items);
@@ -1182,6 +1703,15 @@ async function runSearch(rawQ, cineOnly) {
   el.innerHTML = html;
   if (cineOnly) bindCineSearchHead();
   bindCards(el);
+  const sab = $('#s-album-open');
+  if (sab && bestAlbum) sab.onclick = () =>
+    openBrowseCollection(bestAlbum, false, () => runSearch(q));
+  const sah = $('#s-artist-open');
+  if (sah && artistHit) sah.onclick = () => openArtist(
+    { name: R.cleanArtist(artistHit.artist),
+      id: artistHit.artistId || '', image: songImage(artistHit) },
+    { back: () => runSearch(q) });
+  bindBrowseCards($('#s-albums'), restAlbums, () => runSearch(q));
   songSections.forEach(songs =>
     bindSongs(el.querySelector('.search-songs'), songs));
 }
@@ -1250,7 +1780,7 @@ function compactItem(it) {
     origTitle: it.origTitle || it.title, poster: it.poster,
     backdrop: it.backdrop, genres: (it.genres || []).slice(0, 4),
     year: it.year || '', rating: it.rating || 0,
-    imdbId: it.imdbId || '',
+    imdbId: it.imdbId || '', animeOrigin: !!it.animeOrigin,
     syn: String(it.syn || '').slice(0, 220),
     has4k: !!it.has4k };
 }
@@ -1304,6 +1834,8 @@ async function catFetchPage(def, srcIdx, skip) {
         if (gs.some(g => /reality|news|talk/i.test(g))) return;
         if (src.needAnim && !gs.some(g =>
             /anim/i.test(g))) return;
+        if (src.lang === 'Japanese' && src.needAnim)
+          it.animeOrigin = true;
         out.push(it);
       });
       if (out.length) return out;
@@ -1436,7 +1968,11 @@ async function renderCategory(el, key) {
   const countEl = el.querySelector('.cat-count b');
   const drawMore = () => {
     const slice = entry.items.slice(shown, shown + 60)
-      .map(it => ptPrepare(Object.assign({}, it)));
+      .map(it => {
+        const x = Object.assign({}, it);
+        if (key === 'anime') x.animeOrigin = true;
+        return ptPrepare(x);
+      });
     if (!slice.length) return 0;
     slice.forEach(it => {
       itemByKey[it.type + '|' + it.id] = it;
@@ -1503,21 +2039,32 @@ function save4kCache() {
       JSON.stringify(fourKItems.slice(0, 240)));
   } catch (e) {}
 }
-async function has4k(it) {
+const has4kJobs = new Map();
+function has4k(it) {
   const id = it.imdbId || it.id;
+  if (has4kJobs.has(id)) return has4kJobs.get(id);
+  const job = has4kOnce(it, id).finally(() => {
+    if (has4kJobs.get(id) === job) has4kJobs.delete(id);
+  });
+  has4kJobs.set(id, job);
+  return job;
+}
+async function has4kOnce(it, id) {
   const hit = fourKCache[id];
   if (hit && Date.now() - hit.at
       < (hit.ok ? 7 : 1) * 24 * 3600 * 1000)
     return !!hit.ok;
   /* HdHub primeiro (rotula 4K de verdade) e corrida: o
-     primeiro addon que confirmar encerra, sem esperar todos. */
+     primeiro addon que confirmar encerra e aborta os
+     perdedores, sem esperar todos. */
   const addons = addonList()
     .filter(a => a.name !== 'AnimesFHD')
     .sort((a, b) => (b.name === 'HdHub') - (a.name === 'HdHub'));
+  const ctl = new AbortController();
   let answered = 0;
   const jobs = addons.map(async addon => {
     const o = await getJson(addon.base + '/stream/movie/'
-      + encodeURIComponent(id) + '.json', 8000);
+      + encodeURIComponent(id) + '.json', 8000, ctl.signal);
     if (o) answered++;
     const ok = ((o && o.streams) || []).some(st => st.url
       && /(2160p?|4k|uhd)/.test(norm((st.name || '') + ' '
@@ -1527,6 +2074,7 @@ async function has4k(it) {
   });
   let ok = false;
   try { ok = await Promise.any(jobs); } catch (e) { ok = false; }
+  ctl.abort();
   if (ok || answered > 0) {
     fourKCache[id] = { ok, at: Date.now() };
     save4kCache();
@@ -1534,34 +2082,41 @@ async function has4k(it) {
   return ok;
 }
 let fourKPreloadStarted = false, fourKSkip = 0;
-async function preload4k(target) {
-  target = target || 72;
-  if (fourKItems.length >= target && fourKPreloadStarted)
-    return;
+let fourKRunning = null, fourKTarget = 0;
+function preload4k(target) {
+  fourKTarget = Math.max(fourKTarget, target || 72);
+  if (fourKRunning) return fourKRunning;
+  if (fourKItems.length >= fourKTarget && fourKPreloadStarted)
+    return Promise.resolve();
   fourKPreloadStarted = true;
   const seen = new Set(fourKItems.map(itemDedupeKey));
-  while (fourKItems.length < target && fourKSkip <= 600) {
-    while (mediaBusy()) await idleWait(1500);
-    const pool = (await catalog('movie', '', fourKSkip)
-      .catch(() => []))
-      .filter(it => !seen.has(itemDedupeKey(it)));
-    fourKSkip += 50;
-    if (!pool.length) break;
-    /* Seis conferencias por vez, cedendo pra interface. */
-    for (let i = 0; i < pool.length
-        && fourKItems.length < target; i += 6) {
-      const batch = pool.slice(i, i + 6);
-      const oks = await Promise.all(batch.map(has4k));
-      batch.forEach((it, j) => {
-        if (!oks[j]) return;
-        it.has4k = true;
-        seen.add(itemDedupeKey(it));
-        fourKItems.push(compactItem(it));
-      });
-      save4kCache();
-      await idleWait(120);
+  fourKRunning = (async () => {
+    while (fourKItems.length < fourKTarget && fourKSkip <= 600) {
+      while (mediaBusy()) await idleWait(1500);
+      const pool = (await catalog('movie', '', fourKSkip)
+        .catch(() => []))
+        .filter(it => !seen.has(itemDedupeKey(it)));
+      fourKSkip += 50;
+      if (!pool.length) break;
+      /* Seis conferencias por vez, cedendo pra interface. */
+      for (let i = 0; i < pool.length
+          && fourKItems.length < fourKTarget; i += 6) {
+        const batch = pool.slice(i, i + 6);
+        const oks = await Promise.all(batch.map(has4k));
+        batch.forEach((it, j) => {
+          if (!oks[j]) return;
+          const k = itemDedupeKey(it);
+          if (seen.has(k)) return;
+          it.has4k = true;
+          seen.add(k);
+          fourKItems.push(compactItem(it));
+        });
+        save4kCache();
+        await idleWait(120);
+      }
     }
-  }
+  })().finally(() => { fourKRunning = null; });
+  return fourKRunning;
 }
 async function render4k(el) {
   const token = ++feedToken;
@@ -1628,15 +2183,16 @@ async function openDetail(it, autoplay) {
       + '" alt=""><div class="shade"></div>'
       + '<button class="x" id="d-close">' + icon('x') + '</button>'
       + '<div class="info"><h1>' + esc(it.title) + '</h1>'
-      + '<div class="meta muted">' + esc(metaLine(it))
-      + (it.origTitle && norm(it.origTitle) !== norm(it.title)
-        ? '  ·  ' + esc(it.origTitle) : '')
+      + '<div class="meta muted">' + metaLineHtml(it)
+      + ((it.detailTitle || it.origTitle)
+          && norm(it.detailTitle || it.origTitle) !== norm(it.title)
+        ? '  ·  ' + esc(it.detailTitle || it.origTitle) : '')
       + '<span class="dl-icon ' + (downloaded ? 'yes' : 'yes')
       + '" title="Baixável">' + icon(downloaded ? 'check' : 'download')
       + '</span></div></div></div>'
       + '<div class="detail-body"><p class="syn">' + esc(it.syn) + '</p>'
       + '<div class="detail-actions">'
-      + '<button class="btn green" id="d-play">▶ '
+      + '<button class="btn green" id="d-play">' + icon('play')
       + (cont ? 'Continuar' : 'Assistir') + '</button>'
       + '<button class="round-btn' + (inList(it) ? ' on' : '')
       + '" id="d-list" title="Minha lista">'
@@ -1711,7 +2267,11 @@ async function openDetail(it, autoplay) {
     drawSeason();
   };
   draw();
-  localize(it, () => { if (detailItem === it) draw(); });
+  localize(it, () => { if (detailItem === it) draw(); }, true);
+  /* Pre-busca as fontes dubladas enquanto le a sinopse:
+     apertar Assistir cai no cache (20 min) em vez de esperar. */
+  if (it.type === 'movie')
+    fetchSources(it, 0, 0, 'dubbed').catch(() => {});
   if (it.type === 'series') {
     const metaId = it.imdbId || it.id;
     const metaUrl = String(it.id || '').startsWith('afhd:')
@@ -1745,6 +2305,14 @@ async function openDetail(it, autoplay) {
     };
     mergePt();
     if (detailItem === it) drawEps();
+    const contEp = continueEntries().find(o => o.id === it.id);
+    const firstEp = detailEps[0];
+    if (contEp)
+      fetchSources(it, contEp.season, contEp.episode, 'dubbed')
+        .catch(() => {});
+    else if (firstEp)
+      fetchSources(it, firstEp.season, firstEp.episode, 'dubbed')
+        .catch(() => {});
     localize(it, () => {
       if (detailItem === it) { mergePt(); draw(); }
     });
@@ -1926,7 +2494,7 @@ function sourceInfo(st, addon) {
 }
 /* AnimesFHD usa IDs proprios (afhd:): casa o titulo no catalogo
    dele (dublado primeiro), pega o episodio no meta e a fonte. */
-async function animesFhdSources(it, season, episode, mode) {
+async function animesFhdSources(it, season, episode, mode, signal) {
   const base = 'https://animesfhd.net/stremio';
   const addon = { name: 'AnimesFHD' };
   const toSrc = o => ((o && o.streams) || [])
@@ -1943,77 +2511,163 @@ async function animesFhdSources(it, season, episode, mode) {
     let metaId = String(it.id || '').startsWith('afhd:')
       ? it.id : null;
     if (!metaId) {
-      const titles = [it.origTitle, it.title].filter(Boolean);
+      const titles = [...new Set([it.origTitle, it.title]
+        .filter(Boolean))];
       const cat = it.type === 'series' ? 'afhd-populares'
         : 'afhd-filmes';
-      for (const t of titles) {
-        const o = await getJson(base + '/catalog/' + it.type + '/'
+      const clean = x => norm(String(x || '')
+        .replace(/\((dublado|legendado)\)/gi, ''));
+      const results = await Promise.all(titles.map(t =>
+        getJson(base + '/catalog/' + it.type + '/'
           + cat + '/search=' + encodeURIComponent(t) + '.json',
-          15000);
-        const metas = (o && o.metas) || [];
-        const clean = x => norm(String(x || '')
-          .replace(/\((dublado|legendado)\)/gi, ''));
-        const want = clean(t);
+          7000, signal)));
+      for (let i = 0; i < titles.length && !metaId; i++) {
+        const metas = (results[i] && results[i].metas) || [];
+        const want = clean(titles[i]);
         const matches = metas.filter(m => clean(m.name) === want);
         const pick = matches.find(m => mode === 'subbed'
             ? /legendado/i.test(m.name || '')
             : /dublado/i.test(m.name || ''))
           || matches[0];
-        if (pick) { metaId = pick.id; break; }
+        if (pick) metaId = pick.id;
       }
       if (!metaId) return [];
     }
     if (it.type !== 'series')
       return toSrc(await getJson(base + '/stream/movie/'
-        + encodeURIComponent(metaId) + '.json', 20000));
+        + encodeURIComponent(metaId) + '.json', 7000, signal));
     const meta = await getJson(base + '/meta/series/'
-      + encodeURIComponent(metaId) + '.json', 20000);
+      + encodeURIComponent(metaId) + '.json', 7000, signal);
     const vids = (meta && meta.meta && meta.meta.videos) || [];
     const ep = vids.find(v => (v.season || 1) === season
       && (v.episode || v.number) === episode)
       || vids.find(v => (v.episode || v.number) === episode);
     if (!ep || !ep.id) return [];
     return toSrc(await getJson(base + '/stream/series/'
-      + encodeURIComponent(ep.id) + '.json', 20000));
+      + encodeURIComponent(ep.id) + '.json', 7000, signal));
   } catch (e) { return []; }
 }
-async function fetchSources(it, season, episode, mode) {
-  await localize(it);
+/* Fontes com deadline global de 8s (antes esperava o addon
+   mais lento por ate 25s), saida antecipada quando ja tem
+   fonte dublada de addon confiavel, cache de 20 min e
+   dedupe de busca em andamento. Localize roda em paralelo,
+   fora do caminho critico (so espera ate 1,2s se ainda nao
+   tem imdbId pra consultar os addons). */
+const sourcesCache = new Map();
+const TRUSTED_DUBBED = new Set(['King Cine', 'AnimesFHD',
+  'FenixFlix', 'Nika (anime dublado)']);
+function fetchSources(it, season, episode, mode) {
+  const key = it.type + '|' + it.id + '|' + season + '|'
+    + episode + '|' + (mode || 'dubbed');
+  const hit = sourcesCache.get(key);
+  if (hit) {
+    if (hit.promise) return hit.promise;
+    const ttl = hit.sources.length ? 20 * 60 * 1000 : 60 * 1000;
+    if (Date.now() - hit.at < ttl)
+      return Promise.resolve(hit.sources.map(s => ({ ...s })));
+    sourcesCache.delete(key);
+  }
+  const promise = fetchSourcesOnce(it, season, episode, mode)
+    .then(sources => {
+      sourcesCache.set(key, { at: Date.now(), sources });
+      if (sourcesCache.size > 120)
+        sourcesCache.delete(sourcesCache.keys().next().value);
+      return sources.map(s => ({ ...s }));
+    })
+    .catch(() => {
+      sourcesCache.delete(key);
+      return [];
+    });
+  sourcesCache.set(key, { promise });
+  return promise;
+}
+async function fetchSourcesOnce(it, season, episode, mode) {
+  const loc = localize(it, null, true);
+  if (!it.imdbId)
+    await Promise.race([loc,
+      new Promise(r => setTimeout(r, 1200))]);
   const id = it.imdbId || it.id;
   const streamId = it.type === 'series'
     ? id + ':' + season + ':' + episode : id;
-  const jobs = addonList().map(async addon => {
-    const o = await getJson(addon.base + '/stream/' + it.type
-      + '/' + encodeURIComponent(streamId) + '.json', 25000);
-    return ((o && o.streams) || [])
-      .filter(st => st.url && /^https?:/.test(st.url))
-      .map(st => {
-        const info = sourceInfo(st, addon);
-        return { url: st.url, origin: addon.name,
-          label: String(st.name || addon.name).replace(/\n/g, ' ')
-            + (st.title ? ' · ' + String(st.title).split('\n')[0] : ''),
-          score: info.score, dubbed: info.dubbed,
-          subbed: info.subbed };
-      }).filter(s => s.score > -900);
+  const ctl = new AbortController();
+  const startedAt = Date.now();
+  const collected = [];
+  let answered = 0, finished = false;
+  const finish = () => {
+    if (finished) return null;
+    finished = true;
+    ctl.abort();
+    let all = collected.slice();
+    if (mode === 'dubbed') {
+      const d = all.filter(s => s.dubbed);
+      if (d.length) all = d;
+    } else if (mode === 'subbed') {
+      const s2 = all.filter(s => s.subbed && !s.dubbed);
+      if (s2.length) all = s2;
+      all.forEach(s => { s.score += s.dubbed ? 0 : 50; });
+    }
+    all.sort((a, b) => b.score - a.score);
+    const seen = new Set();
+    return all.filter(s => !seen.has(s.url) && seen.add(s.url))
+      .slice(0, 40);
+  };
+  return new Promise(resolve => {
+    const done = () => { const r = finish(); if (r) resolve(r); };
+    const deadline = setTimeout(done, 8000);
+    const maybeEarly = () => {
+      if (finished) return;
+      const elapsed = Date.now() - startedAt;
+      const good = mode === 'dubbed'
+        ? collected.filter(s => s.dubbed)
+        : collected;
+      const trusted = mode !== 'dubbed'
+        || good.some(s => TRUSTED_DUBBED.has(s.origin)
+          || s.score >= 120);
+      if (good.length && trusted
+          && (answered >= 3 || elapsed >= 2500)) {
+        clearTimeout(deadline);
+        done();
+      }
+    };
+    /* AnimesFHD sai da lista generica: ele entra uma vez so,
+       pelo caminho proprio (casa por titulo). Antes rodava
+       duplicado (BUILTIN + job dedicado). */
+    const addons = addonList().filter(a =>
+      a.name !== 'AnimesFHD'
+      && addonBase(a.base) !== 'https://animesfhd.net/stremio');
+    const jobs = addons.map(async addon => {
+      const o = await getJson(addon.base + '/stream/' + it.type
+        + '/' + encodeURIComponent(streamId) + '.json',
+        8000, ctl.signal);
+      return ((o && o.streams) || [])
+        .filter(st => st.url && /^https?:/.test(st.url))
+        .map(st => {
+          const info = sourceInfo(st, addon);
+          return { url: st.url, origin: addon.name,
+            label: String(st.name || addon.name).replace(/\n/g, ' ')
+              + (st.title ? ' · ' + String(st.title).split('\n')[0] : ''),
+            score: info.score, dubbed: info.dubbed,
+            subbed: info.subbed };
+        }).filter(s => s.score > -900);
+    });
+    jobs.push(animesFhdSources(it, season, episode, mode,
+      ctl.signal));
+    let pending = jobs.length;
+    if (!pending) { clearTimeout(deadline); done(); return; }
+    jobs.forEach(job => job.catch(() => []).then(list => {
+      if (finished) return;
+      answered++;
+      (list || []).forEach(s => collected.push(s));
+      pending--;
+      if (pending <= 0) { clearTimeout(deadline); done(); }
+      else maybeEarly();
+    }));
   });
-  jobs.push(animesFhdSources(it, season, episode, mode));
-  let all = (await Promise.all(jobs)).flat();
-  if (mode === 'dubbed') {
-    const d = all.filter(s => s.dubbed);
-    if (d.length) all = d;
-  } else if (mode === 'subbed') {
-    const s2 = all.filter(s => s.subbed && !s.dubbed);
-    if (s2.length) all = s2;
-    all.forEach(s => { s.score += s.dubbed ? 0 : 50; });
-  }
-  all.sort((a, b) => b.score - a.score);
-  const seen = new Set();
-  return all.filter(s => !seen.has(s.url) && seen.add(s.url))
-    .slice(0, 40);
 }
 
 /* ---------- player de video ---------- */
 let hls = null, playCtx = null, saveTimer = 0, idleTimer = 0;
+let videoGen = 0, videoWatchdog = 0;
 let nextEpTimer = 0, nextEpCancelled = '', skipShownFor = '';
 let skipExternal = [], skipExternalLoaded = false,
   skipExternalNoIntro = false, skipExternalKey = '';
@@ -2040,9 +2694,13 @@ function pokePlayerUi() {
 }
 function stopVideo() {
   const v = $('#video');
+  videoGen++;
   clearInterval(saveTimer);
   clearInterval(nextEpTimer);
+  clearInterval(videoWatchdog);
   if (hls) { hls.destroy(); hls = null; }
+  v.onerror = null;
+  v.onloadedmetadata = null;
   v.pause(); v.removeAttribute('src'); v.load();
 }
 function drawPlayerControls() {
@@ -2117,32 +2775,72 @@ function playSourceAt(at) {
   $('#player-src').value = String(at);
   $('#player-msg').textContent = 'Fonte: ' + s.origin
     + (s.dubbed ? ' · dublado' : '') + ' · se travar, troca a fonte acima.';
+  const gen = videoGen;
   const isHls = /\.m3u8(\?|$)/i.test(s.url) || s.url.includes('/m3u8/');
   if (isHls && window.Hls && Hls.isSupported()) {
-    hls = new Hls({ enableWorker: true });
+    hls = new Hls({ enableWorker: true,
+      maxBufferLength: 60, maxMaxBufferLength: 120,
+      startFragPrefetch: true, capLevelToPlayerSize: true,
+      startPosition: resume > 30 ? resume : -1,
+      manifestLoadingTimeOut: 10000, levelLoadingTimeOut: 10000,
+      fragLoadingTimeOut: 20000 });
     hls.loadSource(s.url);
     hls.attachMedia(v);
-    hls.on(Hls.Events.MANIFEST_PARSED, () => v.play().catch(() => {}));
+    hls.on(Hls.Events.MANIFEST_PARSED, () => {
+      if (gen === videoGen) v.play().catch(() => {});
+    });
     hls.on(Hls.Events.ERROR, (_e, data) => {
-      if (data && data.fatal) nextSource();
+      if (data && data.fatal) nextSource(gen);
     });
   } else {
     v.src = s.url;
     v.play().catch(() => {});
   }
   v.onloadedmetadata = () => {
-    if (resume > 30 && v.duration > resume + 60)
+    if (gen !== videoGen) return;
+    if (!isHls && resume > 30 && v.duration > resume + 60)
       v.currentTime = resume;
+    // HLS retomou pelo startPosition; se esta fonte e mais
+    // curta que a posicao guardada, volta pro comeco
+    if (isHls && resume > 30 && v.duration
+        && v.duration <= resume + 60
+        && v.currentTime > resume - 5)
+      v.currentTime = 0;
     drawPlayerControls();
   };
-  v.onerror = () => nextSource();
+  v.onerror = () => nextSource(gen);
+  /* Watchdog de stall: fonte que nao comeca em 12s ou congela
+     por 10s no meio cai pra proxima (retomando a posicao). */
+  clearInterval(videoWatchdog);
+  let lastPos = -1, lastAdvanceAt = Date.now();
+  videoWatchdog = setInterval(() => {
+    if (gen !== videoGen || !playCtx) {
+      clearInterval(videoWatchdog); return;
+    }
+    if (v.paused || v.ended || v.seeking) {
+      lastAdvanceAt = Date.now();
+      lastPos = v.currentTime;
+      return;
+    }
+    if (v.currentTime > lastPos + 0.25) {
+      lastPos = v.currentTime;
+      lastAdvanceAt = Date.now();
+      return;
+    }
+    const limit = v.currentTime < 1 ? 12000 : 10000;
+    if (Date.now() - lastAdvanceAt > limit) {
+      clearInterval(videoWatchdog);
+      nextSource(gen);
+    }
+  }, 1000);
   clearInterval(saveTimer);
   saveTimer = setInterval(() => {
     saveVideoProgress();
     videoTick();
   }, 1000);
 }
-function nextSource() {
+function nextSource(gen) {
+  if (gen !== undefined && gen !== videoGen) return;
   if (!playCtx || !playCtx.sources) return;
   const v = $('#video');
   if (v.currentTime > 30) playCtx.resume = v.currentTime;
@@ -2365,6 +3063,10 @@ function maybeNextEpisodeCard(v) {
       || !playCtx.it || playCtx.it.type !== 'series'
       || !v.duration) { card.classList.add('hidden'); return; }
   const left = v.duration - v.currentTime;
+  if (left <= 60 && left > 30 && !v.paused) {
+    const early = nextEpisodeOf();
+    if (early) prefetchNextSources(early);
+  }
   const key = playCtx.it.id + ':' + playCtx.season + ':'
     + playCtx.episode;
   if (left > 30 || left <= 0 || nextEpCancelled === key
@@ -2396,13 +3098,16 @@ function maybeNextEpisodeCard(v) {
     left / 30 * 100)) + '%';
 }
 let prefetchedNext = null;
-async function prefetchNextSources(nx) {
-  if (!playCtx) return;
+function prefetchNextSources(nx) {
+  if (!playCtx || !nx) return null;
   const it = playCtx.it;
-  const sources = await fetchSources(it, nx.season, nx.episode,
-    playCtx.mode || 'dubbed');
-  prefetchedNext = { key: it.id + ':' + nx.season + ':' + nx.episode,
-    sources };
+  const key = it.id + ':' + nx.season + ':' + nx.episode;
+  if (prefetchedNext && prefetchedNext.key === key)
+    return prefetchedNext.promise;
+  const promise = fetchSources(it, nx.season, nx.episode,
+    playCtx.mode || 'dubbed').catch(() => []);
+  prefetchedNext = { key, promise };
+  return promise;
 }
 function playNextEpisode() {
   const nx = nextEpisodeOf();
@@ -2411,7 +3116,7 @@ function playNextEpisode() {
   const it = playCtx.it, mode = playCtx.mode || 'dubbed';
   const key = it.id + ':' + nx.season + ':' + nx.episode;
   const pre = prefetchedNext && prefetchedNext.key === key
-    ? prefetchedNext.sources : null;
+    ? prefetchedNext.promise : null;
   prefetchedNext = null;
   playTitle(it, nx.season, nx.episode, mode, pre);
 }
@@ -2433,8 +3138,10 @@ async function playTitle(it, season, episode, mode, preSources) {
     + (mode === 'subbed' ? 'legendadas' : 'dubladas') + '…';
   stopVideo();
   pauseMusic();
-  const sources = preSources && preSources.length ? preSources
-    : await fetchSources(it, season, episode, mode);
+  let sources = preSources
+    ? await Promise.resolve(preSources).catch(() => []) : [];
+  if (!sources.length)
+    sources = await fetchSources(it, season, episode, mode);
   if (!playCtx || playCtx.it !== it
       || playCtx.season !== season || playCtx.episode !== episode)
     return;
@@ -2484,7 +3191,14 @@ const TV_LISTS = [
   { label: 'LG Channels Brasil', group: 'LG Channels Brasil',
     url: 'https://apsattv.com/lg.m3u', filterBr: true },
 ];
-const TV_CAT_PT = { General: 'Geral', Undefined: 'Geral',
+/* Vistoria 19/12/2026: canais novos testados um a um
+   (manifesto HLS + segmento) das listas publicas iptv-org;
+   mortos = 404/manifesto vazio nas duas tentativas.
+   Timeout/403 ficaram: trava de regiao pode abrir no
+   Brasil. Favorito e por nome e nao some. */
+const TV_EXTRAS = [{"name": "A&E Latin America", "group": "Variedades", "url": "http://138.121.15.230:9002/A&E/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/d/df/A%26E_Network_logo.svg/960px-A%26E_Network_logo.svg.png", "source": "Mais canais"}, {"name": "AMC Series Latin America", "group": "Séries", "url": "http://45.171.64.30:6060/play/a005/index.m3u8", "logo": "https://amc-series.s3.amazonaws.com/menu/hbfen1Gom0_k1cyqi7rw4-amc-series-train-w.png", "source": "Mais canais"}, {"name": "AXN Latin America", "group": "Filmes", "url": "http://138.121.15.230:9002/AXN/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/5/52/AXN_logo_%282015%29.svg/960px-AXN_logo_%282015%29.svg.png", "source": "Mais canais"}, {"name": "AXN Latin America South", "group": "Filmes", "url": "http://45.184.109.10/live/69393EAE6ADBC65A68F942022362A202/10.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/5/52/AXN_logo_%282015%29.svg/960px-AXN_logo_%282015%29.svg.png", "source": "Mais canais"}, {"name": "Animal Planet Latin America HD", "group": "Documentários", "url": "https://cdnbarinas.tvzamora.com/animal_planet/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/2/20/2018_Animal_Planet_logo.svg/960px-2018_Animal_Planet_logo.svg.png", "source": "Mais canais"}, {"name": "CNN International Latin America", "group": "Notícias", "url": "http://168.228.44.241:9997/play/a073/index.m3u8", "logo": "https://thumb.wikimedia.org/wikipedia/commons/thumb/b/b8/CNN-International-Logo.svg/960px-CNN-International-Logo.svg.png", "source": "Mais canais"}, {"name": "Cartoon Network Latin America South Pacific", "group": "Animação", "url": "https://cdnbarinas.tvzamora.com/cartoon_network/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/8/80/Cartoon_Network_2010_logo.svg/960px-Cartoon_Network_2010_logo.svg.png", "source": "Mais canais"}, {"name": "Cinemax Latin America", "group": "Filmes", "url": "https://streaming.onnethn.com/CINEMAX/playlist.m3u8", "logo": "https://i.imgur.com/cZWoJWD.png", "source": "Mais canais"}, {"name": "Cinemax Latin America HD", "group": "Filmes", "url": "https://cdnbarinas.tvzamora.com/cinemax/index.m3u8", "logo": "https://i.imgur.com/cZWoJWD.png", "source": "Mais canais"}, {"name": "De Pelicula Latin America", "group": "Filmes", "url": "http://15.204.196.147:22880/RECEPCION-DPELICULA-LATAM-FHD/video.m3u8", "logo": "https://i.imgur.com/aksM8pa.png", "source": "Mais canais"}, {"name": "Discovery Kids Latin America", "group": "Infantil", "url": "http://181.224.200.5:2277/play/a00o/index.m3u8", "logo": "https://thumb.wikimedia.org/wikipedia/commons/thumb/7/7f/Discovery_Kids_2021_2D_sin_wordmark.svg/960px-Discovery_Kids_2021_2D_sin_wordmark.svg.png", "source": "Mais canais"}, {"name": "Discovery Kids Latin America Chile", "group": "Infantil", "url": "http://38.224.231.176:8000/play/a01j/index.m3u8", "logo": "https://thumb.wikimedia.org/wikipedia/commons/thumb/7/7f/Discovery_Kids_2021_2D_sin_wordmark.svg/960px-Discovery_Kids_2021_2D_sin_wordmark.svg.png", "source": "Mais canais"}, {"name": "Discovery Kids Latin America Colombia", "group": "Infantil", "url": "http://38.134.250.110:8000/play/a003/index.m3u8", "logo": "https://thumb.wikimedia.org/wikipedia/commons/thumb/7/7f/Discovery_Kids_2021_2D_sin_wordmark.svg/960px-Discovery_Kids_2021_2D_sin_wordmark.svg.png", "source": "Mais canais"}, {"name": "Disney Channel Latin America Center", "group": "Animação", "url": "http://181.78.8.199:8000/play/a0dn/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/f/ff/2024_Disney_Channel_text_logo.svg", "source": "Mais canais"}, {"name": "Disney Channel Latin America North", "group": "Animação", "url": "http://138.121.15.230:9002/DISNEY-CHANNEL/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/f/ff/2024_Disney_Channel_text_logo.svg", "source": "Mais canais"}, {"name": "Disney Jr. Latin America South", "group": "Animação", "url": "http://45.185.163.75:8000/play/a016/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/e/e3/2024_Disney_Jr._Logo.svg", "source": "Mais canais"}, {"name": "ESPN 5 Latin America", "group": "Esportes", "url": "http://181.78.12.119:16123/play/ch19/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/c/c7/ESPN_5_logo.svg/960px-ESPN_5_logo.svg.png", "source": "Mais canais"}, {"name": "ESPN 6 Latin America", "group": "Esportes", "url": "http://38.250.174.39:8199/play/a01a/index.m3u8", "logo": "https://thumb.wikimedia.org/wikipedia/commons/thumb/3/33/ESPN_6_logo.svg/960px-ESPN_6_logo.svg.png", "source": "Mais canais"}, {"name": "FX Latin America", "group": "Variedades", "url": "http://15.204.246.24:8080/FXHD/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/4/4d/FX_International_logo.svg/960px-FX_International_logo.svg.png", "source": "Mais canais"}, {"name": "Golf Channel Latin America", "group": "Esportes", "url": "http://15.204.246.24:8080/GolfChannelHD/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/2/23/Golf_Channel_Logo_2018.png/960px-Golf_Channel_Logo_2018.png", "source": "Mais canais"}, {"name": "HBO 2 Latin America HD", "group": "Filmes", "url": "http://45.171.64.30:6060/play/a00i/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/6/6c/HBO2_logo.svg/960px-HBO2_logo.svg.png", "source": "Mais canais"}, {"name": "HBO Latin America", "group": "Filmes", "url": "https://cdnbarinas.tvzamora.com/hbohd/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/d/de/HBO_logo.svg/960px-HBO_logo.svg.png", "source": "Mais canais"}, {"name": "HBO Latin America SD", "group": "Filmes", "url": "https://streaming.onnethn.com/HBO/playlist.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/d/de/HBO_logo.svg/960px-HBO_logo.svg.png", "source": "Mais canais"}, {"name": "HBO Xtreme Latin America", "group": "Filmes", "url": "https://cdnbarinas.tvzamora.com/hboxtreme/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/f/fc/HBO_Xtreme.svg/960px-HBO_Xtreme.svg.png", "source": "Mais canais"}, {"name": "HBO+ Latin America", "group": "Filmes", "url": "https://cdnbarinas.tvzamora.com/hbomas/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/f/f9/Logohboplus2019.svg/960px-Logohboplus2019.svg.png", "source": "Mais canais"}, {"name": "History 2 Latin America", "group": "Documentários", "url": "http://138.121.15.230:9002/HISTORY-2/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/c/c9/History2_logo_%282022%29.svg/500px-History2_logo_%282022%29.svg.png", "source": "Mais canais"}, {"name": "History Latin America", "group": "Documentários", "url": "http://15.204.246.24:8080/HistoryHD/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/0/01/History_%282021%29.svg/500px-History_%282021%29.svg.png", "source": "Mais canais"}, {"name": "Investigation Discovery Latin America", "group": "Documentários", "url": "http://38.250.174.39:8199/play/a03f/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/3/35/InvestigationDiscoveryLogo2020.svg/960px-InvestigationDiscoveryLogo2020.svg.png", "source": "Mais canais"}, {"name": "Lifetime Latin America", "group": "Variedades", "url": "http://138.121.15.230:9002/LIFETIME/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/9/9c/Logo_Lifetime_2020.svg/960px-Logo_Lifetime_2020.svg.png", "source": "Mais canais"}, {"name": "Lifetime Latin America Mexico", "group": "Variedades", "url": "https://streaming.onnethn.com/LIFETIME/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/9/9c/Logo_Lifetime_2020.svg/960px-Logo_Lifetime_2020.svg.png", "source": "Mais canais"}, {"name": "MTV Latin America", "group": "Variedades", "url": "http://15.204.246.24:8080/MTVHD/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/6/68/MTV_2021_%28brand_version%29.svg/960px-MTV_2021_%28brand_version%29.svg.png", "source": "Mais canais"}, {"name": "National Geographic Latin America", "group": "Documentários", "url": "http://15.204.246.24:8080/NatGeoHD/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/f/fc/Natgeologo.svg/960px-Natgeologo.svg.png", "source": "Mais canais"}, {"name": "Nick Jr. Latin America", "group": "Infantil", "url": "https://streaming.onnethn.com/NICK_JR/playlist.m3u8", "logo": "https://i.imgur.com/KT4tdQs.png", "source": "Mais canais"}, {"name": "Nickelodeon Latin America", "group": "Infantil", "url": "http://181.78.79.131:8000/play/a0qm", "logo": "https://i.imgur.com/E84jnP8.png", "source": "Mais canais"}, {"name": "Pasiones Latin America", "group": "Variedades", "url": "http://15.204.246.24:8080/PasionesHD/index.m3u8", "logo": "https://i.imgur.com/VGnbWjO.png", "source": "Mais canais"}, {"name": "Pasiones Latin America HD", "group": "Variedades", "url": "https://cdnbarinas.tvzamora.com/pasiones/index.m3u8", "logo": "https://i.imgur.com/VGnbWjO.png", "source": "Mais canais"}, {"name": "Sony Movies Latin America", "group": "Filmes", "url": "https://cdnbarinas.tvzamora.com/sonymovies/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/9/9b/Sony_Movies_Logo.svg/500px-Sony_Movies_Logo.svg.png", "source": "Mais canais"}, {"name": "Star Channel Latin America", "group": "Filmes", "url": "http://15.204.246.24:8080/STARCHANNELHD/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/8/89/Star_Channel_2020.svg/960px-Star_Channel_2020.svg.png", "source": "Mais canais"}, {"name": "TNT Latin America", "group": "Variedades", "url": "http://45.171.64.30:6060/play/a03i/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/2/24/TNT_Logo_2016.svg/960px-TNT_Logo_2016.svg.png", "source": "Mais canais"}, {"name": "TNT Latin America Colombia", "group": "Variedades", "url": "http://181.78.211.244:8005/play/a09g/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/2/24/TNT_Logo_2016.svg/960px-TNT_Logo_2016.svg.png", "source": "Mais canais"}, {"name": "TNT Latin America Pacific", "group": "Variedades", "url": "https://cdnbarinas.tvzamora.com/tnthd/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/2/24/TNT_Logo_2016.svg/960px-TNT_Logo_2016.svg.png", "source": "Mais canais"}, {"name": "Tlnovelas Latin America", "group": "Séries", "url": "http://138.121.15.230:9002/TELENOVELAS/index.m3u8", "logo": "https://i.imgur.com/Rvm38Mu.png", "source": "Mais canais"}, {"name": "Adult Swim Samurai Jack", "group": "Animação", "url": "https://adultswim-vodlive.cdn.turner.com/live/samurai-jack/stream.m3u8", "logo": "https://i.imgur.com/UOZ4VTH.png", "source": "Mais canais"}, {"name": "Cartoon Cartoons", "group": "Animação", "url": "https://cartooncartoons.thatsoretro.com/hls/stream.m3u8", "logo": "https://cartooncartoons.thatsoretro.com/logo", "source": "Mais canais"}, {"name": "Cartoon Network (United States)", "group": "Animação", "url": "https://turnerlive.warnermediacdn.com/hls/live/2023160/tooneast/noslate/VIDEO_1_5128000.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/8/80/Cartoon_Network_2010_logo.svg/960px-Cartoon_Network_2010_logo.svg.png", "source": "Mais canais"}, {"name": "MAX Anime", "group": "Animação", "url": "https://cdnlive.klicgo.net/maxanime/live/playlist.m3u8", "logo": "https://i.imgur.com/Oj3hEBh.jpg", "source": "Mais canais"}, {"name": "MeTV Toons", "group": "Animação", "url": "https://sr-live-weigel1.akamaized.net/out/v1/0d1dbf29e64e47bc991796cc24fbeb97/index_2.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/2/2b/MeTV_Toons.png/250px-MeTV_Toons.png", "source": "Mais canais"}, {"name": "Mr Bean Animated", "group": "Animação", "url": "https://amg00627-amg00627c23-samsung-au-4110.playouts.now.amagi.tv/playlist.m3u8", "logo": "https://static.wikia.nocookie.net/logopedia/images/2/25/Mr._Bean_Animated_Series_stacked_logo.png", "source": "Mais canais"}, {"name": "Naruto", "group": "Animação", "url": "https://d21vn5eki5qsdi.cloudfront.net/playlist.m3u8", "logo": "https://i.imgur.com/M8X3Kvc.png", "source": "Mais canais"}, {"name": "RetroCrush", "group": "Animação", "url": "https://linear-899.frequency.stream/dist/cineverse/899/hls/master/playlist.m3u8", "logo": "https://i.imgur.com/M40b4YI.png", "source": "Mais canais"}, {"name": "Sonic TV", "group": "Animação", "url": "https://stream-us-east-1.getpublica.com/playlist.m3u8?network_id=2260", "logo": "https://i.imgur.com/TKhRlrR.png", "source": "Mais canais"}, {"name": "Toon Time", "group": "Animação", "url": "https://playout.vidiyo.com/api/v1/streams/m9a4ueygv2dtetpxmjicauwey8mn3e0c/playlist/1080p.m3u8", "logo": "https://static.wikia.nocookie.net/logofanon2/images/8/8c/ToonTime_%28Europe%29_%282004-2007%29.png/revision/latest?cb=20240424122956", "source": "Mais canais"}, {"name": "Xtrema Cartoons", "group": "Animação", "url": "https://stmv6.voxtvhd.com.br/xtremacartoons/xtremacartoons/playlist.m3u8", "logo": "https://i.imgur.com/X2d8y4e.png", "source": "Mais canais"}, {"name": "Yu-Gi-Oh!", "group": "Animação", "url": "https://amg01796-amg01796c19-rakuten-gb-7486.playouts.now.amagi.tv/playlist/amg01796-fastmediafast-yugioh2en-rakutengb/playlist.m3u8", "logo": "https://i.imgur.com/Tl6aW2u.png", "source": "Mais canais"}, {"name": "Yu-Gi-Oh! en espanol", "group": "Animação", "url": "https://amg01796-amg01796c18-rakuten-es-7491.playouts.now.amagi.tv/playlist/amg01796-fastmediafast-yugiohees-rakutenes/playlist.m3u8", "logo": "https://i.imgur.com/VH8RiHg.png", "source": "Mais canais"}];
+const TV_DEAD = new Set(["https://cdn.live.br1.jmvstream.com/w/LVW-11668/ngrp:LVW11668_wiJpjbMrks_all/playlist.m3u8", "https://stmv2.srvif.com/foratedio/foratedio/playlist.m3u8", "https://vs20.live.opencaster.com/globiosat_73a904af/index.m3u8", "http://168.205.87.198:8555/live/1368/123456/150.m3u8", "https://stmv1.video.brstream.com.br/retrotv/retrotv/chunklist_w1069200121.m3u8", "http://187.102.210.46/universo/index.m3u8", "https://183.giatvcdn.com/ssh101/ssh101/tele6/playlist.m3u8", "http://hls1.sua.tv/live/globotvbahiafhdbr2/s.m3u8", "https://stream3.camara.gov.br/tv2/manifest.m3u8", "https://tv02.zas.media:1936/tvfuturo/tvfuturo/playlist.m3u8", "https://5ad482a77183d.streamlock.net/tvnordesteegmail.com/tvnordesteegmail.com/playlist.m3u8", "https://5a2b083e9f360.streamlock.net/tvpantanal/tvpantanal.sdp/playlist.m3u8", "https://video09.logicahost.com.br/tvparaense/tvparaense/playlist.m3u", "https://5cf4a2c2512a2.streamlock.net/8104/8104/playlist.m3u8", "https://5cf4a2c2512a2.streamlock.net/8236/8236/playlist.m3u8", "http://streaming03.zas.media:1935/tvsol/tvsol/playlist.m3u8", "https://5cf4a2c2512a2.streamlock.net/tvsuldeminas/tvsuldeminas/playlist.m3u8", "http://flash.softhost.com.br:1935/ufg/tvufgweb/playlist.m3u8", "https://video05.logicahost.com.br/comunitariario/comunitariario/playlist.m3u8", "https://playout172.livextend.cloud/liveiframe/_definst_/liveartvabr/playlist.m3u8", "http://50.7.120.34:8080/DAZN1/index.m3u8", "https://www.khuwemultimedia.com/hls/mntv/mntv.m3u8", "https://streaming-live.rtp.pt/liverepeater/smil:rtpmem.smil/playlist.m3u8", "https://stmv1.srvif.com/tvvitoriamz/tvvitoriamz/playlist.m3u8", "https://f593663c.wurl.com/master/f36d25e7e52f1ba8d7e56eb859c636563214f541/TEctYnJfVGltZXNCcmFzaWxsaWNlbmNpYWRvZXhjbHVzaXZvQ05CQ19ITFM/playlist.m3u8", "https://jmp2.uk/plu-63dac28760bc8f0008a7654b.m3u8"]);
+const TV_CAT_PT = { General: 'Geral', Undefined: 'Outros',
   Movies: 'Filmes', Entertainment: 'Variedades', News: 'Notícias',
   Series: 'Séries', Kids: 'Infantil', Religious: 'Religioso',
   Sports: 'Esportes', Education: 'Educação',
@@ -2494,7 +3208,15 @@ const TV_CAT_PT = { General: 'Geral', Undefined: 'Geral',
   Comedy: 'Comédia', Business: 'Negócios', Cooking: 'Culinária',
   Culture: 'Cultura', Family: 'Família', Travel: 'Viagem',
   Weather: 'Tempo', Shop: 'Compras', Science: 'Ciência' };
-const tvCatPt = g => TV_CAT_PT[g] || g || 'Geral';
+const tvCatPt = g => {
+  const name = String(g || '').trim();
+  if (!name || /^undefined$/i.test(name) || /^null$/i.test(name))
+    return 'Outros';
+  return TV_CAT_PT[name] || name;
+};
+// Grupo do canal ja seguro p/ tela (cache antigo pode trazer
+// 'Undefined'/vazio): chip, filtro e card usam sempre este.
+const tvGroup = c => tvCatPt(c && c.group);
 function parseM3u(text, def) {
   const out = [];
   let name = '', logo = '', group = '';
@@ -2594,18 +3316,82 @@ const tvRank = c => {
     if (n.includes(norm(TV_TOP[i]))) return i;
   return 100;
 };
+/* Favorito por nome normalizado (igual Android): acento/
+   caixa/pontuacao nao orfanam o canal. */
+const tvFavNames = () => P.getJson('tv_favorites', []);
+const tvFavKeys = () => new Set(tvFavNames().map(norm));
+const tvIsFav = (c, keys) => (keys || tvFavKeys()).has(norm(c.name));
+/* Fonte mais confiavel primeiro (igual Android). */
+const tvSrcPrio = c => {
+  const src = String(c.source || '');
+  if (src.startsWith('Samsung')) return 0;
+  if (src.startsWith('LG Channels')) return 1;
+  if (src.startsWith('Pluto')) return 2;
+  if (src.startsWith('Mais canais')) return 3;
+  return 4;
+};
+/* Uma copia confiavel por favorito (maior prioridade). */
+function tvFavChannels(all) {
+  const keys = tvFavKeys();
+  const best = new Map();
+  (all || []).forEach(c => {
+    const k = norm(c.name);
+    if (!keys.has(k)) return;
+    const cur = best.get(k);
+    if (!cur || tvSrcPrio(c) < tvSrcPrio(cur)) best.set(k, c);
+  });
+  return tvFavNames().map(n => best.get(norm(n)))
+    .filter(Boolean);
+}
 let tvChannels = null, tvCat = 'Todos', tvSort = 'destaque';
-async function loadTvChannels() {
-  if (tvChannels) return tvChannels;
+let tvLoading = null;
+/* TV rapida: cache local mostra na hora e atualiza por tras;
+   sem cache, fontes em paralelo com timeout curto (antes
+   esperava a mais lenta, ate 25s). */
+async function fetchTvChannels() {
   const lists = await Promise.all(TV_LISTS.map(async def =>
-    parseM3u(await getText(def.url, 25000), def))
-    .concat([plutoChannelsPc().catch(() => [])]));
+    parseM3u(await getText(def.url, 8000), def))
+    .concat([plutoChannelsPc().catch(() => []),
+      Promise.resolve(TV_EXTRAS)]));
   const seen = new Set();
-  tvChannels = lists.flat().filter(c => {
-    if (!c.name || seen.has(c.url)) return false;
+  const favKeys = tvFavKeys();
+  const chans = lists.flat().filter(c => {
+    /* Favorito imune ao esconde-morto. */
+    if (!c.name || seen.has(c.url)
+        || (TV_DEAD.has(c.url) && !tvIsFav(c, favKeys)))
+      return false;
     seen.add(c.url); return true;
   });
-  return tvChannels;
+  if (chans.length) {
+    tvChannels = chans;
+    try {
+      P.setJson('tv_channels_cache',
+        { at: Date.now(), v: 3, vistoria: '19dez',
+          channels: chans });
+    } catch (e) {}
+  }
+  return tvChannels || chans;
+}
+async function loadTvChannels() {
+  if (tvChannels) return tvChannels;
+  if (!tvLoading) {
+    tvLoading = (async () => {
+      let cached = null;
+      try { cached = P.getJson('tv_channels_cache', null); }
+      catch (e) {}
+      if (cached && cached.v === 3 && cached.vistoria === '19dez'
+          && cached.channels && cached.channels.length) {
+        tvChannels = cached.channels;
+        if (Date.now() - (cached.at || 0) > 30 * 60 * 1000)
+          fetchTvChannels().then(() => {
+            if (view === 'tv') setView('tv');
+          }).catch(() => {});
+        return tvChannels;
+      }
+      return fetchTvChannels();
+    })().finally(() => { tvLoading = null; });
+  }
+  return tvLoading;
 }
 async function renderTv(el) {
   el.innerHTML = '<div class="view-head"><h2 class="sec">TV ao vivo</h2>'
@@ -2614,22 +3400,28 @@ async function renderTv(el) {
   const all = await loadTvChannels();
   if (view !== 'tv') return;
   const draw = q => {
-    const favs = P.getJson('tv_favorites', []);
+    const favs = tvFavNames();
+    const favKeys = tvFavKeys();
+    const favChans = tvFavChannels(all);
     const cats = new Map();
-    all.forEach(c => cats.set(c.group,
-      (cats.get(c.group) || 0) + 1));
+    all.forEach(c => cats.set(tvGroup(c),
+      (cats.get(tvGroup(c)) || 0) + 1));
     const catNames = [...cats.keys()].sort((a, b) =>
       cats.get(b) - cats.get(a) || a.localeCompare(b, 'pt-BR'));
-    let items = all.filter(c =>
-      (tvCat === 'Todos' || (tvCat === 'Favoritos'
-        ? favs.includes(c.name) : c.group === tvCat))
-      && (!q || norm(c.name + ' ' + c.group + ' ' + c.source)
-        .includes(norm(q))));
+    let items = (tvCat === 'Favoritos' ? favChans : all)
+      .filter(c =>
+        (tvCat === 'Todos' || tvCat === 'Favoritos'
+          || tvGroup(c) === tvCat)
+        && (!q || norm(c.name + ' ' + tvGroup(c) + ' ' + c.source)
+          .includes(norm(q))));
     items = items.slice().sort((a, b) => tvSort === 'az'
       ? a.name.localeCompare(b.name, 'pt-BR')
-      : (favs.includes(b.name) ? 1 : 0)
-        - (favs.includes(a.name) ? 1 : 0)
+        || tvSrcPrio(a) - tvSrcPrio(b)
+      : (tvIsFav(b, favKeys) ? 1 : 0)
+        - (tvIsFav(a, favKeys) ? 1 : 0)
         || tvRank(a) - tvRank(b)
+        || norm(a.name).localeCompare(norm(b.name))
+        || tvSrcPrio(a) - tvSrcPrio(b)
         || a.name.localeCompare(b.name, 'pt-BR'));
     const sideBtn = (name, count) =>
       '<button class="tv-cat' + (tvCat === name ? ' on' : '')
@@ -2637,7 +3429,7 @@ async function renderTv(el) {
       + '</span><b>' + count + '</b></button>';
     el.innerHTML = '<div class="tv-head"><h2 class="sec">TV ao vivo'
       + '</h2><span class="muted">' + all.length
-      + ' canais</span>' + searchBtn('tv', 'Buscar canal')
+      + ' canais</span>'
       + '<input id="tv-q" type="search" placeholder="Buscar canal…"'
       + ' value="' + esc(q || '') + '">'
       + '<select id="tv-sort"><option value="destaque"'
@@ -2647,8 +3439,8 @@ async function renderTv(el) {
       + '>A–Z</option></select></div>'
       + '<div class="tv-layout"><aside class="tv-side">'
       + sideBtn('Todos', all.length)
-      + (favs.length ? sideBtn('Favoritos',
-          all.filter(c => favs.includes(c.name)).length) : '')
+      + (favs.length ? sideBtn('Favoritos', favChans.length)
+          : '')
       + catNames.map(n => sideBtn(n, cats.get(n))).join('')
       + '</aside><div class="tv-main">'
       + '<div class="muted tv-count">' + items.length
@@ -2661,12 +3453,12 @@ async function renderTv(el) {
           : '<div class="chan-noimg">'
             + esc(c.name.slice(0, 1).toUpperCase()) + '</div>')
         + '<div class="chan-meta"><div class="ct">' + esc(c.name)
-        + '</div><div class="cs">' + esc(c.group) + ' · '
+        + '</div><div class="cs">' + esc(tvGroup(c)) + ' · '
         + esc(c.source) + '</div></div>'
         + '<button class="round-btn'
-        + (favs.includes(c.name) ? ' on' : '')
+        + (tvIsFav(c, favKeys) ? ' on' : '')
         + '" data-fav="1" title="Favoritar">'
-        + icon(favs.includes(c.name) ? 'heartFill' : 'heart')
+        + icon(tvIsFav(c, favKeys) ? 'heartFill' : 'heart')
         + '</button></div>').join('') + '</div>'
       + (items.length ? '' : '<p class="muted">Nenhum canal '
         + 'com esse nome.</p>')
@@ -2687,9 +3479,10 @@ async function renderTv(el) {
       const c = items[Number(ch.dataset.i)];
       ch.onclick = async e => {
         if (e.target.closest('[data-fav]')) {
-          let f = P.getJson('tv_favorites', []);
-          f = f.includes(c.name) ? f.filter(x => x !== c.name)
-            : f.concat(c.name);
+          let f = tvFavNames();
+          const was = tvIsFav(c);
+          f = f.filter(x => norm(x) !== norm(c.name));
+          if (!was) f = [c.name].concat(f);
           P.set('tv_favorites', f);
           draw(q);
           return;
@@ -2722,7 +3515,7 @@ let queue = [], queueAt = -1, queueMode = 'radio';
 let shuffleOn = false, repeatMode = 0;
 let clipMode = false, onlyClips = false, clipUrl = '';
 let sleepAtMs = 0, sleepEndOfTrack = false, sleepTimerUi = 0;
-let crossfading = false, fadeNextAt = -1;
+let crossfading = false, fadeNextAt = -1, crossfadeGen = 0;
 let musicWantPlay = false; // intencao, igual Android
 const audios = () => [$('#audio-a'), $('#audio-b')];
 let activeAudio = 0;
@@ -2766,29 +3559,47 @@ function bindSongs(root, songs) {
     };
   });
 }
+const musicSearchCache = new Map();
+const musicSearchInflight = new Map();
 async function musicSearch(q) {
-  try {
-    const songs = await window.lilhub.ytmSearch(q, 30);
-    if (songs && songs.length) return songs;
-  } catch (e) {}
-  const arr = await getJson(INV + '/api/v1/search?q='
-    + encodeURIComponent(q) + '&type=video&region=BR'
-    + '&sort_by=relevance', 15000);
-  return (Array.isArray(arr) ? arr : [])
-    .filter(v => v.videoId && v.lengthSeconds > 30
-      && v.lengthSeconds < 900)
-    .map(v => ({ id: v.videoId, title: v.title || '',
-      artist: (v.author || '').replace(/ - Topic$/, ''),
-      album: '', albumId: '', artistId: v.authorId || '',
-      image: 'https://i.ytimg.com/vi/' + v.videoId
-        + '/hqdefault.jpg', enc: '', duration: v.lengthSeconds || 0,
-      source: 'yt' }));
+  const key = norm(q);
+  if (musicSearchCache.has(key)) return musicSearchCache.get(key);
+  if (musicSearchInflight.has(key))
+    return musicSearchInflight.get(key);
+  const run = (async () => {
+    let songs = [];
+    try { songs = await window.lilhub.ytmSearch(q, 30); }
+    catch (e) {}
+    if (!songs || !songs.length) {
+      const arr = await getJson(INV + '/api/v1/search?q='
+        + encodeURIComponent(q) + '&type=video&region=BR'
+        + '&sort_by=relevance', 6000);
+      songs = (Array.isArray(arr) ? arr : [])
+        .filter(v => v.videoId && v.lengthSeconds > 30
+          && v.lengthSeconds < 900)
+        .map(v => ({ id: v.videoId, title: v.title || '',
+          artist: (v.author || '').replace(/ - Topic$/, ''),
+          album: '', albumId: '', artistId: v.authorId || '',
+          image: 'https://i.ytimg.com/vi/' + v.videoId
+            + '/hqdefault.jpg', enc: '',
+          duration: v.lengthSeconds || 0, source: 'yt' }));
+    }
+    if (songs.length) {
+      if (musicSearchCache.size > 120) musicSearchCache.clear();
+      musicSearchCache.set(key, songs);
+    }
+    return songs;
+  })().finally(() => musicSearchInflight.delete(key));
+  musicSearchInflight.set(key, run);
+  return run;
 }
 let musicFeedSongs = [], musicFeedSeen = new Set(),
   musicFeedLoading = false, musicSeedAt = 0;
 function musicSeeds() {
   const taste = activeTaste();
   const topArtists = R.topKeys(taste.artists, 5).map(norm);
+  const skippedArtists = Object.entries(taste.artists || {})
+    .filter(([, v]) => Number(v) < -0.5).map(([k]) => norm(k));
   const pool = likedSongs().concat(historySongs(),
     Object.values(playlists()).flat());
   const seen = new Set(), seeds = [];
@@ -2797,9 +3608,12 @@ function musicSeeds() {
     seen.add(s.id);
     seeds.push(s);
   });
-  seeds.sort((a, b) =>
-    (topArtists.includes(norm(R.cleanArtist(b.artist))) ? 1 : 0)
-    - (topArtists.includes(norm(R.cleanArtist(a.artist))) ? 1 : 0));
+  const seedScore = x => {
+    const a = norm(R.cleanArtist(x.artist));
+    return (topArtists.includes(a) ? 1 : 0)
+      - (skippedArtists.includes(a) ? 2 : 0);
+  };
+  seeds.sort((a, b) => seedScore(b) - seedScore(a));
   return seeds;
 }
 async function radioOf(seed) {
@@ -2818,8 +3632,13 @@ async function musicForYou(limit, seenExtra) {
     .map(s => s.id));
   let pool = [];
   if (seeds.length) {
-    const picks = [seeds[0], seeds[3], seeds[7]]
-      .filter(Boolean);
+    // Uma semente ancora (a melhor) e duas giram com o dia:
+    // a fileira renova sem perder a cara do gosto.
+    const start = daySeed('foryou') % seeds.length;
+    const picks = [...new Map([seeds[0],
+      seeds[(start + 3) % seeds.length],
+      seeds[(start + 7) % seeds.length]]
+      .filter(Boolean).map(x => [x.id, x])).values()];
     pool = (await Promise.all(picks.map(radioOf))).flat();
   }
   if (pool.length < 8) {
@@ -2838,9 +3657,10 @@ async function musicForYou(limit, seenExtra) {
 /* ---------- musica estilo Spotify (opcao 1) ---------- */
 let musicTab = 'tudo', musicData = null, musicViewSeq = 0;
 const MUSIC_TABS = [['tudo', 'Tudo'], ['musica', 'Música'],
-  ['playlists', 'Playlists'], ['artistas', 'Artistas']];
+  ['albuns', 'Álbuns'], ['playlists', 'Playlists'],
+  ['artistas', 'Artistas']];
 const MUSIC_GENRES = [
-  ['Hits Brasil', 'O que tá tocando agora', '#14532d'],
+  ['Top Songs Brasil', 'O que tá tocando agora', '#14532d'],
   ['Trap brasileiro', 'Só as pesadas', '#1e3a5f'],
   ['Funk', 'Pra agitar', '#7a1f3d'],
   ['Sertanejo', 'Modão e universitário', '#8a5a12'],
@@ -2848,7 +3668,7 @@ const MUSIC_GENRES = [
   ['Rock clássico', 'Pra variar', '#4c1d95']];
 function greeting() {
   const h = new Date().getHours();
-  return h < 12 ? 'Bom dia' : h < 18 ? 'Boa tarde' : 'Boa noite';
+  return h >= 5 && h < 12 ? 'Bom dia' : h >= 12 && h < 18 ? 'Boa tarde' : 'Boa noite';
 }
 const GRADS = ['#14532d', '#7a1f3d', '#1e3a5f', '#4c1d95',
   '#8a5a12', '#7c2d12', '#0e5c36', '#123a6d'];
@@ -2958,9 +3778,11 @@ function musicArtists(data) {
     const name = R.cleanArtist(s.artist);
     const k = norm(name);
     if (!k || k.length < 2) return;
-    const cur = map.get(k) || { name, image: songImage(s), n: 0 };
+    const cur = map.get(k) || { name, image: songImage(s), n: 0,
+      artistId: '' };
     cur.n += w;
     if (!cur.image) cur.image = songImage(s);
+    if (!cur.artistId && s.artistId) cur.artistId = s.artistId;
     map.set(k, cur);
   };
   data.liked.forEach(s => add(s, 3));
@@ -2974,6 +3796,9 @@ function musicArtists(data) {
   });
   return [...map.values()].sort((a, b) => b.n - a.n).slice(0, 24);
 }
+const GENRE_TERM = { 'Trap brasileiro': 'trap', 'Funk': 'funk',
+  'Sertanejo': 'sertanejo', 'Pagode': 'pagode',
+  'Rock clássico': 'rock' };
 function musicCollections(data) {
   const cols = [];
   if (data.forYou.length) cols.push({ key: 'foryou',
@@ -2994,10 +3819,33 @@ function musicCollections(data) {
     key: 'pl:' + name, title: name, songs: data.pls[name] || [],
     desc: (data.pls[name] || []).length + ' músicas · Sua playlist',
     mine: true }));
-  MUSIC_GENRES.forEach(g => cols.push({ key: 'genre:' + g[0],
-    title: g[0], songs: [], desc: g[1] + ' · Coleção',
-    fetch: g[0] }));
-  return cols;
+  /* Genero ouvido fica perto do topo; Top Songs Brasil e genero
+     nao ouvido descem pra exploracao (nao somem) e giram de
+     ordem todo dia. Comeco frio (sem gosto): Brasil em alta
+     continua em cima, como sempre foi. */
+  const taste = activeTaste();
+  const cold = !data.liked.length && !data.recent.length
+    && !R.topKeys(taste.artists, 1).length
+    && !R.topKeys(taste.terms, 1).length;
+  const genreCols = MUSIC_GENRES.map(g => {
+    const term = GENRE_TERM[g[0]];
+    const w = term ? tasteWeight(taste.terms, term) : 0;
+    return { key: 'genre:' + g[0], title: g[0], songs: [],
+      desc: g[1] + ' · Coleção', fetch: g[0], genre: true,
+      heard: w > 0, weight: w,
+      explore: !cold && !(w > 0) };
+  });
+  const heardCols = genreCols.filter(c => c.heard)
+    .sort((a, b) => b.weight - a.weight);
+  let exploreCols = dailyRotate(
+    genreCols.filter(c => !c.heard), 'explore-genres');
+  if (cold) {
+    const brasil = exploreCols
+      .find(c => c.title === 'Top Songs Brasil');
+    exploreCols = (brasil ? [brasil] : []).concat(
+      exploreCols.filter(c => c !== brasil));
+  }
+  return cols.concat(heardCols, exploreCols);
 }
 async function collectionSongs(c) {
   if (c.songs && c.songs.length) return c.songs;
@@ -3069,7 +3917,9 @@ function bindArtistCards(root, artists) {
     if (!a) return;
     card.onclick = e => {
       const act = e.target.closest('[data-act]');
-      musicInto(a.name, !!(act && act.dataset.act === 'play'));
+      openArtist({ name: a.name, id: a.artistId || '',
+        image: a.image },
+        { autoplay: !!(act && act.dataset.act === 'play') });
     };
   });
 }
@@ -3081,6 +3931,35 @@ function dedupeSongs(songs, seen) {
     out.push(s);
   });
   return out;
+}
+/* Albuns salvos: mesma pref generica que sincroniza entre
+   aparelhos (key_at), igual followed_artists. */
+const savedAlbums = () => {
+  const list = P.getJson('saved_albums', []);
+  return Array.isArray(list) ? list : [];
+};
+const isSavedAlbum = id => !!id
+  && savedAlbums().some(a => a.browseId === id);
+function toggleSaveAlbum(item) {
+  const list = savedAlbums();
+  const at = list.findIndex(a => a.browseId === item.browseId);
+  if (at >= 0) list.splice(at, 1);
+  else list.unshift({ browseId: item.browseId,
+    title: item.title || '', subtitle: item.subtitle || '',
+    image: item.image || '', kind: 'album',
+    artist: item.artist || '', artistId: item.artistId || '',
+    year: item.year || '', type: item.type || 'Álbum' });
+  P.set('saved_albums', list.slice(0, 200));
+  return at < 0;
+}
+function savedAlbumsSection(id, grid) {
+  const items = savedAlbums();
+  if (!items.length) return null;
+  return { html: musicSection('Álbuns salvos',
+      '<div class="' + (grid ? 'mgrid' : 'mrow') + '" id="' + id
+      + '">' + items.map((it, i) => browseCard(it, i)).join('')
+      + '</div>'),
+    bind: () => bindBrowseCards($('#' + id), items, musicHome) };
 }
 function drawMusicTab() {
   const out = $('#music-out');
@@ -3105,8 +3984,8 @@ function drawMusicTab() {
     + musicFeedSongs.map((s, i) => songCard(s, i)).join('')
     + '</div><div id="music-more" class="loading">Continue rolando '
     + 'pra descobrir mais</div>');
-  const quick = cols.filter(c => c.songs && c.songs.length)
-    .slice(0, 8);
+  const quick = cols.filter(c => c.songs && c.songs.length
+    && !c.explore).slice(0, 8);
   if (musicTab === 'tudo' || musicTab === 'musica') {
     if (musicTab === 'tudo' && quick.length) {
       html += '<div class="mquick">' + quick.map((c, i) =>
@@ -3125,7 +4004,7 @@ function drawMusicTab() {
       });
     }
     if (musicTab === 'tudo') {
-      const feat = cols.slice(0, 12);
+      const feat = cols.filter(c => !c.explore).slice(0, 12);
       html += musicSection('Feito pra você',
         '<div class="mrow" id="m-feat">'
         + feat.map((c, i) => collectionCard(c, i)).join('') + '</div>');
@@ -3146,12 +4025,46 @@ function drawMusicTab() {
         songRowCards(because, 'm-because'));
       binds.push(() => bindSongCards($('#m-because'), because));
     }
+    if (musicTab === 'tudo') {
+      // Fileiras geradas do gosto, renovando com a semente do dia.
+      (d.dailyRows || []).forEach((r, i) => {
+        if (r.albums && r.albums.length) {
+          const items = r.albums.slice(0, 12);
+          html += musicSection(r.title,
+            '<div class="mrow" id="m-daily-' + i + '">'
+            + items.map((it, j) => browseCard(it, j)).join('')
+            + '</div>');
+          binds.push(() => bindBrowseCards(
+            $('#m-daily-' + i), items, musicHome));
+        } else if (r.songs && r.songs.length) {
+          const songs = dedupeSongs(r.songs, seen).slice(0, 12);
+          if (!songs.length) return;
+          html += musicSection(r.title,
+            songRowCards(songs, 'm-daily-' + i));
+          binds.push(() => bindSongCards(
+            $('#m-daily-' + i), songs));
+        }
+      });
+    }
     if (musicTab === 'tudo' && artists.length) {
       const top = artists.slice(0, 12);
       html += musicSection('Artistas que você ouve',
         '<div class="mrow" id="m-artists">'
         + top.map((a, i) => artistCard(a, i)).join('') + '</div>');
       binds.push(() => bindArtistCards($('#m-artists'), top));
+    }
+    if (musicTab === 'tudo') {
+      const saved = savedAlbumsSection('m-saved-albums', false);
+      if (saved) { html += saved.html; binds.push(saved.bind); }
+      const explore = cols.filter(c => c.explore);
+      if (explore.length) {
+        html += musicSection('Pra explorar',
+          '<div class="mrow" id="m-explore">'
+          + explore.map((c, i) => collectionCard(c, i)).join('')
+          + '</div>');
+        binds.push(() => bindCollectionCards(
+          $('#m-explore'), explore));
+      }
     }
     if (liked.length && musicTab === 'musica') {
       html += musicSection('Curtidas',
@@ -3173,6 +4086,8 @@ function drawMusicTab() {
       html += '<div class="mempty"><b>Você ainda não criou playlists</b>'
         + '<p>Crie uma e adicione músicas pelo menu de cada música. '
         + 'Enquanto isso, as coleções abaixo já estão prontas.</p></div>';
+    const savedPl = savedAlbumsSection('m-saved-albums', true);
+    if (savedPl) { html += savedPl.html; binds.push(savedPl.bind); }
     html += musicSection('Playlists e coleções',
       '<div class="mgrid" id="m-cols">'
       + cols.map((c, i) => collectionCard(c, i)).join('') + '</div>');
@@ -3191,6 +4106,13 @@ function drawMusicTab() {
           renderMusic($('#view'));
         });
     });
+  } else if (musicTab === 'albuns') {
+    const saved = savedAlbumsSection('m-saved-albums', true);
+    if (saved) { html += saved.html; binds.push(saved.bind); }
+    else html += '<div class="mempty"><b>Nenhum álbum salvo ainda</b>'
+      + '<p>Busque pelo nome do álbum no topo (ex.: o nome do '
+      + 'disco), abra a página dele e toque em Salvar álbum. '
+      + 'Ele fica aqui pra ouvir quando quiser.</p></div>';
   } else if (musicTab === 'artistas') {
     if (!artists.length) {
       html += '<div class="mempty"><b>Nenhum artista ainda</b>'
@@ -3256,16 +4178,66 @@ function armMusicFeed() {
   };
   check();
 }
+/* Fileiras do dia da home de Musica, geradas do Taste
+   sincronizado: outro artista favorito, estilo mais ouvido e
+   albuns do artista numero 1, em ordem que gira por dia.
+   Comeco frio: Top Songs Brasil (Brasil em alta manda). */
+async function loadDailyMusicRows(info) {
+  const taste = activeTaste();
+  if (info.cold) {
+    const songs = R.rankSongs(
+      await musicSearch('top songs brasil oficial').catch(() => []),
+      taste, { limit: 16 });
+    return songs.length
+      ? [{ title: 'Top Songs Brasil', songs }] : [];
+  }
+  const jobs = [];
+  const other = dailyRotate(info.topArtists
+    .filter(a => norm(a) !== norm(info.becauseArtist)),
+    'daily-artist')[0];
+  if (other) jobs.push((async () => {
+    const found = await musicSearch(other + ' oficial')
+      .catch(() => []);
+    const mine = found.filter(x => artistMatch(x, other, ''));
+    const songs = R.rankSongs(mine.length >= 4 ? mine : found,
+      taste, { limit: 16 });
+    return songs.length
+      ? { title: 'Mais de ' + other, songs } : null;
+  })());
+  const term = dailyRotate(info.topTerms, 'daily-term')[0];
+  if (term) jobs.push((async () => {
+    const q = term === 'trap' ? 'trap brasileiro oficial'
+      : term + ' oficial';
+    const songs = R.rankSongs(
+      await musicSearch(q).catch(() => []), taste, { limit: 16 });
+    return songs.length
+      ? { title: 'Do seu estilo: ' + term, songs } : null;
+  })());
+  const fav = info.topArtists[0];
+  if (fav) jobs.push((async () => {
+    let albums = [];
+    try { albums = await window.lilhub.ytmAlbums(fav, 16); }
+    catch (e) {}
+    albums = (albums || []).filter(a => a && a.browseId
+      && (!a.artist || norm(a.artist) === norm(fav)
+        || norm(a.subtitle).includes(norm(fav))));
+    return albums.length
+      ? { title: 'Álbuns de ' + fav, albums } : null;
+  })());
+  const rows = (await Promise.all(jobs)).filter(Boolean);
+  return seededShuffle(rows, 'daily-rows-order');
+}
 async function renderMusic(el) {
   const token = ++feedToken;
+  const seqAtStart = musicViewSeq;
   musicFeedSongs = []; musicFeedSeen = new Set();
-  musicSeedAt = 0;
+  musicSeedAt = daySeed('music-feed') % 7;
   musicData = null;
   el.innerHTML =
     '<div class="msearch-wrap"><div class="msearch">'
     + icon('search')
     + '<input id="music-q" type="text" autocomplete="off" '
-    + 'placeholder="Buscar música ou artista…">'
+    + 'placeholder="Buscar música, artista ou álbum…">'
     + '<kbd>Ctrl K</kbd></div>'
     + '<div id="music-suggest" class="hidden"></div></div>'
     + '<h1 class="mgreet">' + greeting() + '</h1>'
@@ -3285,12 +4257,28 @@ async function renderMusic(el) {
   const recent = historySongs().slice(0, 20);
   recent.forEach(s => musicFeedSeen.add(s.id));
   liked.slice(0, 24).forEach(s => musicFeedSeen.add(s.id));
-  let forYou = [], because = [], topArtist = '';
+  let forYou = [], because = [], topArtist = '', dailyRows = [];
+  const tasteNow = activeTaste();
+  const topArtists = R.topKeys(tasteNow.artists, 5);
+  const topTerms = R.topKeys(tasteNow.terms, 4);
+  const cold = !liked.length && !recent.length
+    && !topArtists.length && !topTerms.length;
+  // O que o topo da home mostrou no dia anterior nao repete hoje
+  // (so neste aparelho: chave pc_ nao vai pra conta).
+  const homeSeen = P.getJson('pc_music_home_seen', {});
+  const prevIds = homeSeen && homeSeen.date !== dayKey()
+    && Array.isArray(homeSeen.ids) ? homeSeen.ids : [];
   try {
-    forYou = await musicForYou(20, musicFeedSeen);
+    const forYouSeen = new Set(musicFeedSeen);
+    prevIds.forEach(id => forYouSeen.add(id));
+    forYou = await musicForYou(20, forYouSeen);
     if (view !== 'music' || token !== feedToken) return;
     forYou.forEach(s => musicFeedSeen.add(s.id));
-    topArtist = R.topKeys(activeTaste().artists, 1)[0] || '';
+    // 'Porque voce ouve' gira entre os 3 artistas favoritos.
+    const becausePool = topArtists.slice(0, 3);
+    topArtist = becausePool.length
+      ? becausePool[daySeed('because-artist') % becausePool.length]
+      : '';
     if (!topArtist) {
       const counts = {};
       liked.concat(recent).forEach(x => {
@@ -3300,6 +4288,9 @@ async function renderMusic(el) {
       topArtist = Object.keys(counts)
         .sort((a, b) => counts[b] - counts[a])[0] || '';
     }
+    const dailyPromise = loadDailyMusicRows({
+      cold, topArtists, topTerms, becauseArtist: topArtist })
+      .catch(() => []);
     if (topArtist) {
       const seed = musicSeeds().find(s =>
         norm(R.cleanArtist(s.artist)) === norm(topArtist));
@@ -3309,10 +4300,25 @@ async function renderMusic(el) {
         because.forEach(s => musicFeedSeen.add(s.id));
       }
     }
+    dailyRows = await dailyPromise;
+    dailyRows.forEach(r => {
+      if (r.songs) {
+        r.songs = r.songs.filter(x => !musicFeedSeen.has(x.id));
+        r.songs.forEach(x => musicFeedSeen.add(x.id));
+      }
+    });
+    dailyRows = dailyRows.filter(r =>
+      (r.songs && r.songs.length) || (r.albums && r.albums.length));
   } catch (e) {}
   if (view !== 'music' || token !== feedToken) return;
+  if (!homeSeen || homeSeen.date !== dayKey())
+    P.set('pc_music_home_seen', { date: dayKey(),
+      ids: forYou.concat(because).map(x => x.id).slice(0, 40) });
   musicData = { liked, recent, forYou, because, topArtist,
-    pls: playlists() };
+    dailyRows, cold, pls: playlists() };
+  /* Abriu pagina de artista/album enquanto carregava: nao
+     desenha a home por cima dela. */
+  if (musicViewSeq !== seqAtStart) return;
   if (!forYou.length && !recent.length && !liked.length
       && !Object.keys(musicData.pls).length) {
     const out = $('#music-out');
@@ -3434,6 +4440,94 @@ async function loadMoreMusic(token) {
     if (musicFeedCheck) setTimeout(musicFeedCheck, 750);
   }
 }
+/* Casamento exato manda na busca: album com nome exato no topo
+   como melhor resultado, depois artista exato, depois musicas.
+   Sem exato, vale a ordem por gosto/relevancia de sempre. */
+function queryMatchScore(name, qn) {
+  const n = norm(name);
+  if (!n || !qn) return 0;
+  if (n === qn) return 100;
+  if (n.startsWith(qn + ' ')) return 70;
+  if (qn.startsWith(n + ' ')) return 65;
+  if (n.includes(qn)) return 45;
+  if (qn.includes(n)) return 40;
+  const words = qn.split(' ').filter(w => w.length > 2);
+  const hits = words.filter(w => n.includes(w)).length;
+  return words.length ? hits / words.length * 25 : 0;
+}
+function albumArtistName(a) {
+  return a.artist || String(a.subtitle || '')
+    .replace(/^[^·•]*[·•]\s*/, '').split(/[·•]/)[0].trim();
+}
+function albumQueryScore(a, q) {
+  const qn = norm(q);
+  const artist = albumArtistName(a);
+  let score = queryMatchScore(a.title, qn);
+  if (artist && norm(a.title + ' ' + artist) === qn) score = 110;
+  if (artist && norm(artist + ' ' + a.title) === qn) score = 110;
+  if (artist && norm(artist) === qn) score += 15;
+  return score;
+}
+function sortAlbumsForQuery(albums, q) {
+  const seen = new Set(), out = [];
+  (albums || []).forEach(a => {
+    if (!a || !a.browseId) return;
+    const k = a.browseId + '|' + norm(a.title) + '|'
+      + norm(albumArtistName(a));
+    if (seen.has(a.browseId) || seen.has(k)) return;
+    seen.add(a.browseId); seen.add(k);
+    out.push(a);
+  });
+  return out.map((a, i) => ({ a, i, score: albumQueryScore(a, q) }))
+    .sort((x, y) => y.score - x.score || x.i - y.i)
+    .map(x => x.a);
+}
+function exactAlbumForQuery(albums, q) {
+  const top = (albums || [])[0];
+  return top && albumQueryScore(top, q) >= 100 ? top : null;
+}
+function songQueryScore(song, q) {
+  const qn = norm(q);
+  const artist = R.cleanArtist(song.artist);
+  let score = queryMatchScore(song.title, qn);
+  if (song.album)
+    score = Math.max(score, queryMatchScore(song.album, qn) * 0.85);
+  if (artist)
+    score = Math.max(score, queryMatchScore(artist, qn) * 0.7);
+  if (norm(song.title + ' ' + artist) === qn
+      || norm(artist + ' ' + song.title) === qn) score = 110;
+  return score;
+}
+function sortSongsForQuery(songs, q) {
+  return (songs || []).map((song, i) => ({
+      song, i, score: songQueryScore(song, q) }))
+    .sort((a, b) => b.score - a.score || a.i - b.i)
+    .map(x => x.song);
+}
+function artistHitForQuery(songs, q) {
+  const qn = norm(q);
+  const exact = (songs || []).filter(x =>
+    norm(R.cleanArtist(x.artist)) === qn);
+  return exact.find(x => x.artistId) || exact[0] || null;
+}
+/* Album das proprias faixas achadas entra se a busca de albuns
+   nao trouxe (sem duplicar browseId). */
+function mergeSongAlbums(albums, songs) {
+  const out = (albums || []).slice();
+  const seen = new Set(out.map(a => a.browseId));
+  (songs || []).forEach(song => {
+    if (song.albumId && song.album && !seen.has(song.albumId)) {
+      seen.add(song.albumId);
+      out.push({ title: song.album,
+        subtitle: 'Álbum • ' + R.cleanArtist(song.artist),
+        image: songImage(song), browseId: song.albumId,
+        params: '', kind: 'album', type: 'Álbum',
+        artist: R.cleanArtist(song.artist),
+        artistId: song.artistId || '', year: '' });
+    }
+  });
+  return out;
+}
 async function musicInto(q, autoplay) {
   const out = $('#music-out');
   if (!out) return;
@@ -3442,36 +4536,530 @@ async function musicInto(q, autoplay) {
   if (input && input.value !== q) input.value = q;
   out.innerHTML = '<div class="loading">Buscando “' + esc(q)
     + '”…</div>';
-  let songs = [];
+  let songs = [], albums = [];
   try {
-    songs = R.rankSongs(await musicSearch(q), activeTaste(),
-      { limit: 30 });
+    const found = await Promise.all([
+      musicSearch(q).catch(() => []),
+      window.lilhub.ytmAlbums(q, 20).catch(() => [])]);
+    songs = sortSongsForQuery(
+      R.rankSongs(found[0], activeTaste(), { limit: 30 }), q);
+    albums = found[1] || [];
   } catch (e) {}
+  albums = sortAlbumsForQuery(mergeSongAlbums(albums, songs), q)
+    .slice(0, 12);
   if (seq !== musicViewSeq || view !== 'music' || !$('#music-out'))
     return;
   if (autoplay && songs.length) playQueue(songs, 0, 'radio');
-  const out2 = $('#music-out');
-  out2.innerHTML = '<button class="mback" id="m-back">'
-    + icon('back') + ' Voltar</button>'
-    + '<div class="msec-head"><h2 class="sec">' + esc(q) + '</h2>'
-    + (songs.length
-      ? '<button class="btn green" id="m-search-play">'
-        + icon('play') + ' Tocar</button>' : '')
-    + '</div>'
-    + (songs.length ? songGridCards(songs, 'm-search-grid')
-      : '<div class="mempty"><b>Nada encontrado para “' + esc(q)
-        + '”</b><p>Tente outro nome de música ou artista.</p>'
-        + '<button class="btn green" id="m-search-retry">'
-        + 'Tentar de novo</button></div>');
-  $('#m-back').onclick = () => drawMusicTab();
-  const pb = $('#m-search-play');
-  if (pb) pb.onclick = () => playQueue(songs, 0, 'radio');
-  const rb = $('#m-search-retry');
-  if (rb) rb.onclick = () => musicInto(q, autoplay);
-  bindSongCards($('#m-search-grid'), songs);
-  $('#view').scrollTop = 0;
+  const renderSearch = () => {
+    musicViewSeq++;
+    /* Melhor resultado: album exato primeiro, artista exato
+       depois, musicas em seguida. */
+    const bestAlbum = exactAlbumForQuery(albums, q);
+    const restAlbums = bestAlbum
+      ? albums.filter(a => a !== bestAlbum) : albums;
+    const artistHit = artistHitForQuery(songs, q);
+    const out2 = $('#music-out');
+    if (!out2) return;
+    out2.innerHTML = '<button class="mback" id="m-back">'
+      + icon('back') + ' Voltar</button>'
+      + (bestAlbum
+        ? '<button class="artist-hit" id="m-album-open">'
+          + (bestAlbum.image
+            ? '<img style="border-radius:8px" src="'
+              + esc(bestAlbum.image) + '" alt="">' : '')
+          + '<span><b>' + esc(bestAlbum.title) + '</b>'
+          + '<small>Melhor resultado · '
+          + esc(bestAlbum.subtitle
+            || ('Álbum · ' + albumArtistName(bestAlbum)))
+          + '</small></span>' + icon('fwd') + '</button>' : '')
+      + (artistHit
+        ? '<button class="artist-hit" id="m-artist-open">'
+          + '<img src="' + esc(songImage(artistHit)) + '" alt="">'
+          + '<span><b>' + esc(R.cleanArtist(artistHit.artist))
+          + '</b><small>Artista · ver página com álbuns, '
+          + 'populares e história</small></span>'
+          + icon('fwd') + '</button>' : '')
+      + (restAlbums.length
+        ? musicSection('Álbuns', '<div class="mrow" id="m-albums">'
+          + restAlbums.map((a, i) => browseCard(a, i)).join('')
+          + '</div>') : '')
+      + '<div class="msec-head"><h2 class="sec">'
+      + esc(albums.length ? 'Músicas' : q) + '</h2>'
+      + (songs.length
+        ? '<button class="btn green" id="m-search-play">'
+          + icon('play') + ' Tocar</button>' : '')
+      + '</div>'
+      + (songs.length ? songGridCards(songs, 'm-search-grid')
+        : '<div class="mempty"><b>Nada encontrado para “' + esc(q)
+          + '”</b><p>Tente outro nome de música, artista ou '
+          + 'álbum.</p>'
+          + '<button class="btn green" id="m-search-retry">'
+          + 'Tentar de novo</button></div>');
+    $('#m-back').onclick = () => drawMusicTab();
+    const ab = $('#m-album-open');
+    if (ab && bestAlbum) ab.onclick = () =>
+      openBrowseCollection(bestAlbum, false, renderSearch);
+    const ah = $('#m-artist-open');
+    if (ah && artistHit) ah.onclick = () => openArtist(
+      { name: R.cleanArtist(artistHit.artist),
+        id: artistHit.artistId, image: songImage(artistHit) },
+      { back: renderSearch });
+    const pb = $('#m-search-play');
+    if (pb) pb.onclick = () => playQueue(songs, 0, 'radio');
+    const rb = $('#m-search-retry');
+    if (rb) rb.onclick = () => musicInto(q, autoplay);
+    bindBrowseCards($('#m-albums'), restAlbums, renderSearch);
+    bindSongCards($('#m-search-grid'), songs);
+    $('#view').scrollTop = 0;
+  };
+  renderSearch();
 }
 
+/* ---------- pagina de artista (estilo Spotify) ---------- */
+let artistRadio = null; // {name, id}: fila so com musicas dele
+function musicHome() {
+  if (musicData) drawMusicTab();
+  else if (view === 'music') renderMusic($('#view'));
+}
+function artistMatch(song, name, id) {
+  if (!song) return false;
+  if (id && song.artistId && song.artistId === id) return true;
+  const target = norm(name);
+  if (!target) return false;
+  return String(song.artist || '')
+    .split(/,|&|\s+e\s+|\s+(?:feat\.?|ft\.?|with)\s+/i)
+    .some(part => norm(R.cleanArtist(part)) === target);
+}
+const followedArtists = () => {
+  const list = P.getJson('followed_artists', []);
+  return Array.isArray(list) ? list : [];
+};
+const isFollowingArtist = (id, name) => followedArtists().some(a =>
+  (id && a.id === id) || norm(a.name) === norm(name));
+function toggleFollowArtist(page) {
+  const list = followedArtists();
+  const at = list.findIndex(a => (page.id && a.id === page.id)
+    || norm(a.name) === norm(page.name));
+  if (at >= 0) list.splice(at, 1);
+  else list.push({ id: page.id || '', name: page.name,
+    image: page.image || '' });
+  P.set('followed_artists', list); // sincroniza generico (key_at)
+  return at < 0;
+}
+function trackRow(s, i, showPlays) {
+  const playing = currentSong() && currentSong().id === s.id;
+  return '<div class="song track' + (playing ? ' playing' : '')
+    + '" data-i="' + i + '" data-song-id="' + esc(s.id) + '">'
+    + '<span class="track-n">' + (i + 1) + '</span>'
+    + '<img loading="lazy" decoding="async" src="'
+    + esc(songImage(s)) + '" alt=""><div class="track-main">'
+    + '<div class="st">' + esc(s.title) + '</div>'
+    + '<div class="sa">' + esc(s.artist)
+    + (s.album ? ' · ' + esc(s.album) : '') + '</div></div>'
+    + (showPlays && s.plays
+      ? '<div class="track-plays">' + esc(s.plays) + '</div>' : '')
+    + '<div class="acts">'
+    + '<button data-act="like" class="' + (isLiked(s) ? 'on' : '')
+    + '" title="Curtir">' + icon(isLiked(s) ? 'heartFill' : 'heart')
+    + '</button>'
+    + '<button data-act="menu" title="Mais opções">'
+    + icon('queue') + '</button></div>'
+    + '<div class="dur">' + (s.duration ? fmtT(s.duration) : '')
+    + '</div></div>';
+}
+function browseCard(item, i) {
+  const round = item.kind === 'artist';
+  return '<article class="mcard bcard" data-bi="' + i + '">'
+    + '<div class="mcov-wrap' + (round ? ' round' : '') + '">'
+    + (item.image
+      ? '<div class="mcov' + (round ? ' round' : '')
+        + '"><img loading="lazy" decoding="async" src="'
+        + esc(item.image) + '" alt=""></div>'
+      : '<div class="mcov grad' + (round ? ' round' : '')
+        + '" style="background:linear-gradient(140deg,'
+        + gradFor(item.title) + ',#0b0b10)">'
+        + '<span class="mcov-ico">' + icon(round ? 'mic' : 'note')
+        + '</span></div>')
+    + playBtnHtml() + '</div>'
+    + '<div class="mt" title="' + esc(item.title) + '">'
+    + esc(item.title) + '</div><div class="ma">'
+    + esc(item.subtitle || (round ? 'Artista' : '')) + '</div></article>';
+}
+function bindBrowseCards(root, items, backFn) {
+  if (!root) return;
+  root.querySelectorAll('.bcard:not([data-bound])').forEach(card => {
+    card.dataset.bound = '1';
+    const item = items[Number(card.dataset.bi)];
+    if (!item) return;
+    card.onclick = e => {
+      const act = e.target.closest('[data-act]');
+      const play = !!(act && act.dataset.act === 'play');
+      if (item.kind === 'artist')
+        openArtist({ name: item.title, id: item.browseId,
+          image: item.image }, { autoplay: play, back: backFn });
+      else openBrowseCollection(item, play, backFn);
+    };
+  });
+}
+function artistSection(title, inner, moreKey) {
+  if (!inner) return '';
+  return '<section class="msec"><div class="msec-head">'
+    + '<h2 class="sec">' + esc(title) + '</h2>'
+    + (moreKey ? '<button class="mmore" data-disc="' + moreKey
+      + '">Mostrar tudo</button>' : '')
+    + '</div>' + inner + '</section>';
+}
+async function playArtistRadio(page) {
+  toast('Montando a rádio de ' + page.name + '…');
+  let pool = (page.top || []).slice();
+  try {
+    const found = await Promise.all([
+      musicSearch(page.name), musicSearch(page.name + ' oficial')]);
+    pool = pool.concat(found.flat()
+      .filter(s => artistMatch(s, page.name, page.id)));
+  } catch (e) {}
+  const seen = new Set(), songs = [];
+  pool.forEach(s => {
+    if (s && s.id && !seen.has(s.id)) { seen.add(s.id); songs.push(s); }
+  });
+  if (!songs.length) { toast('Não achei músicas dele agora.'); return; }
+  artistRadio = { name: page.name, id: page.id || '' };
+  playQueue(songs, 0, 'artist');
+  toast('Rádio de ' + page.name + ': só músicas dele.');
+}
+function renderArtistPage(page, backFn) {
+  const out = $('#music-out');
+  if (!out) return;
+  const back = backFn || musicHome;
+  const childBack = () => renderArtistPage(page, back);
+  const following = isFollowingArtist(page.id, page.name);
+  const meta = [page.subs ? page.subs + ' inscritos' : '',
+    page.views || ''].filter(Boolean).join(' · ');
+  let html = '<button class="mback" id="m-back">' + icon('back')
+    + ' Voltar</button>'
+    + '<div class="artist-hero"'
+    + (page.image ? ' style="background-image:linear-gradient('
+      + '180deg,rgba(10,10,15,.25),rgba(10,10,15,.92)),url('
+      + esc(page.image) + ')"' : '') + '>'
+    + '<div class="artist-hero-info"><div class="mcoll-kind">'
+    + 'Artista</div><h1>' + esc(page.name) + '</h1>'
+    + (meta ? '<p>' + esc(meta) + '</p>' : '')
+    + '</div></div>'
+    + '<div class="artist-actions">'
+    + (page.top.length
+      ? '<button class="btn green" id="ar-play">' + icon('play')
+        + ' Tocar</button>'
+        + '<button class="btn" id="ar-radio">' + icon('layers')
+        + ' Rádio do artista</button>' : '')
+    + '<button class="btn' + (following ? ' following' : '')
+    + '" id="ar-follow">' + icon(following ? 'check' : 'plus')
+    + (following ? ' Seguindo' : ' Seguir') + '</button></div>';
+  if (page.top.length)
+    html += artistSection('Populares',
+      '<div class="track-list" id="ar-top">'
+      + page.top.map((s, i) => trackRow(s, i, true)).join('')
+      + '</div>');
+  const shelf = (key, title, items, more) => {
+    if (!items.length) return '';
+    return artistSection(title,
+      '<div class="mrow" id="ar-' + key + '">'
+      + items.map((it, i) => browseCard(it, i)).join('') + '</div>',
+      more ? key : '');
+  };
+  html += shelf('albums', 'Álbuns', page.albums, page.albumsMore);
+  html += shelf('singles', 'Singles e EPs', page.singles,
+    page.singlesMore);
+  html += shelf('playlists', 'Playlists com ' + page.name,
+    page.playlists, null);
+  html += shelf('related', 'Os fãs também gostam', page.related,
+    null);
+  if (page.about)
+    html += artistSection('Sobre',
+      '<div class="artist-about">'
+      + page.about.split(/\n+/).filter(Boolean)
+        .map(p => '<p>' + esc(p) + '</p>').join('')
+      + (page.views ? '<p class="muted">' + esc(page.views)
+        + '</p>' : '')
+      + '</div>');
+  if (!page.top.length && !page.albums.length
+      && !page.singles.length && !page.playlists.length)
+    html += '<div class="mempty"><b>Nada por aqui ainda</b>'
+      + '<p>Não consegui carregar as músicas deste artista '
+      + 'agora. Confira a internet e tente de novo.</p></div>';
+  out.innerHTML = html;
+  $('#m-back').onclick = back;
+  const pb = $('#ar-play');
+  if (pb) pb.onclick = () => playQueue(page.top, 0, 'radio');
+  const rb = $('#ar-radio');
+  if (rb) rb.onclick = () => playArtistRadio(page);
+  const fb = $('#ar-follow');
+  fb.onclick = () => {
+    const now = toggleFollowArtist(page);
+    fb.className = 'btn' + (now ? ' following' : '');
+    fb.innerHTML = icon(now ? 'check' : 'plus')
+      + (now ? ' Seguindo' : ' Seguir');
+    toast(now ? 'Seguindo ' + page.name + '.'
+      : 'Você deixou de seguir ' + page.name + '.');
+  };
+  bindSongs($('#ar-top'), page.top);
+  bindBrowseCards($('#ar-albums'), page.albums, childBack);
+  bindBrowseCards($('#ar-singles'), page.singles, childBack);
+  bindBrowseCards($('#ar-playlists'), page.playlists, childBack);
+  bindBrowseCards($('#ar-related'), page.related, childBack);
+  out.querySelectorAll('[data-disc]').forEach(btn => {
+    btn.onclick = async () => {
+      const key = btn.dataset.disc;
+      const more = key === 'albums' ? page.albumsMore
+        : page.singlesMore;
+      if (!more) return;
+      btn.disabled = true;
+      btn.textContent = 'Carregando…';
+      let all = [];
+      try {
+        all = await window.lilhub.ytmDiscography(
+          more.browseId, more.params);
+      } catch (e) {}
+      const row = $('#ar-' + key);
+      if (!row || !all || !all.length) {
+        btn.disabled = false;
+        btn.textContent = 'Mostrar tudo';
+        if (!all || !all.length)
+          toast('Não carregou a discografia agora.');
+        return;
+      }
+      if (key === 'albums') page.albums = all;
+      else page.singles = all;
+      page[key + 'More'] = null;
+      row.innerHTML = all.map((it, i) => browseCard(it, i)).join('');
+      bindBrowseCards(row, all, childBack);
+      btn.remove();
+    };
+  });
+  $('#view').scrollTop = 0;
+}
+async function openArtist(ref, opts) {
+  opts = opts || {};
+  const name = R.cleanArtist(ref && ref.name || '');
+  if (!name && !(ref && ref.id)) return;
+  if (view !== 'music') setView('music');
+  const out = $('#music-out');
+  if (!out) return;
+  const seq = ++musicViewSeq;
+  out.innerHTML = '<div class="loading">Carregando '
+    + esc(name || 'artista') + '…</div>';
+  let id = (ref && ref.id) || '';
+  let found = [];
+  if (!id) {
+    try { found = await musicSearch(name); } catch (e) {}
+    const hit = found.find(s => s.artistId
+      && artistMatch(s, name, ''))
+      || found.find(s => s.artistId);
+    if (hit) id = hit.artistId;
+  }
+  let page = null;
+  if (id) {
+    try { page = await window.lilhub.ytmArtist(id); } catch (e) {}
+  }
+  if (seq !== musicViewSeq || view !== 'music' || !$('#music-out'))
+    return;
+  if (!page || (!page.top.length && !page.albums.length)) {
+    /* Sem pagina do YouTube Music: monta com a busca, nunca
+       pagina vazia. */
+    if (!found.length) {
+      try { found = await musicSearch(name); } catch (e) {}
+    }
+    if (seq !== musicViewSeq || view !== 'music') return;
+    const mine = found.filter(s => artistMatch(s, name, id));
+    const top = (mine.length ? mine : found).slice(0, 10);
+    page = { id, name: name || (top[0] && top[0].artist) || 'Artista',
+      image: (ref && ref.image) || (top[0] && songImage(top[0]))
+        || '', subs: '', views: '', about: '', top,
+      albums: [], albumsMore: null, singles: [], singlesMore: null,
+      playlists: [], related: [] };
+  }
+  if (!page.image && ref && ref.image) page.image = ref.image;
+  if (opts.autoplay && page.top.length)
+    playQueue(page.top, 0, 'radio');
+  renderArtistPage(page, opts.back);
+}
+const fmtTotal = sec => {
+  sec = Math.round(sec || 0);
+  if (!sec) return '';
+  const h = Math.floor(sec / 3600), m = Math.round(sec % 3600 / 60);
+  return h ? h + ' h ' + m + ' min' : m + ' min';
+};
+/* Pagina completa do album (estilo Spotify): capa grande,
+   artista clicavel, ano/faixas/duracao, Tocar, Aleatorio,
+   Salvar album, faixas numeradas na ordem, descricao e
+   prateleira relacionada. Playlist usa a mesma pagina sem
+   o Salvar. */
+function renderCollectionPage(page, item, backFn) {
+  const out = $('#music-out');
+  if (!out) return;
+  const back = backFn || musicHome;
+  const childBack = () => renderCollectionPage(page, item, back);
+  const songs = (page && page.songs) || [];
+  const title = (page && page.title) || item.title;
+  const isAlbum = item.kind === 'album'
+    || String(item.browseId || '').startsWith('MPRE');
+  const kind = (page && page.type)
+    || (isAlbum ? 'Álbum' : 'Playlist');
+  const artist = (page && page.artist) || item.artist || '';
+  const artistId = (page && page.artistId) || item.artistId || '';
+  const year = (page && page.year) || item.year || '';
+  const total = (page && page.totalDuration)
+    || songs.reduce((sum, x) => sum + (x.duration || 0), 0);
+  const meta = [year,
+    songs.length ? songs.length
+      + (songs.length === 1 ? ' faixa' : ' faixas') : '',
+    fmtTotal(total)].filter(Boolean).join(' · ');
+  const saved = isSavedAlbum(item.browseId);
+  let html = '<button class="mback" id="m-back">' + icon('back')
+    + ' Voltar</button>'
+    + '<div class="mcoll-head album-head">'
+    + '<div class="mcov big">'
+    + ((page && page.image) || item.image
+      ? '<img src="' + esc((page && page.image) || item.image)
+        + '" alt="">' : '')
+    + '</div><div class="mcoll-info"><div class="mcoll-kind">'
+    + esc(kind) + '</div><h1>' + esc(title) + '</h1>'
+    + (artist
+      ? '<p class="album-artist">'
+        + (page && page.artistImage
+          ? '<img src="' + esc(page.artistImage) + '" alt="">' : '')
+        + '<button class="album-artist-name" id="m-album-artist">'
+        + esc(artist) + '</button>'
+        + (meta ? '<span> · ' + esc(meta) + '</span>' : '')
+        + '</p>'
+      : (meta ? '<p class="muted">' + esc(meta) + '</p>' : ''))
+    + ((page && page.detail) && !meta
+      ? '<p class="muted">' + esc(page.detail) + '</p>' : '')
+    + '<div class="artist-actions album-actions">'
+    + (songs.length
+      ? '<button class="btn green" id="m-coll-play">'
+        + icon('play') + ' Tocar</button>'
+        + '<button class="btn" id="m-coll-shuffle">'
+        + icon('shuffle') + ' Aleatório</button>' : '')
+    + (isAlbum
+      ? '<button class="btn' + (saved ? ' following' : '')
+        + '" id="m-album-save">' + icon(saved ? 'check' : 'plus')
+        + (saved ? ' Salvo' : ' Salvar álbum') + '</button>' : '')
+    + '</div></div></div>'
+    + (songs.length
+      ? '<div class="track-list" id="m-coll-tracks">'
+        + songs.map((x, i) => trackRow(x, i, false)).join('')
+        + '</div>'
+      : '<div class="mempty"><b>Não carregou agora</b>'
+        + '<p>Confira a internet e tente abrir de novo.</p></div>');
+  if (page && page.description)
+    html += artistSection('Sobre este ' + kind.toLowerCase(),
+      '<div class="artist-about">'
+      + page.description.split(/\n+/).filter(Boolean)
+        .map(t => '<p>' + esc(t) + '</p>').join('') + '</div>');
+  const related = (page && page.related) || [];
+  related.forEach((shelf, i) => {
+    html += artistSection(shelf.title,
+      '<div class="mrow" id="m-related-' + i + '">'
+      + shelf.items.map((it, j) => browseCard(it, j)).join('')
+      + '</div>');
+  });
+  out.innerHTML = html;
+  $('#m-back').onclick = back;
+  const ab = $('#m-album-artist');
+  if (ab) ab.onclick = () => openArtist(
+    { name: artist, id: artistId,
+      image: (page && page.artistImage) || '' },
+    { back: childBack });
+  const pb = $('#m-coll-play');
+  if (pb) pb.onclick = () => playQueue(songs, 0, 'radio');
+  const sb = $('#m-coll-shuffle');
+  if (sb) sb.onclick = () => {
+    const shuffled = songs.slice();
+    for (let i = shuffled.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+    }
+    playQueue(shuffled, 0, 'radio');
+    toast('Tocando ' + title + ' no aleatório.');
+  };
+  const saveBtn = $('#m-album-save');
+  if (saveBtn) saveBtn.onclick = () => {
+    const now = toggleSaveAlbum({ browseId: item.browseId, title,
+      subtitle: [kind, artist, year].filter(Boolean).join(' • '),
+      image: (page && page.image) || item.image || '',
+      artist, artistId, year, type: kind });
+    saveBtn.className = 'btn' + (now ? ' following' : '');
+    saveBtn.innerHTML = icon(now ? 'check' : 'plus')
+      + (now ? ' Salvo' : ' Salvar álbum');
+    toast(now ? 'Álbum salvo na aba Álbuns.'
+      : 'Álbum removido dos salvos.');
+  };
+  bindSongs($('#m-coll-tracks'), songs);
+  related.forEach((shelf, i) =>
+    bindBrowseCards($('#m-related-' + i), shelf.items, childBack));
+  $('#view').scrollTop = 0;
+}
+async function openBrowseCollection(item, autoplay, backFn) {
+  if (view !== 'music') setView('music');
+  const out = $('#music-out');
+  if (!out) return;
+  const seq = ++musicViewSeq;
+  out.innerHTML = '<div class="loading">Carregando “'
+    + esc(item.title) + '”…</div>';
+  let page = null;
+  try {
+    page = await window.lilhub.ytmCollection(item.browseId);
+  } catch (e) {}
+  if (seq !== musicViewSeq || view !== 'music' || !$('#music-out'))
+    return;
+  const songs = (page && page.songs) || [];
+  if (autoplay && songs.length) playQueue(songs, 0, 'radio');
+  renderCollectionPage(page, item, backFn);
+}
+
+/* Ver album: com albumId abre direto; sem ele (fila antiga,
+   radio) resolve o album de verdade pela propria musica na
+   busca -- nunca monta lista generica de outras musicas. */
+async function openSongAlbum(s) {
+  const norm = t => String(t || '').toLowerCase()
+    .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!s.albumId) {
+    toast('Abrindo álbum…');
+    try {
+      const hits = await window.lilhub.ytmSearch(
+        R.cleanArtist(s.artist) + ' ' + s.title, 20)
+        .catch(() => []);
+      let match = (hits || []).find(h => h.id === s.id && h.albumId)
+        || (hits || []).find(h => h.albumId
+          && norm(h.title) === norm(s.title)
+          && norm(h.artist).includes(norm(R.cleanArtist(s.artist))));
+      if (match) {
+        s.album = match.album; s.albumId = match.albumId;
+        if (!s.artistId) s.artistId = match.artistId || '';
+      } else if (s.album) {
+        const albums = await window.lilhub.ytmAlbums(
+          R.cleanArtist(s.artist) + ' ' + s.album, 20)
+          .catch(() => []);
+        const exact = (albums || []).filter(
+          a => norm(a.title) === norm(s.album));
+        const pick = exact.find(a => norm(a.subtitle || a.artist)
+          .includes(norm(R.cleanArtist(s.artist)))) || exact[0];
+        if (pick) s.albumId = pick.browseId;
+      }
+    } catch (e) {}
+  }
+  if (!s.albumId) {
+    toast('Não achei o álbum desta música.');
+    return;
+  }
+  openBrowseCollection(
+    { kind: 'album', browseId: s.albumId,
+      title: s.album || 'Álbum',
+      subtitle: 'Álbum • ' + R.cleanArtist(s.artist),
+      image: songImage(s), artist: R.cleanArtist(s.artist),
+      artistId: s.artistId || '' }, false, musicHome);
+}
 function songMenu(s) {
   openModal('<h1 style="text-align:left;font-size:21px">'
     + esc(s.title) + '</h1><p class="sub" style="text-align:left">'
@@ -3488,9 +5076,14 @@ function songMenu(s) {
     + '<span>Adicionar a playlist</span></button>'
     + '<button class="choice" data-m="radio">' + icon('layers')
     + '<span>Rádio desta música</span></button>'
+    + '<button class="choice" data-m="artist">' + icon('mic')
+    + '<span>Ver artista</span></button>'
+    + '<button class="choice" data-m="album">' + icon('note')
+    + '<span>Ver álbum' + (s.album ? ': ' + esc(s.album) : '')
+    + '</span></button>'
     + '<button class="choice" data-m="download">' + icon('download')
     + '<span>' + (downloadedEntry('music', s.id)
-      ? 'Baixada ✓' : 'Baixar para ouvir offline') + '</span></button>'
+      ? 'Baixada' : 'Baixar para ouvir offline') + '</span></button>'
     + '</div>');
   document.querySelectorAll('#modal .choice').forEach(b => {
     b.onclick = () => {
@@ -3505,6 +5098,10 @@ function songMenu(s) {
       } else if (m === 'like') toggleLike(s);
       else if (m === 'playlist') addToPlaylistDialog(s);
       else if (m === 'radio') playQueue([s], 0, 'radio');
+      else if (m === 'artist') openArtist(
+        { name: R.cleanArtist(s.artist), id: s.artistId || '',
+          image: songImage(s) });
+      else if (m === 'album') openSongAlbum(s);
       else if (m === 'download') downloadSong(s);
     };
   });
@@ -3552,6 +5149,33 @@ async function fillQueue() {
   if (!seed || queueBusy || queue.length - queueAt > 14) return;
   queueBusy = true;
   try {
+    /* Radio do artista: a fila infinita so traz musica dele
+       (busca filtrada pelo artista, sem radio parecida). */
+    if (artistRadio) {
+      const terms = [artistRadio.name,
+        artistRadio.name + ' oficial',
+        artistRadio.name + ' feat'];
+      const pool = (await Promise.all(
+        terms.map(t => musicSearch(t).catch(() => [])))).flat()
+        .filter(s => artistMatch(s, artistRadio.name,
+          artistRadio.id));
+      const inQueue = new Set(queue.map(s => s.id));
+      const titleSeen = new Set(queue.map(s => R.songTitleKey(s)));
+      let added = 0;
+      [false, true].forEach(allowPlayed => {
+        pool.forEach(s => {
+          if (added >= 20 || inQueue.has(s.id)
+              || titleSeen.has(R.songTitleKey(s))
+              || (!allowPlayed && sessionPlayed.includes(s.id)))
+            return;
+          inQueue.add(s.id);
+          titleSeen.add(R.songTitleKey(s));
+          queue.push(s); added++;
+        });
+      });
+      if (added) { saveQueueState(); drawSidePanel(); }
+      return;
+    }
     const taste = activeTaste();
     let radio = [];
     try {
@@ -3935,6 +5559,7 @@ function playQueue(songs, at, mode) {
   queue = songs.slice();
   queueAt = at;
   queueMode = mode || 'radio';
+  if (queueMode !== 'artist') artistRadio = null;
   npSideWanted = true;
   // Clicou numa musica: do comeco, sem minuto guardado.
   playSong({ fresh: true });
@@ -3943,22 +5568,69 @@ const proxyUrl = cand => 'lhmedia://s/?u='
   + encodeURIComponent(cand.url)
   + (cand.ua ? '&ua=' + encodeURIComponent(cand.ua) : '');
 let resolveCache = {};
-async function resolveSong(s, fresh) {
-  if (!fresh && resolveCache[s.id]) return resolveCache[s.id];
-  const dl = downloadedEntry('music', s.id);
-  const res = await window.lilhub.ytmResolve(s.id);
-  if (dl) res.audio.unshift({ url: dl.url, label: 'offline',
-    direct: true });
-  resolveCache[s.id] = res;
-  setTimeout(() => { delete resolveCache[s.id]; }, 30 * 60 * 1000);
-  return res;
+const resolveJobs = new Map(), resolveTimers = new Map();
+function resolveSong(s, fresh) {
+  if (!s || !s.id)
+    return Promise.resolve({ audio: [], video: [] });
+  if (!fresh && resolveCache[s.id])
+    return Promise.resolve(resolveCache[s.id]);
+  const running = resolveJobs.get(s.id);
+  if (running) {
+    // fresh espera o atual terminar e resolve de novo do zero
+    return fresh ? running.then(() => resolveSong(s, true))
+      : running;
+  }
+  const job = (async () => {
+    const dl = downloadedEntry('music', s.id);
+    let res = await window.lilhub.ytmResolve(s.id)
+      .catch(() => null);
+    if (!res || !Array.isArray(res.audio))
+      res = { audio: [], video: [] };
+    if (!Array.isArray(res.video)) res.video = [];
+    if (dl) res.audio.unshift({ url: dl.url, label: 'offline',
+      direct: true });
+    if (res.audio.length) {
+      resolveCache[s.id] = res;
+      clearTimeout(resolveTimers.get(s.id));
+      resolveTimers.set(s.id, setTimeout(() => {
+        delete resolveCache[s.id];
+        resolveTimers.delete(s.id);
+      }, 30 * 60 * 1000));
+    }
+    return res;
+  })().finally(() => {
+    if (resolveJobs.get(s.id) === job) resolveJobs.delete(s.id);
+  });
+  resolveJobs.set(s.id, job);
+  return job;
 }
 /* Pre-busca a proxima da fila enquanto a atual toca: apertar
-   proxima (ou acabar) nao espera resolver do zero. */
-function prefetchNextSong() {
+   proxima (ou acabar) nao espera resolver do zero. Perto do
+   fim (preparar crossfade/fim da faixa), tambem pre-carrega
+   o audio no elemento ocioso com preload=auto. */
+function prefetchNextSong(preload) {
   const next = queue[queueAt + 1];
-  if (next && !resolveCache[next.id])
-    resolveSong(next).catch(() => {});
+  if (!next) return;
+  resolveSong(next).then(res => {
+    if (!preload || crossfading) return;
+    const cur = currentSong();
+    if (!cur || queue[queueAt + 1] !== next) return;
+    const b = otherAudio();
+    if (!b.paused || b.dataset.preloadedFor === next.id) return;
+    const cand = res.audio[0];
+    if (!cand) return;
+    b.onerror = null;
+    b.preload = 'auto';
+    b.dataset.preloadedFor = next.id;
+    b.src = cand.direct ? cand.url : proxyUrl(cand);
+    b.load();
+  }).catch(() => {});
+}
+function maybePrepareNext() {
+  const a = audio(), s = currentSong();
+  if (!s || a.paused || !a.duration || crossfading) return;
+  const left = a.duration - a.currentTime;
+  if (left <= 25 && left > 0) prefetchNextSong(true);
 }
 let playGen = 0;
 async function playSong(opts) {
@@ -3969,7 +5641,9 @@ async function playSong(opts) {
   else if (queueResumeSongId !== s.id) clearMusicResume();
   musicWantPlay = true;
   const gen = ++playGen;
+  crossfadeGen++;
   crossfading = false;
+  setGain(0, 1); setGain(1, 1);
   clipMode = false; clipUrl = '';
   showMusicBar(s);
   addHistory(s);
@@ -3978,8 +5652,14 @@ async function playSong(opts) {
   sessionPlayed.length = Math.min(sessionPlayed.length, 60);
   fetchLyrics(s);
   detectClip(s);
-  const a = opts.intoOther ? otherAudio() : audio();
-  if (opts.intoOther) activeAudio = 1 - activeAudio;
+  /* Se a proxima ja estava pre-carregada no elemento ocioso,
+     toca nele (sem baixar o comeco de novo). */
+  const preloaded = !opts.intoOther
+    && otherAudio().dataset.preloadedFor === s.id
+    && otherAudio().src && otherAudio().paused;
+  const a = (opts.intoOther || preloaded) ? otherAudio() : audio();
+  if (opts.intoOther || preloaded) activeAudio = 1 - activeAudio;
+  delete a.dataset.preloadedFor;
   let res = await resolveSong(s);
   if (gen !== playGen) return;
   let tried = 0, freshTried = false, candSeq = 0;
@@ -4009,10 +5689,12 @@ async function playSong(opts) {
       // vez so (antes pulava o candidato bom seguinte).
       if (advanced || gen !== playGen || mySeq !== candSeq) return;
       advanced = true;
+      dropMeta();
       tryCand();
     };
     loadedSongId = s.id;
-    a.src = cand.direct ? cand.url : proxyUrl(cand);
+    const candUrl = cand.direct ? cand.url : proxyUrl(cand);
+    if (a.src !== candUrl) a.src = candUrl;
     a.volume = volumeLevel;
     const onMeta = () => {
       a.removeEventListener('loadedmetadata', onMeta);
@@ -4022,6 +5704,8 @@ async function playSong(opts) {
       clearMusicResume();
     };
     a.addEventListener('loadedmetadata', onMeta);
+    const dropMeta = () => a.removeEventListener(
+      'loadedmetadata', onMeta);
     // Watchdog: fonte que nao comeca em 12s cai pra proxima.
     setTimeout(() => {
       if (gen === playGen && mySeq === candSeq && !advanced
@@ -4030,6 +5714,7 @@ async function playSong(opts) {
     }, 12000);
     a.onerror = fail;
     a.play().then(() => {
+      dropMeta();
       if (gen === playGen && mySeq === candSeq) {
         advanced = true; // tocando: erro tardio nao troca a fonte
         a.onerror = () => {
@@ -4163,7 +5848,7 @@ async function fetchLyrics(s) {
       const t = Number(m[1]) * 60 + Number(m[2])
         + (m[3] ? Number((m[3] + '00').slice(0, 3)) / 1000 : 0);
       lyricTimes.push(t);
-      lyricLines.push(m[4].trim() || '♪');
+      lyricLines.push(m[4].trim());
     });
   };
   let o = await getJson('https://lrclib.net/api/get?artist_name='
@@ -4207,7 +5892,7 @@ function karaokeHtml(pos) {
   let i = -1;
   for (let k = 0; k < lyricTimes.length; k++)
     if (pos >= lyricTimes[k]) i = k;
-  const cur = i >= 0 ? lyricLines[i] : '♪';
+  const cur = i >= 0 ? lyricLines[i] : '';
   const start = i >= 0 ? lyricTimes[i] : 0;
   const end = i + 1 < lyricTimes.length ? lyricTimes[i + 1]
     : start + 4;
@@ -4215,8 +5900,9 @@ function karaokeHtml(pos) {
     (pos - start) / Math.max(0.5, end - start)));
   const cut = Math.floor(cur.length * frac);
   return '<div id="lyr-prev">' + esc(i > 0 ? lyricLines[i - 1] : '')
-    + '</div><div id="lyr-now"><span class="sung">'
-    + esc(cur.slice(0, cut)) + '</span>' + esc(cur.slice(cut))
+    + '</div><div id="lyr-now">'
+    + (cur ? '<span class="sung">' + esc(cur.slice(0, cut))
+      + '</span>' + esc(cur.slice(cut)) : icon('note'))
     + '</div><div id="lyr-next">'
     + esc(lyricLines[i + 1] || '')
     + (lyricLines[i + 2] ? '<br>' + esc(lyricLines[i + 2]) : '')
@@ -4230,15 +5916,23 @@ function looksAudioOnly(s) {
   return /(official audio|audio oficial|lyric|letra|topic|visualizer)/
     .test(t);
 }
-async function hasClip(s) {
-  if (!s) return false;
-  if (s.id in clipCache) return !!clipCache[s.id];
-  if (looksAudioOnly(s)) { clipCache[s.id] = ''; return false; }
-  const res = await resolveSong(s);
-  const v = res.video.find(x => !x.label.startsWith('invidious'))
-    || res.video[0];
-  clipCache[s.id] = v ? v : '';
-  return !!v;
+const clipJobs = new Map();
+function hasClip(s) {
+  if (!s) return Promise.resolve(false);
+  if (s.id in clipCache) return Promise.resolve(!!clipCache[s.id]);
+  if (clipJobs.has(s.id)) return clipJobs.get(s.id);
+  const job = (async () => {
+    if (looksAudioOnly(s)) { clipCache[s.id] = ''; return false; }
+    const res = await resolveSong(s);
+    const v = res.video.find(x => !x.label.startsWith('invidious'))
+      || res.video[0];
+    clipCache[s.id] = v ? v : '';
+    return !!v;
+  })().finally(() => {
+    if (clipJobs.get(s.id) === job) clipJobs.delete(s.id);
+  });
+  clipJobs.set(s.id, job);
+  return job;
 }
 async function detectClip(s) {
   const had = await hasClip(s);
@@ -4346,6 +6040,7 @@ async function maybeCrossfade() {
     if (at >= queue.length) return;
   }
   crossfading = true;
+  const cfGen = ++crossfadeGen;
   clearMusicResume();
   fadeNextAt = at;
   ensureEq();
@@ -4357,6 +6052,7 @@ async function maybeCrossfade() {
   fetchLyrics(next);
   detectClip(next);
   const res = await resolveSong(next);
+  if (cfGen !== crossfadeGen || !crossfading) return;
   const b = otherAudio();
   let tried = 0, candSeq = 0;
   const startNext = () => {
@@ -4371,10 +6067,13 @@ async function maybeCrossfade() {
     };
     b.onerror = failNext;
     loadedSongId = next.id;
-    b.src = cand.direct ? cand.url : proxyUrl(cand);
+    const candUrl = cand.direct ? cand.url : proxyUrl(cand);
+    if (b.src !== candUrl) b.src = candUrl;
+    delete b.dataset.preloadedFor;
     b.volume = volumeLevel;
     setGain(1 - from, 0);
     b.play().then(() => {
+      if (cfGen !== crossfadeGen) return;
       const t0 = performance.now();
       const step = () => {
         const f = Math.min(1, (performance.now() - t0)
@@ -4481,10 +6180,28 @@ function confirmModal(title, text, label, cb) {
 }
 
 /* ---------- perfil + conta (sidebar) ---------- */
-const avatarHtml = p => '<span class="avatar" style="background:'
-  + window.Profiles.COLORS[p.color % window.Profiles.COLORS.length]
-  + '">' + esc((p.name || '?').trim().charAt(0).toUpperCase())
-  + '</span>';
+/* Foto do perfil sincronizada: "preset:goat" (foto pronta do
+   app, pasta avatars/) ou data URI jpeg (foto da pessoa).
+   Sem foto, inicial colorida como antes. */
+const AVATAR_PRESETS = ['goat', 'astro', 'robot', 'cat',
+  'samurai', 'lion'];
+function avatarSrc(p) {
+  const a = String((p && p.avatar) || '');
+  if (a.startsWith('preset:')) {
+    const n = a.slice(7);
+    return AVATAR_PRESETS.includes(n)
+      ? 'avatars/preset-' + n + '.jpg' : '';
+  }
+  return a.startsWith('data:image/') ? a : '';
+}
+const avatarHtml = p => {
+  const src = avatarSrc(p);
+  return '<span class="avatar" style="background:'
+    + window.Profiles.COLORS[p.color % window.Profiles.COLORS.length]
+    + '">' + (src ? '<img src="' + esc(src) + '" alt="">'
+      : esc((p.name || '?').trim().charAt(0).toUpperCase()))
+    + '</span>';
+};
 function drawProfileChip() {
   const p = window.Profiles.active();
   $('#profile-chip').innerHTML = avatarHtml(p)
@@ -4504,7 +6221,7 @@ function drawAccountChip(account, phase) {
     st.className = phase === 'ok' ? 'ok' : '';
     st.textContent = phase === 'syncing' ? 'Atualizando…'
       : phase === 'error' ? 'Não atualizou agora'
-      : 'Conta sincronizada ✓';
+      : 'Conta sincronizada';
   } else {
     chip.innerHTML = '<span class="dot"></span>Entrar na sua conta';
     st.className = '';
@@ -4558,9 +6275,30 @@ function editProfileModal(id) {
   const p = window.Profiles.list().find(x => x.id === id);
   if (!p) return;
   let color = p.color;
+  let avatar = String(p.avatar || '');
   openModal('<h1 style="text-align:left;font-size:22px">Editar perfil'
     + '</h1><label>Nome</label>'
     + '<input type="text" id="pf-name" value="' + esc(p.name) + '">'
+    + '<label>Foto</label>'
+    + '<div class="avatar-row"><span id="pf-avatar-preview">'
+    + avatarHtml(Object.assign({}, p, { avatar })) + '</span>'
+    + '<div class="avatar-acts">'
+    + '<button class="avatar-act" id="pf-upload">'
+    + icon('share') + ' Enviar foto do PC</button>'
+    + '<button class="avatar-act" id="pf-no-photo"'
+    + (avatar ? '' : ' style="display:none"')
+    + '>Remover foto</button>'
+    + '<p class="muted avatar-hint">A foto aparece em todos os '
+    + 'aparelhos da sua conta.</p></div></div>'
+    + '<div class="avatar-grid">'
+    + AVATAR_PRESETS.map(n =>
+      '<button class="avatar-preset'
+      + (avatar === 'preset:' + n ? ' on' : '')
+      + '" data-preset="' + n + '" title="Foto pronta">'
+      + '<img src="avatars/preset-' + n + '.jpg" alt="">'
+      + '</button>').join('') + '</div>'
+    + '<input type="file" id="pf-file" accept="image/*" '
+    + 'style="display:none">'
     + '<label>Cor</label><div class="color-row">'
     + window.Profiles.COLORS.map((c, i) =>
       '<button class="color-dot' + (i === color ? ' on' : '')
@@ -4576,6 +6314,64 @@ function editProfileModal(id) {
         x.classList.toggle('on', Number(x.dataset.c) === color));
     };
   });
+  /* Foto aplica na hora (e ja sincroniza); nome/cor no Salvar. */
+  const applyAvatar = value => {
+    avatar = value;
+    window.Profiles.avatar(id, value);
+    drawProfileChip();
+    const cur = window.Profiles.list().find(x => x.id === id) || p;
+    $('#pf-avatar-preview').innerHTML = avatarHtml(cur);
+    document.querySelectorAll('#modal .avatar-preset').forEach(b =>
+      b.classList.toggle('on',
+        avatar === 'preset:' + b.dataset.preset));
+    $('#pf-no-photo').style.display = avatar ? '' : 'none';
+    toast(value ? 'Foto do perfil atualizada.'
+      : 'Foto removida.');
+  };
+  document.querySelectorAll('#modal .avatar-preset').forEach(b => {
+    b.onclick = () => applyAvatar('preset:' + b.dataset.preset);
+  });
+  $('#pf-no-photo').onclick = () => applyAvatar('');
+  const fileInput = $('#pf-file');
+  $('#pf-upload').onclick = () => fileInput.click();
+  fileInput.onchange = () => {
+    const file = fileInput.files && fileInput.files[0];
+    fileInput.value = '';
+    if (!file) return;
+    /* Foto de camera guarda pixels deitados + orientacao no
+       EXIF: pedir from-image pra nao salvar de lado. */
+    const draw = (src, w, h) => {
+      try {
+        const side = Math.min(w, h);
+        const canvas = document.createElement('canvas');
+        canvas.width = 256; canvas.height = 256;
+        canvas.getContext('2d').drawImage(src,
+          (w - side) / 2, (h - side) / 2, side, side,
+          0, 0, 256, 256);
+        applyAvatar(canvas.toDataURL('image/jpeg', 0.82));
+      } catch (e) {
+        toast('Não consegui usar essa foto. Tente outra imagem.');
+      }
+    };
+    if (window.createImageBitmap) {
+      createImageBitmap(file, { imageOrientation: 'from-image' })
+        .then(bmp => draw(bmp, bmp.width, bmp.height))
+        .catch(() => toast(
+          'Não consegui abrir essa foto. Tente outra imagem.'));
+      return;
+    }
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      draw(img, img.naturalWidth, img.naturalHeight);
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      toast('Não consegui abrir essa foto. Tente outra imagem.');
+    };
+    img.src = url;
+  };
   $('#pf-save').onclick = () => {
     const name = $('#pf-name').value.trim();
     if (name) window.Profiles.rename(id, name);
@@ -4831,7 +6627,7 @@ function drawNowPlaying() {
     + '<button class="tool" id="np-sleep">' + icon('moon')
     + esc(sleepLabel()) + '</button>'
     + '</div></div>'
-    + (P.get('set_karaoke', true) && !clipMode
+    + (P.get('set_karaoke', true)
       ? '<div id="np-lyrics">' + karaokeHtml(a.currentTime || 0)
         + '</div>' : '')
     + '</div>'
@@ -4860,6 +6656,12 @@ function drawNowPlaying() {
     + (queueDrawerOpen ? queueDrawerHtml() : '');
   if (clipMode) mountClip();
   $('#np-close').onclick = closeNowPlaying;
+  const npArtist = $('#np-artist');
+  if (npArtist) npArtist.onclick = () => {
+    closeNowPlaying();
+    openArtist({ name: R.cleanArtist(s.artist),
+      id: s.artistId || '', image: songImage(s) });
+  };
   const mm = $('#np-mode-music'), mc = $('#np-mode-clip');
   if (mm) mm.onclick = () => setClipMode(false);
   if (mc) mc.onclick = () => setClipMode(true);
@@ -4955,11 +6757,12 @@ function sideLyricHtml() {
     for (let k = 0; k < lyricTimes.length; k++)
       if (pos >= lyricTimes[k]) i = k;
     const lines = [i > 0 ? lyricLines[i - 1] : '',
-      i >= 0 ? lyricLines[i] : '♪',
+      i >= 0 ? lyricLines[i] : '',
       lyricLines[i + 1] || '', lyricLines[i + 2] || ''];
     return lines.map((l, idx) => '<div class="side-lyr'
-      + (idx === 1 ? ' now' : '') + '">' + esc(l) + '</div>')
-      .join('');
+      + (idx === 1 ? ' now' : '') + '">'
+      + (l ? esc(l) : (idx === 1 ? icon('note') : ''))
+      + '</div>').join('');
   }
   if (plainLines.length)
     return plainLines.slice(0, 6).map(l =>
@@ -5018,6 +6821,10 @@ function drawSidePanel() {
     drawSidePanel();
     updateMusicUi();
   };
+  const sideArtist = panel.querySelector('.side-artist');
+  if (sideArtist) sideArtist.onclick = () => openArtist(
+    { name: R.cleanArtist(s.artist), id: s.artistId || '',
+      image: songImage(s) });
   $('#side-like').onclick = () => { toggleLike(s); };
   $('#side-menu').onclick = () => songMenu(s);
   $('#side-expand').onclick = openNowPlaying;
@@ -5094,6 +6901,24 @@ function sleepModal() {
   });
 }
 
+
+/* ---------- personalizacao (item 7): mesma skin/cor do
+   Android, sincronizada pela conta (set_skin/set_accent) --- */
+const SKIN_NAMES_PC = ['Aurora', 'Preto AMOLED', 'Grafite',
+  'Noite violeta'];
+const ACCENT_NAMES_PC = ['Verde', 'Azul', 'Roxo', 'Rosa',
+  'Laranja', 'Turquesa'];
+const ACCENT_COLORS_PC = ['#1db954', '#2f7cf6', '#8b5cf6',
+  '#ec4899', '#f97316', '#14b8a6'];
+function applySkinPc() {
+  const skin = Math.max(0, Math.min(3,
+    Number(P.get('set_skin', 0)) || 0));
+  const accent = Math.max(0, Math.min(5,
+    Number(P.get('set_accent', 0)) || 0));
+  document.documentElement.dataset.skin = String(skin);
+  document.documentElement.style.setProperty('--green',
+    ACCENT_COLORS_PC[accent]);
+}
 /* ---------- ajustes ---------- */
 function switchRow(key, def, title, desc) {
   const on = P.get(key, def);
@@ -5145,6 +6970,15 @@ function renderSettings(el) {
     + '<div class="set-line"><div class="grow"><b>Sleep timer</b>'
     + '<p>' + esc(sleepLabel()) + '.</p></div>'
     + '<button class="btn" id="set-sleep">Abrir</button></div></div>'
+    + '<div class="set-row"><h3>Personalização</h3>'
+    + '<div class="set-line"><div class="grow"><b>Skin</b>'
+    + '<p>' + SKIN_NAMES_PC[Math.max(0, Math.min(3, Number(P.get('set_skin', 0)) || 0))]
+    + '. Vale no celular, projetor e PC pela sua conta.</p></div>'
+    + '<button class="btn" id="set-skin">Trocar</button></div>'
+    + '<div class="set-line"><div class="grow"><b>Cor de destaque</b>'
+    + '<p>' + ACCENT_NAMES_PC[Math.max(0, Math.min(5, Number(P.get('set_accent', 0)) || 0))]
+    + ' em botões, foco e progresso.</p></div>'
+    + '<button class="btn" id="set-accent">Trocar</button></div></div>'
     + '<div class="set-row"><h3>Player de vídeo</h3>'
     + switchRow('set_skip_intro', true, 'Pular abertura/resumo',
       'Mostra o botão pra pular a abertura das séries.')
@@ -5207,12 +7041,20 @@ function renderSettings(el) {
     + '<button class="btn" id="set-clear">Limpar dados deste PC'
     + '</button></div>'
     + '<div class="set-row"><h3>Sobre</h3><p>Lil Hub PC v'
-    + '<span id="set-ver">2.0.0</span> · Windows e Linux.<br>'
+    + '<span id="set-ver">2.0.19</span> · Windows e Linux.<br>'
     + 'Mesma conta do Android. Limitação honesta: fonte só em '
     + 'HEVC/MKV pode não tocar no navegador do app; nesse caso '
     + 'troque a fonte na lista do player ou baixe o título.</p>'
     + '</div>';
   bindSwitches(el);
+  $('#set-skin').onclick = () => {
+    P.set('set_skin', ((Number(P.get('set_skin', 0)) || 0) + 1) % 4);
+    applySkinPc(); renderSettings(el);
+  };
+  $('#set-accent').onclick = () => {
+    P.set('set_accent', ((Number(P.get('set_accent', 0)) || 0) + 1) % 6);
+    applySkinPc(); renderSettings(el);
+  };
   $('#set-account').onclick = accountModal;
   $('#set-sound').onclick = soundModal;
   $('#set-sleep').onclick = sleepModal;
@@ -5365,6 +7207,10 @@ async function showSuggest(q) {
     seen.add(k); return true;
   }).slice(0, 4);
   if (!all.length) { hideSuggest(); return; }
+  /* Pre-busca da sugestao principal: tocar nela abre na hora. */
+  setTimeout(() => {
+    if (seq === suggestSeq) musicSearch(all[0]).catch(() => {});
+  }, 150);
   box.innerHTML = all.map(x => {
     const starts = norm(x).startsWith(norm(q));
     const label = starts
@@ -5415,6 +7261,7 @@ function onAudioTick(e) {
   if (clip && Math.abs((clip.currentTime || 0)
       - (a.currentTime || 0)) > 2)
     clip.currentTime = a.currentTime || 0;
+  maybePrepareNext();
   maybeCrossfade();
   sleepTick();
   if (Date.now() - lastQueueSave > 10000 && !a.paused) {
@@ -5454,7 +7301,7 @@ function bindEvents() {
   search.oninput = () => {
     clearTimeout(suggestTimer);
     suggestTimer = setTimeout(() => showSuggest(search.value.trim()),
-      180);
+      80);
   };
   search.onkeydown = e => {
     if (e.key === 'Enter') submitSearch(search.value);
@@ -5554,7 +7401,7 @@ function bindEvents() {
     pill.classList.remove('hidden');
     pill.innerHTML = '<span class="arrow">'
       + icon(p.ok ? 'check' : 'x') + '</span><span>'
-      + esc(p.ok ? 'Baixado ✓ ' + p.title
+      + esc(p.ok ? 'Baixado: ' + p.title
         : 'Download não concluído: ' + p.title) + '</span>';
     clearTimeout(pillTimer);
     pillTimer = setTimeout(() => pill.classList.add('hidden'), 4200);
@@ -5616,6 +7463,7 @@ function bindEvents() {
   });
 }
 function onRemoteApplied() {
+  applySkinPc();
   msLastPollAt = 0;
   drawProfileChip();
   drawAccountChip(window.Account.state());
@@ -5629,6 +7477,7 @@ function onRemoteApplied() {
 }
 async function init() {
   DATA = window.LILHUB_DATA || DATA;
+  applySkinPc();
   bindEvents();
   drawProfileChip();
   await window.Account.init({ onSyncUi, onRemoteApplied });
@@ -5638,6 +7487,8 @@ async function init() {
   updateMusicUi();
   msStart();
   setView('cine');
+  /* TV ao vivo pre-aquecida em segundo plano. */
+  setTimeout(() => loadTvChannels().catch(() => {}), 1500);
   /* Categorias + 4K enchendo por tras, sem mostrar nada e
      sem pesar na abertura: apertar depois abre de cara. */
   setTimeout(() => {

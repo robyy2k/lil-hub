@@ -54,8 +54,8 @@ class DownloadUi {
             int p = Math.max(0, Math.min(100, pct));
             Notification.Builder b = base(c, title)
                 .setSmallIcon(android.R.drawable.stat_sys_download)
-                .setContentTitle("Baixando " + title)
-                .setContentText(p > 0 ? p + "%" : "Começando…")
+        .setContentTitle("Baixando " + title)
+        .setContentText(p > 0 ? p + "%" : "Começando…")
                 .setOngoing(true).setOnlyAlertOnce(true)
                 .setProgress(100, p, p <= 0);
             m.notify(idFor(title), b.build());
@@ -70,8 +70,8 @@ class DownloadUi {
             NotificationManager m = nm(c); if (m == null) return;
             Notification.Builder b = base(c, title)
                 .setSmallIcon(android.R.drawable.stat_sys_download_done)
-                .setContentTitle("Baixado ✓")
-                .setContentText(title + " já está no aparelho.")
+        .setContentTitle("Baixado")
+        .setContentText(title + " já está no aparelho.")
                 .setAutoCancel(true).setProgress(0, 0, false);
             m.notify(idFor(title), b.build());
         } catch (Exception ignored) {}
@@ -81,8 +81,8 @@ class DownloadUi {
             NotificationManager m = nm(c); if (m == null) return;
             Notification.Builder b = base(c, title)
                 .setSmallIcon(android.R.drawable.stat_notify_error)
-                .setContentTitle("Download não concluído")
-                .setContentText(title)
+        .setContentTitle("Download não concluído")
+        .setContentText(title)
                 .setAutoCancel(true).setProgress(0, 0, false);
             m.notify(idFor(title), b.build());
         } catch (Exception ignored) {}

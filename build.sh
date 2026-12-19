@@ -56,6 +56,19 @@ package com.lilgoat.jammifytv;
 final class Edition { static final boolean SECURE_ONLY = false; }
 EOF
 
+# Fonte da atualizacao dentro do app (item 13). Producao por
+# padrao; LILHUB_UPDATE_URL so existe para build de TESTE local
+# (prova sem publicar). Build final roda sem a variavel e
+# aponta para producao.
+UPDATE_URL="${LILHUB_UPDATE_URL:-https://api.github.com/repos/robyy2k/lil-hub/releases/latest}"
+cat > build/gen/com/lilgoat/jammifytv/UpdateEndpoint.java <<EOF2
+package com.lilgoat.jammifytv;
+/** Gerado pelo build: fonte da versao mais recente. */
+final class UpdateEndpoint {
+    static final String LATEST_URL = "$UPDATE_URL";
+}
+EOF2
+
 "$BT/aapt2" compile --dir res -o build/res.zip
 "$BT/aapt2" link -o build/base.apk -I "$AJ" --manifest AndroidManifest.xml \
   --java build/gen --min-sdk-version 28 --target-sdk-version 30 \

@@ -4,7 +4,10 @@
 const assert = require('assert');
 const { mergeData, exportData, deviceKey } = require('./merge');
 const { Firebase, CHUNK } = require('./firebase');
-const { parseSearchRow, parseRadioRow, parseClock } = require('./ytm');
+const { Ytm, parseSearchRow, parseRadioRow, parseClock,
+  parseAlbumSearch, parseAlbumSearchRow,
+  parseArtistPage, parseCollectionPage, parseDiscography } =
+  require('./ytm');
 const SS = require('./skip');
 const R = require('./reco');
 
@@ -250,5 +253,205 @@ assert.strictEqual(songs.length, 2);
   }, 'Drake');
   assert.strictEqual(radio.artist, 'Drake');
   assert.strictEqual(radio.duration, 182);
+  // resolver: VISIONOS pronto nao espera o ANDROID lento,
+  // e chamadas simultaneas da mesma faixa sao uma so
+  let visionCalls = 0;
+  const ytmFetch = async (url, opts) => {
+    const cid = opts.headers['X-YouTube-Client-Name'];
+    const reply = obj => ({ ok: true, json: async () => obj });
+    const sd = { streamingData: { adaptiveFormats: [
+      { itag: 140, url: 'https://x/' + cid, mimeType: 'audio/mp4' }],
+      formats: [] } };
+    if (cid === '5')
+      return reply({ ...sd, responseContext: { visitorData: 'vd' } });
+    if (cid === '101') { visionCalls++; return reply(sd); }
+    await new Promise(r => setTimeout(r, 3000)); // ANDROID lento
+    return reply(sd);
+  };
+  const ytm = new Ytm(ytmFetch);
+  const t0 = Date.now();
+  const [r1, r2] = await Promise.all(
+    [ytm.resolve('abcdefghijk'), ytm.resolve('abcdefghijk')]);
+  assert.ok(Date.now() - t0 < 1500, 'resolve esperou o ANDROID');
+  assert.strictEqual(visionCalls, 1);
+  assert.ok(r1.audio[0].label.includes('VISIONOS'));
+  assert.strictEqual(r1, r2);
+  // pagina de artista: header, populares com plays, prateleiras
+  const flexCol = (text, browseId) => ({
+    musicResponsiveListItemFlexColumnRenderer: { text: { runs: [{
+      text, ...(browseId ? { navigationEndpoint: {
+        browseEndpoint: { browseId } } } : {}) }] } } });
+  const twoRow = (title, subtitle, browseId) => ({
+    musicTwoRowItemRenderer: {
+      title: { runs: [{ text: title }] },
+      subtitle: { runs: [{ text: subtitle }] },
+      navigationEndpoint: { browseEndpoint: { browseId } },
+      thumbnailRenderer: { musicThumbnailRenderer: { thumbnail: {
+        thumbnails: [{ url: 'http://img/' + browseId, width: 226 }] } } },
+    } });
+  const carousel = (title, items, more) => ({
+    musicCarouselShelfRenderer: {
+      header: { musicCarouselShelfBasicHeaderRenderer: {
+        title: { runs: [{ text: title }] },
+        ...(more ? { moreContentButton: { buttonRenderer: {
+          navigationEndpoint: { browseEndpoint: more } } } } : {}),
+      } },
+      contents: items } });
+  const artistJson = {
+    header: { musicImmersiveHeaderRenderer: {
+      title: { runs: [{ text: 'Drake' }] },
+      description: { runs: [{ text: 'Historia dele.\nDe Wikipedia (x)' }] },
+      thumbnail: { musicThumbnailRenderer: { thumbnail: {
+        thumbnails: [{ url: 'http://img/hero', width: 816 }] } } },
+      subscriptionButton: { subscribeButtonRenderer: {
+        subscriberCountText: { runs: [{ text: '33,4 mi' }] } } },
+    } },
+    contents: { singleColumnBrowseResultsRenderer: { tabs: [{
+      tabRenderer: { content: { sectionListRenderer: { contents: [
+        { musicShelfRenderer: { contents: [{
+          musicResponsiveListItemRenderer: {
+            playlistItemData: { videoId: 'abcdefghijk' },
+            flexColumns: [flexCol("God's Plan"),
+              flexCol('Drake', 'UCxxx'), flexCol('Tocou 2,5 bi vezes'),
+              flexCol('Scorpion')],
+          } }] } },
+        carousel('Álbuns', [twoRow('Scorpion', '2025', 'MPREb_1')],
+          { browseId: 'MPADUCxxx', params: 'ggMI' }),
+        carousel('Singles e EPs',
+          [twoRow('Single X', 'Single • 2025', 'MPREb_2')]),
+        carousel('Incluído em',
+          [twoRow('Presenting Drake', 'Playlist', 'VLPL1')]),
+        carousel('Playlists de Drake',
+          [twoRow('Featuring Drake', 'Playlist', 'VLPL2')]),
+        carousel('Vídeos', [twoRow('Clipe', 'Drake', 'MPREb_9')]),
+        carousel('Os fãs também podem gostar de...',
+          [twoRow('Don Toliver', '103 mi ouvintes mensais', 'UCyyy')]),
+        { musicDescriptionShelfRenderer: {
+          description: { runs: [{ text: 'Historia dele.' }] },
+          subheader: { runs: [{ text: '25 bi visualizações' }] } } },
+      ] } } } }] } },
+  };
+  const ap = parseArtistPage(artistJson, 'UCxxx');
+  assert.strictEqual(ap.name, 'Drake');
+  assert.strictEqual(ap.subs, '33,4 mi');
+  assert.strictEqual(ap.views, '25 bi visualizações');
+  assert.strictEqual(ap.about, 'Historia dele.');
+  assert.strictEqual(ap.top.length, 1);
+  assert.strictEqual(ap.top[0].plays, '2,5 bi');
+  assert.strictEqual(ap.top[0].album, 'Scorpion');
+  assert.strictEqual(ap.top[0].artistId, 'UCxxx');
+  assert.strictEqual(ap.albums[0].browseId, 'MPREb_1');
+  assert.strictEqual(ap.albumsMore.browseId, 'MPADUCxxx');
+  assert.strictEqual(ap.singles.length, 1);
+  assert.deepStrictEqual(ap.playlists.map(p => p.browseId),
+    ['VLPL1', 'VLPL2']);
+  assert.strictEqual(ap.related[0].title, 'Don Toliver');
+  // album: header + faixas com duracao e capa do album
+  const albumJson = { contents: { twoColumnBrowseResultsRenderer: {
+    tabs: [{ tabRenderer: { content: { sectionListRenderer: {
+      contents: [
+        { musicResponsiveHeaderRenderer: {
+          title: { runs: [{ text: 'Scorpion' }] },
+          subtitle: { runs: [{ text: 'Álbum • 2018' }] },
+          secondSubtitle: { runs: [{ text: '25 músicas' }] },
+          thumbnail: { musicThumbnailRenderer: { thumbnail: {
+            thumbnails: [{ url: 'http://img/capa', width: 544 }] } } },
+        } },
+      ] } } } }],
+    secondaryContents: { sectionListRenderer: { contents: [
+      { musicShelfRenderer: { contents: [{
+        musicResponsiveListItemRenderer: {
+          playlistItemData: { videoId: 'abcdefghijk' },
+          flexColumns: [flexCol("God's Plan"), flexCol('Drake', 'UCxxx'),
+            flexCol('Tocou 2,5 bi vezes')],
+          fixedColumns: [{ musicResponsiveListItemFixedColumnRenderer: {
+            text: { runs: [{ text: '3:19' }] } } }],
+        } }] } },
+    ] } },
+  } } };
+  const alb = parseCollectionPage(albumJson, 'MPREb_1');
+  assert.strictEqual(alb.title, 'Scorpion');
+  assert.strictEqual(alb.songs.length, 1);
+  assert.strictEqual(alb.songs[0].duration, 199);
+  assert.strictEqual(alb.songs[0].image, 'http://img/capa');
+  assert.strictEqual(alb.year, '2018');
+  assert.strictEqual(alb.type, 'Álbum');
+  assert.strictEqual(alb.totalDuration, 199);
+  assert.strictEqual(alb.songs[0].album, 'Scorpion');
+  assert.strictEqual(alb.songs[0].albumId, 'MPREb_1');
+  // album real (formato NITROUS): artista no strapline, faixa sem
+  // artista proprio, prateleira relacionada na coluna secundaria
+  const nitrousJson = { contents: { twoColumnBrowseResultsRenderer: {
+    tabs: [{ tabRenderer: { content: { sectionListRenderer: {
+      contents: [{ musicResponsiveHeaderRenderer: {
+        title: { runs: [{ text: 'NITROUS' }] },
+        subtitle: { runs: [{ text: 'Álbum' }, { text: ' • ' },
+          { text: '2026' }] },
+        secondSubtitle: { runs: [{ text: '16 músicas • 43 minutos' }] },
+        straplineTextOne: { runs: [{ text: 'Don Toliver',
+          navigationEndpoint: { browseEndpoint: {
+            browseId: 'UCSzWQmDsKG37iKN2vw1G-2Q' } } }] },
+        thumbnail: { musicThumbnailRenderer: { thumbnail: {
+          thumbnails: [{ url: 'http://img/nitrous', width: 544 }] } } },
+      } }] } } } }],
+    secondaryContents: { sectionListRenderer: { contents: [
+      { musicShelfRenderer: { contents: [{
+        musicResponsiveListItemRenderer: {
+          playlistItemData: { videoId: 'abcdefghijk' },
+          flexColumns: [flexCol('CENTERSTAGE')],
+          fixedColumns: [{ musicResponsiveListItemFixedColumnRenderer: {
+            text: { runs: [{ text: '2:16' }] } } }],
+        } }] } },
+      carousel('Outras versões',
+        [twoRow('NITROUS', 'Álbum • Don Toliver • 2026', 'MPREb_outra')]),
+    ] } },
+  } } };
+  const nit = parseCollectionPage(nitrousJson, 'MPREb_guBwKxyD5gR');
+  assert.strictEqual(nit.artist, 'Don Toliver');
+  assert.strictEqual(nit.artistId, 'UCSzWQmDsKG37iKN2vw1G-2Q');
+  assert.strictEqual(nit.year, '2026');
+  assert.strictEqual(nit.songs[0].artist, 'Don Toliver');
+  assert.strictEqual(nit.songs[0].album, 'NITROUS');
+  assert.strictEqual(nit.related[0].title, 'Outras versões');
+  assert.strictEqual(nit.related[0].items[0].browseId, 'MPREb_outra');
+  // busca de albuns: linha MPRE com artista/ano, dedupe, ignora faixa
+  const albumRow = (title, browseId) => ({
+    musicResponsiveListItemRenderer: {
+      navigationEndpoint: { browseEndpoint: { browseId } },
+      flexColumns: [flexCol(title),
+        { musicResponsiveListItemFlexColumnRenderer: { text: { runs: [
+          { text: 'Álbum' }, { text: ' • ' },
+          { text: 'Don Toliver', navigationEndpoint: {
+            browseEndpoint: { browseId: 'UCSzWQmDsKG37iKN2vw1G-2Q' } } },
+          { text: ' • ' }, { text: '2026' }] } } }],
+      thumbnail: { musicThumbnailRenderer: { thumbnail: {
+        thumbnails: [{ url: 'http://img/' + browseId }] } } },
+    } });
+  const foundAlbums = parseAlbumSearch({ contents: [
+    albumRow('NITROUS', 'MPREb_guBwKxyD5gR'),
+    albumRow('NITROUS', 'MPREb_guBwKxyD5gR'),
+    albumRow('Faixa solta', 'UCnaoealbum')] });
+  assert.strictEqual(foundAlbums.length, 1);
+  assert.strictEqual(foundAlbums[0].title, 'NITROUS');
+  assert.strictEqual(foundAlbums[0].artist, 'Don Toliver');
+  assert.strictEqual(foundAlbums[0].year, '2026');
+  assert.strictEqual(foundAlbums[0].subtitle,
+    'Álbum • Don Toliver • 2026');
+  assert.strictEqual(parseAlbumSearchRow(
+    albumRow('X', 'VLPL1').musicResponsiveListItemRenderer), null);
+  // discografia: grade de twoRow sem duplicar
+  const disco = parseDiscography({ contents: [
+    twoRow('A', 'Álbum • 2020', 'MPREb_a'),
+    twoRow('A', 'Álbum • 2020', 'MPREb_a'),
+    twoRow('B', 'Álbum • 2019', 'MPREb_b')] });
+  assert.deepStrictEqual(disco.map(d => d.title), ['A', 'B']);
+  // avatar do perfil sobrevive ao merge (objeto inteiro por updatedAt)
+  const mAvatar = mergeData(
+    { taste_profiles_v2: S([{ id: 'p1', name: 'Um', color: 0,
+        avatar: 'preset:goat', updatedAt: 200 }]) },
+    { taste_profiles_v2: S([{ id: 'p1', name: 'Um', color: 0,
+        updatedAt: 100 }]) }, true);
+  assert.strictEqual(
+    JSON.parse(mAvatar.taste_profiles_v2.v)[0].avatar, 'preset:goat');
   console.log('test-pc: tudo certo');
 })().catch(e => { console.error(e); process.exit(1); });

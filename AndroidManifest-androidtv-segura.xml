@@ -1,14 +1,19 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.lilgoat.jammifytv.androidtv"
-    android:versionCode="129"
-    android:versionName="2.37.17-androidtv">
+    android:versionCode="141"
+    android:versionName="2.37.29-androidtv">
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Atualizacao dentro do app (item 13): baixar o APK
+         novo e chamar o instalador do sistema. A pessoa
+         ainda confirma na tela do aparelho e pode precisar
+         permitir o Lil Hub instalar aplicativos. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-feature android:name="android.software.leanback" android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
@@ -22,6 +27,10 @@
         <intent>
             <action android:name="android.intent.action.VIEW" />
             <data android:mimeType="video/*" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:mimeType="application/vnd.android.package-archive" />
         </intent>
     </queries>
     <!-- Edicao especifica pra Android TV com scanner de
@@ -87,5 +96,17 @@
                 <action android:name="com.htc.intent.action.QUICKBOOT_POWERON" />
             </intent-filter>
         </receiver>
+        <!-- Compartilha so a pasta de atualizacoes com o
+             instalador do sistema (URI content, sem expor
+             arquivo). Autoridade = pacote + .fileprovider. -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="com.lilgoat.jammifytv.androidtv.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
     </application>
 </manifest>

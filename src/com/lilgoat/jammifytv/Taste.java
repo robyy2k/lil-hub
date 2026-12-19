@@ -182,11 +182,11 @@ public class Taste {
                 }
             } catch (Exception ignored) {
                 if (profiles.isEmpty())
-                    profiles.add(new String[]{"perfil1", "Perfil 1", "0", "0"});
+                    profiles.add(new String[]{"perfil1", "Perfil 1", "0", "0", ""});
                 profileId = profiles.get(0)[0];
             }
         } else {
-            profiles.add(new String[]{"perfil1", "Perfil 1", "0", "0"});
+            profiles.add(new String[]{"perfil1", "Perfil 1", "0", "0", ""});
         }
         load();
     }
@@ -203,41 +203,64 @@ public class Taste {
                     profiles.add(new String[]{o.optString("id"),
                         o.optString("name", "Perfil"),
                         String.valueOf(o.optInt("color", 0)),
-                        String.valueOf(o.optLong("updatedAt", 0))});
+                        String.valueOf(o.optLong("updatedAt", 0)),
+                        o.optString("avatar", "")});
                 }
             } catch (Exception ignored) { profiles.clear(); }
         }
         if (!profiles.isEmpty()) { ensureGuest(); return; }
-        // Migracao dos perfis fixos antigos (ids internos, sem nomes).
-        String[] oldIds = {"roberth", "jucy", "mae", "convidado"};
+        // Migracao generica dos perfis antigos (sem ids pessoais
+        // embutidos): qualquer chave taste_<id> com gosto vira
+        // Perfil 1..N, ativo primeiro, sem perder aprendizado.
+        // Cobre os ids fixos de versoes antigas e qualquer outro.
         String active = prefs.getString(PREF_PROFILE, "");
         List<String> order = new ArrayList<String>();
-        if (active != null && !active.isEmpty()) order.add(active);
-        for (String id : oldIds) if (!order.contains(id)) order.add(id);
+        java.util.Set<String> reserved = new java.util.HashSet<String>(
+            java.util.Arrays.asList(PREF_PROFILE, PREF_ENABLED,
+                PREF_PROFILES, "taste_profiles_deleted"));
+        List<String> found = new ArrayList<String>();
+        for (String key : prefs.getAll().keySet()) {
+            if (!key.startsWith("taste_") || reserved.contains(key))
+                continue;
+            String id = key.substring("taste_".length());
+            if (id.isEmpty() || GUEST_ID.equals(id)) continue;
+            Object v = prefs.getAll().get(key);
+            if (!(v instanceof String)
+                    || ((String) v).isEmpty()) continue;
+            found.add(id);
+        }
+        java.util.Collections.sort(found);
+        if (active != null && !active.isEmpty()
+                && !GUEST_ID.equals(active)) order.add(active);
+        for (String id : found) if (!order.contains(id)) order.add(id);
         SharedPreferences.Editor ed = prefs.edit();
         int n = 0;
         for (String oldId : order) {
             String taste = prefs.getString("taste_" + oldId, null);
-            if (GUEST_ID.equals(oldId)) {
-                if (taste != null && !taste.isEmpty())
-                    ed.putString("taste_" + GUEST_ID, taste);
-                continue;
+            if ((taste == null || taste.isEmpty())
+                    && !oldId.equals(active)) continue;
+            // Id ja no formato novo (perfilN) mantem o proprio id.
+            String newId;
+            int num;
+            if (oldId.matches("perfil\\d+")) {
+                newId = oldId;
+                num = Integer.parseInt(oldId.substring(6));
+                n = Math.max(n, num);
+            } else {
+                num = ++n;
+                newId = "perfil" + num;
             }
-            if (taste == null || taste.isEmpty()) {
-                if (n > 0 || !oldId.equals(active)) continue;
-            }
-            n++;
-            String newId = "perfil" + n;
-            profiles.add(new String[]{newId, "Perfil " + n,
-                String.valueOf((n - 1) % PROFILE_COLORS.length), "0"});
-            if (taste != null && !taste.isEmpty())
+            profiles.add(new String[]{newId, "Perfil " + num,
+                String.valueOf((num - 1) % PROFILE_COLORS.length),
+                "0", ""});
+            if (taste != null && !taste.isEmpty()
+                    && !newId.equals(oldId))
                 ed.putString("taste_" + newId, taste);
             if (oldId.equals(active)) profileId = newId;
+            if (!newId.equals(oldId)) ed.remove("taste_" + oldId);
         }
         if (profiles.isEmpty())
-            profiles.add(new String[]{"perfil1", "Perfil 1", "0", "0"});
-        for (String oldId : oldIds)
-            if (!GUEST_ID.equals(oldId)) ed.remove("taste_" + oldId);
+            profiles.add(new String[]{"perfil1", "Perfil 1", "0", "0", ""});
         ed.apply();
         ensureGuest();
         saveProfiles();
@@ -246,7 +269,7 @@ public class Taste {
 
     private void ensureGuest() {
         if (indexOfProfile(GUEST_ID) < 0)
-            profiles.add(new String[]{GUEST_ID, "Convidado", "3", "0"});
+            profiles.add(new String[]{GUEST_ID, "Convidado", "3", "0", ""});
     }
 
     private void saveProfiles() {
@@ -258,6 +281,9 @@ public class Taste {
                 o.put("id", p[0]); o.put("name", p[1]);
                 o.put("color", Integer.parseInt(p[2]));
                 o.put("updatedAt", p.length > 3 ? Long.parseLong(p[3]) : 0);
+                // Foto do perfil viaja no sync dentro do perfil:
+                // "preset:goat" ou data URI jpeg pequeno.
+                o.put("avatar", p.length > 4 && p[4] != null ? p[4] : "");
                 a.put(o);
             }
             prefs.edit().putString(PREF_PROFILES, a.toString()).apply();
@@ -287,7 +313,8 @@ public class Taste {
     /** Lista [id, nome, indiceCor] de todos os perfis (Convidado por ultimo). */
     public synchronized List<String[]> profiles() {
         List<String[]> out = new ArrayList<String[]>();
-        for (String[] p : profiles) out.add(new String[]{p[0], p[1], p[2]});
+        for (String[] p : profiles) out.add(new String[]{p[0], p[1], p[2],
+            p.length > 4 && p[4] != null ? p[4] : ""});
         return out;
     }
 
@@ -303,7 +330,7 @@ public class Taste {
         // Insere antes do Convidado.
         int at = indexOfProfile(GUEST_ID);
         String[] p = new String[]{id, clean, String.valueOf(c),
-            String.valueOf(System.currentTimeMillis())};
+            String.valueOf(System.currentTimeMillis()), ""};
         if (at >= 0) profiles.add(at, p); else profiles.add(p);
         saveProfiles();
         setProfile(id);
@@ -329,6 +356,30 @@ public class Taste {
         profiles.get(i)[2] = String.valueOf(color);
         if (profiles.get(i).length > 3)
             profiles.get(i)[3] = String.valueOf(System.currentTimeMillis());
+        saveProfiles();
+        return true;
+    }
+
+    /** Foto do perfil ativo: "", "preset:<id>" ou data URI. */
+    public synchronized String profileAvatar() {
+        int i = indexOfProfile(profileId);
+        return i >= 0 && profiles.get(i).length > 4
+            && profiles.get(i)[4] != null ? profiles.get(i)[4] : "";
+    }
+
+    public synchronized boolean setProfileAvatar(String id, String avatar) {
+        int i = indexOfProfile(id);
+        if (i < 0) return false;
+        String[] p = profiles.get(i);
+        if (p.length <= 4) {
+            String[] np = new String[5];
+            System.arraycopy(p, 0, np, 0, p.length);
+            np[4] = "";
+            profiles.set(i, np); p = np;
+        }
+        p[4] = avatar == null ? "" : avatar;
+        if (p.length > 3)
+            p[3] = String.valueOf(System.currentTimeMillis());
         saveProfiles();
         return true;
     }

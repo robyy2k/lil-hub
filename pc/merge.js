@@ -6,7 +6,7 @@
    lista de ids (strings) e a uniao de la so entende objetos,
    o que esvaziaria os favoritos; aqui strings fazem uniao. */
 (function (root) {
-  const UNION_KEYS = ['liked', 'history', 'jam_mylist', 'jam_favorites'];
+  const UNION_KEYS = ['liked', 'history', 'jam_mylist', 'jam_favorites', 'tv_favorites'];
   const SECRET_KEYS = new Set(['rd_token', 'jelly_key', 'plex_token',
     'sync_token', 'fb_api_key', 'fb_google_client_secret',
     'fb_id_token_enc', 'fb_refresh_token_enc', 'spotify_token',
@@ -217,6 +217,91 @@
       .sort((a, b) => (Number(b.updatedAt) || 0)
         - (Number(a.updatedAt) || 0)).slice(0, 20);
   }
+  /* FNV-1a 32-bit, mesma conta do Android (HubFeatures.fnv1a)
+     e do hashStr do app.js: desempate igual nos aparelhos. */
+  function fnv1a(str) {
+    let h = 2166136261;
+    const t = String(str || '');
+    for (let i = 0; i < t.length; i++) {
+      h ^= t.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return h >>> 0;
+  }
+  const heroPicksKey = picks => (Array.isArray(picks) ? picks : [])
+    .map(o => (o && o.id) || '').join('|');
+  const heroValidPicks = picks => (Array.isArray(picks) ? picks : [])
+    .filter(o => o && o.id && o.backdrop).length;
+  /* hero_seen {profiles:{<perfil>:{day,picks,seen{id:ms}}}}:
+     seen une por id com o maior timestamp (historico de 30 dias
+     nunca regride); picks vencem pelo dia mais recente e, no
+     mesmo dia, pelo menor hash dos ids — convergencia sem o
+     destaque trocar no meio do dia a cada sync. Porta fiel do
+     mergeHeroSeen do Android. */
+  function mergeHeroSeen(local, remote) {
+    const lo = entryJson(local, 'hero_seen', null);
+    const ro = entryJson(remote, 'hero_seen', null);
+    if (!lo && !ro) return null;
+    const out = {};
+    [lo, ro].forEach(src => {
+      if (!src || typeof src !== 'object') return;
+      Object.keys(src).forEach(k => {
+        if (k !== 'profiles' && !(k in out)) out[k] = src[k];
+      });
+    });
+    const lProf = (lo && lo.profiles) || {};
+    const rProf = (ro && ro.profiles) || {};
+    const cutoff = Date.now() - 30 * 86400000;
+    const profiles = {};
+    new Set([...Object.keys(lProf), ...Object.keys(rProf)])
+      .forEach(pid => {
+        const lp = lProf[pid] || null;
+        const rp = rProf[pid] || null;
+        const seenMap = {};
+        [lp, rp].forEach(pr => {
+          const seen = pr && pr.seen;
+          if (!seen || typeof seen !== 'object') return;
+          Object.keys(seen).forEach(id => {
+            const ts = Number(seen[id]) || 0;
+            if (ts > (seenMap[id] || 0)) seenMap[id] = ts;
+          });
+        });
+        const seenOut = {};
+        Object.keys(seenMap)
+          .filter(id => seenMap[id] >= cutoff)
+          .sort((a, b) => seenMap[b] - seenMap[a])
+          .slice(0, 400)
+          .forEach(id => { seenOut[id] = seenMap[id]; });
+        let winner = lp;
+        if (!lp) winner = rp;
+        else if (rp) {
+          const ld = lp.day || '', rd = rp.day || '';
+          const lOk = heroValidPicks(lp.picks) >= 3;
+          const rOk = heroValidPicks(rp.picks) >= 3;
+          if (lOk !== rOk) winner = lOk ? lp : rp;
+          else if (ld !== rd) winner = ld > rd ? lp : rp;
+          else winner = fnv1a(heroPicksKey(lp.picks))
+              <= fnv1a(heroPicksKey(rp.picks)) ? lp : rp;
+        }
+        const profOut = {};
+        [lp, rp].forEach(pr => {
+          if (!pr) return;
+          Object.keys(pr).forEach(k => {
+            if (k !== 'seen' && !(k in profOut))
+              profOut[k] = pr[k];
+          });
+        });
+        if (winner) {
+          profOut.day = winner.day || '';
+          profOut.picks = Array.isArray(winner.picks)
+            ? winner.picks : [];
+        }
+        profOut.seen = seenOut;
+        profiles[pid] = profOut;
+      });
+    out.profiles = profiles;
+    return out;
+  }
   function mergeData(local, remote, remoteNewer) {
     local = local || {}; remote = remote || {};
     const out = {};
@@ -281,6 +366,8 @@
       .forEach(qk => { if (qsrc[qk]) out[qk] = qsrc[qk]; });
     const cont = mergeContinue(local, remote);
     if (cont) out.jam_continue = strEntry(cont);
+    const hero = mergeHeroSeen(local, remote);
+    if (hero) out.hero_seen = strEntry(hero);
     // Aprendizado de abertura: amostras unem, correcao recente vence.
     const SS = root.SkipSegments
       || (typeof require !== 'undefined' ? require('./skip') : null);
@@ -307,7 +394,7 @@
   }
   const api = { UNION_KEYS, SECRET_KEYS, NEVER_ACCOUNT_KEYS,
     deviceKey, mergeData, exportData, itemKey, entryJson,
-    addonKey };
+    addonKey, mergeHeroSeen, fnv1a };
   if (typeof module !== 'undefined' && module.exports)
     module.exports = api;
   root.LilMerge = api;

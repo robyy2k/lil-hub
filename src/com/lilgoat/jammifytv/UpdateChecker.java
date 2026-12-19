@@ -5,49 +5,55 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.content.pm.Signature;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
+import android.provider.Settings;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
-import org.json.JSONArray;
-import org.json.JSONObject;
+import androidx.core.content.FileProvider;
 
 import java.io.BufferedReader;
+import java.io.File;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.security.MessageDigest;
+import java.util.HashSet;
 import java.util.Locale;
+import java.util.Set;
 
 /**
- * Aviso de nova versao (v2.25.0).
+ * Atualizacao dentro do proprio app (item 13, 19/12/2026).
  *
- * Ao abrir o app (depois de alguns segundos, em segundo plano e
- * sem travar nada), confere a versao mais recente publicada em
- * github.com/robyy2k/lil-hub. Se houver versao nova:
- *  - aviso dentro do app, no maximo 1x por dia para a mesma
- *    versao, com "Atualizar agora", "Lembrar depois" e
- *    "Nao lembrar desta versao";
- *  - no celular, tambem uma notificacao (mesmo limite de 1x/dia).
- * "Atualizar agora" abre direto o download do arquivo certo
- * (TV ou celular) da nova versao; se nao houver arquivo, abre a
- * pagina da versao. Falha de rede na checagem automatica e
- * silenciosa: nada aparece. Em Ajustes -> Sobre, "Procurar
- * atualizacao" confere na hora e sempre responde.
+ * Ao abrir (depois de alguns segundos, em segundo plano e sem
+ * travar nada), confere a versao mais recente publicada. Se
+ * houver versao nova: aviso dentro do app, no maximo 1x por dia
+ * para a mesma versao; no celular, tambem notificacao.
  *
+ * "Atualizar agora" baixa o arquivo certo da edicao (celular,
+ * TV/projetor ou Android TV Segura) em segundo plano, pelo
+ * proprio app, com progresso na tela, cancelavel e sem travar o
+ * uso. Ao terminar, confere pacote, versao maior e mesma
+ * assinatura do app instalado; so entao aparece na tela o pedido
+ * para instalar pelo instalador do sistema. A pessoa nunca abre
+ * navegador nem pagina de download. Erro de rede mostra
+ * mensagem simples com "Tentar de novo".
+ *
+ * A fonte por tras continua sendo a versao publica
+ * (UpdateEndpoint, gerado no build: producao por padrao; URL de
+ * teste local so entra em build de teste via LILHUB_UPDATE_URL).
  * Na tela, linguagem para leigos: nada de termo tecnico.
  */
 class UpdateChecker {
-    private static final String LATEST_URL =
-        "https://api.github.com/repos/robyy2k/lil-hub/releases/latest";
-    private static final String RELEASES_PAGE =
-        "https://github.com/robyy2k/lil-hub/releases";
     private static final long CHECK_EVERY_MS = 60L * 60 * 1000;      // 1h
     private static final long NOTICE_EVERY_MS = 24L * 60 * 60 * 1000; // 1 dia
     private static final int NOTIF_ID = 2501;
@@ -56,12 +62,25 @@ class UpdateChecker {
     private boolean checking = false;
     private int deferrals = 0;
 
+    // Estado do download em segundo plano.
+    private volatile boolean downloading = false;
+    private volatile boolean cancelRequested = false;
+    private volatile long downloadDone = 0;
+    private volatile long downloadTotal = -1;
+    private Release downloadingRelease = null;
+    private boolean waitingPermission = false;
+    // Views da janela de progresso (atualizadas sem reabrir).
+    private TextView progressText = null;
+    private View progressFill = null;
+    private FrameLayout progressTrack = null;
+    private long lastProgressUiAt = 0;
+
     UpdateChecker(MainActivity activity) { a = activity; }
 
     static class Release {
         String version = "";   // sem o "v" da frente
-        String pageUrl = "";   // pagina da versao
         String downloadUrl = ""; // arquivo certo p/ este aparelho
+        long size = -1;
         String notes = "";     // resumo curto, ja limpo
     }
 
@@ -69,6 +88,9 @@ class UpdateChecker {
     /** Checagem automatica ao abrir: discreta e silenciosa. */
     void checkOnOpen() {
         a.ui.postDelayed(new Runnable() { public void run() {
+            // Ja baixou numa sessao anterior e nao instalou:
+            // oferece instalar antes de procurar de novo.
+            if (readyFile() != null) { maybeShowInstallReady(); return; }
             long last = a.prefs.getLong("upd_last_check_at", 0);
             if (System.currentTimeMillis() - last < CHECK_EVERY_MS) return;
             check(false);
@@ -77,6 +99,8 @@ class UpdateChecker {
 
     /** Botao "Procurar atualizacao" (Ajustes -> Sobre). */
     void checkManual() {
+        if (downloading) { showProgress(); return; }
+        if (readyFile() != null) { showInstallReady(); return; }
         if (checking) { a.toast("Procurando atualização…"); return; }
         a.toast("Procurando atualização…");
         check(true);
@@ -86,7 +110,21 @@ class UpdateChecker {
     String pendingVersion() {
         String v = a.prefs.getString("upd_available_version", "");
         if (v == null || v.isEmpty()) return "";
-        return compareVersions(v, a.appVersionName()) > 0 ? v : "";
+        return UpdateCore.compareVersions(v, a.appVersionName()) > 0 ? v : "";
+    }
+
+    /** Atualizacao ja baixada e conferida, esperando instalar. */
+    boolean hasDownloadedUpdate() { return readyFile() != null; }
+
+    boolean isDownloading() { return downloading; }
+
+    /** Voltou da tela de permissao do sistema: se liberou,
+     *  mostra o instalar de novo sem a pessoa procurar. */
+    void onResume() {
+        if (!waitingPermission) return;
+        if (!canInstall()) return;
+        waitingPermission = false;
+        if (readyFile() != null && !a.isFinishing()) showInstallReady();
     }
 
     private void check(final boolean manual) {
@@ -100,16 +138,20 @@ class UpdateChecker {
                 checking = false;
                 if (a.isFinishing()) return;
                 if (found == null) {
-                    // Automatica: silencio. Manual: resposta honesta.
-                    if (manual) showInfo("Não consegui procurar agora",
-                        "Confira sua internet e tente de novo daqui a pouco.");
+                    // Automatica: silencio. Manual: resposta honesta
+                    // com caminho de tentar de novo.
+                    if (manual) showError("Não consegui procurar agora",
+                        "Confira sua internet e tente de novo.",
+                        new Runnable() { public void run() {
+                            checkManual();
+                        }});
                     return;
                 }
                 a.prefs.edit()
                     .putLong("upd_last_check_at", System.currentTimeMillis())
                     .apply();
                 String current = a.appVersionName();
-                if (compareVersions(found.version, current) <= 0) {
+                if (UpdateCore.compareVersions(found.version, current) <= 0) {
                     a.prefs.edit().remove("upd_available_version")
                         .remove("upd_available_url").apply();
                     if (manual) showInfo("Você já está na versão mais nova",
@@ -170,7 +212,11 @@ class UpdateChecker {
                     NotificationManager.IMPORTANCE_DEFAULT);
                 nm.createNotificationChannel(ch);
             }
-            Intent open = new Intent(Intent.ACTION_VIEW, Uri.parse(rel.downloadUrl));
+            // Toque abre o proprio app (a atualizacao baixa e
+            // instala dentro dele; nada de navegador).
+            Intent open = new Intent(a, MainActivity.class);
+            open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                | Intent.FLAG_ACTIVITY_CLEAR_TOP);
             int flags = PendingIntent.FLAG_UPDATE_CURRENT
                 | (Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0);
             PendingIntent pi = PendingIntent.getActivity(a, NOTIF_ID, open, flags);
@@ -180,27 +226,289 @@ class UpdateChecker {
             b.setSmallIcon(android.R.drawable.stat_sys_download_done)
                 .setContentTitle("Nova versão do Lil Hub")
                 .setContentText("A versão " + rel.version
-                    + " já está disponível. Toque para baixar.")
+                    + " já está disponível. Toque para atualizar no app.")
                 .setContentIntent(pi)
                 .setAutoCancel(true);
             nm.notify(NOTIF_ID, b.build());
         } catch (Throwable ignored) {}
     }
 
+    // ---------- download em segundo plano ----------
+    private File updateDir() { return new File(a.getFilesDir(), "updates"); }
+
+    private File updateFile(String version) {
+        return new File(updateDir(), "lilhub-" + version + ".apk");
+    }
+
+    /** Arquivo baixado e conferido esperando instalar, ou null. */
+    private File readyFile() {
+        String path = a.prefs.getString("upd_downloaded_path", "");
+        String version = a.prefs.getString("upd_downloaded_version", "");
+        if (path == null || path.isEmpty() || version == null
+                || UpdateCore.compareVersions(version, a.appVersionName()) <= 0)
+            return null;
+        File f = new File(path);
+        return f.isFile() && f.length() > 0 ? f : null;
+    }
+
+    private String readyVersion() {
+        String v = a.prefs.getString("upd_downloaded_version", "");
+        return v == null ? "" : v;
+    }
+
+    private void startDownload(final Release rel) {
+        if (downloading) { showProgress(); return; }
+        if (rel.downloadUrl == null || rel.downloadUrl.isEmpty()) {
+            showError("Atualização indisponível",
+                "Não achei o arquivo da versão " + rel.version
+                + " para este aparelho. Tente de novo mais tarde.",
+                new Runnable() { public void run() { checkManual(); }});
+            return;
+        }
+        downloading = true;
+        cancelRequested = false;
+        downloadDone = 0;
+        downloadTotal = rel.size;
+        downloadingRelease = rel;
+        showProgress();
+        final File dest = updateFile(rel.version);
+        a.net.execute(new Runnable() { public void run() {
+            Throwable failure = null;
+            boolean cancelled = false;
+            try {
+                UpdateCore.download(rel.downloadUrl, dest, rel.size,
+                    new UpdateCore.Progress() {
+                        public void onProgress(long done, long total) {
+                            downloadDone = done;
+                            if (total > 0) downloadTotal = total;
+                            maybeRefreshProgress();
+                        }
+                    },
+                    new UpdateCore.Cancel() {
+                        public boolean cancelled() {
+                            return cancelRequested;
+                        }
+                    },
+                    new UpdateCore.Rewriter() {
+                        public String rewrite(String url) {
+                            return NetGuard.secure(url);
+                        }
+                    });
+                // Confere antes de oferecer instalar: mesmo app,
+                // versao maior, mesma assinatura.
+                UpdateCore.VerifyResult vr = verifyApk(dest);
+                if (!vr.ok) {
+                    dest.delete();
+                    failure = new IllegalStateException(
+                        "conferencia: " + vr.reason);
+                }
+            } catch (UpdateCore.CancelledException e) {
+                cancelled = true;
+            } catch (Throwable e) {
+                failure = e;
+            }
+            final Throwable fail = failure;
+            final boolean wasCancelled = cancelled;
+            a.ui.post(new Runnable() { public void run() {
+                downloading = false;
+                downloadingRelease = null;
+                if (a.isFinishing()) return;
+                boolean progressOpen = "update-download".equals(a.overlayKind)
+                    && a.overlayHost.getVisibility() == View.VISIBLE;
+                if (wasCancelled) {
+                    if (progressOpen) a.closeOverlay();
+                    a.toast("Download cancelado");
+                    return;
+                }
+                if (fail != null) {
+                    boolean conference = fail instanceof IllegalStateException;
+                    showError(conference
+                            ? "A atualização não passou na conferência"
+                            : "Não consegui baixar a atualização",
+                        conference
+                            ? "O arquivo baixado não é a atualização certa "
+                              + "deste app, então nada foi instalado. "
+                              + "Tente de novo."
+                            : "Confira sua internet e tente de novo. "
+                              + "Nada foi instalado.",
+                        new Runnable() { public void run() {
+                            startDownload(rel);
+                        }});
+                    return;
+                }
+                a.prefs.edit()
+                    .putString("upd_downloaded_path", dest.getAbsolutePath())
+                    .putString("upd_downloaded_version", rel.version)
+                    .apply();
+                // Aparece na tela para instalar, sem interromper
+                // filme/canal nem outra janela: nesse caso avisa e
+                // fica em Ajustes > Sobre.
+                if (progressOpen
+                        || (!a.cinePlayerOpen
+                            && a.overlayHost.getVisibility() != View.VISIBLE)) {
+                    showInstallReady();
+                } else {
+                    a.toast("Atualização baixada. Para instalar, abra "
+                        + "Ajustes, Sobre, Procurar atualização.");
+                }
+            }});
+        }});
+    }
+
+    private void cancelDownload() {
+        if (!downloading) return;
+        cancelRequested = true;
+        if (progressText != null)
+            progressText.setText("Cancelando…");
+    }
+
+    // ---------- conferencia do APK baixado ----------
+    private UpdateCore.VerifyResult verifyApk(File file) {
+        try {
+            PackageManager pm = a.getPackageManager();
+            int flags = Build.VERSION.SDK_INT >= 28
+                ? PackageManager.GET_SIGNING_CERTIFICATES
+                : PackageManager.GET_SIGNATURES;
+            PackageInfo archive = pm.getPackageArchiveInfo(
+                file.getAbsolutePath(), flags);
+            PackageInfo installed = pm.getPackageInfo(a.getPackageName(), flags);
+            if (archive == null || installed == null)
+                return new UpdateCore.VerifyResult(false, "unreadable");
+            long archiveCode = Build.VERSION.SDK_INT >= 28
+                ? archive.getLongVersionCode() : archive.versionCode;
+            long installedCode = Build.VERSION.SDK_INT >= 28
+                ? installed.getLongVersionCode() : installed.versionCode;
+            return UpdateCore.verify(a.getPackageName(), installedCode,
+                archive.packageName, archiveCode,
+                certDigests(installed), certDigests(archive));
+        } catch (Throwable e) {
+            return new UpdateCore.VerifyResult(false, "unreadable");
+        }
+    }
+
+    private Set<String> certDigests(PackageInfo info) {
+        Set<String> out = new HashSet<String>();
+        try {
+            Signature[] sigs = null;
+            if (Build.VERSION.SDK_INT >= 28 && info.signingInfo != null)
+                sigs = info.signingInfo.getApkContentsSigners();
+            if (sigs == null) sigs = info.signatures;
+            if (sigs == null) return out;
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            for (Signature sig : sigs) {
+                if (sig == null) continue;
+                out.add(UpdateCore.hex(md.digest(sig.toByteArray())));
+            }
+        } catch (Throwable ignored) {}
+        return out;
+    }
+
+    // ---------- instalar pelo instalador do sistema ----------
+    private boolean canInstall() {
+        if (Build.VERSION.SDK_INT < 26) return true;
+        try { return a.getPackageManager().canRequestPackageInstalls(); }
+        catch (Throwable e) { return false; }
+    }
+
+    private void maybeShowInstallReady() {
+        if (a.cinePlayerOpen || a.overlayHost.getVisibility() == View.VISIBLE) {
+            if (deferrals < 5) {
+                deferrals++;
+                a.ui.postDelayed(new Runnable() { public void run() {
+                    if (!a.isFinishing() && readyFile() != null)
+                        maybeShowInstallReady();
+                }}, 60000);
+            }
+            return;
+        }
+        showInstallReady();
+    }
+
+    private void tryInstall() {
+        final File file = readyFile();
+        if (file == null) {
+            showError("Atualização não encontrada",
+                "O arquivo baixado sumiu. Procure a atualização de novo.",
+                new Runnable() { public void run() { checkManual(); }});
+            return;
+        }
+        if (!canInstall()) { showPermission(); return; }
+        // Confere de novo na hora de chamar o instalador.
+        a.net.execute(new Runnable() { public void run() {
+            final UpdateCore.VerifyResult vr = verifyApk(file);
+            a.ui.post(new Runnable() { public void run() {
+                if (a.isFinishing()) return;
+                if (!vr.ok) {
+                    file.delete();
+                    a.prefs.edit().remove("upd_downloaded_path")
+                        .remove("upd_downloaded_version").apply();
+                    showError("A atualização não passou na conferência",
+                        "O arquivo baixado não é a atualização certa "
+                        + "deste app, então nada foi instalado. "
+                        + "Procure a atualização de novo.",
+                        new Runnable() { public void run() {
+                            checkManual();
+                        }});
+                    return;
+                }
+                launchInstaller(file);
+            }});
+        }});
+    }
+
+    private void launchInstaller(File file) {
+        try {
+            String authority = a.getPackageName() + ".fileprovider";
+            Uri uri = FileProvider.getUriForFile(a, authority, file);
+            UpdateCore.IntentSpec spec =
+                UpdateCore.installIntentSpec(authority, file.getName());
+            Intent intent = new Intent(spec.action);
+            intent.setDataAndType(uri, spec.mime);
+            intent.addFlags(spec.flags);
+            a.startActivity(intent);
+        } catch (Throwable e) {
+            showError("Não consegui abrir o instalador",
+                "O aparelho não abriu a tela de instalação. "
+                + "Tente de novo.",
+                new Runnable() { public void run() { tryInstall(); }});
+        }
+    }
+
+    private void openInstallPermission() {
+        waitingPermission = true;
+        try {
+            Intent intent = new Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:" + a.getPackageName()));
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            a.startActivity(intent);
+            return;
+        } catch (Throwable ignored) {}
+        try {
+            Intent intent = new Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            a.startActivity(intent);
+        } catch (Throwable e) {
+            waitingPermission = false;
+            a.toast("Não consegui abrir a permissão. Abra os Ajustes "
+                + "do aparelho, Apps, Lil Hub, e permita instalar "
+                + "aplicativos.");
+        }
+    }
+
     // ---------- janelas ----------
     private void showUpdate(final Release rel, String current) {
         String body = "Saiu a versão " + rel.version + " do Lil Hub. "
             + "Você está na versão " + current + ".\n\n"
-            + "Toque em Atualizar agora para baixar a nova versão. "
-            + "Depois de baixar, abra o arquivo e confirme a instalação: "
-            + "suas coisas continuam salvas.";
+            + "Toque em Atualizar agora: o próprio app baixa a nova "
+            + "versão em segundo plano e, quando terminar, mostra "
+            + "na tela para instalar. Suas coisas continuam salvas.";
         if (!rel.notes.isEmpty()) body += "\n\nNovidades:\n" + rel.notes;
         LinearLayout modal = modal("Nova versão disponível", body);
         modal.addView(button("Atualizar agora", true, new View.OnClickListener() {
-            public void onClick(View v) {
-                a.closeOverlay();
-                openDownload(rel.downloadUrl);
-            }}), a.lpM(-1, -2, 0, 26, 0, 0));
+            public void onClick(View v) { startDownload(rel); }}),
+            a.lpM(-1, -2, 0, 26, 0, 0));
         modal.addView(button("Lembrar depois", false, new View.OnClickListener() {
             public void onClick(View v) { a.closeOverlay(); }
         }), a.lpM(-1, -2, 0, 12, 0, 0));
@@ -211,7 +519,118 @@ class UpdateChecker {
                     .apply();
                 a.closeOverlay();
             }}), a.lpM(-1, -2, 0, 12, 0, 0));
-        present(modal);
+        present(modal, "update");
+    }
+
+    private void showProgress() {
+        String version = downloadingRelease != null
+            ? downloadingRelease.version : "";
+        LinearLayout modal = modal("Baixando atualização",
+            "Baixando a versão " + version + " em segundo plano. "
+            + "Você pode continuar usando o app: quando terminar, "
+            + "aparece na tela para instalar.");
+        progressTrack = new FrameLayout(a);
+        progressTrack.setBackground(a.round(MainActivity.CARD2, 8));
+        progressFill = new View(a);
+        progressFill.setBackground(a.round(MainActivity.GREEN, 8));
+        progressTrack.addView(progressFill,
+            new FrameLayout.LayoutParams(0, -1));
+        modal.addView(progressTrack, a.lpM(-1, a.s(14), 0, 22, 0, 0));
+        progressText = a.tv(progressLabel(), 16, MainActivity.MUT, false);
+        modal.addView(progressText, a.lpM(-1, -2, 0, 12, 0, 0));
+        modal.addView(button("Continuar usando o app", true,
+            new View.OnClickListener() {
+            public void onClick(View v) { a.closeOverlay(); }
+        }), a.lpM(-1, -2, 0, 24, 0, 0));
+        modal.addView(button("Cancelar download", false,
+            new View.OnClickListener() {
+            public void onClick(View v) { cancelDownload(); }
+        }), a.lpM(-1, -2, 0, 12, 0, 0));
+        present(modal, "update-download");
+        refreshProgress();
+    }
+
+    private String progressLabel() {
+        if (downloadTotal > 0) {
+            long pct = Math.min(100, downloadDone * 100 / downloadTotal);
+            return pct + "% · " + mb(downloadDone) + " de "
+                + mb(downloadTotal);
+        }
+        return mb(downloadDone) + " baixados";
+    }
+
+    private String mb(long bytes) {
+        return String.format(Locale.ROOT, "%.1f MB",
+            bytes / 1048576.0).replace('.', ',');
+    }
+
+    private void maybeRefreshProgress() {
+        long now = System.currentTimeMillis();
+        if (now - lastProgressUiAt < 200) return;
+        lastProgressUiAt = now;
+        a.ui.post(new Runnable() { public void run() { refreshProgress(); }});
+    }
+
+    private void refreshProgress() {
+        if (progressText == null || progressTrack == null
+                || !"update-download".equals(a.overlayKind)) return;
+        progressText.setText(cancelRequested
+            ? "Cancelando…" : progressLabel());
+        final int trackWidth = progressTrack.getWidth();
+        if (trackWidth <= 0 || progressFill == null) {
+            if (progressTrack != null)
+                progressTrack.post(new Runnable() {
+                    public void run() { refreshProgress(); }});
+            return;
+        }
+        double frac = downloadTotal > 0
+            ? Math.min(1.0, (double) downloadDone / downloadTotal) : 0;
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams)
+            progressFill.getLayoutParams();
+        lp.width = (int) Math.round(trackWidth * frac);
+        progressFill.setLayoutParams(lp);
+    }
+
+    private void showInstallReady() {
+        String version = readyVersion();
+        LinearLayout modal = modal("Atualização pronta",
+            "A versão " + version + " já baixou e foi conferida. "
+            + "Toque em Instalar agora e confirme na tela do "
+            + "aparelho. Suas coisas continuam salvas.");
+        modal.addView(button("Instalar agora", true,
+            new View.OnClickListener() {
+            public void onClick(View v) { tryInstall(); }
+        }), a.lpM(-1, -2, 0, 26, 0, 0));
+        modal.addView(button("Instalar depois", false,
+            new View.OnClickListener() {
+            public void onClick(View v) { a.closeOverlay(); }
+        }), a.lpM(-1, -2, 0, 12, 0, 0));
+        present(modal, "update-install");
+    }
+
+    private void showPermission() {
+        LinearLayout modal = modal("Falta uma permissão do aparelho",
+            "Para instalar a atualização, o aparelho pede sua "
+            + "permissão para o Lil Hub instalar aplicativos.\n\n"
+            + "Toque em Abrir permissão, ligue a opção para o "
+            + "Lil Hub e volte aqui: a tela de instalar aparece "
+            + "de novo sozinha.");
+        modal.addView(button("Abrir permissão", true,
+            new View.OnClickListener() {
+            public void onClick(View v) { openInstallPermission(); }
+        }), a.lpM(-1, -2, 0, 26, 0, 0));
+        modal.addView(button("Já permiti, instalar agora", false,
+            new View.OnClickListener() {
+            public void onClick(View v) {
+                if (canInstall()) tryInstall();
+                else a.toast("Ainda falta ligar a permissão "
+                    + "para o Lil Hub.");
+            }
+        }), a.lpM(-1, -2, 0, 12, 0, 0));
+        modal.addView(button("Voltar", false, new View.OnClickListener() {
+            public void onClick(View v) { showInstallReady(); }
+        }), a.lpM(-1, -2, 0, 12, 0, 0));
+        present(modal, "update-permission");
     }
 
     private void showInfo(String title, String body) {
@@ -219,7 +638,28 @@ class UpdateChecker {
         modal.addView(button("Fechar", true, new View.OnClickListener() {
             public void onClick(View v) { a.closeOverlay(); }
         }), a.lpM(-1, -2, 0, 26, 0, 0));
-        present(modal);
+        present(modal, "update");
+    }
+
+    private void showError(String title, String body,
+            final Runnable retry) {
+        LinearLayout modal = modal(title, body);
+        if (retry != null) {
+            modal.addView(button("Tentar de novo", true,
+                new View.OnClickListener() {
+                public void onClick(View v) { retry.run(); }
+            }), a.lpM(-1, -2, 0, 26, 0, 0));
+            modal.addView(button("Fechar", false,
+                new View.OnClickListener() {
+                public void onClick(View v) { a.closeOverlay(); }
+            }), a.lpM(-1, -2, 0, 12, 0, 0));
+        } else {
+            modal.addView(button("Fechar", true,
+                new View.OnClickListener() {
+                public void onClick(View v) { a.closeOverlay(); }
+            }), a.lpM(-1, -2, 0, 26, 0, 0));
+        }
+        present(modal, "update-error");
     }
 
     private LinearLayout modal(String title, String body) {
@@ -245,7 +685,7 @@ class UpdateChecker {
         return b;
     }
 
-    private void present(LinearLayout modal) {
+    private void present(LinearLayout modal, String kind) {
         FrameLayout fr = new FrameLayout(a);
         fr.setBackgroundColor(0xCC000000);
         FrameLayout.LayoutParams mp = new FrameLayout.LayoutParams(
@@ -253,27 +693,20 @@ class UpdateChecker {
         if (a.PHONE) mp.setMargins(a.s(36), 0, a.s(36), 0);
         mp.gravity = Gravity.CENTER;
         fr.addView(modal, mp);
-        a.overlayKind = "update";
+        a.overlayKind = kind;
         a.showOverlay(fr);
-        // Foco nasce no primeiro botao (Atualizar agora / Fechar).
+        // Foco nasce no primeiro botao (D-pad alcanca todos).
         final View first = a.firstFocusable(modal);
         if (first != null) a.ui.post(new Runnable() { public void run() {
             first.requestFocus();
         }});
     }
 
-    private void openDownload(String url) {
-        try {
-            a.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
-        } catch (Throwable e) {
-            a.toast("Não consegui abrir o download. Abra no navegador: "
-                + RELEASES_PAGE);
-        }
-    }
-
     // ---------- rede / leitura da versao publicada ----------
     private Release fetchLatest() throws Exception {
-        HttpURLConnection c = (HttpURLConnection) new URL(NetGuard.secure(LATEST_URL)).openConnection();
+        HttpURLConnection c = (HttpURLConnection)
+            new URL(NetGuard.secure(UpdateEndpoint.LATEST_URL))
+                .openConnection();
         c.setConnectTimeout(8000);
         c.setReadTimeout(10000);
         c.setRequestProperty("Accept", "application/vnd.github+json");
@@ -285,100 +718,18 @@ class UpdateChecker {
         String line;
         while ((line = r.readLine()) != null) sb.append(line).append('\n');
         r.close();
-        JSONObject o = new JSONObject(sb.toString());
-        if (o.optBoolean("draft") || o.optBoolean("prerelease")) return null;
+        UpdateCore.Manifest m = UpdateCore.parseManifest(sb.toString());
+        if (m.draft || m.prerelease || m.version.isEmpty()) return null;
         Release rel = new Release();
-        rel.version = cleanVersion(o.optString("tag_name"));
-        if (rel.version.isEmpty()) return null;
-        rel.pageUrl = o.optString("html_url");
-        if (rel.pageUrl.isEmpty()) rel.pageUrl = RELEASES_PAGE;
-        rel.downloadUrl = pickDownload(o.optJSONArray("assets"), rel.pageUrl);
-        rel.notes = cleanNotes(o.optString("body"));
-        return rel;
-    }
-
-    /** Arquivo certo para este aparelho; sem arquivo, a pagina. */
-    private String pickDownload(JSONArray assets, String pageUrl) {
-        if (assets == null) return pageUrl;
+        rel.version = m.version;
+        rel.notes = m.notes;
         boolean phone = a.getPackageName().endsWith(".phone") || a.PHONE;
-        // Edicao Android TV Segura baixa o APK dela, nunca o da
-        // TV normal (pacote diferente, nao instala por cima).
-        String exact = Edition.SECURE_ONLY ? "lilhub-androidtv-segura.apk"
-            : phone ? "lilhub-celular.apk" : "lilhub-tv.apk";
-        String word = Edition.SECURE_ONLY ? "androidtv"
-            : phone ? "celular" : "tv";
-        String otherWord = phone ? "tv" : "celular";
-        String byWord = "", onlyApk = "";
-        int apkCount = 0;
-        for (int i = 0; i < assets.length(); i++) {
-            JSONObject asset = assets.optJSONObject(i);
-            if (asset == null) continue;
-            String name = asset.optString("name").toLowerCase(Locale.ROOT);
-            String url = asset.optString("browser_download_url");
-            if (!name.endsWith(".apk") || url.isEmpty()) continue;
-            apkCount++;
-            onlyApk = url;
-            if (name.equals(exact)) return url;
-            if (name.contains(word) && !name.contains(otherWord)) byWord = url;
+        UpdateCore.Asset asset = UpdateCore.pickAsset(
+            m, Edition.SECURE_ONLY, phone);
+        if (asset != null) {
+            rel.downloadUrl = asset.url;
+            rel.size = asset.size;
         }
-        if (!byWord.isEmpty()) return byWord;
-        if (apkCount == 1) return onlyApk;
-        return pageUrl;
-    }
-
-    static String cleanVersion(String tag) {
-        if (tag == null) return "";
-        String v = tag.trim();
-        if (v.startsWith("v") || v.startsWith("V")) v = v.substring(1);
-        int cut = v.length();
-        for (int i = 0; i < v.length(); i++) {
-            char ch = v.charAt(i);
-            if (!(Character.isDigit(ch) || ch == '.')) { cut = i; break; }
-        }
-        v = v.substring(0, cut);
-        while (v.endsWith(".")) v = v.substring(0, v.length() - 1);
-        return v;
-    }
-
-    /** >0 se x e mais nova que y, 0 se iguais, <0 se mais velha. */
-    static int compareVersions(String x, String y) {
-        int[] a = parts(cleanVersion(x)), b = parts(cleanVersion(y));
-        for (int i = 0; i < Math.max(a.length, b.length); i++) {
-            int av = i < a.length ? a[i] : 0;
-            int bv = i < b.length ? b[i] : 0;
-            if (av != bv) return av < bv ? -1 : 1;
-        }
-        return 0;
-    }
-
-    private static int[] parts(String v) {
-        if (v.isEmpty()) return new int[0];
-        String[] raw = v.split("\\.");
-        int[] out = new int[raw.length];
-        for (int i = 0; i < raw.length; i++) {
-            try { out[i] = Integer.parseInt(raw[i]); }
-            catch (NumberFormatException e) { out[i] = 0; }
-        }
-        return out;
-    }
-
-    /** Resumo das novidades sem marcacao, curto e legivel. */
-    private String cleanNotes(String body) {
-        if (body == null) return "";
-        StringBuilder out = new StringBuilder();
-        for (String raw : body.split("\n")) {
-            String line = raw.trim()
-                .replaceAll("^#+\\s*", "")
-                .replaceAll("^[-*]\\s+", "• ")
-                .replace("**", "").replace("__", "").replace("`", "")
-                .trim();
-            if (line.isEmpty()) continue;
-            if (out.length() > 0) out.append('\n');
-            out.append(line);
-            if (out.length() > 320) break;
-        }
-        String notes = out.toString().trim();
-        if (notes.length() > 360) notes = notes.substring(0, 357).trim() + "…";
-        return notes;
+        return rel;
     }
 }

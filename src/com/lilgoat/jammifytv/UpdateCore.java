@@ -1,0 +1,511 @@
+package com.lilgoat.jammifytv;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * Nucleo da atualizacao dentro do app (item 13, 19/12/2026),
+ * sem nenhuma dependencia de Android: manifesto da versao nova,
+ * escolha do arquivo certo da edicao, download em segundo plano
+ * com progresso e cancelamento, conferencia do APK baixado
+ * (pacote, versao maior, mesma assinatura) e a especificacao da
+ * intent do instalador do sistema.
+ *
+ * Ser puro Java e proposital: o harness de prova
+ * (tools/prova-item13/) compila esta classe na JVM comum e
+ * exercita cada elo contra um servidor local, sem publicar
+ * nada. A parte Android (telas, PackageManager, FileProvider)
+ * vive em UpdateChecker e usa exatamente estas funcoes.
+ */
+final class UpdateCore {
+    private UpdateCore() {}
+
+    static final String APK_MIME =
+        "application/vnd.android.package-archive";
+    // Mesmos valores das constantes do Android, para a spec da
+    // intent poder ser conferida fora do aparelho.
+    static final String ACTION_VIEW = "android.intent.action.VIEW";
+    static final int FLAG_GRANT_READ_URI_PERMISSION = 0x00000001;
+    static final int FLAG_ACTIVITY_NEW_TASK = 0x10000000;
+
+    interface Progress { void onProgress(long done, long total); }
+    interface Cancel { boolean cancelled(); }
+
+    /** Transporte HTTP. No app e o HttpURLConnection da
+     *  plataforma (HttpTransport); o harness de prova injeta um
+     *  transporte local com a mesma semantica (redirect,
+     *  tamanho, fluxo em blocos), porque o ambiente de build
+     *  bloqueia TCP direto do binario Java. */
+    interface Transport { Response open(String url) throws IOException; }
+
+    static class Response {
+        int code = 0;
+        String location = null;
+        long contentLength = -1;
+        InputStream body = null;
+        void close() {
+            try { if (body != null) body.close(); }
+            catch (IOException ignored) {}
+        }
+    }
+
+    static final class HttpTransport implements Transport {
+        public Response open(String url) throws IOException {
+            HttpURLConnection c = (HttpURLConnection)
+                new URL(url).openConnection();
+            c.setInstanceFollowRedirects(false);
+            c.setConnectTimeout(10000);
+            c.setReadTimeout(30000);
+            c.setRequestProperty("User-Agent", "LilHub-Update");
+            c.setRequestProperty("Accept", "application/octet-stream");
+            Response r = new Response();
+            r.code = c.getResponseCode();
+            r.location = c.getHeaderField("Location");
+            r.contentLength = c.getContentLengthLong();
+            if (r.code == 200) {
+                final InputStream in = c.getInputStream();
+                r.body = new InputStream() {
+                    public int read() throws IOException {
+                        return in.read();
+                    }
+                    public int read(byte[] b, int off, int len)
+                            throws IOException {
+                        return in.read(b, off, len);
+                    }
+                    public void close() throws IOException {
+                        in.close();
+                        c.disconnect();
+                    }
+                };
+            } else {
+                c.disconnect();
+            }
+            return r;
+        }
+    }
+    /** Reescreve cada URL (e cada redirect) antes de conectar;
+     *  no Android e o NetGuard.secure (Segura forca HTTPS). */
+    interface Rewriter { String rewrite(String url); }
+
+    static final class CancelledException extends IOException {
+        CancelledException() { super("cancelado"); }
+    }
+
+    static class Asset {
+        String name = "";
+        String url = "";
+        long size = -1;
+    }
+
+    static class Manifest {
+        String version = "";   // sem o "v" da frente
+        String notes = "";     // resumo curto, ja limpo
+        boolean draft = false;
+        boolean prerelease = false;
+        final List<Asset> assets = new ArrayList<Asset>();
+    }
+
+    static class VerifyResult {
+        final boolean ok;
+        /** ok | unreadable | package | code | signature */
+        final String reason;
+        VerifyResult(boolean ok, String reason) {
+            this.ok = ok; this.reason = reason;
+        }
+    }
+
+    static class IntentSpec {
+        String action = "";
+        String uri = "";
+        String mime = "";
+        int flags = 0;
+    }
+
+    // ---------- versoes ----------
+    static String cleanVersion(String tag) {
+        if (tag == null) return "";
+        String v = tag.trim();
+        if (v.startsWith("v") || v.startsWith("V")) v = v.substring(1);
+        int cut = v.length();
+        for (int i = 0; i < v.length(); i++) {
+            char ch = v.charAt(i);
+            if (!(Character.isDigit(ch) || ch == '.')) { cut = i; break; }
+        }
+        v = v.substring(0, cut);
+        while (v.endsWith(".")) v = v.substring(0, v.length() - 1);
+        return v;
+    }
+
+    /** >0 se x e mais nova que y, 0 se iguais, <0 se mais velha. */
+    static int compareVersions(String x, String y) {
+        int[] a = parts(cleanVersion(x)), b = parts(cleanVersion(y));
+        for (int i = 0; i < Math.max(a.length, b.length); i++) {
+            int av = i < a.length ? a[i] : 0;
+            int bv = i < b.length ? b[i] : 0;
+            if (av != bv) return av < bv ? -1 : 1;
+        }
+        return 0;
+    }
+
+    private static int[] parts(String v) {
+        if (v.isEmpty()) return new int[0];
+        String[] raw = v.split("\\.");
+        int[] out = new int[raw.length];
+        for (int i = 0; i < raw.length; i++) {
+            try { out[i] = Integer.parseInt(raw[i]); }
+            catch (NumberFormatException e) { out[i] = 0; }
+        }
+        return out;
+    }
+
+    // ---------- arquivo certo da edicao ----------
+    /** Nome esperado do APK desta edicao na versao publicada. */
+    static String expectedAssetName(boolean secureOnly, boolean phone) {
+        if (secureOnly) return "lilhub-androidtv-segura.apk";
+        return phone ? "lilhub-celular.apk" : "lilhub-tv.apk";
+    }
+
+    /**
+     * Escolhe o APK desta edicao. Edicao errada nunca entra:
+     * Segura so aceita o arquivo dela; TV/celular nunca pegam o
+     * da Segura (pacote diferente, nao instala por cima). Sem
+     * arquivo certo devolve null (o app avisa e oferece tentar
+     * de novo; nunca abre navegador).
+     */
+    static Asset pickAsset(Manifest m, boolean secureOnly, boolean phone) {
+        if (m == null) return null;
+        String exact = expectedAssetName(secureOnly, phone);
+        String word = secureOnly ? "androidtv" : phone ? "celular" : "tv";
+        Asset byWord = null, onlyApk = null;
+        int apkCount = 0;
+        for (Asset asset : m.assets) {
+            String name = asset.name.toLowerCase(Locale.ROOT);
+            if (!name.endsWith(".apk") || asset.url.isEmpty()) continue;
+            boolean seguraFile = name.contains("androidtv")
+                || name.contains("segura");
+            if (secureOnly != seguraFile) continue;
+            apkCount++;
+            onlyApk = asset;
+            if (name.equals(exact)) return asset;
+            if (name.contains(word)
+                    && (phone || !name.contains("celular"))
+                    && (!phone || !name.contains("tv")))
+                byWord = asset;
+        }
+        if (byWord != null) return byWord;
+        if (apkCount == 1) return onlyApk;
+        return null;
+    }
+
+    // ---------- manifesto (JSON da versao publicada) ----------
+    static Manifest parseManifest(String json) throws IOException {
+        Object root = new Json(json).parse();
+        if (!(root instanceof Map)) throw new IOException("manifesto");
+        Map<?, ?> o = (Map<?, ?>) root;
+        Manifest m = new Manifest();
+        m.version = cleanVersion(str(o.get("tag_name")));
+        m.draft = Boolean.TRUE.equals(o.get("draft"));
+        m.prerelease = Boolean.TRUE.equals(o.get("prerelease"));
+        m.notes = cleanNotes(str(o.get("body")));
+        Object assets = o.get("assets");
+        if (assets instanceof List) {
+            for (Object item : (List<?>) assets) {
+                if (!(item instanceof Map)) continue;
+                Map<?, ?> a = (Map<?, ?>) item;
+                Asset asset = new Asset();
+                asset.name = str(a.get("name"));
+                asset.url = str(a.get("browser_download_url"));
+                Object size = a.get("size");
+                if (size instanceof Number)
+                    asset.size = ((Number) size).longValue();
+                m.assets.add(asset);
+            }
+        }
+        return m;
+    }
+
+    private static String str(Object v) {
+        return v instanceof String ? (String) v : "";
+    }
+
+    /** Resumo das novidades sem marcacao, curto e legivel. */
+    static String cleanNotes(String body) {
+        if (body == null) return "";
+        StringBuilder out = new StringBuilder();
+        for (String raw : body.split("\n")) {
+            String line = raw.trim()
+                .replaceAll("^#+\\s*", "")
+                .replaceAll("^[-*]\\s+", "• ")
+                .replace("**", "").replace("__", "").replace("`", "")
+                .trim();
+            if (line.isEmpty()) continue;
+            if (out.length() > 0) out.append('\n');
+            out.append(line);
+            if (out.length() > 320) break;
+        }
+        String notes = out.toString().trim();
+        if (notes.length() > 360) notes = notes.substring(0, 357).trim() + "…";
+        return notes;
+    }
+
+    // ---------- download em segundo plano ----------
+    /**
+     * Baixa url para dest (via arquivo .part, renomeado so no
+     * fim: APK pela metade nunca parece pronto). Segue redirects
+     * manualmente para o Rewriter valer em cada salto (o arquivo
+     * publicado redireciona para outro host HTTPS). Progresso a
+     * cada bloco; cancelamento apaga o parcial. Se expectedSize
+     * > 0, tamanho final diferente e erro.
+     */
+    static long download(String url, File dest, long expectedSize,
+            Progress progress, Cancel cancel, Rewriter rewriter)
+            throws IOException {
+        return download(url, dest, expectedSize, progress, cancel,
+            rewriter, new HttpTransport());
+    }
+
+    static long download(String url, File dest, long expectedSize,
+            Progress progress, Cancel cancel, Rewriter rewriter,
+            Transport transport) throws IOException {
+        File part = new File(dest.getParentFile(), dest.getName() + ".part");
+        File parent = dest.getParentFile();
+        if (parent != null && !parent.exists()) parent.mkdirs();
+        String current = url;
+        for (int hop = 0; hop <= 5; hop++) {
+            if (cancel != null && cancel.cancelled())
+                throw new CancelledException();
+            String target = rewriter != null ? rewriter.rewrite(current)
+                : current;
+            Response resp = transport.open(target);
+            int code = resp.code;
+            if (code == 301 || code == 302 || code == 303
+                    || code == 307 || code == 308) {
+                String loc = resp.location;
+                resp.close();
+                if (loc == null || loc.isEmpty())
+                    throw new IOException("redirect sem destino");
+                current = new URL(new URL(target), loc).toString();
+                continue;
+            }
+            if (code != 200) {
+                resp.close();
+                throw new IOException("http " + code);
+            }
+            long total = resp.contentLength;
+            if (total <= 0) total = expectedSize;
+            long done = 0;
+            InputStream in = resp.body;
+            OutputStream out = new FileOutputStream(part);
+            try {
+                byte[] buf = new byte[64 * 1024];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    if (cancel != null && cancel.cancelled())
+                        throw new CancelledException();
+                    out.write(buf, 0, n);
+                    done += n;
+                    if (progress != null) progress.onProgress(done, total);
+                }
+            } catch (IOException e) {
+                try { out.close(); } catch (IOException ignored) {}
+                resp.close();
+                part.delete();
+                throw e;
+            }
+            out.close();
+            resp.close();
+            if (expectedSize > 0 && done != expectedSize) {
+                part.delete();
+                throw new IOException("tamanho " + done
+                    + " != esperado " + expectedSize);
+            }
+            if (dest.exists()) dest.delete();
+            if (!part.renameTo(dest)) {
+                part.delete();
+                throw new IOException("nao consegui guardar o arquivo");
+            }
+            return done;
+        }
+        throw new IOException("redirects demais");
+    }
+
+    // ---------- conferencia antes de instalar ----------
+    /**
+     * So instala se for o mesmo app (pacote da edicao), versao
+     * maior que a instalada e assinado com a mesma chave do app
+     * instalado. Certificados comparados como conjunto de
+     * impressoes SHA-256 (hex minusculo).
+     */
+    static VerifyResult verify(String expectedPackage, long installedCode,
+            String archivePackage, long archiveCode,
+            Set<String> installedCerts, Set<String> archiveCerts) {
+        if (archivePackage == null || archivePackage.isEmpty()
+                || archiveCode <= 0)
+            return new VerifyResult(false, "unreadable");
+        if (!archivePackage.equals(expectedPackage))
+            return new VerifyResult(false, "package");
+        if (archiveCode <= installedCode)
+            return new VerifyResult(false, "code");
+        if (installedCerts == null || archiveCerts == null
+                || installedCerts.isEmpty() || archiveCerts.isEmpty()
+                || !installedCerts.equals(archiveCerts))
+            return new VerifyResult(false, "signature");
+        return new VerifyResult(true, "ok");
+    }
+
+    // ---------- intent do instalador ----------
+    /**
+     * O que o Android monta para chamar o instalador do sistema:
+     * ACTION_VIEW sobre URI content:// do FileProvider, MIME de
+     * APK, permissao de leitura temporaria para o instalador.
+     */
+    static IntentSpec installIntentSpec(String authority, String fileName) {
+        IntentSpec s = new IntentSpec();
+        s.action = ACTION_VIEW;
+        s.uri = "content://" + authority + "/updates/" + fileName;
+        s.mime = APK_MIME;
+        s.flags = FLAG_GRANT_READ_URI_PERMISSION
+            | FLAG_ACTIVITY_NEW_TASK;
+        return s;
+    }
+
+    static String sha256Hex(File f) throws IOException {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            InputStream in = new FileInputStream(f);
+            byte[] buf = new byte[64 * 1024];
+            int n;
+            while ((n = in.read(buf)) > 0) md.update(buf, 0, n);
+            in.close();
+            return hex(md.digest());
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IOException(e);
+        }
+    }
+
+    static String hex(byte[] bytes) {
+        StringBuilder sb = new StringBuilder(bytes.length * 2);
+        for (byte b : bytes)
+            sb.append(String.format(Locale.ROOT, "%02x", b & 0xff));
+        return sb.toString();
+    }
+
+    // ---------- JSON minimo (objeto/lista/texto/numero/bool) ----------
+    private static final class Json {
+        private final String s;
+        private int i;
+        Json(String s) { this.s = s == null ? "" : s; }
+
+        Object parse() throws IOException {
+            Object v = value();
+            ws();
+            if (i != s.length()) throw new IOException("json: sobra");
+            return v;
+        }
+
+        private void ws() {
+            while (i < s.length() && s.charAt(i) <= ' ') i++;
+        }
+
+        private Object value() throws IOException {
+            ws();
+            if (i >= s.length()) throw new IOException("json: fim");
+            char c = s.charAt(i);
+            if (c == '{') return object();
+            if (c == '[') return array();
+            if (c == '"') return string();
+            if (s.startsWith("true", i)) { i += 4; return Boolean.TRUE; }
+            if (s.startsWith("false", i)) { i += 5; return Boolean.FALSE; }
+            if (s.startsWith("null", i)) { i += 4; return null; }
+            return number();
+        }
+
+        private Map<String, Object> object() throws IOException {
+            Map<String, Object> map = new LinkedHashMap<String, Object>();
+            i++; ws();
+            if (i < s.length() && s.charAt(i) == '}') { i++; return map; }
+            while (true) {
+                ws();
+                String key = string();
+                ws();
+                if (i >= s.length() || s.charAt(i) != ':')
+                    throw new IOException("json: ':'");
+                i++;
+                map.put(key, value());
+                ws();
+                if (i >= s.length()) throw new IOException("json: '}'");
+                char c = s.charAt(i++);
+                if (c == '}') return map;
+                if (c != ',') throw new IOException("json: ','");
+            }
+        }
+
+        private List<Object> array() throws IOException {
+            List<Object> list = new ArrayList<Object>();
+            i++; ws();
+            if (i < s.length() && s.charAt(i) == ']') { i++; return list; }
+            while (true) {
+                list.add(value());
+                ws();
+                if (i >= s.length()) throw new IOException("json: ']'");
+                char c = s.charAt(i++);
+                if (c == ']') return list;
+                if (c != ',') throw new IOException("json: ','");
+            }
+        }
+
+        private String string() throws IOException {
+            if (i >= s.length() || s.charAt(i) != '"')
+                throw new IOException("json: texto");
+            i++;
+            StringBuilder sb = new StringBuilder();
+            while (i < s.length()) {
+                char c = s.charAt(i++);
+                if (c == '"') return sb.toString();
+                if (c == '\\' && i < s.length()) {
+                    char e = s.charAt(i++);
+                    switch (e) {
+                        case 'n': sb.append('\n'); break;
+                        case 't': sb.append('\t'); break;
+                        case 'r': sb.append('\r'); break;
+                        case 'b': sb.append('\b'); break;
+                        case 'f': sb.append('\f'); break;
+                        case 'u':
+                            if (i + 4 > s.length())
+                                throw new IOException("json: \\u");
+                            sb.append((char) Integer.parseInt(
+                                s.substring(i, i + 4), 16));
+                            i += 4;
+                            break;
+                        default: sb.append(e);
+                    }
+                } else sb.append(c);
+            }
+            throw new IOException("json: texto sem fim");
+        }
+
+        private Number number() throws IOException {
+            int start = i;
+            while (i < s.length()
+                    && "-+0123456789.eE".indexOf(s.charAt(i)) >= 0) i++;
+            if (start == i) throw new IOException("json: valor");
+            try { return Double.parseDouble(s.substring(start, i)); }
+            catch (NumberFormatException e) {
+                throw new IOException("json: numero");
+            }
+        }
+    }
+}

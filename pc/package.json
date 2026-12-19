@@ -1,6 +1,6 @@
 {
   "name": "lil-hub-pc",
-  "version": "2.0.9",
+  "version": "2.0.19",
   "description": "Lil Hub para PC (Windows e Linux): filmes, series, doramas, musica e TV ao vivo",
   "main": "main.js",
   "author": "Lil Goat",
@@ -9,13 +9,64 @@
     "start": "electron .",
     "pack:linux": "electron-packager . LilHub --platform=linux --arch=x64 --out=dist --overwrite --icon=icon.png --ignore='^/dist' --ignore='^/data.json' --ignore='^/test-pc.js'",
     "pack:win": "electron-packager . LilHub --platform=win32 --arch=x64 --out=dist --overwrite --icon=icon.ico --ignore='^/dist' --ignore='^/data.json' --ignore='^/test-pc.js'",
-    "test": "node test-pc.js"
+    "test": "node test-pc.js",
+    "dist:linux": "electron-builder --linux AppImage deb --x64",
+    "dist:win": "electron-builder --win nsis --x64"
   },
   "dependencies": {
     "hls.js": "^1.7.5"
   },
   "devDependencies": {
     "@electron/packager": "^18.4.4",
-    "electron": "^35.7.5"
-  }
+    "electron": "^35.7.5",
+    "electron-builder": "^26.18.0"
+  },
+  "build": {
+    "appId": "com.lilgoat.lilhub.pc",
+    "productName": "Lil Hub",
+    "directories": {
+      "output": "dist-installer"
+    },
+    "files": [
+      "**/*",
+      "!dist/**",
+      "!dist-installer/**",
+      "!data.json",
+      "!test-pc.js",
+      "!package-lock.json"
+    ],
+    "asar": true,
+    "win": {
+      "target": "nsis",
+      "icon": "icon.ico",
+      "artifactName": "LilHub-PC-Windows-Setup.${ext}",
+      "signAndEditExecutable": false
+    },
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": false,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Lil Hub"
+    },
+    "linux": {
+      "target": [
+        "AppImage",
+        "deb"
+      ],
+      "icon": "icon.png",
+      "category": "AudioVideo",
+      "artifactName": "LilHub-PC-Linux.${ext}",
+      "executableName": "lil-hub",
+      "maintainer": "Lil Goat"
+    },
+    "deb": {
+      "artifactName": "LilHub-PC-Linux.${ext}"
+    },
+    "appImage": {
+      "artifactName": "LilHub-PC-Linux.${ext}"
+    }
+  },
+  "homepage": "https://github.com/robyy2k/lil-hub"
 }

@@ -5,7 +5,9 @@ import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.RectF;
+import android.view.Gravity;
 import android.view.View;
+import android.widget.TextView;
 
 /**
  * Icones do player desenhados de verdade (vetor em Canvas), no
@@ -35,12 +37,22 @@ public class PlayerIcon extends View {
     public String getKind() { return kind; }
     public void setColor(int color) { this.color = color; invalidate(); }
 
+    // Sem isto, wrap_content herdava o tamanho maximo do pai
+    // (View.getDefaultSize em AT_MOST) e o icone virava uma
+    // mancha gigante no card, empurrando nome/descricao pra fora.
+    @Override protected void onMeasure(int wSpec, int hSpec) {
+        int def = Math.round(28 * getResources()
+            .getDisplayMetrics().density);
+        setMeasuredDimension(resolveSize(def, wSpec),
+            resolveSize(def, hSpec));
+    }
+
     @Override protected void onDraw(Canvas c) {
         super.onDraw(c);
         float size = Math.min(getWidth(), getHeight());
         if (size <= 0) return;
         // Icone ocupa ~72% da celula, centrado; grade 24x24.
-        float box = size * 0.72f;
+        float box = size * 0.82f;
         float ox = (getWidth() - box) / 2f;
         float oy = (getHeight() - box) / 2f;
         float u = box / 24f;
@@ -58,10 +70,11 @@ public class PlayerIcon extends View {
             c.drawRoundRect(new RectF(3, 13.5f, 6.5f, 19.5f), 1.7f, 1.7f, stroke);
             c.drawRoundRect(new RectF(17.5f, 13.5f, 21, 19.5f), 1.7f, 1.7f, stroke);
         } else if ("subs".equals(kind)) {     // legenda: caixa + linhas
-            c.drawRoundRect(new RectF(3, 5, 21, 19), 3, 3, stroke);
-            line(c, 6.5f, 10, 11, 10);
-            line(c, 13, 10, 17.5f, 10);
-            line(c, 6.5f, 14, 14.5f, 14);
+            c.drawRoundRect(new RectF(3.5f, 5.5f, 20.5f, 18.5f),
+                3, 3, stroke);
+            line(c, 6.8f, 10.2f, 11.2f, 10.2f);
+            line(c, 13.2f, 10.2f, 17.2f, 10.2f);
+            line(c, 6.8f, 14.2f, 14.8f, 14.2f);
         } else if ("speed".equals(kind)) {    // relogio
             c.drawCircle(12, 12, 8.5f, stroke);
             line(c, 12, 12, 12, 7.5f);
@@ -120,11 +133,12 @@ public class PlayerIcon extends View {
             c.drawArc(new RectF(6, 8, 18, 18), 0, 180, false, stroke);
             line(c, 12, 18, 12, 21);
             line(c, 8.5f, 21, 15.5f, 21);
-        } else if ("eq".equals(kind)) {       // equalizador: 3 faixas
-            line(c, 6, 4, 6, 20); line(c, 12, 4, 12, 20); line(c, 18, 4, 18, 20);
-            c.drawCircle(6, 15, 2.2f, fill);
-            c.drawCircle(12, 8, 2.2f, fill);
-            c.drawCircle(18, 12, 2.2f, fill);
+        } else if ("eq".equals(kind)) {       // ajustes: 3 sliders
+            line(c, 4, 7, 20, 7); line(c, 4, 12, 20, 12);
+            line(c, 4, 17, 20, 17);
+            c.drawCircle(15, 7, 2.4f, fill);
+            c.drawCircle(8.5f, 12, 2.4f, fill);
+            c.drawCircle(13, 17, 2.4f, fill);
         } else if ("moon".equals(kind)) {     // dormir: lua crescente
             Path p = new Path();
             p.moveTo(19.5f, 15.5f);
@@ -179,13 +193,13 @@ public class PlayerIcon extends View {
             a.cubicTo(19, 5.5f, 20.5f, 7.3f, 20.5f, 9.8f);
             a.lineTo(20.5f, 13.5f);
             c.drawPath(a, stroke);
-            poly(c, 17.8f, 11, 20.5f, 14, 23.2f, 11);
+            poly(c, 18, 11.2f, 20.5f, 13.8f, 20.5f, 10.4f);
             Path b = new Path();
             b.moveTo(17, 18.5f); b.lineTo(7.5f, 18.5f);
             b.cubicTo(5, 18.5f, 3.5f, 16.7f, 3.5f, 14.2f);
             b.lineTo(3.5f, 10.5f);
             c.drawPath(b, stroke);
-            poly(c, 0.8f, 13, 3.5f, 10, 6.2f, 13);
+            poly(c, 6, 12.8f, 3.5f, 10.2f, 3.5f, 13.6f);
         } else if ("infinity".equals(kind)) {
             Path p = new Path();
             p.moveTo(12, 12);
@@ -198,26 +212,19 @@ public class PlayerIcon extends View {
             p.cubicTo(21.8f, 15.3f, 20.8f, 17.8f, 18.7f, 17.8f);
             p.cubicTo(16.8f, 17.8f, 14.5f, 15.8f, 12, 12);
             c.drawPath(p, stroke);
-        } else if ("queue".equals(kind)) {
-            line(c, 3.5f, 6, 14.5f, 6);
-            line(c, 3.5f, 11, 14.5f, 11);
-            line(c, 3.5f, 16, 9.5f, 16);
-            Path p = new Path();
-            p.moveTo(17.5f, 10.5f); p.lineTo(17.5f, 18.2f);
-            c.drawPath(p, stroke);
-            c.drawCircle(15.2f, 18.4f, 2.3f, fill);
-            Path flag = new Path();
-            flag.moveTo(17.5f, 10.5f);
-            flag.cubicTo(19.2f, 10.8f, 20.4f, 11.8f, 20.8f, 13.4f);
-            c.drawPath(flag, stroke);
+        } else if ("queue".equals(kind)) {    // playlist: lista+play
+            line(c, 4, 6.5f, 13.5f, 6.5f);
+            line(c, 4, 11.5f, 13.5f, 11.5f);
+            line(c, 4, 16.5f, 9.5f, 16.5f);
+            triangle(c, 14.5f, 13.5f, 20.5f, 17, 14.5f, 20.5f);
         } else if ("note".equals(kind)) {
             Path p = new Path();
-            p.moveTo(9.5f, 18.2f); p.lineTo(9.5f, 5.2f);
-            p.cubicTo(12.5f, 6.2f, 15.8f, 6.8f, 19, 6.8f);
-            p.lineTo(19, 15.8f);
+            p.moveTo(10, 18); p.lineTo(10, 5.5f);
+            p.cubicTo(13, 6.8f, 15.8f, 7.4f, 18.5f, 7.4f);
+            p.lineTo(18.5f, 15.5f);
             c.drawPath(p, stroke);
-            c.drawCircle(7.2f, 18.4f, 2.4f, fill);
-            c.drawCircle(16.7f, 16f, 2.4f, fill);
+            c.drawCircle(7.6f, 18.2f, 2.5f, fill);
+            c.drawCircle(16.1f, 15.7f, 2.5f, fill);
         } else if ("wave".equals(kind)) {
             Path p = new Path();
             p.moveTo(2.5f, 12);
@@ -248,11 +255,11 @@ public class PlayerIcon extends View {
             c.drawCircle(12, 12, 3.2f, stroke);
             c.drawCircle(12, 12, 1.1f, fill);
         } else if ("user".equals(kind)) {
-            c.drawCircle(12, 8, 3.8f, stroke);
+            c.drawCircle(12, 8.2f, 3.7f, stroke);
             Path p = new Path();
-            p.moveTo(4.5f, 20.5f);
-            p.cubicTo(5.5f, 16.5f, 8.5f, 14.8f, 12, 14.8f);
-            p.cubicTo(15.5f, 14.8f, 18.5f, 16.5f, 19.5f, 20.5f);
+            p.moveTo(5, 20);
+            p.cubicTo(6, 16.4f, 8.8f, 14.9f, 12, 14.9f);
+            p.cubicTo(15.2f, 14.9f, 18, 16.4f, 19, 20);
             c.drawPath(p, stroke);
         } else if ("share".equals(kind)) {
             line(c, 12, 15.5f, 12, 4);
@@ -261,6 +268,226 @@ public class PlayerIcon extends View {
             p.moveTo(5.5f, 12.5f); p.lineTo(5.5f, 20f);
             p.lineTo(18.5f, 20f); p.lineTo(18.5f, 12.5f);
             c.drawPath(p, stroke);
+
+        } else if ("search".equals(kind)) {
+            c.drawCircle(10.5f, 10.5f, 6.5f, stroke);
+            line(c, 15.5f, 15.5f, 20.5f, 20.5f);
+        } else if ("home".equals(kind)) {
+            Path p = new Path();
+            p.moveTo(4.5f, 10.5f); p.lineTo(12, 4); p.lineTo(19.5f, 10.5f);
+            c.drawPath(p, stroke);
+            Path b = new Path();
+            b.moveTo(6.8f, 9.2f); b.lineTo(6.8f, 19.5f);
+            b.lineTo(17.2f, 19.5f); b.lineTo(17.2f, 9.2f);
+            c.drawPath(b, stroke);
+            Path d = new Path();
+            d.moveTo(10.2f, 19.5f); d.lineTo(10.2f, 14.8f);
+            d.lineTo(13.8f, 14.8f); d.lineTo(13.8f, 19.5f);
+            c.drawPath(d, stroke);
+        } else if ("film".equals(kind)) {
+            c.drawRoundRect(new RectF(4, 4.5f, 20, 19.5f), 2.5f, 2.5f, stroke);
+            line(c, 8.2f, 4.5f, 8.2f, 19.5f);
+            line(c, 15.8f, 4.5f, 15.8f, 19.5f);
+            for (float y = 7.2f; y <= 15.3f; y += 4) {
+                c.drawRoundRect(new RectF(5.3f, y, 7, y + 1.9f),
+                    0.7f, 0.7f, fill);
+                c.drawRoundRect(new RectF(17, y, 18.7f, y + 1.9f),
+                    0.7f, 0.7f, fill);
+            }
+        } else if ("tv".equals(kind)) {
+            poly(c, 8.5f, 3.8f, 12, 7.2f, 15.5f, 3.8f);
+            c.drawRoundRect(new RectF(3.5f, 7.2f, 20.5f, 18.8f),
+                2.5f, 2.5f, stroke);
+            line(c, 9.5f, 21.2f, 14.5f, 21.2f);
+        } else if ("gear".equals(kind)) {
+            // Engrenagem de verdade: 8 dentes largos + furo central.
+            Path g = new Path();
+            for (int i = 0; i < 8; i++) {
+                double a = i * Math.PI / 4 - Math.PI / 2;
+                double[] angs = {a - 0.34, a - 0.17, a + 0.17, a + 0.34};
+                float[] rads = {6.4f, 9.3f, 9.3f, 6.4f};
+                for (int j = 0; j < 4; j++) {
+                    float x = 12 + (float) (Math.cos(angs[j]) * rads[j]);
+                    float y = 12 + (float) (Math.sin(angs[j]) * rads[j]);
+                    if (i == 0 && j == 0) g.moveTo(x, y);
+                    else g.lineTo(x, y);
+                }
+            }
+            g.close();
+            c.drawPath(g, stroke);
+            c.drawCircle(12, 12, 3.1f, stroke);
+        } else if ("check".equals(kind)) {
+            poly(c, 4.5f, 12.5f, 9.5f, 17.5f, 19.5f, 6.5f);
+        } else if ("star".equals(kind) || "starFill".equals(kind)) {
+            Path p = new Path();
+            for (int i = 0; i < 10; i++) {
+                double a = -Math.PI / 2 + i * Math.PI / 5;
+                float r = i % 2 == 0 ? 9f : 3.8f;
+                float x = 12 + (float) (Math.cos(a) * r);
+                float y = 12 + (float) (Math.sin(a) * r);
+                if (i == 0) p.moveTo(x, y); else p.lineTo(x, y);
+            }
+            p.close();
+            c.drawPath(p, "starFill".equals(kind) ? fill : stroke);
+        } else if ("bell".equals(kind)) {
+            Path p = new Path();
+            p.moveTo(6, 18); p.cubicTo(7.5f, 16, 8, 14, 8, 10.5f);
+            p.cubicTo(8, 6.8f, 9.8f, 4.5f, 12, 4.5f);
+            p.cubicTo(14.2f, 4.5f, 16, 6.8f, 16, 10.5f);
+            p.cubicTo(16, 14, 16.5f, 16, 18, 18); p.close();
+            c.drawPath(p, stroke);
+            c.drawArc(new RectF(9.5f, 17.5f, 14.5f, 22), 0, 180, false, stroke);
+        } else if ("info".equals(kind)) {
+            c.drawCircle(12, 12, 8.8f, stroke);
+            c.drawCircle(12, 7.8f, 1.4f, fill);
+            line(c, 12, 11, 12, 16.8f);
+        } else if ("save".equals(kind)) {
+            Path p = new Path();
+            p.moveTo(5.5f, 4); p.lineTo(15.5f, 4); p.lineTo(19, 7.5f);
+            p.lineTo(19, 20); p.lineTo(5.5f, 20); p.close();
+            c.drawPath(p, stroke);
+            c.drawRoundRect(new RectF(8.5f, 4, 15, 9), 1, 1, stroke);
+            c.drawRoundRect(new RectF(8.5f, 14.5f, 16, 20), 1, 1, stroke);
+        } else if ("key".equals(kind)) {
+            c.drawCircle(8, 14.5f, 4.8f, stroke);
+            line(c, 11.5f, 11, 20, 3.5f);
+            line(c, 16.5f, 6.8f, 19.5f, 9.8f);
+            line(c, 13.8f, 9.2f, 16.2f, 11.6f);
+        } else if ("puzzle".equals(kind)) {   // addons: peca limpa
+            c.drawRoundRect(new RectF(4.5f, 4.5f, 19.5f, 19.5f),
+                4, 4, stroke);
+            line(c, 12, 8.5f, 12, 15.5f);
+            line(c, 8.5f, 12, 15.5f, 12);
+        } else if ("history".equals(kind)) {
+            c.drawArc(new RectF(4, 4.5f, 20, 20.5f), 55, 290, false, stroke);
+            poly(c, 3.8f, 8.5f, 4.2f, 4.2f, 8.4f, 5.2f);
+            line(c, 12, 8, 12, 12.5f); line(c, 12, 12.5f, 15.5f, 14.5f);
+        } else if ("people".equals(kind)) {   // comunidade
+            c.drawCircle(8.8f, 8.6f, 3.4f, stroke);
+            Path p = new Path();
+            p.moveTo(3.2f, 19.8f);
+            p.cubicTo(4, 16.2f, 6.2f, 14.8f, 8.8f, 14.8f);
+            p.cubicTo(11.4f, 14.8f, 13.6f, 16.2f, 14.4f, 19.8f);
+            c.drawPath(p, stroke);
+            c.drawCircle(16.8f, 9.4f, 2.8f, stroke);
+            Path q = new Path();
+            q.moveTo(15.8f, 14.9f);
+            q.cubicTo(18.4f, 15.3f, 20.2f, 17.1f, 20.8f, 19.8f);
+            c.drawPath(q, stroke);
+        } else if ("library".equals(kind)) {  // lombadas retas
+            c.drawRoundRect(new RectF(4, 4.5f, 8.6f, 19.5f), 1.4f, 1.4f, stroke);
+            c.drawRoundRect(new RectF(9.7f, 4.5f, 14.3f, 19.5f), 1.4f, 1.4f, stroke);
+            c.drawRoundRect(new RectF(15.4f, 6.5f, 20, 19.5f), 1.4f, 1.4f, stroke);
+            line(c, 4, 8.5f, 8.6f, 8.5f);
+            line(c, 9.7f, 8.5f, 14.3f, 8.5f);
+        } else if ("apps".equals(kind)) {
+            c.drawRoundRect(new RectF(4.5f, 4.5f, 10.8f, 10.8f),
+                2.2f, 2.2f, stroke);
+            c.drawRoundRect(new RectF(13.2f, 4.5f, 19.5f, 10.8f),
+                2.2f, 2.2f, stroke);
+            c.drawRoundRect(new RectF(4.5f, 13.2f, 10.8f, 19.5f),
+                2.2f, 2.2f, stroke);
+            c.drawRoundRect(new RectF(13.2f, 13.2f, 19.5f, 19.5f),
+                2.2f, 2.2f, stroke);
+        } else if ("grid".equals(kind)) {
+            c.drawRoundRect(new RectF(4, 4, 10.5f, 10.5f), 2, 2, stroke);
+            c.drawRoundRect(new RectF(13.5f, 4, 20, 10.5f), 2, 2, stroke);
+            c.drawRoundRect(new RectF(4, 13.5f, 10.5f, 20), 2, 2, stroke);
+            c.drawRoundRect(new RectF(13.5f, 13.5f, 20, 20), 2, 2, stroke);
+        } else if ("chevronUp".equals(kind)) {
+            poly(c, 5, 15.5f, 12, 8.5f, 19, 15.5f);
+        } else if ("chevronDown".equals(kind)) {
+            poly(c, 5, 8.5f, 12, 15.5f, 19, 8.5f);
+        } else if ("chevronLeft".equals(kind)) {
+            poly(c, 15.5f, 5, 8.5f, 12, 15.5f, 19);
+        } else if ("backspace".equals(kind)) {
+            Path p = new Path();
+            p.moveTo(9, 5.5f); p.lineTo(20, 5.5f);
+            p.cubicTo(21, 5.5f, 21.5f, 6.2f, 21.5f, 7.5f);
+            p.lineTo(21.5f, 16.5f);
+            p.cubicTo(21.5f, 17.8f, 21, 18.5f, 20, 18.5f);
+            p.lineTo(9, 18.5f); p.lineTo(3.5f, 12); p.close();
+            c.drawPath(p, stroke);
+            line(c, 12, 9.5f, 17, 14.5f); line(c, 17, 9.5f, 12, 14.5f);
+        } else if ("qr".equals(kind)) {
+            c.drawRoundRect(new RectF(4, 4, 10, 10), 1.5f, 1.5f, stroke);
+            c.drawRoundRect(new RectF(14, 4, 20, 10), 1.5f, 1.5f, stroke);
+            c.drawRoundRect(new RectF(4, 14, 10, 20), 1.5f, 1.5f, stroke);
+            c.drawCircle(7, 7, 1.5f, fill); c.drawCircle(17, 7, 1.5f, fill);
+            c.drawCircle(7, 17, 1.5f, fill);
+            line(c, 14, 14, 17, 14); line(c, 17, 14, 17, 17);
+            line(c, 20, 17, 20, 20); line(c, 14, 20, 17, 20);
+        } else if ("noDownload".equals(kind)) {
+            line(c, 12, 3.5f, 12, 14);
+            poly(c, 7.5f, 10, 12, 14.5f, 16.5f, 10);
+            Path p = new Path();
+            p.moveTo(5, 17.5f); p.lineTo(5, 20.5f);
+            p.lineTo(19, 20.5f); p.lineTo(19, 17.5f);
+            c.drawPath(p, stroke);
+            line(c, 4, 4, 20, 20);
+        } else if ("dot".equals(kind)) {
+            c.drawCircle(12, 12, 5.2f, fill);
+        } else if ("circle".equals(kind)) {
+            c.drawCircle(12, 12, 6.2f, stroke);
+        } else if ("external".equals(kind)) {
+            poly(c, 10, 4.5f, 19.5f, 4.5f, 19.5f, 14);
+            line(c, 19.5f, 4.5f, 11, 13);
+            Path p = new Path();
+            p.moveTo(14, 15.5f); p.lineTo(14, 19.5f); p.lineTo(5, 19.5f);
+            p.lineTo(5, 10.5f); p.lineTo(9, 10.5f);
+            c.drawPath(p, stroke);
+        } else if ("chat".equals(kind)) {
+            Path p = new Path();
+            p.moveTo(4, 5); p.lineTo(20, 5); p.lineTo(20, 15.5f);
+            p.lineTo(12, 15.5f); p.lineTo(7, 20); p.lineTo(7, 15.5f);
+            p.lineTo(4, 15.5f); p.close();
+            c.drawPath(p, stroke);
+            line(c, 7.5f, 9, 16.5f, 9); line(c, 7.5f, 12.2f, 13.5f, 12.2f);
+        } else if ("language".equals(kind)) {
+            c.drawCircle(12, 12, 8.8f, stroke);
+            c.drawArc(new RectF(7.5f, 3.2f, 16.5f, 20.8f), 90, 180, false, stroke);
+            c.drawArc(new RectF(7.5f, 3.2f, 16.5f, 20.8f), -90, 180, false, stroke);
+            line(c, 3.6f, 9, 20.4f, 9); line(c, 3.6f, 15, 20.4f, 15);
+        } else if ("car".equals(kind)) {
+            Path p = new Path();
+            p.moveTo(4, 16); p.lineTo(5.5f, 9.5f);
+            p.cubicTo(5.8f, 8, 7, 7.2f, 8.5f, 7.2f);
+            p.lineTo(15.5f, 7.2f);
+            p.cubicTo(17, 7.2f, 18.2f, 8, 18.5f, 9.5f);
+            p.lineTo(20, 16); c.drawPath(p, stroke);
+            line(c, 4, 16, 20, 16);
+            c.drawCircle(7.5f, 17.8f, 1.9f, stroke);
+            c.drawCircle(16.5f, 17.8f, 1.9f, stroke);
+        } else if ("party".equals(kind)) {
+            Path p = new Path();
+            p.moveTo(5, 19); p.lineTo(10, 8); p.lineTo(15, 13); p.close();
+            c.drawPath(p, stroke);
+            c.drawCircle(17.5f, 5.5f, 1.3f, fill);
+            c.drawCircle(20, 11, 1.3f, fill);
+            c.drawCircle(12.5f, 4, 1.3f, fill);
+            line(c, 16, 8.5f, 18.5f, 6.8f);
+        } else if ("strength".equals(kind)) {
+            Path p = new Path();
+            p.moveTo(4, 15); p.cubicTo(4, 10, 7, 7, 10.5f, 7.5f);
+            p.cubicTo(12, 5.5f, 15, 5.5f, 16.5f, 7.5f);
+            p.lineTo(20, 12); p.lineTo(17.5f, 19);
+            p.lineTo(8, 19); p.cubicTo(5.5f, 18, 4, 17, 4, 15);
+            c.drawPath(p, stroke);
+        } else if ("moodHappy".equals(kind) || "moodSad".equals(kind)
+                || "moodLove".equals(kind)) {
+            c.drawCircle(12, 12, 8.8f, stroke);
+            c.drawCircle(8.6f, 10, 1.3f, fill);
+            c.drawCircle(15.4f, 10, 1.3f, fill);
+            if ("moodSad".equals(kind))
+                c.drawArc(new RectF(7.8f, 13.5f, 16.2f, 20), 200, 140, false, stroke);
+            else
+                c.drawArc(new RectF(7.8f, 9.5f, 16.2f, 17), 25, 130, false, stroke);
+        } else if ("radioTower".equals(kind)) {
+            line(c, 12, 10, 7, 20.5f); line(c, 12, 10, 17, 20.5f);
+            line(c, 9.2f, 16, 14.8f, 16);
+            c.drawCircle(12, 8, 1.8f, fill);
+            c.drawArc(new RectF(6.5f, 2.5f, 17.5f, 13.5f), -55, 110, false, stroke);
+            c.drawArc(new RectF(6.5f, 2.5f, 17.5f, 13.5f), 125, 110, false, stroke);
         }
         c.restore();
     }
@@ -284,5 +511,126 @@ public class PlayerIcon extends View {
         Path p = new Path();
         p.moveTo(x1, y1); p.lineTo(x2, y2); p.lineTo(x3, y3); p.close();
         c.drawPath(p, fill);
+    }
+}
+
+/**
+ * Rotulo com icone proprio embutido: "{play} Assistir",
+ * "{heartFill}" (so icone) ou "Canal {chevronRight}".
+ * Substitui os glyphs/emojis de texto (que mudavam de fonte e
+ * cor por aparelho) pelo PlayerIcon desenhado, mantendo o
+ * TextView de sempre: foco, fundo, clique e setText dinamico
+ * continuam iguais. Toast/notificacao nao usam isto: texto puro.
+ */
+class IconTextView extends TextView {
+    private String iconKind;
+    private String suffixKind;
+    private PlayerIcon iconView;
+    private PlayerIcon suffixView;
+
+    IconTextView(Context ctx) { super(ctx); }
+
+    String getIconKind() { return iconKind; }
+
+    @Override public void setText(CharSequence text, BufferType type) {
+        String s = text == null ? "" : text.toString();
+        iconKind = null; suffixKind = null;
+        java.util.regex.Matcher m = java.util.regex.Pattern
+            .compile("^\\{([A-Za-z]+)\\}\\s*").matcher(s);
+        if (m.find()) { iconKind = m.group(1); s = s.substring(m.end()); }
+        m = java.util.regex.Pattern.compile("\\s*\\{([A-Za-z]+)\\}$")
+            .matcher(s);
+        if (m.find()) { suffixKind = m.group(1); s = s.substring(0, m.start()); }
+        super.setText(s, type);
+        requestLayout(); invalidate();
+    }
+
+    private float iconBox() { return getTextSize() * 1.18f; }
+    private float iconSpace() {
+        float sp = 0;
+        if (iconKind != null) sp += iconBox() + getTextSize() * 0.38f;
+        if (suffixKind != null) sp += iconBox() + getTextSize() * 0.38f;
+        return sp;
+    }
+    private boolean labelEmpty() {
+        CharSequence t = getText();
+        return t == null || t.length() == 0;
+    }
+
+    @Override protected void onMeasure(int wSpec, int hSpec) {
+        super.onMeasure(wSpec, hSpec);
+        if (iconKind == null && suffixKind == null) return;
+        int w = getMeasuredWidth(), h = getMeasuredHeight();
+        float box = iconBox();
+        if (labelEmpty()) {
+            if (MeasureSpec.getMode(wSpec) != MeasureSpec.EXACTLY)
+                w = Math.max(w, Math.round(box) + getPaddingLeft()
+                    + getPaddingRight());
+        } else if (MeasureSpec.getMode(wSpec) != MeasureSpec.EXACTLY) {
+            w += Math.round(iconSpace());
+        }
+        if (MeasureSpec.getMode(hSpec) != MeasureSpec.EXACTLY)
+            h = Math.max(h, Math.round(box) + getPaddingTop()
+                + getPaddingBottom());
+        setMeasuredDimension(w, h);
+    }
+
+    private PlayerIcon ensure(PlayerIcon v, String kind) {
+        if (v == null) v = new PlayerIcon(getContext(), kind,
+            getCurrentTextColor());
+        v.setKind(kind);
+        v.setColor(getCurrentTextColor());
+        return v;
+    }
+    private void drawIcon(Canvas c, PlayerIcon v, float left) {
+        int box = Math.round(iconBox());
+        int top = Math.round((getHeight() - box) / 2f);
+        v.layout(0, 0, box, box);
+        c.save(); c.translate(left, top); v.draw(c); c.restore();
+    }
+
+    @Override protected void onDraw(Canvas c) {
+        if (iconKind == null && suffixKind == null) {
+            super.onDraw(c); return;
+        }
+        float box = iconBox();
+        float gap = getTextSize() * 0.38f;
+        if (labelEmpty()) {
+            String kind = iconKind != null ? iconKind : suffixKind;
+            iconView = ensure(iconView, kind);
+            int hg = getGravity() & Gravity.HORIZONTAL_GRAVITY_MASK;
+            float left = hg == Gravity.CENTER_HORIZONTAL
+                ? (getWidth() - box) / 2f
+                : hg == Gravity.RIGHT
+                    ? getWidth() - getPaddingRight() - box
+                    : getPaddingLeft();
+            drawIcon(c, iconView, left);
+            return;
+        }
+        float textW = getPaint().measureText(getText().toString());
+        int hg = getGravity() & Gravity.HORIZONTAL_GRAVITY_MASK;
+        float space = iconSpace();
+        float shift = 0;
+        if (iconKind != null) shift += box + gap;
+        if (suffixKind != null) shift -= box + gap;
+        // Texto desloca metade do espaco do icone quando centrado,
+        // o espaco inteiro quando alinhado a esquerda.
+        float dx = hg == Gravity.CENTER_HORIZONTAL ? shift / 2f
+            : hg == Gravity.RIGHT ? Math.min(0, shift) : Math.max(0, shift);
+        c.save(); c.translate(dx, 0); super.onDraw(c); c.restore();
+        float textLeft;
+        if (hg == Gravity.CENTER_HORIZONTAL)
+            textLeft = (getWidth() - textW) / 2f + dx;
+        else if (hg == Gravity.RIGHT)
+            textLeft = getWidth() - getPaddingRight() - textW + dx;
+        else textLeft = getPaddingLeft() + dx;
+        if (iconKind != null) {
+            iconView = ensure(iconView, iconKind);
+            drawIcon(c, iconView, textLeft - gap - box);
+        }
+        if (suffixKind != null) {
+            suffixView = ensure(suffixView, suffixKind);
+            drawIcon(c, suffixView, textLeft + textW + gap);
+        }
     }
 }

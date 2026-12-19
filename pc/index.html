@@ -20,7 +20,7 @@
     </nav>
     <div class="side-foot">
       <button id="account-chip"></button>
-      <div class="ver">PC · <span id="ver">v2.0.7</span><br>Windows e Linux</div>
+      <div class="ver">PC · <span id="ver">v2.0.19</span><br>Windows e Linux</div>
     </div>
   </aside>
   <main id="main">
@@ -43,7 +43,7 @@
 <div id="modal" class="overlay hidden"></div>
 
 <div id="player" class="overlay hidden">
-  <video id="video"></video>
+  <video id="video" preload="auto"></video>
   <div id="player-top">
     <button id="player-close" class="pbtn" title="Voltar"></button>
     <div id="player-title"></div>
@@ -79,8 +79,8 @@
   <button id="mb-expand" class="mbtn" title="Tela cheia"></button>
   <input id="mb-vol" type="range" min="0" max="100" value="90" title="Volume">
 </footer>
-<audio id="audio-a" crossorigin="anonymous"></audio>
-<audio id="audio-b" crossorigin="anonymous"></audio>
+<audio id="audio-a" crossorigin="anonymous" preload="auto"></audio>
+<audio id="audio-b" crossorigin="anonymous" preload="auto"></audio>
 <div id="dl-pill" class="hidden"></div>
 <div id="toast" class="hidden"></div>
 
