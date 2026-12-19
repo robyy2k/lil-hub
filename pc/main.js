@@ -165,6 +165,108 @@ async function startDownload(job) {
   } finally { activeDownloads.delete(job.id); }
 }
 
+
+/* ---------- atualizacao do PC ----------
+   Botao visivel em Ajustes > Atualizacao. Consulta a release
+   publica mais recente, escolhe o instalador certo do sistema
+   (Windows Setup, Arch .pkg.tar.zst no CachyOS/Arch, AppImage
+   nos outros Linux), baixa em segundo plano com progresso e
+   abre o instalador. Manifesto lil-hub-pc-update.json na
+   release diz a versao do PC; sem ele, compara a tag com a
+   release conhecida desta versao. */
+const UPDATE_REPO = 'robyy2k/lil-hub';
+const KNOWN_RELEASE_TAG = 'v2.37.29'; // PC 2.0.19
+function isArchLinux() {
+  if (process.platform !== 'linux') return false;
+  try {
+    const osr = fs.readFileSync('/etc/os-release', 'utf8');
+    return /^(ID|ID_LIKE)=.*(arch|cachyos|manjaro|endeavouros)/mi
+      .test(osr);
+  } catch (e) { return false; }
+}
+function pickInstaller(assets) {
+  const by = re => (assets || []).find(a => re.test(a.name || ''));
+  if (process.platform === 'win32')
+    return by(/Setup\.exe$/i) || by(/Windows.*\.zip$/i);
+  if (isArchLinux())
+    return by(/\.pkg\.tar\.zst$/i) || by(/\.AppImage$/i);
+  return by(/\.AppImage$/i) || by(/\.deb$/i);
+}
+const cmpVer = (a, b) => {
+  const pa = String(a).split('.').map(Number);
+  const pb = String(b).split('.').map(Number);
+  for (let i = 0; i < 3; i++) {
+    if ((pa[i] || 0) !== (pb[i] || 0))
+      return (pa[i] || 0) - (pb[i] || 0);
+  }
+  return 0;
+};
+let updateCache = null;
+async function checkUpdate() {
+  const current = app.getVersion();
+  try {
+    const r = await netFetch('https://api.github.com/repos/'
+      + UPDATE_REPO + '/releases/latest', {
+      headers: { 'User-Agent': UA,
+        Accept: 'application/vnd.github+json' } });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const rel = await r.json();
+    const asset = pickInstaller(rel.assets);
+    let pcVersion = '';
+    const manifest = (rel.assets || []).find(a =>
+      a.name === 'lil-hub-pc-update.json');
+    if (manifest) {
+      try {
+        const m = await (await netFetch(
+          manifest.browser_download_url,
+          { headers: { 'User-Agent': UA } })).json();
+        pcVersion = String(m.pcVersion || '');
+      } catch (e) {}
+    }
+    const newer = pcVersion
+      ? cmpVer(pcVersion, current) > 0
+      : rel.tag_name !== KNOWN_RELEASE_TAG;
+    updateCache = { tag: rel.tag_name, pcVersion,
+      asset: asset ? { name: asset.name,
+        url: asset.browser_download_url,
+        size: asset.size } : null };
+    return { ok: true, current, tag: rel.tag_name, pcVersion,
+      newer: !!(newer && asset),
+      installer: asset ? asset.name : '',
+      arch: isArchLinux() };
+  } catch (e) {
+    return { ok: false, current,
+      error: 'Não consegui verificar agora. Confira a internet.' };
+  }
+}
+let updateDownloading = false;
+async function downloadUpdate() {
+  if (updateDownloading) return { ok: false, busy: true };
+  if (!updateCache || !updateCache.asset) {
+    const c = await checkUpdate();
+    if (!c.ok || !updateCache || !updateCache.asset)
+      return { ok: false, error: c.error
+        || 'Nenhum instalador encontrado pra este sistema.' };
+  }
+  updateDownloading = true;
+  try {
+    const dir = app.getPath('downloads');
+    fs.mkdirSync(dir, { recursive: true });
+    const dest = path.join(dir,
+      path.basename(updateCache.asset.name));
+    send('update-progress', { pct: 0 });
+    await downloadOne(updateCache.asset.url, dest, 1000000,
+      pct => send('update-progress', { pct }));
+    send('update-progress', { pct: 100 });
+    const err = await shell.openPath(dest);
+    return { ok: true, file: dest, opened: !err,
+      arch: isArchLinux() };
+  } catch (e) {
+    return { ok: false,
+      error: 'Download não concluído. Tenta de novo.' };
+  } finally { updateDownloading = false; }
+}
+
 function registerIpc() {
   ipcMain.handle('account-state', () => firebase.state());
   ipcMain.handle('account-login', async (_e, email, pass, register) => {
@@ -235,6 +337,8 @@ function registerIpc() {
     return true;
   });
   ipcMain.handle('app-version', () => app.getVersion());
+  ipcMain.handle('update-check', () => checkUpdate());
+  ipcMain.handle('update-download', () => downloadUpdate());
 }
 
 /* Proxy de midia da musica/clipe: mesma origem pro WebAudio

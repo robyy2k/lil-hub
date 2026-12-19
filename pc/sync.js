@@ -154,7 +154,9 @@
       albumId: s.albumId || '', artistId: s.artistId || '',
       image: s.image || s.cover || '', enc: s.enc || '',
       duration: s.duration || s.dur || 0, source: s.source || 'yt',
-      manualQueue: !!s.manualQueue, queueReason: s.queueReason || '',
+      manualQueue: !!s.manualQueue,
+      contextQueue: !!s.contextQueue,
+      queueReason: s.queueReason || '',
       viewCount: s.viewCount || 0, year: s.year || 0 };
   }
   function itemJson(it) {

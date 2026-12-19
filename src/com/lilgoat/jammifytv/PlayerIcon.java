@@ -10,14 +10,25 @@ import android.view.View;
 import android.widget.TextView;
 
 /**
- * Icones do player desenhados de verdade (vetor em Canvas), no
+ * Icones proprios desenhados de verdade (vetor em Canvas), no
  * lugar dos emotes: todos na mesma grade 24x24, mesmo traco
- * (1.9), pontas arredondadas e mesma cor — minimalistas e
- * combinando entre si. Pedido dele 16/12 vendo o player classico.
+ * fino (1.65), pontas arredondadas, respiro interno grande e
+ * mesma cor -- linguagem de SF Symbols/Lucide, nitidos do
+ * tamanho pequeno do menu ao grande do player. Traco grosso
+ * (1.9) fundia as formas em mancha no tamanho de menu
+ * (reclamacao dele 19/12); detalhe interno so entra se
+ * sobreviver ao tamanho pequeno.
  */
 public class PlayerIcon extends View {
     private String kind;
     private int color;
+    private boolean barsPlaying = false;
+    private float barsPhase = 0f;
+    public void setBarsPlaying(boolean playing) {
+        if (barsPlaying == playing) return;
+        barsPlaying = playing;
+        invalidate();
+    }
     private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
 
@@ -52,29 +63,29 @@ public class PlayerIcon extends View {
         float size = Math.min(getWidth(), getHeight());
         if (size <= 0) return;
         // Icone ocupa ~72% da celula, centrado; grade 24x24.
-        float box = size * 0.82f;
+        float box = size * 0.80f;
         float ox = (getWidth() - box) / 2f;
         float oy = (getHeight() - box) / 2f;
         float u = box / 24f;
         stroke.setColor(color);
-        stroke.setStrokeWidth(1.9f * u);
+        stroke.setStrokeWidth(1.65f * u);
         fill.setColor(color);
         c.save();
         c.translate(ox, oy);
         c.scale(u, u);
 
         if ("audio".equals(kind)) {           // fone de ouvido
-            c.drawArc(new RectF(4.5f, 4, 19.5f, 19), 180, 180, false, stroke);
-            line(c, 4.5f, 11.5f, 4.5f, 15);
-            line(c, 19.5f, 11.5f, 19.5f, 15);
-            c.drawRoundRect(new RectF(3, 13.5f, 6.5f, 19.5f), 1.7f, 1.7f, stroke);
-            c.drawRoundRect(new RectF(17.5f, 13.5f, 21, 19.5f), 1.7f, 1.7f, stroke);
-        } else if ("subs".equals(kind)) {     // legenda: caixa + linhas
-            c.drawRoundRect(new RectF(3.5f, 5.5f, 20.5f, 18.5f),
+            c.drawArc(new RectF(4.6f, 3.8f, 19.4f, 18.6f),
+                180, 180, false, stroke);
+            c.drawRoundRect(new RectF(3.2f, 13.2f, 6.6f, 19.6f),
+                1.7f, 1.7f, stroke);
+            c.drawRoundRect(new RectF(17.4f, 13.2f, 20.8f, 19.6f),
+                1.7f, 1.7f, stroke);
+        } else if ("subs".equals(kind)) {     // legenda: caixa + 2 linhas
+            c.drawRoundRect(new RectF(3.2f, 5.4f, 20.8f, 18.6f),
                 3, 3, stroke);
-            line(c, 6.8f, 10.2f, 11.2f, 10.2f);
-            line(c, 13.2f, 10.2f, 17.2f, 10.2f);
-            line(c, 6.8f, 14.2f, 14.8f, 14.2f);
+            line(c, 6.6f, 10.6f, 17.4f, 10.6f);
+            line(c, 6.6f, 14.6f, 13.4f, 14.6f);
         } else if ("speed".equals(kind)) {    // relogio
             c.drawCircle(12, 12, 8.5f, stroke);
             line(c, 12, 12, 12, 7.5f);
@@ -93,15 +104,14 @@ public class PlayerIcon extends View {
             line(c, 5.5f, 5.5f, 5.5f, 18.5f);
         } else if ("sources".equals(kind)) {  // camadas
             Path p = new Path();
-            p.moveTo(12, 3.5f); p.lineTo(20.5f, 8); p.lineTo(12, 12.5f);
-            p.lineTo(3.5f, 8); p.close();
+            p.moveTo(12, 3.8f); p.lineTo(20.5f, 8.6f);
+            p.lineTo(12, 13.4f); p.lineTo(3.5f, 8.6f); p.close();
             c.drawPath(p, stroke);
-            poly(c, 4.5f, 13, 12, 17, 19.5f, 13);
-            poly(c, 4.5f, 16.5f, 12, 20.5f, 19.5f, 16.5f);
-        } else if ("aspect".equals(kind)) {   // proporcao: retangulo 16:9
+            poly(c, 4.5f, 15.5f, 12, 19.8f, 19.5f, 15.5f);
+        } else if ("aspect".equals(kind)) {   // proporcao 16:9
             c.drawRoundRect(new RectF(3, 6, 21, 18), 2.5f, 2.5f, stroke);
-            line(c, 3, 9.5f, 6.5f, 9.5f);
-            line(c, 17.5f, 14.5f, 21, 14.5f);
+            line(c, 7.5f, 18, 7.5f, 13.5f);
+            line(c, 16.5f, 6, 16.5f, 10.5f);
         } else if ("fullscreen".equals(kind)) { // cantos
             poly(c, 4, 9, 4, 4, 9, 4);
             poly(c, 15, 4, 20, 4, 20, 9);
@@ -133,12 +143,27 @@ public class PlayerIcon extends View {
             c.drawArc(new RectF(6, 8, 18, 18), 0, 180, false, stroke);
             line(c, 12, 18, 12, 21);
             line(c, 8.5f, 21, 15.5f, 21);
+        } else if ("lyricsBubble".equals(kind)) { // balao de fala (referencia)
+            Path bp = new Path();
+            bp.moveTo(7, 4.5f); bp.lineTo(17, 4.5f);
+            bp.cubicTo(19.5f, 4.5f, 20.5f, 6.2f, 20.5f, 8.5f);
+            bp.lineTo(20.5f, 13.5f);
+            bp.cubicTo(20.5f, 15.8f, 19.5f, 17.5f, 17, 17.5f);
+            bp.lineTo(10.5f, 17.5f); bp.lineTo(6, 20.5f);
+            bp.lineTo(6.8f, 16.2f);
+            bp.cubicTo(4.6f, 15.4f, 3.5f, 14.2f, 3.5f, 12.5f);
+            bp.lineTo(3.5f, 8.5f);
+            bp.cubicTo(3.5f, 6.2f, 4.5f, 4.5f, 7, 4.5f);
+            bp.close();
+            c.drawPath(bp, stroke);
+            line(c, 7.5f, 9.2f, 16.5f, 9.2f);
+            line(c, 7.5f, 12.8f, 13.5f, 12.8f);
         } else if ("eq".equals(kind)) {       // ajustes: 3 sliders
             line(c, 4, 7, 20, 7); line(c, 4, 12, 20, 12);
             line(c, 4, 17, 20, 17);
-            c.drawCircle(15, 7, 2.4f, fill);
-            c.drawCircle(8.5f, 12, 2.4f, fill);
-            c.drawCircle(13, 17, 2.4f, fill);
+            c.drawCircle(15, 7, 2.1f, fill);
+            c.drawCircle(8.5f, 12, 2.1f, fill);
+            c.drawCircle(13, 17, 2.1f, fill);
         } else if ("moon".equals(kind)) {     // dormir: lua crescente
             Path p = new Path();
             p.moveTo(19.5f, 15.5f);
@@ -152,10 +177,32 @@ public class PlayerIcon extends View {
         } else if ("close".equals(kind)) {    // fechar: X no mesmo traco
             line(c, 6, 6, 18, 18);
             line(c, 18, 6, 6, 18);
+        } else if ("clip".equals(kind)) {     // videoclipe: tela 16:9 + play + nota
+            c.drawRoundRect(new RectF(2.8f, 5.2f, 21.2f, 18.8f),
+                3, 3, stroke);
+            triangle(c, 10.2f, 8.6f, 16.2f, 12, 10.2f, 15.4f);
+            line(c, 7.2f, 21.2f, 16.8f, 21.2f);
         } else if ("pip".equals(kind)) {      // miniatura: tela + janelinha
             c.drawRoundRect(new RectF(3, 5, 21, 19), 2.5f, 2.5f, stroke);
             c.drawRoundRect(new RectF(12.5f, 12, 18.5f, 16.5f), 1.2f, 1.2f, fill);
-        } else if ("menu".equals(kind)) {
+        } else if ("bars".equals(kind)) {
+            // Indicador de tocando: 4 barrinhas, animacao barata
+            // (120ms) so enquanto toca e esta na tela.
+            float[] base = {0.45f, 0.85f, 0.6f, 1f};
+            for (int i = 0; i < 4; i++) {
+                float h = barsPlaying
+                    ? 4f + 11f * (0.5f + 0.5f * (float) Math.sin(
+                        barsPhase + i * 1.35f)) * base[i] + 3f
+                    : 5f + 6f * base[i];
+                float x = 5f + i * 4.6f;
+                c.drawRoundRect(new RectF(x, 19f - h, x + 2.6f, 19f),
+                    1.3f, 1.3f, fill);
+            }
+            if (barsPlaying && isShown()) {
+                barsPhase += 0.55f;
+                postInvalidateDelayed(120L);
+            }
+        } else if ("menu".equals(kind) || "dotsH".equals(kind)) {
             c.drawCircle(5, 12, 1.8f, fill);
             c.drawCircle(12, 12, 1.8f, fill);
             c.drawCircle(19, 12, 1.8f, fill);
@@ -219,12 +266,12 @@ public class PlayerIcon extends View {
             triangle(c, 14.5f, 13.5f, 20.5f, 17, 14.5f, 20.5f);
         } else if ("note".equals(kind)) {
             Path p = new Path();
-            p.moveTo(10, 18); p.lineTo(10, 5.5f);
-            p.cubicTo(13, 6.8f, 15.8f, 7.4f, 18.5f, 7.4f);
-            p.lineTo(18.5f, 15.5f);
+            p.moveTo(9.6f, 17.6f); p.lineTo(9.6f, 5.2f);
+            p.cubicTo(12.4f, 6.6f, 15.4f, 7.2f, 18.2f, 7.2f);
+            p.lineTo(18.2f, 15.2f);
             c.drawPath(p, stroke);
-            c.drawCircle(7.6f, 18.2f, 2.5f, fill);
-            c.drawCircle(16.1f, 15.7f, 2.5f, fill);
+            c.drawOval(new RectF(4.6f, 15.6f, 10.2f, 19.8f), fill);
+            c.drawOval(new RectF(13.2f, 13.2f, 18.8f, 17.4f), fill);
         } else if ("wave".equals(kind)) {
             Path p = new Path();
             p.moveTo(2.5f, 12);
@@ -255,11 +302,11 @@ public class PlayerIcon extends View {
             c.drawCircle(12, 12, 3.2f, stroke);
             c.drawCircle(12, 12, 1.1f, fill);
         } else if ("user".equals(kind)) {
-            c.drawCircle(12, 8.2f, 3.7f, stroke);
+            c.drawCircle(12, 8, 3.6f, stroke);
             Path p = new Path();
-            p.moveTo(5, 20);
-            p.cubicTo(6, 16.4f, 8.8f, 14.9f, 12, 14.9f);
-            p.cubicTo(15.2f, 14.9f, 18, 16.4f, 19, 20);
+            p.moveTo(4.8f, 20.2f);
+            p.cubicTo(5.6f, 16.6f, 8.4f, 14.8f, 12, 14.8f);
+            p.cubicTo(15.6f, 14.8f, 18.4f, 16.6f, 19.2f, 20.2f);
             c.drawPath(p, stroke);
         } else if ("share".equals(kind)) {
             line(c, 12, 15.5f, 12, 4);
@@ -270,42 +317,36 @@ public class PlayerIcon extends View {
             c.drawPath(p, stroke);
 
         } else if ("search".equals(kind)) {
-            c.drawCircle(10.5f, 10.5f, 6.5f, stroke);
-            line(c, 15.5f, 15.5f, 20.5f, 20.5f);
+            c.drawCircle(10.8f, 10.8f, 6.4f, stroke);
+            line(c, 15.6f, 15.6f, 20.4f, 20.4f);
         } else if ("home".equals(kind)) {
             Path p = new Path();
-            p.moveTo(4.5f, 10.5f); p.lineTo(12, 4); p.lineTo(19.5f, 10.5f);
+            p.moveTo(4.2f, 10.8f); p.lineTo(12, 3.8f);
+            p.lineTo(19.8f, 10.8f);
+            p.moveTo(6.4f, 9.4f); p.lineTo(6.4f, 19.8f);
+            p.lineTo(17.6f, 19.8f); p.lineTo(17.6f, 9.4f);
             c.drawPath(p, stroke);
-            Path b = new Path();
-            b.moveTo(6.8f, 9.2f); b.lineTo(6.8f, 19.5f);
-            b.lineTo(17.2f, 19.5f); b.lineTo(17.2f, 9.2f);
-            c.drawPath(b, stroke);
             Path d = new Path();
-            d.moveTo(10.2f, 19.5f); d.lineTo(10.2f, 14.8f);
-            d.lineTo(13.8f, 14.8f); d.lineTo(13.8f, 19.5f);
+            d.moveTo(10.1f, 19.8f); d.lineTo(10.1f, 15);
+            d.lineTo(13.9f, 15); d.lineTo(13.9f, 19.8f);
             c.drawPath(d, stroke);
         } else if ("film".equals(kind)) {
-            c.drawRoundRect(new RectF(4, 4.5f, 20, 19.5f), 2.5f, 2.5f, stroke);
-            line(c, 8.2f, 4.5f, 8.2f, 19.5f);
-            line(c, 15.8f, 4.5f, 15.8f, 19.5f);
-            for (float y = 7.2f; y <= 15.3f; y += 4) {
-                c.drawRoundRect(new RectF(5.3f, y, 7, y + 1.9f),
-                    0.7f, 0.7f, fill);
-                c.drawRoundRect(new RectF(17, y, 18.7f, y + 1.9f),
-                    0.7f, 0.7f, fill);
-            }
+            c.drawRoundRect(new RectF(3.8f, 4.2f, 20.2f, 19.8f),
+                2.6f, 2.6f, stroke);
+            line(c, 8.2f, 4.2f, 8.2f, 19.8f);
+            line(c, 15.8f, 4.2f, 15.8f, 19.8f);
         } else if ("tv".equals(kind)) {
-            poly(c, 8.5f, 3.8f, 12, 7.2f, 15.5f, 3.8f);
-            c.drawRoundRect(new RectF(3.5f, 7.2f, 20.5f, 18.8f),
-                2.5f, 2.5f, stroke);
-            line(c, 9.5f, 21.2f, 14.5f, 21.2f);
+            c.drawRoundRect(new RectF(3.2f, 5.6f, 20.8f, 17.6f),
+                2.8f, 2.8f, stroke);
+            line(c, 12, 17.6f, 12, 20.4f);
+            line(c, 8.2f, 20.4f, 15.8f, 20.4f);
         } else if ("gear".equals(kind)) {
             // Engrenagem de verdade: 8 dentes largos + furo central.
             Path g = new Path();
-            for (int i = 0; i < 8; i++) {
-                double a = i * Math.PI / 4 - Math.PI / 2;
+            for (int i = 0; i < 6; i++) {
+                double a = i * Math.PI / 3 - Math.PI / 2;
                 double[] angs = {a - 0.34, a - 0.17, a + 0.17, a + 0.34};
-                float[] rads = {6.4f, 9.3f, 9.3f, 6.4f};
+                float[] rads = {6.8f, 9.4f, 9.4f, 6.8f};
                 for (int j = 0; j < 4; j++) {
                     float x = 12 + (float) (Math.cos(angs[j]) * rads[j]);
                     float y = 12 + (float) (Math.sin(angs[j]) * rads[j]);
@@ -343,21 +384,28 @@ public class PlayerIcon extends View {
             line(c, 12, 11, 12, 16.8f);
         } else if ("save".equals(kind)) {
             Path p = new Path();
-            p.moveTo(5.5f, 4); p.lineTo(15.5f, 4); p.lineTo(19, 7.5f);
-            p.lineTo(19, 20); p.lineTo(5.5f, 20); p.close();
+            p.moveTo(5, 3.8f); p.lineTo(15.8f, 3.8f);
+            p.lineTo(19.4f, 7.4f); p.lineTo(19.4f, 20.2f);
+            p.lineTo(5, 20.2f); p.close();
             c.drawPath(p, stroke);
-            c.drawRoundRect(new RectF(8.5f, 4, 15, 9), 1, 1, stroke);
-            c.drawRoundRect(new RectF(8.5f, 14.5f, 16, 20), 1, 1, stroke);
+            c.drawRoundRect(new RectF(8.2f, 3.8f, 15.4f, 9.2f),
+                1, 1, stroke);
+            line(c, 8.2f, 15.4f, 16.2f, 15.4f);
         } else if ("key".equals(kind)) {
-            c.drawCircle(8, 14.5f, 4.8f, stroke);
-            line(c, 11.5f, 11, 20, 3.5f);
-            line(c, 16.5f, 6.8f, 19.5f, 9.8f);
-            line(c, 13.8f, 9.2f, 16.2f, 11.6f);
-        } else if ("puzzle".equals(kind)) {   // addons: peca limpa
-            c.drawRoundRect(new RectF(4.5f, 4.5f, 19.5f, 19.5f),
-                4, 4, stroke);
-            line(c, 12, 8.5f, 12, 15.5f);
-            line(c, 8.5f, 12, 15.5f, 12);
+            c.drawCircle(7.6f, 16, 4.6f, stroke);
+            line(c, 11.2f, 12.4f, 19.8f, 3.8f);
+            line(c, 16.4f, 7.2f, 19.6f, 10.4f);
+        } else if ("puzzle".equals(kind)) {   // addons: peca de quebra-cabeca
+            Path p = new Path();
+            p.moveTo(9.5f, 4.2f);
+            p.cubicTo(9.5f, 6.4f, 10.6f, 7.4f, 12, 7.4f);
+            p.cubicTo(13.4f, 7.4f, 14.5f, 6.4f, 14.5f, 4.2f);
+            p.lineTo(19.8f, 4.2f); p.lineTo(19.8f, 9.5f);
+            p.cubicTo(17.6f, 9.5f, 16.6f, 10.6f, 16.6f, 12);
+            p.cubicTo(16.6f, 13.4f, 17.6f, 14.5f, 19.8f, 14.5f);
+            p.lineTo(19.8f, 19.8f); p.lineTo(4.2f, 19.8f);
+            p.lineTo(4.2f, 4.2f); p.close();
+            c.drawPath(p, stroke);
         } else if ("history".equals(kind)) {
             c.drawArc(new RectF(4, 4.5f, 20, 20.5f), 55, 290, false, stroke);
             poly(c, 3.8f, 8.5f, 4.2f, 4.2f, 8.4f, 5.2f);
@@ -374,12 +422,12 @@ public class PlayerIcon extends View {
             q.moveTo(15.8f, 14.9f);
             q.cubicTo(18.4f, 15.3f, 20.2f, 17.1f, 20.8f, 19.8f);
             c.drawPath(q, stroke);
-        } else if ("library".equals(kind)) {  // lombadas retas
-            c.drawRoundRect(new RectF(4, 4.5f, 8.6f, 19.5f), 1.4f, 1.4f, stroke);
-            c.drawRoundRect(new RectF(9.7f, 4.5f, 14.3f, 19.5f), 1.4f, 1.4f, stroke);
-            c.drawRoundRect(new RectF(15.4f, 6.5f, 20, 19.5f), 1.4f, 1.4f, stroke);
-            line(c, 4, 8.5f, 8.6f, 8.5f);
-            line(c, 9.7f, 8.5f, 14.3f, 8.5f);
+        } else if ("library".equals(kind)) {  // duas lombadas
+            c.drawRoundRect(new RectF(4.2f, 4.2f, 10.4f, 19.8f),
+                1.6f, 1.6f, stroke);
+            c.drawRoundRect(new RectF(13.6f, 4.2f, 19.8f, 19.8f),
+                1.6f, 1.6f, stroke);
+            line(c, 4.2f, 8.6f, 10.4f, 8.6f);
         } else if ("apps".equals(kind)) {
             c.drawRoundRect(new RectF(4.5f, 4.5f, 10.8f, 10.8f),
                 2.2f, 2.2f, stroke);
@@ -410,13 +458,16 @@ public class PlayerIcon extends View {
             c.drawPath(p, stroke);
             line(c, 12, 9.5f, 17, 14.5f); line(c, 17, 9.5f, 12, 14.5f);
         } else if ("qr".equals(kind)) {
-            c.drawRoundRect(new RectF(4, 4, 10, 10), 1.5f, 1.5f, stroke);
-            c.drawRoundRect(new RectF(14, 4, 20, 10), 1.5f, 1.5f, stroke);
-            c.drawRoundRect(new RectF(4, 14, 10, 20), 1.5f, 1.5f, stroke);
-            c.drawCircle(7, 7, 1.5f, fill); c.drawCircle(17, 7, 1.5f, fill);
-            c.drawCircle(7, 17, 1.5f, fill);
-            line(c, 14, 14, 17, 14); line(c, 17, 14, 17, 17);
-            line(c, 20, 17, 20, 20); line(c, 14, 20, 17, 20);
+            c.drawRoundRect(new RectF(3.8f, 3.8f, 10.2f, 10.2f),
+                1.6f, 1.6f, stroke);
+            c.drawRoundRect(new RectF(13.8f, 3.8f, 20.2f, 10.2f),
+                1.6f, 1.6f, stroke);
+            c.drawRoundRect(new RectF(3.8f, 13.8f, 10.2f, 20.2f),
+                1.6f, 1.6f, stroke);
+            c.drawCircle(7, 7, 1.6f, fill);
+            c.drawCircle(17, 7, 1.6f, fill);
+            c.drawCircle(7, 17, 1.6f, fill);
+            c.drawCircle(17, 17, 2.2f, fill);
         } else if ("noDownload".equals(kind)) {
             line(c, 12, 3.5f, 12, 14);
             poly(c, 7.5f, 10, 12, 14.5f, 16.5f, 10);
@@ -445,9 +496,11 @@ public class PlayerIcon extends View {
             line(c, 7.5f, 9, 16.5f, 9); line(c, 7.5f, 12.2f, 13.5f, 12.2f);
         } else if ("language".equals(kind)) {
             c.drawCircle(12, 12, 8.8f, stroke);
-            c.drawArc(new RectF(7.5f, 3.2f, 16.5f, 20.8f), 90, 180, false, stroke);
-            c.drawArc(new RectF(7.5f, 3.2f, 16.5f, 20.8f), -90, 180, false, stroke);
-            line(c, 3.6f, 9, 20.4f, 9); line(c, 3.6f, 15, 20.4f, 15);
+            c.drawArc(new RectF(7.8f, 3.2f, 16.2f, 20.8f),
+                90, 180, false, stroke);
+            c.drawArc(new RectF(7.8f, 3.2f, 16.2f, 20.8f),
+                -90, 180, false, stroke);
+            line(c, 3.8f, 12, 20.2f, 12);
         } else if ("car".equals(kind)) {
             Path p = new Path();
             p.moveTo(4, 16); p.lineTo(5.5f, 9.5f);

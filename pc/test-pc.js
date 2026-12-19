@@ -168,6 +168,80 @@ const songs = R.rankSongs([
 ], taste, { limit: 10 });
 assert.strictEqual(songs.length, 2);
 
+// fila/autoplay: conhecida so entra se parecida com a semente;
+// gosto alto de outro estilo nao abre a porta
+const seedSong = { id: 'seed', title: 'Faixa Trap',
+  artist: 'Artista Trap', artistId: 'UCtrap',
+  album: 'Album Trap', albumId: 'MPREtrap' };
+const radioPool = [
+  { id: 'r1', title: 'Parecida 1', artist: 'Artista Parecido',
+    artistId: 'UCparecido', album: '', albumId: '' },
+  { id: 'r2', title: 'Parecida 2', artist: 'Outro Parecido',
+    artistId: 'UCoutro', album: '', albumId: '' },
+];
+const highTaste = { artists: { 'Artista Sertanejo': 30,
+  'Artista Parecido': 1 } };
+const knownOtherStyle = { id: 'k1', title: 'Modao Curtido',
+  artist: 'Artista Sertanejo', artistId: 'UCsertanejo',
+  album: 'Album Sertanejo', albumId: 'MPREsertanejo' };
+assert.ok(R.scoreSong(highTaste, knownOtherStyle) > 1.5);
+assert.strictEqual(
+  R.queueKnownReason(knownOtherStyle, seedSong, radioPool), null);
+// conhecida de artista que o radio da semente trouxe entra
+assert.strictEqual(R.queueKnownReason(
+  { id: 'k2', title: 'Curtida Parecida',
+    artist: 'Artista Parecido', artistId: 'UCparecido',
+    album: '', albumId: '' }, seedSong, radioPool),
+  'Parecida com Faixa Trap');
+// mesmo artista / mesmo album: motivo honesto, sem "pelo gosto"
+assert.strictEqual(R.queueKnownReason(
+  { id: 'k3', title: 'Outra do Trap', artist: 'Artista Trap',
+    artistId: 'UCtrap', album: 'Outro Album',
+    albumId: 'MPREoutro' }, seedSong, radioPool),
+  'Mais de Artista Trap');
+assert.strictEqual(R.queueKnownReason(
+  { id: 'k4', title: 'Do Album', artist: 'Artista Trap',
+    artistId: 'UCtrap', album: 'Album Trap',
+    albumId: 'MPREtrap' }, seedSong, radioPool),
+  'Do mesmo álbum');
+// ranking da fila preserva a ordem de similaridade do radio:
+// taste alto de candidato distante nao passa os primeiros
+const radioOrder = Array.from({ length: 12 }, (_, i) => ({
+  id: 'sim' + i, title: 'Similar ' + i,
+  artist: i === 11 ? 'Artista Sertanejo' : 'Similar ' + i,
+}));
+const queueRanked = R.rankSongs(radioOrder, highTaste,
+  { limit: 12, preserveOrder: true,
+    knownIds: new Set(['sim11']) });
+assert.strictEqual(queueRanked[0].id, 'sim0');
+assert.ok(queueRanked.findIndex(s => s.id === 'sim11') >= 8,
+  'taste alto distante furou a fila: '
+  + queueRanked.map(s => s.id).join(','));
+// nas homes (sem preserveOrder) o gosto continua mandando
+assert.strictEqual(R.rankSongs(radioOrder, highTaste,
+  { limit: 12 })[0].id, 'sim11');
+// restaurar fila antiga: proximas automaticas caem, atual/
+// manual/contexto/sem motivo ficam
+const restored = R.pruneAutoplayQueue([
+  { id: 'antes', queueReason: 'Parecida com X' },
+  { id: 'atual', queueReason: 'Parecida com X' },
+  { id: 'auto1', queueReason: 'Parecida com X' },
+  { id: 'auto2', queueReason: 'Das suas curtidas' },
+  { id: 'auto3', queueReason: 'Você já ouve' },
+  { id: 'auto4', queueReason: 'Você ouve muito' },
+  { id: 'auto5', queueReason: 'Na sua vibe' },
+  { id: 'auto6', queueReason: 'Em alta' },
+  { id: 'auto7', queueReason: 'Lançamento recente' },
+  { id: 'auto8', queueReason: 'Mais de Alguém' },
+  { id: 'manual', manualQueue: true,
+    queueReason: 'Parecida com X' },
+  { id: 'contexto', contextQueue: true,
+    queueReason: 'Parecida com X' },
+  { id: 'sem-motivo' },
+], 1);
+assert.deepStrictEqual(restored.map(s => s.id),
+  ['antes', 'atual', 'manual', 'contexto', 'sem-motivo']);
+
 // Firebase: login, upload em chunks, download com generation
 (async () => {
   const docs = {};

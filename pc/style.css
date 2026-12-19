@@ -250,7 +250,7 @@ h2.sec:first-child { margin-top: 8px; }
 #sync-state.ok { color: var(--green); }
 .icon { width: 22px; height: 22px; flex: 0 0 auto; }
 .icon path, .icon circle, .icon rect, .icon line {
-  stroke: currentColor; fill: none; stroke-width: 1.8;
+  stroke: currentColor; fill: none; stroke-width: 1.65;
   stroke-linecap: round; stroke-linejoin: round; }
 .icon .fill { fill: currentColor; stroke: none; }
 .mbtn { display: inline-flex; align-items: center; justify-content: center;
@@ -1010,3 +1010,75 @@ select.set-sel { background: var(--card); color: var(--txt);
   cursor: pointer; }
 .album-artist-name:hover { color: var(--green);
   text-decoration: underline; }
+
+/* Categoria carregando: esqueleto honesto enquanto chegam os titulos */
+.cat-skeleton { display: grid; margin-top: 16px;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 18px; }
+.cat-skeleton span { aspect-ratio: 2 / 3; border-radius: 12px;
+  background: var(--card, rgba(255,255,255,.06));
+  animation: cat-pulse 1.2s ease-in-out infinite alternate; }
+@keyframes cat-pulse { from { opacity: .45; } to { opacity: .9; } }
+/* Atualizacao do PC */
+.update-bar { height: 8px; border-radius: 99px; margin-top: 12px;
+  background: rgba(255,255,255,.12); overflow: hidden; display: none; }
+.update-bar.on { display: block; }
+.update-bar i { display: block; height: 100%; width: 0;
+  background: var(--green); transition: width .25s; }
+
+/* ---------- v2.0.21: ajustes novos, voltar da categoria,
+   rolagem lisinha ---------- */
+#view { overscroll-behavior: contain; scrollbar-gutter: stable;
+  scroll-behavior: auto; }
+.row { overscroll-behavior-x: contain; scrollbar-width: thin; }
+.cine-grid .card, .grid .card { content-visibility: auto;
+  contain-intrinsic-size: auto 300px; }
+.card:hover .poster-wrap img { transform: none; }
+.poster-wrap img { transition: none; }
+.btn:hover, .lib-card:hover, .mplay:hover, .cs-cat:hover {
+  filter: none; }
+.btn:hover { background: var(--card); }
+.btn.green:hover { background: var(--green); opacity: .92; }
+#sync-state:empty { display: none; }
+.cat-back { align-self: flex-start; display: inline-flex;
+  align-items: center; gap: 7px; border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--panel) 82%, transparent);
+  color: var(--txt); border-radius: 999px; padding: 10px 17px 10px 12px;
+  font-size: 14px; font-weight: 700; flex: none; }
+.cat-back:hover { border-color: var(--green); color: var(--green); }
+.cat-back .icon { width: 19px; height: 19px; }
+.settings-wrap { max-width: 1120px; margin: 0 auto; }
+.settings-title { align-items: flex-start; margin-bottom: 18px; }
+.settings-title h2.sec { margin: 8px 0 4px; font-size: 30px; }
+.settings-title p { font-size: 14px; }
+.settings-title .search-open { margin-left: auto; margin-top: 8px; }
+.settings-grid { display: grid; gap: 14px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start; }
+.settings-grid .set-row { max-width: none; margin: 0;
+  border-radius: 18px; padding: 20px 22px; }
+.settings-grid .set-wide { grid-column: 1 / -1; }
+.set-head { display: flex; align-items: center; gap: 13px;
+  margin-bottom: 13px; }
+.set-ico { width: 42px; height: 42px; flex: none; display: grid;
+  place-items: center; border-radius: 13px; color: var(--green);
+  background: color-mix(in srgb, var(--green) 15%, var(--card));
+  border: 1px solid color-mix(in srgb, var(--green) 35%, var(--line)); }
+.set-ico .icon { width: 21px; height: 21px; }
+.set-head h3 { font-size: 17px; margin: 0; }
+.set-head small { display: block; color: var(--mut);
+  font-size: 12.5px; margin-top: 2px; }
+.set-sub { font-size: 15px; margin: 20px 0 6px; padding-top: 16px;
+  border-top: 1px solid var(--line); }
+.set-update { border-color: color-mix(in srgb, var(--green) 45%, var(--line));
+  background: linear-gradient(120deg,
+    color-mix(in srgb, var(--green) 13%, var(--panel)),
+    var(--panel) 62%); }
+.settings-grid .set-line:last-child { padding-bottom: 2px; }
+@media (max-width: 980px) {
+  .settings-grid { grid-template-columns: 1fr; }
+  .cat-head { flex-wrap: wrap; }
+}
+
+.nav{display:flex;align-items:center;gap:12px}
+.nav .icon{width:21px;height:21px;flex:none}

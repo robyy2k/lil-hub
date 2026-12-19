@@ -276,24 +276,39 @@
       return true;
     });
   }
+  /* Fila (autoplay): a ordem do radio do YTM ja e a
+     similaridade com a musica-semente. Gosto/curtida so
+     desempata entre parecidas -- ajuste limitado a poucas
+     posicoes, nunca traz musica de outro estilo pra frente
+     das primeiras similares. Homes usam o ranking normal
+     (gosto manda), sem preserveOrder. */
   function rankSongs(songs, rawTaste, opts) {
     opts = opts || {};
     const seen = opts.seen || new Set();
+    const preserve = !!opts.preserveOrder;
+    const clamp = (x, lo, hi) => Math.max(lo, Math.min(hi, x));
     const pool = dedupeSongs(songs, new Set(seen)).map((s, i) => ({
-      s, score: 2.2 * scoreSong(rawTaste, s)
-        + Math.max(0, 0.9 - i * 0.03)
-        + (opts.knownIds && opts.knownIds.has(s.id) ? 0.4 : 0),
+      s, i, score: preserve
+        ? -i + clamp(scoreSong(rawTaste, s), -2, 2) * 0.75
+          + (opts.knownIds && opts.knownIds.has(s.id) ? 0.4 : 0)
+        : 2.2 * scoreSong(rawTaste, s)
+          + Math.max(0, 0.9 - i * 0.03)
+          + (opts.knownIds && opts.knownIds.has(s.id) ? 0.4 : 0),
     }));
     const out = [], perArtist = {};
     let lastArtist = "";
+    const cap = preserve ? 6 : 3;
+    const artistPenalty = preserve ? 0.3 : 0.7;
+    const repeatPenalty = preserve ? 0.35 : 0.8;
     while (pool.length && out.length < (opts.limit || 30)) {
       let pick = -1, best = -Infinity;
       pool.forEach((p, i) => {
         const ak = norm(cleanArtist(p.s.artist));
-        if ((perArtist[ak] || 0) >= 3) return;
-        let v = p.score - (perArtist[ak] || 0) * 0.7;
-        if (ak && ak === lastArtist) v -= 0.8;
-        if (v > best) { best = v; pick = i; }
+        if ((perArtist[ak] || 0) >= cap) return;
+        let v = p.score - (perArtist[ak] || 0) * artistPenalty;
+        if (ak && ak === lastArtist) v -= repeatPenalty;
+        if (v > best || (preserve && v === best && pick >= 0
+            && p.i < pool[pick].i)) { best = v; pick = i; }
       });
       if (pick < 0) break;
       const [chosen] = pool.splice(pick, 1);
@@ -305,10 +320,63 @@
     }
     return out;
   }
+  /* Conhecida (curtida/playlist/historico) so entra na fila
+     se for parecida de verdade com a semente: mesmo album,
+     mesmo artista, ou artista que o proprio radio da
+     semente trouxe (similaridade real do YTM). Gosto alto
+     sozinho nao abre a porta -- era isso que misturava
+     outro estilo na fila dizendo que era pelo gosto.
+     Devolve o motivo honesto, ou null se nao entra. */
+  function queueKnownReason(song, seed, radioSongs) {
+    if (!song || !seed || song.id === seed.id) return null;
+    const artistKey = s => norm(cleanArtist(s && s.artist));
+    const sameArtist = (song.artistId && seed.artistId
+        && song.artistId === seed.artistId)
+      || (artistKey(song) && artistKey(song) === artistKey(seed));
+    const sameAlbum = (song.albumId && seed.albumId
+        && song.albumId === seed.albumId)
+      || (sameArtist && norm(song.album)
+        && norm(song.album) === norm(seed.album));
+    if (sameAlbum) return "Do mesmo álbum";
+    if (sameArtist)
+      return "Mais de " + cleanArtist(seed.artist);
+    const radioArtists = new Set(), radioArtistIds = new Set();
+    (radioSongs || []).forEach(s => {
+      if (!s) return;
+      if (artistKey(s)) radioArtists.add(artistKey(s));
+      if (s.artistId) radioArtistIds.add(s.artistId);
+    });
+    if ((song.artistId && radioArtistIds.has(song.artistId))
+        || (artistKey(song) && radioArtists.has(artistKey(song))))
+      return "Parecida com " + String(seed.title || "").trim();
+    return null;
+  }
+  const AUTOPLAY_REASONS = ["parecida com", "das suas",
+    "voce ja ouve", "voce ouve muito", "na sua vibe",
+    "em alta", "lancamento recente", "mais de"];
+  function isAutoplayQueueReason(reason) {
+    const r = norm(reason);
+    return !!r && AUTOPLAY_REASONS.some(p =>
+      r === p || r.startsWith(p + " "));
+  }
+  /* Fila salva antiga: as proximas automaticas (autoplay de
+     outra sessao, possivelmente misturadas pelo gosto geral)
+     nao continuam; a atual, as manuais, as de contexto
+     (album/playlist) e as sem motivo ficam. So mexe depois
+     da atual, entao o indice nao muda. */
+  function pruneAutoplayQueue(songs, at) {
+    const list = Array.isArray(songs) ? songs : [];
+    const idx = Math.max(0, Math.min(Number(at) || 0,
+      Math.max(0, list.length - 1)));
+    return list.filter((s, i) => i <= idx || !s
+      || s.manualQueue || s.contextQueue
+      || !isAutoplayQueueReason(s.queueReason));
+  }
   const api = { norm, GENRE_EN, parseGenres, cleanArtist, taste,
     recordSong, recordVideo, topKeys, hasTaste, scoreSong,
     scoreVideo, itemKey, songKey, songTitleKey, rankItems,
-    dedupeSongs, rankSongs };
+    dedupeSongs, rankSongs, queueKnownReason,
+    isAutoplayQueueReason, pruneAutoplayQueue };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   root.LilReco = api;
 })(typeof window !== "undefined" ? window : globalThis);

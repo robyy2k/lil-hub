@@ -7,7 +7,7 @@ Unicode True
 !include "MUI2.nsh"
 
 !ifndef VERSION
-  !define VERSION "2.0.19"
+  !define VERSION "2.0.23"
 !endif
 
 Name "Lil Hub"

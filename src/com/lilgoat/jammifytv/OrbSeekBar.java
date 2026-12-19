@@ -24,6 +24,10 @@ public class OrbSeekBar extends SeekBar {
     private float phase = 0f;
     private long lastFrame = 0L;
     private boolean scrubbing = false;
+    private boolean appleStyle = false;
+    public void setAppleStyle(boolean v) {
+        appleStyle = v; invalidate();
+    }
 
     public OrbSeekBar(Context ctx) {
         super(ctx);
@@ -86,6 +90,18 @@ public class OrbSeekBar extends SeekBar {
         track.setColor(background);
         track.setStrokeWidth(Math.max(2f, 1.9f * density));
         c.drawLine(left, cy, right, cy, track);
+        if (appleStyle) {
+            // Apple Music TV: linha fina, parte tocada clara e
+            // um risquinho vertical na posicao. Sem onda, sem
+            // bolinha animada (pedido dele 19/12).
+            track.setColor(foreground);
+            track.setStrokeWidth(Math.max(3f, 2.4f * density));
+            c.drawLine(left, cy, x, cy, track);
+            track.setStrokeWidth(Math.max(3.5f, 3f * density));
+            float tick = 11f * density;
+            c.drawLine(x, cy - tick, x, cy + tick, track);
+            return;
+        }
 
         if (playing && isShown()) {
             long now = System.currentTimeMillis();

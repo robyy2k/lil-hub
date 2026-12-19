@@ -13,9 +13,13 @@ import android.media.MediaMetadata;
 import android.media.Rating;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
+import android.os.PowerManager;
 import android.os.SystemClock;
 
 import java.io.ByteArrayOutputStream;
@@ -59,6 +63,80 @@ public class MusicService extends Service {
     boolean curShuffle = false, curLiked = false;
     int curRepeat = 0;
     long curPos = 0, curDur = 0;
+    long curPosAt = 0; // elapsedRealtime de curPos (extrapola)
+    PowerManager.WakeLock wakeLock;
+    WifiManager.WifiLock wifiLock;
+    final Handler handler = new Handler(Looper.getMainLooper());
+    // Enquanto toca: grava a posicao a cada 15s (retomada do
+    // ponto certo se o sistema matar o processo) e reafirma
+    // foreground/locks a cada minuto.
+    int heartbeatCount = 0;
+    final Runnable heartbeat = new Runnable() {
+        public void run() {
+            if (!curPlaying) return;
+            persistState();
+            updateLocks();
+            // A cada ~1 min reafirma notificacao/foreground:
+            // OEM agressivo nao ve o servico como abandonado.
+            if (++heartbeatCount >= 4) {
+                heartbeatCount = 0;
+                publish(); // publish reagenda o heartbeat
+                return;
+            }
+            handler.postDelayed(this, 15000);
+        }
+    };
+    long effectivePos() {
+        if (!curPlaying || curBuffering || curPosAt <= 0) return curPos;
+        long p = curPos + (SystemClock.elapsedRealtime() - curPosAt);
+        if (curDur > 0) p = Math.min(p, curDur);
+        return Math.max(0, p);
+    }
+    // CPU + Wi-Fi acordados enquanto a musica quer tocar,
+    // segurados pelo SERVICO (sobrevive a tela/activity): sem
+    // o WifiLock o Wi-Fi dormia com a tela apagada e a musica
+    // caia em segundo plano no Samsung.
+    void updateLocks() {
+        try {
+            if (curPlaying) {
+                if (wakeLock == null) {
+                    PowerManager pm = (PowerManager)
+                        getSystemService(POWER_SERVICE);
+                    if (pm != null) {
+                        wakeLock = pm.newWakeLock(
+                            PowerManager.PARTIAL_WAKE_LOCK,
+                            "LilHub:musica-servico");
+                        wakeLock.setReferenceCounted(false);
+                    }
+                }
+                if (wakeLock != null && !wakeLock.isHeld())
+                    wakeLock.acquire(12L * 60 * 60 * 1000);
+                if (wifiLock == null) {
+                    WifiManager wm = (WifiManager)
+                        getApplicationContext()
+                            .getSystemService(WIFI_SERVICE);
+                    if (wm != null) {
+                        // HIGH_PERF de proposito: o modo de baixa
+                        // latencia so vale com tela acesa/app na
+                        // frente; musica em segundo plano precisa
+                        // do radio acordado com a tela apagada.
+                        int mode =
+                            WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+                        wifiLock = wm.createWifiLock(mode,
+                            "LilHub:musica-wifi");
+                        wifiLock.setReferenceCounted(false);
+                    }
+                }
+                if (wifiLock != null && !wifiLock.isHeld())
+                    wifiLock.acquire();
+            } else {
+                if (wakeLock != null && wakeLock.isHeld())
+                    wakeLock.release();
+                if (wifiLock != null && wifiLock.isHeld())
+                    wifiLock.release();
+            }
+        } catch (Exception ignored) {}
+    }
     Bitmap art;
     String artUrl = "";
     int artColor = 0xFF12261A;
@@ -77,7 +155,9 @@ public class MusicService extends Service {
             @Override public void onStop() { fire("stop"); }
             @Override public void onSeekTo(long pos) {
                 if (controls != null) controls.onSeek(pos);
-                curPos = pos; publish();
+                curPos = pos;
+                curPosAt = SystemClock.elapsedRealtime();
+                publish();
             }
             @Override public void onSetRating(Rating rating) { fire("like"); }
             @Override public void onCustomAction(String action, Bundle extras) {
@@ -97,6 +177,8 @@ public class MusicService extends Service {
     void fire(String action) {
         if (controls == null) {
             if ("stop".equals(action)) {
+                curPlaying = false; updateLocks();
+                handler.removeCallbacks(heartbeat);
                 getSharedPreferences("lilhub", MODE_PRIVATE).edit()
                     .putBoolean("sync_music_was_playing", false).apply();
                 stopForeground(true); stopSelf();
@@ -115,6 +197,8 @@ public class MusicService extends Service {
         else if (action.equals("repeat")) controls.onRepeat();
         else if (action.equals("like")) controls.onLike();
         else if (action.equals("stop")) {
+            curPlaying = false; updateLocks();
+            handler.removeCallbacks(heartbeat);
             controls.onStop();
             stopForeground(true);
             stopSelf();
@@ -140,7 +224,7 @@ public class MusicService extends Service {
                 .putString("sync_svc_artist", curArtist)
                 .putString("sync_svc_album", curAlbum)
                 .putString("sync_svc_image", curImage)
-                .putLong("sync_svc_pos", curPos)
+                .putLong("sync_svc_pos", effectivePos())
                 .putLong("sync_svc_dur", curDur)
                 .apply();
         } catch (Exception ignored) {}
@@ -200,6 +284,7 @@ public class MusicService extends Service {
         curRepeat = intent.getIntExtra("repeat", 0);
         curLiked = intent.getBooleanExtra("liked", false);
         curPos = Math.max(0, intent.getLongExtra("pos", 0));
+        curPosAt = SystemClock.elapsedRealtime();
         curDur = Math.max(0, intent.getLongExtra("dur", 0));
         String img = intent.getStringExtra("image");
         if (img == null) img = "";
@@ -290,6 +375,13 @@ public class MusicService extends Service {
 
     void publish() {
         if (session == null) return;
+        // Posicao de verdade agora (a guardada era do ultimo
+        // estado; republicar com ela fazia o progresso voltar).
+        curPos = effectivePos();
+        curPosAt = SystemClock.elapsedRealtime();
+        updateLocks();
+        handler.removeCallbacks(heartbeat);
+        if (curPlaying) handler.postDelayed(heartbeat, 15000);
         // Metadados: titulo, artista, album, duracao e capa.
         MediaMetadata.Builder mb = new MediaMetadata.Builder()
             .putString(MediaMetadata.METADATA_KEY_TITLE, curTitle)
@@ -405,6 +497,9 @@ public class MusicService extends Service {
 
     @Override public void onDestroy() {
         running = false;
+        handler.removeCallbacks(heartbeat);
+        curPlaying = false;
+        updateLocks();
         if (session != null) { session.setActive(false); session.release(); }
         super.onDestroy();
     }

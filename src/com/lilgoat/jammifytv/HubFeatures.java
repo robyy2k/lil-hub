@@ -468,6 +468,12 @@ class HubFeatures {
                 else { list.clear(); list.add(song); idx = 0; }
             }
             a.queue = list; a.qIndex = idx;
+            a.queueContextSeed = a.currentSong();
+            a.queueOrderedContext = false;
+            for (int i = idx + 1; i < list.size(); i++)
+                if (list.get(i).contextQueue) {
+                    a.queueOrderedContext = true; break;
+                }
             if (queueJ != null) {
                 a.shuffle = queueJ.optBoolean("shuffle", a.shuffle);
                 a.repeat = queueJ.optInt("repeat", a.repeat);

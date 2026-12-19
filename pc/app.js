@@ -65,13 +65,13 @@ const ICONS = {
   prev: '<path class="fill" d="M18 6l-8 6 8 6z"/><rect class="fill" x="5.4" y="6" width="2.6" height="12" rx="1"/>',
   back: '<path d="M15 5l-7 7 7 7"/>',
   fwd: '<path d="M9 5l7 7-7 7"/>',
-  heart: '<path d="M12 20s-7-4.3-9.3-9A5.2 5.2 0 0 1 12 6.4 5.2 5.2 0 0 1 21.3 11C19 15.7 12 20 12 20z"/>',
-  heartFill: '<path class="fill" d="M12 20s-7-4.3-9.3-9A5.2 5.2 0 0 1 12 6.4 5.2 5.2 0 0 1 21.3 11C19 15.7 12 20 12 20z"/>',
+  heart: '<path d="M12 20.2C5.2 15.8 3.2 12.4 3.2 8.9c0-3.1 2.3-5.1 5-5.1 1.6 0 3 .9 3.8 2.3.8-1.4 2.2-2.3 3.8-2.3 2.7 0 5 2 5 5.1 0 3.5-2 6.9-8.8 11.3z"/>',
+  heartFill: '<path class="fill" d="M12 20.2C5.2 15.8 3.2 12.4 3.2 8.9c0-3.1 2.3-5.1 5-5.1 1.6 0 3 .9 3.8 2.3.8-1.4 2.2-2.3 3.8-2.3 2.7 0 5 2 5 5.1 0 3.5-2 6.9-8.8 11.3z"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
   check: '<path d="M5 12.5l4.5 4.5L19 7.5"/>',
   download: '<path d="M12 4v11m0 0l-4.5-4.5M12 15l4.5-4.5M5 20h14"/>',
   noDownload: '<circle cx="12" cy="12" r="8.5"/><path d="M6 6l12 12"/>',
-  queue: '<path d="M4 7h13M4 12h13M4 17h8"/><path class="fill" d="M17 15l5 3-5 3z"/>',
+  queue: '<path d="M4 6.5h9.5M4 11.5h9.5M4 16.5h5.5"/><path class="fill" d="M14.5 13.5l6 3.5-6 3.5z"/>',
   expand: '<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>',
   shrink: '<path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/>',
   shuffle: '<path d="M4 7h4l8 10h4m0 0l-3-3m3 3l-3 3M4 17h4l2.5-3M13.5 10L16 7h4m0 0l-3-3m3 3l-3 3"/>',
@@ -79,21 +79,36 @@ const ICONS = {
   mic: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/>',
   sliders: '<path d="M5 7h9M18 7h1M5 12h3M12 12h7M5 17h11M20 17h-1"/><circle cx="16" cy="7" r="2.2"/><circle cx="10" cy="12" r="2.2"/><circle cx="18" cy="17" r="2.2"/>',
   moon: '<path d="M20 14.5A8.5 8.5 0 1 1 9.5 4a7 7 0 0 0 10.5 10.5z"/>',
-  film: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M8 5v14M16 5v14M3 10h5M3 14h5M16 10h5M16 14h5"/>',
+  film: '<rect x="3.8" y="4.2" width="16.4" height="15.6" rx="2.6"/><path d="M8.2 4.2v15.6M15.8 4.2v15.6"/>',
   clock: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7v5l3.5 2"/>',
   trash: '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/>',
   share: '<path d="M12 15V4m0 0L8 8m4-4l4 4"/><path d="M5 13v7h14v-7"/>',
   volume: '<path d="M4 10v4h3l5 4V6l-5 4z"/><path d="M15.5 9.5a4 4 0 0 1 0 5M18 7a7.5 7.5 0 0 1 0 10"/>',
-  pip: '<rect x="3" y="5" width="18" height="14" rx="2"/><rect x="12" y="12" width="6.5" height="4.5" rx="1"/>',
+  pip: '<rect x="3" y="5" width="18" height="14" rx="2.5"/><rect class="fill" x="12.5" y="12" width="6" height="4.5" rx="1.2"/>',
   x: '<path d="M6 6l12 12M18 6L6 18"/>',
-  search: '<circle cx="11" cy="11" r="6.5"/><path d="M16 16l5 5"/>',
+  search: '<circle cx="10.8" cy="10.8" r="6.4"/><path d="M15.6 15.6L20.4 20.4"/>',
   layers: '<path d="M12 3l9 5-9 5-9-5z"/><path d="M3 13l9 5 9-5"/>',
   panel: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M15 5v14"/>',
   star: '<path class="fill" d="M12 3.6l2.5 5.2 5.7.8-4.1 4 1 5.7-5.1-2.7-5.1 2.7 1-5.7-4.1-4 5.7-.8z"/>',
-  note: '<path d="M9 18V6l10-2v11"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="15" r="2.5"/>',
+  note: '<path d="M9.6 17.6V5.2c2.8 1.4 5.8 2 8.6 2v8"/><ellipse class="fill" cx="7.4" cy="17.7" rx="2.8" ry="2.1"/><ellipse class="fill" cx="16" cy="15.3" rx="2.8" ry="2.1"/>',
+  tv: '<rect x="3.2" y="5.6" width="17.6" height="12" rx="2.8"/><path d="M12 17.6v2.8M8.2 20.4h7.6"/>',
+  library: '<rect x="4.2" y="4.2" width="6.2" height="15.6" rx="1.6"/><rect x="13.6" y="4.2" width="6.2" height="15.6" rx="1.6"/><path d="M4.2 8.6h6.2"/>',
+  gear: '<circle cx="12" cy="12" r="3.1"/><path d="M12 2.8v3M12 18.2v3M2.8 12h3M18.2 12h3M5.5 5.5l2.1 2.1M16.4 16.4l2.1 2.1M18.5 5.5l-2.1 2.1M7.6 16.4l-2.1 2.1"/>',
+  user: '<circle cx="12" cy="8" r="3.6"/><path d="M4.8 20.2c.8-3.6 3.6-5.4 7.2-5.4s6.4 1.8 7.2 5.4"/>',
+  info: '<circle cx="12" cy="12" r="8.8"/><circle class="fill" cx="12" cy="7.8" r="1.4"/><path d="M12 11v5.8"/>',
+  dotsH: '<circle class="fill" cx="5" cy="12" r="1.8"/><circle class="fill" cx="12" cy="12" r="1.8"/><circle class="fill" cx="19" cy="12" r="1.8"/>',
+  dotsV: '<circle class="fill" cx="12" cy="5" r="1.8"/><circle class="fill" cx="12" cy="12" r="1.8"/><circle class="fill" cx="12" cy="19" r="1.8"/>',
+  clip: '<rect x="2.8" y="5.2" width="18.4" height="13.6" rx="3"/><path class="fill" d="M10.2 8.6l6 3.4-6 3.4z"/><path d="M7.2 21.2h9.6"/>',
+  home: '<path d="M4.2 10.8L12 3.8l7.8 7M6.4 9.4v10.4h11.2V9.4M10.1 19.8V15h3.8v4.8"/>',
+  subs: '<rect x="3.2" y="5.4" width="17.6" height="13.2" rx="3"/><path d="M6.6 10.6h10.8M6.6 14.6h6.8"/>',
+  puzzle: '<path d="M9.5 4.2c0 2.2 1.1 3.2 2.5 3.2s2.5-1 2.5-3.2h5.3v5.3c-2.2 0-3.2 1.1-3.2 2.5s1 2.5 3.2 2.5v5.3H4.2V4.2z"/>',
+  key: '<circle cx="7.6" cy="16" r="4.6"/><path d="M11.2 12.4L19.8 3.8M16.4 7.2l3.2 3.2"/>',
 };
 const icon = name => '<svg class="icon" viewBox="0 0 24 24">'
   + (ICONS[name] || '') + '</svg>';
+document.querySelectorAll('.nav[data-icon]').forEach(b => {
+  b.insertAdjacentHTML('afterbegin', icon(b.dataset.icon));
+});
 /* Busca sem barra fixa no topo: cada menu tem o icone num lugar
    proprio e ele abre o campo flutuante perto dali. */
 const searchBtn = (pos, label) =>
@@ -171,8 +186,49 @@ function looksPt(t) {
 const ANIME_KNOWN = {"attack on titan": "Attack on Titan", "shingeki no kyojin": "Attack on Titan", "demon slayer": "Demon Slayer: Kimetsu no Yaiba", "demon slayer kimetsu no yaiba": "Demon Slayer: Kimetsu no Yaiba", "kimetsu no yaiba": "Demon Slayer: Kimetsu no Yaiba", "jujutsu kaisen": "Jujutsu Kaisen", "frieren beyond journeys end": "Frieren e a Jornada para o Além", "sousou no frieren": "Frieren e a Jornada para o Além", "solo leveling": "Solo Leveling", "one piece": "One Piece", "naruto": "Naruto", "naruto shippuden": "Naruto Shippuden", "boruto naruto next generations": "Boruto: Naruto Next Generations", "dragon ball": "Dragon Ball", "dragon ball z": "Dragon Ball Z", "dragon ball super": "Dragon Ball Super", "dragon ball daima": "Dragon Ball Daima", "death note": "Death Note", "fullmetal alchemist brotherhood": "Fullmetal Alchemist: Brotherhood", "fullmetal alchemist": "Fullmetal Alchemist", "hunter x hunter": "Hunter x Hunter", "bleach": "Bleach", "bleach thousand year blood war": "Bleach: A Guerra Sangrenta de Mil Anos", "tokyo ghoul": "Tokyo Ghoul", "my hero academia": "My Hero Academia", "boku no hero academia": "My Hero Academia", "chainsaw man": "Chainsaw Man", "spy x family": "Spy x Family", "one punch man": "One Punch Man", "mob psycho 100": "Mob Psycho 100", "vinland saga": "Vinland Saga", "berserk": "Berserk", "cowboy bebop": "Cowboy Bebop", "neon genesis evangelion": "Neon Genesis Evangelion", "code geass": "Code Geass", "steins gate": "Steins;Gate", "re zero starting life in another world": "Re:Zero - Começando uma Vida em Outro Mundo", "re zero kara hajimeru isekai seikatsu": "Re:Zero - Começando uma Vida em Outro Mundo", "sword art online": "Sword Art Online", "fairy tail": "Fairy Tail", "black clover": "Black Clover", "haikyu": "Haikyu!!", "haikyuu": "Haikyu!!", "slam dunk": "Slam Dunk", "yu yu hakusho": "Yu Yu Hakusho", "saint seiya": "Os Cavaleiros do Zodíaco", "knights of the zodiac": "Os Cavaleiros do Zodíaco", "sailor moon": "Sailor Moon", "pokemon": "Pokémon", "digimon adventure": "Digimon Adventure", "yu gi oh": "Yu-Gi-Oh!", "doraemon": "Doraemon", "detective conan": "Detetive Conan", "case closed": "Detetive Conan", "gintama": "Gintama", "jojos bizarre adventure": "JoJo's Bizarre Adventure", "kaguya sama love is war": "Kaguya-sama: O Amor é Guerra", "the promised neverland": "The Promised Neverland", "yakusoku no neverland": "The Promised Neverland", "dr stone": "Dr. Stone", "fire force": "Fire Force", "enen no shouboutai": "Fire Force", "that time i got reincarnated as a slime": "That Time I Got Reincarnated as a Slime", "tensei shitara slime datta ken": "That Time I Got Reincarnated as a Slime", "mushoku tensei jobless reincarnation": "Mushoku Tensei", "overlord": "Overlord", "classroom of the elite": "Classroom of the Elite", "youkoso jitsuryoku shijou shugi no kyoushitsu e": "Classroom of the Elite", "horimiya": "Horimiya", "your lie in april": "Your Lie in April", "shigatsu wa kimi no uso": "Your Lie in April", "a silent voice": "A Voz do Silêncio", "koe no katachi": "A Voz do Silêncio", "weathering with you": "O Tempo com Você", "tenki no ko": "O Tempo com Você", "suzume": "Suzume", "suzume no tojimari": "Suzume", "howls moving castle": "O Castelo Animado", "my neighbor totoro": "Meu Amigo Totoro", "princess mononoke": "Princesa Mononoke", "grave of the fireflies": "Túmulo dos Vagalumes", "ponyo": "Ponyo", "arrietty": "O Mundo dos Pequeninos", "the wind rises": "Vidas ao Vento", "demon slayer kimetsu no yaiba the movie mugen train": "Demon Slayer: Mugen Train - O Filme", "kaiju no 8": "Kaiju No. 8", "dandadan": "Dandadan", "sakamoto days": "Sakamoto Days", "blue lock": "Blue Lock", "wind breaker": "Wind Breaker", "mashle": "Mashle", "the apothecary diaries": "Diários de uma Apotecária", "kusuriya no hitorigoto": "Diários de uma Apotecária", "delicious in dungeon": "Delicious in Dungeon", "dungeon meshi": "Delicious in Dungeon", "tower of god": "Tower of God", "parasyte the maxim": "Parasyte: The Maxim", "kiseijuu sei no kakuritsu": "Parasyte: The Maxim", "made in abyss": "Made in Abyss", "violet evergarden": "Violet Evergarden", "a place further than the universe": "Um Lugar Além do Universo", "sora yori mo tooi basho": "Um Lugar Além do Universo", "the rising of the shield hero": "The Rising of the Shield Hero", "tate no yuusha no nariagari": "The Rising of the Shield Hero", "konosuba": "KonoSuba", "kono subarashii sekai ni shukufuku wo": "KonoSuba", "no game no life": "No Game No Life", "the quintessential quintuplets": "As Quíntuplas", "gotoubun no hanayome": "As Quíntuplas", "rent a girlfriend": "Rent-A-Girlfriend", "kanojo okarishimasu": "Rent-A-Girlfriend", "tokyo revengers": "Tokyo Revengers", "jujutsu kaisen 0": "Jujutsu Kaisen 0", "one piece film red": "One Piece Film: Red", "dragon ball super super hero": "Dragon Ball Super: Super Hero", "spy x family code white": "Spy x Family: Código Branco", "the boy and the heron": "O Menino e a Garça", "kimi tachi wa dou ikiru ka": "O Menino e a Garça", "look back": "Look Back", "chainsaw man the movie reze arc": "Chainsaw Man: O Filme - Arco da Reze"};
 /* Nome brasileiro conhecido (mapa geral + animes), casando
    tambem sem sufixo de temporada/arco, igual Android. */
+const FILM_KNOWN = {
+  'avengers endgame': 'Vingadores: Ultimato',
+  'avengers infinity war': 'Vingadores: Guerra Infinita',
+  'the avengers': 'Os Vingadores',
+  'spider man no way home': 'Homem-Aranha: Sem Volta para Casa',
+  'spider man far from home': 'Homem-Aranha: Longe de Casa',
+  'spider man homecoming': 'Homem-Aranha: De Volta ao Lar',
+  'the batman': 'Batman', 'the dark knight': 'Batman: O Cavaleiro das Trevas',
+  'dune': 'Duna', 'dune part two': 'Duna: Parte Dois',
+  'the lord of the rings the fellowship of the ring':
+    'O Senhor dos Anéis: A Sociedade do Anel',
+  'the lord of the rings the two towers':
+    'O Senhor dos Anéis: As Duas Torres',
+  'the lord of the rings the return of the king':
+    'O Senhor dos Anéis: O Retorno do Rei',
+  'harry potter and the philosopher s stone':
+    'Harry Potter e a Pedra Filosofal',
+  'harry potter and the sorcerer s stone':
+    'Harry Potter e a Pedra Filosofal',
+  'the shawshank redemption': 'Um Sonho de Liberdade',
+  'the hunger games catching fire': 'Jogos Vorazes: Em Chamas',
+  'the hunger games': 'Jogos Vorazes',
+  'interstellar': 'Interestelar', 'inception': 'A Origem',
+  'the matrix': 'Matrix', 'john wick': 'John Wick: De Volta ao Jogo',
+  'top gun maverick': 'Top Gun: Maverick',
+  'the super mario bros movie': 'Super Mario Bros.: O Filme',
+  'inside out': 'Divertida Mente', 'inside out 2': 'Divertida Mente 2',
+  'coco': 'Viva: A Vida é uma Festa', 'up': 'Up: Altas Aventuras',
+  'finding nemo': 'Procurando Nemo', 'toy story': 'Toy Story',
+  'the lion king': 'O Rei Leão', 'frozen': 'Frozen: Uma Aventura Congelante',
+  'beauty and the beast': 'A Bela e a Fera',
+  'stranger things': 'Stranger Things',
+  'the last of us': 'The Last of Us',
+  'house of the dragon': 'A Casa do Dragão',
+  'game of thrones': 'Game of Thrones',
+  'the boys': 'The Boys', 'wednesday': 'Wandinha',
+  'money heist': 'La Casa de Papel',
+  'la casa de papel': 'La Casa de Papel',
+  'the witcher': 'The Witcher', 'breaking bad': 'Breaking Bad',
+  'the office': 'The Office', 'friends': 'Friends' };
 function knownTitle(orig) {
-  const lookup = k => DATA.known[k] || ANIME_KNOWN[k] || '';
+  const lookup = k => DATA.known[k] || ANIME_KNOWN[k]
+    || FILM_KNOWN[k] || '';
   let t = norm(orig).replace(/ s /g, 's ');
   let k = lookup(t);
   if (k) return k;
@@ -266,23 +322,29 @@ try {
 } catch (e) {}
 function ptPrepare(it) {
   it.origTitle = it.origTitle || it.title;
-  const known = knownTitle(it.origTitle);
+  const known = knownTitle(it.origTitle) || knownTitle(it.title);
   if (known) it.title = known;
   if (!looksPt(it.syn)) it.syn = fallbackSyn(it);
   const c = ptCache[it.type + '|' + it.id];
   if (c) {
-    if (c.title) it.title = c.title;
-    if (c.detailTitle) it.detailTitle = c.detailTitle;
+    /* Nome brasileiro conhecido manda: cache antigo com o
+       titulo original (ex.: Kusuriya no Hitorigoto) nao pode
+       sobrescrever "Diarios de uma Apotecaria". */
+    if (c.title && !known) it.title = c.title;
+    if (known) it.title = known;
+    if (c.detailTitle && !known) it.detailTitle = c.detailTitle;
     if (c.syn) it.syn = c.syn;
     if (c.imdbId) it.imdbId = c.imdbId;
     if (c.videos) it.ptVideos = c.videos;
     const anime = c.anime != null ? !!c.anime
       : isStrongAnimePc(it);
-    const titleOk = c.titleOk != null ? !!c.titleOk
-      : !!known || !!c.detailTitle
-        || (!!c.title && norm(c.title) !== norm(it.origTitle));
-    /* Anime sem titulo PT = incompleto: nao congela. */
-    it.ptDone = !!c.complete && (!anime || titleOk);
+    const titleOk = !!known || !!c.detailTitle
+      || (!!c.title && norm(c.title) !== norm(it.origTitle))
+      || looksPtName(c.title || it.title);
+    /* Sem titulo PT (anime, dorama, filme ou serie) o cache
+       nao congela: tenta de novo ate achar o nome brasileiro
+       ou a traducao do detalhe. */
+    it.ptDone = !!c.complete && titleOk;
   }
   return it;
 }
@@ -355,15 +417,19 @@ async function runLocalize(job) {
       if (info) break;
     }
     const anime = isStrongAnimePc(it);
-    if (!info && anime)
-      info = { title: knownTitle(it.origTitle), syn: '',
+    if (!info && (anime || knownTitle(it.origTitle)
+        || knownTitle(it.title)))
+      info = { title: knownTitle(it.origTitle)
+          || knownTitle(it.title), syn: '',
         imdbId: '', videos: null };
     if (info) {
       if (!info.title) info.title = knownTitle(it.origTitle);
       info.anime = anime;
       info.detailTitle = '';
-      if (anime) {
-        if (!knownTitle(it.origTitle)
+      const known = knownTitle(it.origTitle) || knownTitle(it.title);
+      if (known) info.title = known;
+      {
+        if (!known
             && (!info.title
               || norm(info.title) === norm(it.origTitle))) {
           const t = String(it.origTitle || '').trim();
@@ -375,7 +441,7 @@ async function runLocalize(job) {
                 + out.slice(1);
           }
         }
-        if (info.videos && info.videos.length) {
+        if (anime && info.videos && info.videos.length) {
           const idx = [], names = [];
           info.videos.forEach((v, i) => {
             const name = String((v && v.name) || '').trim();
@@ -404,7 +470,7 @@ async function runLocalize(job) {
           }
         }
       }
-      info.titleOk = !!knownTitle(it.origTitle)
+      info.titleOk = !!known
         || !!info.detailTitle
         || (!!info.title
           && norm(info.title) !== norm(it.origTitle))
@@ -416,7 +482,7 @@ async function runLocalize(job) {
         if (info.syn) x.syn = info.syn;
         if (info.imdbId) x.imdbId = info.imdbId;
         x.ptVideos = info.videos;
-        x.ptDone = !!info.syn && (!info.anime || info.titleOk);
+        x.ptDone = !!info.syn && info.titleOk;
       };
       apply(it);
       job.also.forEach(apply);
@@ -429,7 +495,7 @@ async function runLocalize(job) {
           name: v.name || '',
           overview: String(v.overview || v.description || '')
             .slice(0, 400) })),
-        complete: !!info.syn, at: Date.now() };
+        complete: !!info.syn && info.titleOk, at: Date.now() };
       const keys = Object.keys(ptCache);
       if (keys.length > 900)
         keys.slice(0, keys.length - 900)
@@ -498,6 +564,17 @@ const metaLineHtml = it => [it.year ? esc(it.year) : '',
   esc((it.genres || []).slice(0, 3).map(genrePt).join(', '))]
   .filter(Boolean).join('  ·  ');
 const itemByKey = {};
+/* Poster no tamanho do card: baixar/decodificar imagem grande
+   pra card de 158px travava a rolagem. */
+function posterSmall(url) {
+  return String(url || '')
+    .replace('images.metahub.space/poster/medium/',
+      'images.metahub.space/poster/small/')
+    .replace('images.metahub.space/poster/large/',
+      'images.metahub.space/poster/small/')
+    .replace(/image\.tmdb\.org\/t\/p\/(w500|w780|original)\//,
+      'image.tmdb.org/t/p/w342/');
+}
 function cardHtml(it) {
   const cont = it.continueInfo;
   const pct = cont && cont.dur > 0
@@ -505,7 +582,8 @@ function cardHtml(it) {
   return '<div class="card" data-id="' + esc(it.id)
     + '" data-type="' + it.type + '">'
     + '<div class="poster-wrap"><img loading="lazy" '
-    + 'decoding="async" src="' + esc(it.poster) + '" alt="">'
+    + 'decoding="async" fetchpriority="low" src="'
+    + esc(posterSmall(it.poster)) + '" alt="">'
     + (it.has4k ? '<span class="badge4k">4K</span>' : '')
     + '<span class="card-play">' + icon('play') + '</span>'
     + (pct ? '<div class="prog"><i style="width:' + pct
@@ -549,10 +627,23 @@ function bindCards(root) {
     const it = itemByKey[c.dataset.type + '|' + c.dataset.id];
     if (!it) return;
     c.onclick = () => openDetail(it);
-    localize(it, () => {
+    /* Traduzir so quando o card chega perto da tela: disparar
+       pra centenas de cards fora da tela disputava rede/CPU
+       com a rolagem e engasgava a interface. */
+    const run = () => localize(it, () => {
       const t = c.querySelector('.t');
       if (t) t.textContent = it.title;
     });
+    if (window.IntersectionObserver && !it.ptDone) {
+      if (!bindCards.io) bindCards.io = new IntersectionObserver(
+        entries => entries.forEach(e => {
+          if (!e.isIntersecting) return;
+          bindCards.io.unobserve(e.target);
+          if (e.target.__localize) e.target.__localize();
+        }), { root: $('#view'), rootMargin: '700px' });
+      c.__localize = run;
+      bindCards.io.observe(c);
+    } else run();
   });
 }
 
@@ -931,6 +1022,10 @@ function addHistory(s) {
 
 /* ---------- telas ---------- */
 let view = 'cine', heroTimer = 0, heroItems = [], heroIdx = 0;
+/* Subtela do Cine (home/categoria/4k/busca): sync nao pode
+   fechar categoria nem jogar a rolagem pro topo. */
+let cineSub = { kind: 'home', key: '' };
+let cineHomeScroll = 0, cineRestoreScroll = -1;
 function setView(v) {
   view = v;
   document.querySelectorAll('.nav').forEach(b =>
@@ -941,7 +1036,7 @@ function setView(v) {
   el.onscroll = null;
   el.scrollTop = 0;
   closeSearch();
-  if (v === 'cine') renderCine(el);
+  if (v === 'cine') { cineSub = { kind: 'home', key: '' }; renderCine(el); }
   else if (v === 'music') renderMusic(el);
   else if (v === 'tv') renderTv(el);
   else if (v === 'library') renderLibrary(el);
@@ -1210,6 +1305,10 @@ async function renderCine(el) {
   if (mine.length) more += rowHtml('Minha lista', mine);
   el.insertAdjacentHTML('beforeend', more);
   bindCards(el);
+  if (cineRestoreScroll >= 0) {
+    el.scrollTop = cineRestoreScroll;
+    cineRestoreScroll = -1;
+  }
   armInfiniteFeed(el, token, 'cine');
 }
 function renderLibrary(el) {
@@ -1858,7 +1957,7 @@ const mediaBusy = () => {
 /* Enche uma categoria ate o alvo, pagina a pagina, cedendo a
    vez pra interface entre paginas. */
 const catFillLocks = {};
-async function catFill(def, target, refreshNew) {
+async function catFill(def, target, refreshNew, onProgress) {
   if (catFillLocks[def.key]) {
     await catFillLocks[def.key].catch(() => {});
     if (catEntry(def.key).items.length >= target)
@@ -1892,6 +1991,7 @@ async function catFill(def, target, refreshNew) {
         pages.forEach(items => {
           added += catAddItems(entry, items, false);
         });
+        if (added && onProgress) onProgress(entry);
         if (!added && base > 0) { entry.done[s] = true; return; }
         if (!added) await idleWait(600);
         saveCatCache();
@@ -1937,7 +2037,11 @@ async function preloadCategories() {
   await pass(360);
 }
 function catHeadHtml(title, sub, count) {
-  return '<div class="cat-head"><div class="cat-head-info">'
+  return '<div class="cat-head">'
+    + '<button class="cat-back" id="cat-back" title="Voltar '
+    + 'para o Lil Cine">' + icon('back')
+    + '<span>Voltar</span></button>'
+    + '<div class="cat-head-info">'
     + '<div class="cat-tag">Lil Cine</div>'
     + '<h1>' + esc(title) + '</h1>'
     + '<p>' + esc(sub || '') + '</p></div>'
@@ -1946,11 +2050,27 @@ function catHeadHtml(title, sub, count) {
     + searchBtn('cine', 'Buscar filme, série ou dorama')
     + '</div>';
 }
+function bindCatBack(el) {
+  const b = el.querySelector('#cat-back');
+  if (b) b.onclick = () => {
+    cineRestoreScroll = cineHomeScroll;
+    view = 'cine';
+    cineSub = { kind: 'home', key: '' };
+    document.querySelectorAll('.nav').forEach(x =>
+      x.classList.toggle('on', x.dataset.view === 'cine'));
+    clearInterval(heroTimer);
+    el.onscroll = null;
+    closeSearch();
+    renderCine(el);
+  };
+}
 async function renderCategory(el, key) {
   const def = catByKey(key);
   if (!def) return;
   const token = ++feedToken;
+  if (cineSub.kind === 'home') cineHomeScroll = el.scrollTop;
   view = 'cine';
+  cineSub = { kind: 'category', key };
   document.querySelectorAll('.nav').forEach(b =>
     b.classList.toggle('on', b.dataset.view === 'cine'));
   closeSearch();
@@ -1962,8 +2082,11 @@ async function renderCategory(el, key) {
       entry.items.length)
     + '<div class="cine-grid cat-grid" id="cat-grid"></div>'
     + (entry.items.length ? ''
-      : '<div class="loading">Carregando ' + esc(def.label)
-        + '…</div>');
+      : '<div class="loading cat-loading">Carregando '
+        + esc(def.label) + '…'
+        + '<div class="cat-skeleton">'
+        + '<span></span>'.repeat(12) + '</div></div>');
+  bindCatBack(el);
   const grid = el.querySelector('#cat-grid');
   const countEl = el.querySelector('.cat-count b');
   const drawMore = () => {
@@ -1990,23 +2113,36 @@ async function renderCategory(el, key) {
     if (filling) return;
     filling = true;
     try {
-      const before = entry.items.length;
-      await catFill(def, Math.max(320, shown + 180),
-        before === 0 ? false : false);
-      if (token !== feedToken || view !== 'cine') return;
-      const loading = el.querySelector('.loading');
-      if (loading && entry.items.length) loading.remove();
-      drawMore();
+      /* Progressivo: desenha a cada leva que chega, sem
+         esperar encher centenas de titulos (era a lentidao
+         da primeira abertura). */
+      const paint = () => {
+        if (token !== feedToken || view !== 'cine'
+            || cineSub.key !== key) return;
+        const loading = el.querySelector('.loading');
+        if (loading && entry.items.length) loading.remove();
+        drawMore();
+      };
+      await catFill(def, Math.max(160, shown + 120),
+        false, paint);
+      paint();
+      /* Aprofunda por tras sem segurar a tela. */
+      catFill(def, 360, false, paint).catch(() => {});
     } catch (e) {} finally { filling = false; }
   };
   ensure();
+  let scrollRaf = 0;
   el.onscroll = () => {
-    if (token !== feedToken) return;
-    if (el.scrollTop + el.clientHeight
-        > el.scrollHeight - 900) {
-      if (!drawMore()) ensure();
-      else if (shown > entry.items.length - 120) ensure();
-    }
+    if (token !== feedToken || scrollRaf) return;
+    scrollRaf = requestAnimationFrame(() => {
+      scrollRaf = 0;
+      if (token !== feedToken) return;
+      if (el.scrollTop + el.clientHeight
+          > el.scrollHeight - 900) {
+        if (!drawMore()) ensure();
+        else if (shown > entry.items.length - 120) ensure();
+      }
+    });
   };
 }
 
@@ -2120,7 +2256,9 @@ function preload4k(target) {
 }
 async function render4k(el) {
   const token = ++feedToken;
+  if (cineSub.kind === 'home') cineHomeScroll = el.scrollTop;
   view = 'cine';
+  cineSub = { kind: '4k', key: '' };
   document.querySelectorAll('.nav').forEach(b =>
     b.classList.toggle('on', b.dataset.view === 'cine'));
   closeSearch();
@@ -2131,6 +2269,7 @@ async function render4k(el) {
       'Só filmes com fonte 4K (2160p) confirmada nas fontes',
       fourKItems.length)
     + '<div class="cine-grid cat-grid" id="k4-grid"></div>';
+  bindCatBack(el);
   const grid = el.querySelector('#k4-grid');
   const countEl = el.querySelector('.cat-count b');
   const drawMore = () => {
@@ -2152,15 +2291,20 @@ async function render4k(el) {
   preload4k(120).then(() => {
     if (token === feedToken && view === 'cine') drawMore();
   }).catch(() => {});
+  let scrollRaf4k = 0;
   el.onscroll = () => {
-    if (token !== feedToken) return;
-    if (el.scrollTop + el.clientHeight
-        > el.scrollHeight - 900) {
-      if (!drawMore())
-        preload4k(fourKItems.length + 48).then(() => {
-          if (token === feedToken) drawMore();
-        }).catch(() => {});
-    }
+    if (token !== feedToken || scrollRaf4k) return;
+    scrollRaf4k = requestAnimationFrame(() => {
+      scrollRaf4k = 0;
+      if (token !== feedToken) return;
+      if (el.scrollTop + el.clientHeight
+          > el.scrollHeight - 900) {
+        if (!drawMore())
+          preload4k(fourKItems.length + 48).then(() => {
+            if (token === feedToken) drawMore();
+          }).catch(() => {});
+      }
+    });
   };
 }
 
@@ -2184,9 +2328,9 @@ async function openDetail(it, autoplay) {
       + '<button class="x" id="d-close">' + icon('x') + '</button>'
       + '<div class="info"><h1>' + esc(it.title) + '</h1>'
       + '<div class="meta muted">' + metaLineHtml(it)
-      + ((it.detailTitle || it.origTitle)
-          && norm(it.detailTitle || it.origTitle) !== norm(it.title)
-        ? '  ·  ' + esc(it.detailTitle || it.origTitle) : '')
+      + (it.detailTitle
+          && norm(it.detailTitle) !== norm(it.title)
+        ? '  ·  ' + esc(it.detailTitle) : '')
       + '<span class="dl-icon ' + (downloaded ? 'yes' : 'yes')
       + '" title="Baixável">' + icon(downloaded ? 'check' : 'download')
       + '</span></div></div></div>'
@@ -3167,8 +3311,8 @@ function closePlayer() {
   playCtx = null;
   $('#player').classList.add('hidden');
   if (document.fullscreenElement) document.exitFullscreen();
-  if (view === 'library' || view === 'cine')
-    setView(view);
+  /* Sem setView: voltar do player mantem a tela e a rolagem
+     onde estavam (categoria continua aberta). */
 }
 
 /* ---------- TV ao vivo (desktop) ----------
@@ -3872,7 +4016,7 @@ async function openCollection(c, play) {
   try { songs = await collectionSongs(c); } catch (e) {}
   if (seq !== musicViewSeq || view !== 'music' || !$('#music-out'))
     return;
-  if (play && songs.length) playQueue(songs, 0, 'radio');
+  if (play && songs.length) playQueue(songs, 0, 'context');
   const out2 = $('#music-out');
   out2.innerHTML = '<button class="mback" id="m-back">'
     + icon('back') + ' Voltar</button>'
@@ -3892,7 +4036,7 @@ async function openCollection(c, play) {
         + 'aparecem nesta playlist.</p></div>');
   $('#m-back').onclick = () => drawMusicTab();
   const pb = $('#m-coll-play');
-  if (pb) pb.onclick = () => playQueue(songs, 0, 'radio');
+  if (pb) pb.onclick = () => playQueue(songs, 0, 'context');
   bindSongCards($('#m-coll-grid'), songs);
   $('#view').scrollTop = 0;
 }
@@ -3998,7 +4142,7 @@ function drawMusicTab() {
         out.querySelectorAll('.mquick-tile').forEach(t => {
           t.onclick = () => {
             const c = quick[Number(t.dataset.qi)];
-            if (c && c.songs.length) playQueue(c.songs, 0, 'radio');
+            if (c && c.songs.length) playQueue(c.songs, 0, 'context');
           };
         });
       });
@@ -4549,7 +4693,7 @@ async function musicInto(q, autoplay) {
     .slice(0, 12);
   if (seq !== musicViewSeq || view !== 'music' || !$('#music-out'))
     return;
-  if (autoplay && songs.length) playQueue(songs, 0, 'radio');
+  if (autoplay && songs.length) playQueue(songs, 0, 'context');
   const renderSearch = () => {
     musicViewSeq++;
     /* Melhor resultado: album exato primeiro, artista exato
@@ -4605,7 +4749,7 @@ async function musicInto(q, autoplay) {
         id: artistHit.artistId, image: songImage(artistHit) },
       { back: renderSearch });
     const pb = $('#m-search-play');
-    if (pb) pb.onclick = () => playQueue(songs, 0, 'radio');
+    if (pb) pb.onclick = () => playQueue(songs, 0, 'context');
     const rb = $('#m-search-retry');
     if (rb) rb.onclick = () => musicInto(q, autoplay);
     bindBrowseCards($('#m-albums'), restAlbums, renderSearch);
@@ -4789,7 +4933,7 @@ function renderArtistPage(page, backFn) {
   out.innerHTML = html;
   $('#m-back').onclick = back;
   const pb = $('#ar-play');
-  if (pb) pb.onclick = () => playQueue(page.top, 0, 'radio');
+  if (pb) pb.onclick = () => playQueue(page.top, 0, 'context');
   const rb = $('#ar-radio');
   if (rb) rb.onclick = () => playArtistRadio(page);
   const fb = $('#ar-follow');
@@ -4879,7 +5023,7 @@ async function openArtist(ref, opts) {
   }
   if (!page.image && ref && ref.image) page.image = ref.image;
   if (opts.autoplay && page.top.length)
-    playQueue(page.top, 0, 'radio');
+    playQueue(page.top, 0, 'context');
   renderArtistPage(page, opts.back);
 }
 const fmtTotal = sec => {
@@ -4971,7 +5115,7 @@ function renderCollectionPage(page, item, backFn) {
       image: (page && page.artistImage) || '' },
     { back: childBack });
   const pb = $('#m-coll-play');
-  if (pb) pb.onclick = () => playQueue(songs, 0, 'radio');
+  if (pb) pb.onclick = () => playQueue(songs, 0, 'context');
   const sb = $('#m-coll-shuffle');
   if (sb) sb.onclick = () => {
     const shuffled = songs.slice();
@@ -4979,7 +5123,7 @@ function renderCollectionPage(page, item, backFn) {
       const j = Math.floor(Math.random() * (i + 1));
       [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
     }
-    playQueue(shuffled, 0, 'radio');
+    playQueue(shuffled, 0, 'context');
     toast('Tocando ' + title + ' no aleatório.');
   };
   const saveBtn = $('#m-album-save');
@@ -5013,7 +5157,7 @@ async function openBrowseCollection(item, autoplay, backFn) {
   if (seq !== musicViewSeq || view !== 'music' || !$('#music-out'))
     return;
   const songs = (page && page.songs) || [];
-  if (autoplay && songs.length) playQueue(songs, 0, 'radio');
+  if (autoplay && songs.length) playQueue(songs, 0, 'context');
   renderCollectionPage(page, item, backFn);
 }
 
@@ -5090,10 +5234,15 @@ function songMenu(s) {
       closeModal();
       const m = b.dataset.m;
       if (m === 'next') {
-        queue.splice(queueAt + 1, 0, s);
+        queue.splice(queueAt + 1, 0, Object.assign({}, s,
+          { manualQueue: true, contextQueue: false,
+            queueReason: '' }));
         saveQueueState(); toast('Vai tocar a seguir.');
       } else if (m === 'queue') {
-        queue.push(s); saveQueueState();
+        queue.push(Object.assign({}, s,
+          { manualQueue: true, contextQueue: false,
+            queueReason: '' }));
+        saveQueueState();
         toast('Adicionada à fila.');
       } else if (m === 'like') toggleLike(s);
       else if (m === 'playlist') addToPlaylistDialog(s);
@@ -5139,14 +5288,24 @@ function addToPlaylistDialog(s) {
   });
 }
 
-/* Fila: radio do YouTube Music + conhecida em minoria,
-   infinita, nunca volta ao inicio sozinha (igual Android). */
+/* Fila: autoplay parecido com o que esta tocando (radio do
+   YouTube Music da semente) + conhecida em minoria so se
+   for parecida de verdade, infinita, nunca volta ao inicio
+   sozinha. Gosto geral nao entra: sem segunda semente e
+   sem conhecida de outro estilo (igual Spotify). */
 const sessionPlayed = [];
 let queueBusy = false;
 async function fillQueue() {
   if (musicFollowerFresh()) return; // lider enche a fila
-  const seed = currentSong();
-  if (!seed || queueBusy || queue.length - queueAt > 14) return;
+  const cur = currentSong();
+  if (!cur || queueBusy || queue.length - queueAt > 14) return;
+  /* Semente efetiva: a ultima manual/contexto a frente (o
+     autoplay continua de onde o album/playlist/manual
+     acabar), senao a musica atual. */
+  let seed = cur;
+  for (let i = queueAt + 1; i < queue.length; i++)
+    if (queue[i].manualQueue || queue[i].contextQueue)
+      seed = queue[i];
   queueBusy = true;
   try {
     /* Radio do artista: a fila infinita so traz musica dele
@@ -5170,7 +5329,10 @@ async function fillQueue() {
             return;
           inQueue.add(s.id);
           titleSeen.add(R.songTitleKey(s));
-          queue.push(s); added++;
+          queue.push(Object.assign({}, s,
+            { manualQueue: false, contextQueue: false,
+              queueReason: 'Mais de ' + artistRadio.name }));
+          added++;
         });
       });
       if (added) { saveQueueState(); drawSidePanel(); }
@@ -5193,29 +5355,44 @@ async function fillQueue() {
             + '/hqdefault.jpg', enc: '',
           duration: v.lengthSeconds || 0, source: 'yt' }));
     }
-    // Segunda semente do gosto: a fila nao fica presa num artista so.
-    const seeds = musicSeeds().filter(s => s.id !== seed.id
-      && norm(R.cleanArtist(s.artist))
-        !== norm(R.cleanArtist(seed.artist)));
-    if (seeds.length && radio.length < 25) {
-      const extra = await radioOf(seeds[0]).catch(() => []);
-      radio = radio.concat(extra.slice(0, 15));
-    }
-    // Conhecida em minoria: curtidas/playlists/historico que
-    // combinam com a semente ou com o gosto, nao so mesmo artista.
+    /* Sem segunda semente do gosto geral: a fila continua
+       no estilo da semente, nao mistura o que ele ouve em
+       outro momento. */
+    // Conhecida em minoria: curtidas/playlists/historico so
+    // entram se parecidas de verdade com a semente (mesmo
+    // album/artista, ou artista do radio dela). Gosto alto
+    // sozinho nao basta; entre as que passam, ele so
+    // desempata (preserveOrder sobre a forca do vinculo).
     const knownPool = likedSongs().concat(
       Object.values(playlists()).flat(), historySongs());
+    const knownReason = new Map();
+    const knownCandidates = [];
+    knownPool.forEach(s => {
+      if (!s || !s.id || s.id === seed.id
+          || sessionPlayed.includes(s.id)
+          || knownReason.has(s.id)) return;
+      const reason = R.queueKnownReason(s, seed, radio);
+      if (!reason) return;
+      knownReason.set(s.id, reason);
+      knownCandidates.push(s);
+    });
+    const reasonRank = s => {
+      const r = knownReason.get(s.id) || '';
+      return r.startsWith('Do mesmo') ? 0
+        : r.startsWith('Mais de') ? 1 : 2;
+    };
+    knownCandidates.sort((a, b) => reasonRank(a) - reasonRank(b));
     const knownSeen = new Set();
-    const known = R.rankSongs(knownPool.filter(s =>
-      s.id !== seed.id && !sessionPlayed.includes(s.id)
-      && (norm(R.cleanArtist(s.artist))
-          === norm(R.cleanArtist(seed.artist))
-        || R.scoreSong(taste, s) > 0.25)),
-      taste, { seen: knownSeen, limit: 8 });
+    const known = R.rankSongs(knownCandidates, taste,
+      { seen: knownSeen, limit: 8, preserveOrder: true,
+        knownIds: new Set(likedSongs().map(s => s.id)) });
     const inQueue = new Set(queue.map(s => s.id));
     sessionPlayed.forEach(id => inQueue.add(id));
+    /* Ordem do radio = similaridade: preserveOrder mantem,
+       gosto/curtida so mexe poucas posicoes. */
     const rankedRadio = R.rankSongs(radio, taste,
-      { seen: inQueue, limit: 30 });
+      { seen: inQueue, limit: 30, preserveOrder: true,
+        knownIds: new Set(likedSongs().map(s => s.id)) });
     const out = [];
     rankedRadio.forEach((s, i) => {
       out.push(s);
@@ -5237,7 +5414,15 @@ async function fillQueue() {
         if (sameRun > 2) return;
       } else { lastArtist = norm(s.artist); sameRun = 1; }
       titleSeen.add(R.songTitleKey(s));
-      queue.push(s); added++;
+      /* Motivo honesto: conhecida traz o vinculo que a
+         deixou entrar; do radio, mesmo album/artista ou
+         parecida com a semente. Nada de "pelo seu gosto". */
+      queue.push(Object.assign({}, s,
+        { manualQueue: false, contextQueue: false,
+          queueReason: knownReason.get(s.id)
+            || R.queueKnownReason(s, seed, radio)
+            || ('Parecida com ' + seed.title) }));
+      added++;
     });
     if (added) { saveQueueState(); drawSidePanel(); }
   } finally { queueBusy = false; }
@@ -5263,13 +5448,20 @@ function saveQueueState() {
   P.set('queue_updated_at', Date.now(), 'l');
   P.set('queue_shuffle', shuffleOn);
   P.set('queue_repeat', repeatMode);
+  /* Mexeu na fila (adicionar, tirar, limpar, aleatorio,
+     repetir, radio encheu): pre-carregamento reajusta. */
+  if (typeof schedulePreload === 'function') schedulePreload();
 }
 function restoreQueueState() {
   const saved = P.getJson('queue_state', []);
   if (!saved.length || currentSong()) return;
-  queue = saved;
+  /* Proximas automaticas de outra sessao nao continuam (a
+     fila errada ja salva nao segue tocando): ficam a atual,
+     manuais, contexto e sem motivo; o autoplay novo enche
+     parecido com a atual quando tocar. */
   queueAt = Math.max(0, Math.min(P.get('queue_index', 0),
-    queue.length - 1));
+    saved.length - 1));
+  queue = R.pruneAutoplayQueue(saved, queueAt);
   shuffleOn = !!P.get('queue_shuffle', false);
   repeatMode = P.get('queue_repeat', 0);
   const s = currentSong();
@@ -5413,6 +5605,7 @@ function msAdoptQueue(queueJ, song) {
   P.setQuiet('queue_song_id', song.id);
   P.setQuiet('queue_shuffle', shuffleOn);
   P.setQuiet('queue_repeat', repeatMode);
+  if (typeof schedulePreload === 'function') schedulePreload();
 }
 function msApply(nowJ, queueJ) {
   try {
@@ -5555,10 +5748,30 @@ function msStart() {
   msPoll();
 }
 
+/* Modos da fila (igual Spotify): 'radio'/'artist' = so a
+   musica clicada entra, o resto e autoplay parecido com ela;
+   'context'/'ordered' = a lista inteira e o contexto
+   (album/playlist/busca/top do artista), marcada com
+   contextQueue pra sobreviver a restauracao e virar a
+   semente do autoplay quando o contexto acabar. */
 function playQueue(songs, at, mode) {
-  queue = songs.slice();
-  queueAt = at;
+  const list = (songs || []).filter(s => s && s.id);
+  if (!list.length) return;
   queueMode = mode || 'radio';
+  if (queueMode === 'context' || queueMode === 'ordered') {
+    queue = list.map(s => Object.assign({}, s,
+      { contextQueue: true, manualQueue: !!s.manualQueue,
+        queueReason: '' }));
+    queueAt = Math.max(0, Math.min(Number(at) || 0,
+      queue.length - 1));
+  } else {
+    const clicked = list[Math.max(0, Math.min(Number(at) || 0,
+      list.length - 1))];
+    queue = [Object.assign({}, clicked,
+      { contextQueue: false, manualQueue: !!clicked.manualQueue,
+        queueReason: '' })];
+    queueAt = 0;
+  }
   if (queueMode !== 'artist') artistRadio = null;
   npSideWanted = true;
   // Clicou numa musica: do comeco, sem minuto guardado.
@@ -5604,33 +5817,105 @@ function resolveSong(s, fresh) {
   resolveJobs.set(s.id, job);
   return job;
 }
-/* Pre-busca a proxima da fila enquanto a atual toca: apertar
-   proxima (ou acabar) nao espera resolver do zero. Perto do
-   fim (preparar crossfade/fim da faixa), tambem pre-carrega
-   o audio no elemento ocioso com preload=auto. */
-function prefetchNextSong(preload) {
-  const next = queue[queueAt + 1];
-  if (!next) return;
-  resolveSong(next).then(res => {
-    if (!preload || crossfading) return;
-    const cur = currentSong();
-    if (!cur || queue[queueAt + 1] !== next) return;
-    const b = otherAudio();
-    if (!b.paused || b.dataset.preloadedFor === next.id) return;
-    const cand = res.audio[0];
-    if (!cand) return;
-    b.onerror = null;
-    b.preload = 'auto';
-    b.dataset.preloadedFor = next.id;
-    b.src = cand.direct ? cand.url : proxyUrl(cand);
-    b.load();
-  }).catch(() => {});
+/* Pre-carregamento das proximas (igual Android): enquanto
+   uma toca, as 3 seguintes ja resolvem a fonte em segundo
+   plano, uma de cada vez pra nao comer rede, e a proxima
+   imediata ja carrega o comeco do audio no elemento ocioso.
+   Mexeu na fila, reajusta sozinho e cancela quem saiu:
+   assinatura das proximas muda, o trabalho velho para e o
+   audio pre-carregado errado e descartado. */
+let shuffleNextAt = -1;
+function upcomingIndexes() {
+  if (!queue.length || queueAt < 0 || repeatMode === 2)
+    return [];
+  if (shuffleOn && queue.length > 2) {
+    if (shuffleNextAt < 0 || shuffleNextAt >= queue.length
+        || shuffleNextAt === queueAt) {
+      do {
+        shuffleNextAt = Math.floor(Math.random() * queue.length);
+      } while (shuffleNextAt === queueAt);
+    }
+    return [shuffleNextAt];
+  }
+  shuffleNextAt = -1;
+  const out = [];
+  for (let i = 1; i <= 3; i++) {
+    let at = queueAt + i;
+    if (at >= queue.length) {
+      if (repeatMode !== 1) break;
+      at = at % queue.length;
+      if (at === queueAt) break;
+    }
+    out.push(at);
+  }
+  return out;
 }
+const preloadSig = () => {
+  const cur = currentSong();
+  return (cur ? cur.id : '') + '|' + shuffleOn + '|'
+    + repeatMode + '|' + upcomingIndexes()
+      .map(i => queue[i] && queue[i].id).join('|');
+};
+let preloadTimer = 0, preloadDoneSig = '', preloadRunSig = '';
+function schedulePreload() {
+  cancelStalePreload();
+  clearTimeout(preloadTimer);
+  preloadTimer = setTimeout(runPreload, 400);
+}
+async function runPreload() {
+  const sig = preloadSig();
+  if (!sig || sig === preloadDoneSig || sig === preloadRunSig)
+    return;
+  const idxs = upcomingIndexes();
+  if (!idxs.length) { preloadDoneSig = sig; return; }
+  preloadRunSig = sig;
+  try {
+    for (let n = 0; n < idxs.length; n++) {
+      if (preloadSig() !== sig) return; // fila mudou: cancela
+      const song = queue[idxs[n]];
+      if (!song) continue;
+      const res = await resolveSong(song).catch(() => null);
+      if (preloadSig() !== sig) return;
+      if (n === 0 && res && res.audio && res.audio[0]
+          && !crossfading && musicWantPlay)
+        preloadAudioStart(song, res.audio[0]);
+    }
+    if (preloadSig() === sig) preloadDoneSig = sig;
+  } finally {
+    if (preloadRunSig === sig) preloadRunSig = '';
+    /* Se a fila mudou no meio, agenda pras novas proximas. */
+    if (preloadSig() !== preloadDoneSig) schedulePreload();
+  }
+}
+function preloadAudioStart(song, cand) {
+  const b = otherAudio();
+  if (!b.paused || crossfading) return;
+  if (b.dataset.preloadedFor === song.id && b.src) return;
+  b.onerror = null;
+  b.preload = 'auto';
+  b.dataset.preloadedFor = song.id;
+  b.src = cand.direct ? cand.url : proxyUrl(cand);
+  b.load();
+}
+function cancelStalePreload() {
+  if (crossfading) return;
+  const b = otherAudio();
+  const idxs = upcomingIndexes();
+  const next = idxs.length ? queue[idxs[0]] : null;
+  if (b.dataset.preloadedFor
+      && (!next || b.dataset.preloadedFor !== next.id)
+      && b.paused) {
+    delete b.dataset.preloadedFor;
+    b.removeAttribute('src');
+    b.load();
+  }
+}
+function prefetchNextSong() { schedulePreload(); }
 function maybePrepareNext() {
   const a = audio(), s = currentSong();
-  if (!s || a.paused || !a.duration || crossfading) return;
-  const left = a.duration - a.currentTime;
-  if (left <= 25 && left > 0) prefetchNextSong(true);
+  if (!s || a.paused || crossfading) return;
+  cancelStalePreload();
+  schedulePreload();
 }
 let playGen = 0;
 async function playSong(opts) {
@@ -5775,8 +6060,9 @@ async function nextSong(auto) {
   }
   let at = queueAt + 1;
   if (shuffleOn && queue.length > 2) {
-    do { at = Math.floor(Math.random() * queue.length); }
-    while (at === queueAt);
+    const up = upcomingIndexes();
+    at = up.length ? up[0] : at;
+    shuffleNextAt = -1;
   }
   if (onlyClips) {
     for (let i = at; i < Math.min(queue.length, at + 12); i++) {
@@ -6033,12 +6319,14 @@ async function maybeCrossfade() {
       || sleepEndOfTrack) return;
   const left = a.duration - a.currentTime;
   if (left > secs || left <= 0.4) return;
-  let at = queueAt + 1;
-  if (at >= queue.length) {
+  let up = upcomingIndexes();
+  if (!up.length) {
     await fillQueue();
-    at = queueAt + 1;
-    if (at >= queue.length) return;
+    up = upcomingIndexes();
+    if (!up.length) return;
   }
+  const at = up[0];
+  shuffleNextAt = -1;
   crossfading = true;
   const cfGen = ++crossfadeGen;
   clearMusicResume();
@@ -6220,8 +6508,7 @@ function drawAccountChip(account, phase) {
     chip.innerHTML = '<span class="dot on"></span>' + esc(account.email);
     st.className = phase === 'ok' ? 'ok' : '';
     st.textContent = phase === 'syncing' ? 'Atualizando…'
-      : phase === 'error' ? 'Não atualizou agora'
-      : 'Conta sincronizada';
+      : phase === 'error' ? 'Não atualizou agora' : '';
   } else {
     chip.innerHTML = '<span class="dot"></span>Entrar na sua conta';
     st.className = '';
@@ -6947,9 +7234,21 @@ function renderSettings(el) {
     .filter(x => x.a && !x.a.builtin);
   const dlSongs = downloadIndex('music').length;
   const dlMovies = downloadIndex('movie').length;
-  el.innerHTML = '<div class="view-head"><h2 class="sec">Ajustes</h2>'
+  const setHead = (ic, title, sub) =>
+    '<div class="set-head"><span class="set-ico">' + icon(ic)
+    + '</span><span><h3>' + esc(title) + '</h3>'
+    + (sub ? '<small>' + esc(sub) + '</small>' : '')
+    + '</span></div>';
+  el.innerHTML = '<div class="settings-wrap">'
+    + '<div class="view-head settings-title"><div>'
+    + '<h2 class="sec">Ajustes</h2>'
+    + '<p class="muted">Conta, aparência, música, vídeo e fontes '
+    + 'num lugar só.</p></div>'
     + searchBtn('settings', 'Buscar') + '</div>'
-    + '<div class="set-row"><h3>Sua conta</h3><p>'
+    + '<div class="settings-grid">'
+    + '<section class="set-row set-wide">'
+    + setHead('heart', 'Sua conta',
+      'Sincroniza celular, projetor e PC') + '<p>'
     + (account.logged
       ? 'Você está dentro como ' + esc(account.email)
         + '. Perfis, curtidas, playlists, continuar assistindo e '
@@ -6958,8 +7257,20 @@ function renderSettings(el) {
         + 'ter perfis, curtidas, playlists e continuar assistindo '
         + 'iguais em tudo.')
     + '</p><button class="btn green" id="set-account">'
-    + (account.logged ? 'Ver conta' : 'Entrar') + '</button></div>'
-    + '<div class="set-row"><h3>Música</h3>'
+    + (account.logged ? 'Ver conta' : 'Entrar') + '</button></section>'
+    + '<section class="set-row set-wide set-update">'
+    + setHead('download', 'Atualização',
+      'Versão nova sem sair do app')
+    + '<p id="set-update-status">Lil Hub PC v'
+    + '<span id="set-update-ver">2.0.21</span>. '
+    + 'Verifique se tem versão nova e baixe o instalador '
+    + 'certo deste sistema sem sair do app.</p>'
+    + '<button class="btn green" id="set-update">'
+    + 'Verificar atualização</button>'
+    + '<div class="update-bar" id="set-update-bar"><i></i></div>'
+    + '</section>'
+    + '<section class="set-row">'
+    + setHead('note', 'Música', 'Letra, som e sleep timer')
     + switchRow('set_karaoke', true, 'Letra karaokê',
       'Mostra a letra acompanhando a música no player em tela cheia.')
     + '<div class="set-line"><div class="grow"><b>Som</b>'
@@ -6969,8 +7280,10 @@ function renderSettings(el) {
     + '</div>'
     + '<div class="set-line"><div class="grow"><b>Sleep timer</b>'
     + '<p>' + esc(sleepLabel()) + '.</p></div>'
-    + '<button class="btn" id="set-sleep">Abrir</button></div></div>'
-    + '<div class="set-row"><h3>Personalização</h3>'
+    + '<button class="btn" id="set-sleep">Abrir</button></div></section>'
+    + '<section class="set-row">'
+    + setHead('sliders', 'Personalização',
+      'Skin e cor de destaque em todos os aparelhos')
     + '<div class="set-line"><div class="grow"><b>Skin</b>'
     + '<p>' + SKIN_NAMES_PC[Math.max(0, Math.min(3, Number(P.get('set_skin', 0)) || 0))]
     + '. Vale no celular, projetor e PC pela sua conta.</p></div>'
@@ -6978,23 +7291,27 @@ function renderSettings(el) {
     + '<div class="set-line"><div class="grow"><b>Cor de destaque</b>'
     + '<p>' + ACCENT_NAMES_PC[Math.max(0, Math.min(5, Number(P.get('set_accent', 0)) || 0))]
     + ' em botões, foco e progresso.</p></div>'
-    + '<button class="btn" id="set-accent">Trocar</button></div></div>'
-    + '<div class="set-row"><h3>Player de vídeo</h3>'
+    + '<button class="btn" id="set-accent">Trocar</button></div></section>'
+    + '<section class="set-row">'
+    + setHead('film', 'Player de vídeo',
+      'Abertura e próximo episódio')
     + switchRow('set_skip_intro', true, 'Pular abertura/resumo',
       'Mostra o botão pra pular a abertura das séries.')
     + switchRow('set_auto_episode', true,
       'Próximo episódio automático',
       'Perto do fim, mostra o cartão do próximo episódio com '
       + 'contagem e emenda sozinho.')
-    + '</div>'
-    + '<div class="set-row"><h3>Addons e fontes</h3><p>As fontes '
+    + '</section>'
+    + '<section class="set-row set-wide">'
+    + setHead('layers', 'Addons e fontes',
+      'Dublado PT-BR primeiro, espanhol recusado') + '<p>As fontes '
     + 'que já vêm no app entram sozinhas, com dublado PT-BR '
     + 'primeiro, e não aparecem aqui. Espanhol é recusado sempre. '
     + 'Seu link pessoal, quando você está logado, fica guardado '
     + 'só na sua conta, igual no Android.</p>'
     + '<button class="btn" id="set-addon-add">+ Instalar addon'
-    + '</button></div>'
-    + '<div class="set-row"><h3>Addons de link pessoal</h3><p>'
+    + '</button>'
+    + '<h4 class="set-sub">Addons de link pessoal</h4><p>'
     + 'Esses precisam do seu link pessoal: pegue no site, cole '
     + 'aqui e pronto.</p>'
     + PERSONAL_ADDONS.map((pa, i) => {
@@ -7008,9 +7325,8 @@ function renderSettings(el) {
           + (installed ? 'Trocar meu link' : 'Colar meu link')
           + '</button></div>';
       }).join('')
-    + '</div>'
-    + '<div class="set-row"><h3>Seus addons · '
-    + accountAddons.length + '</h3><p>Só os que você adicionou.</p>'
+    + '<h4 class="set-sub">Seus addons · '
+    + accountAddons.length + '</h4><p>Só os que você adicionou.</p>'
     + (accountAddons.length
       ? accountAddons.map(({ a, i }) =>
         '<div class="set-line"><div class="grow"><b>'
@@ -7027,8 +7343,10 @@ function renderSettings(el) {
     + '<input type="text" id="set-rd" placeholder="Cole seu token" '
     + 'value="' + esc(P.get('rd_token', '')) + '">'
     + '<button class="btn green" id="set-sources">Salvar fontes'
-    + '</button></div>'
-    + '<div class="set-row"><h3>Backup e downloads</h3><p>'
+    + '</button></section>'
+    + '<section class="set-row">'
+    + setHead('download', 'Backup e downloads',
+      'O que fica só neste PC') + '<p>'
     + dlSongs + ' música(s) e ' + dlMovies
     + ' filme(s)/episódio(s) baixados neste PC. Downloads ficam '
     + 'só neste aparelho e não vão pra conta. O backup não leva '
@@ -7039,13 +7357,15 @@ function renderSettings(el) {
     + 'style="display:none">'
     + '<div style="height:12px"></div>'
     + '<button class="btn" id="set-clear">Limpar dados deste PC'
-    + '</button></div>'
-    + '<div class="set-row"><h3>Sobre</h3><p>Lil Hub PC v'
-    + '<span id="set-ver">2.0.19</span> · Windows e Linux.<br>'
+    + '</button></section>'
+    + '<section class="set-row">'
+    + setHead('panel', 'Sobre', 'Versão e limites honestos')
+    + '<p>Lil Hub PC v'
+    + '<span id="set-ver">2.0.21</span> · Windows e Linux.<br>'
     + 'Mesma conta do Android. Limitação honesta: fonte só em '
     + 'HEVC/MKV pode não tocar no navegador do app; nesse caso '
     + 'troque a fonte na lista do player ou baixe o título.</p>'
-    + '</div>';
+    + '</section></div></div>';
   bindSwitches(el);
   $('#set-skin').onclick = () => {
     P.set('set_skin', ((Number(P.get('set_skin', 0)) || 0) + 1) % 4);
@@ -7055,6 +7375,70 @@ function renderSettings(el) {
     P.set('set_accent', ((Number(P.get('set_accent', 0)) || 0) + 1) % 6);
     applySkinPc(); renderSettings(el);
   };
+
+  /* Atualizacao visivel: verificar, baixar com progresso e
+     abrir o instalador certo (Arch no CachyOS). */
+  const updBtn = $('#set-update');
+  if (updBtn) {
+    let updReady = false;
+    if (window.lilhub.onUpdateProgress)
+      window.lilhub.onUpdateProgress(p => {
+        const bar = $('#set-update-bar');
+        if (!bar) return;
+        bar.classList.add('on');
+        bar.querySelector('i').style.width = (p.pct || 0) + '%';
+        const st = $('#set-update-status');
+        if (st) st.textContent = 'Baixando atualização… '
+          + (p.pct || 0) + '%';
+      });
+    updBtn.onclick = async () => {
+      const st = $('#set-update-status');
+      if (updReady) {
+        updBtn.disabled = true;
+        updBtn.textContent = 'Baixando…';
+        const r = await window.lilhub.updateDownload();
+        updBtn.disabled = false;
+        if (r && r.ok) {
+          updBtn.textContent = 'Instalador aberto';
+          if (st) st.textContent = r.arch
+            ? 'Instalador baixado e aberto. Se abrir só o '
+              + 'gerenciador de arquivos, instale com: '
+              + 'sudo pacman -U ' + r.file
+            : 'Instalador baixado e aberto. É só seguir '
+              + 'a instalação.';
+        } else {
+          updBtn.textContent = 'Tentar de novo';
+          if (st) st.textContent = (r && r.error)
+            || 'Não consegui baixar agora.';
+        }
+        return;
+      }
+      updBtn.disabled = true;
+      updBtn.textContent = 'Verificando…';
+      const c = await window.lilhub.updateCheck();
+      updBtn.disabled = false;
+      if (!c || !c.ok) {
+        updBtn.textContent = 'Verificar atualização';
+        if (st) st.textContent = (c && c.error)
+          || 'Não consegui verificar agora.';
+        return;
+      }
+      const ver = $('#set-update-ver');
+      if (ver && c.current) ver.textContent = c.current;
+      if (c.newer) {
+        updReady = true;
+        updBtn.textContent = 'Baixar e instalar '
+          + (c.pcVersion ? 'v' + c.pcVersion : 'versão nova');
+        if (st) st.textContent = 'Tem versão nova'
+          + (c.pcVersion ? ' (PC v' + c.pcVersion + ')' : '')
+          + '. Instalador: ' + c.installer + '.';
+      } else {
+        updBtn.textContent = 'Verificar atualização';
+        if (st) st.textContent = 'Você já está na versão '
+          + 'mais nova (PC v' + c.current + ').';
+      }
+    };
+  }
   $('#set-account').onclick = accountModal;
   $('#set-sound').onclick = soundModal;
   $('#set-sleep').onclick = sleepModal;
@@ -7469,9 +7853,10 @@ function onRemoteApplied() {
   drawAccountChip(window.Account.state());
   if (!currentSong()) restoreQueueState();
   updateMusicUi();
-  if (['cine', 'library', 'downloads', 'settings']
-      .includes(view))
-    setView(view);
+  /* Nao re-renderiza a tela atual: o sync roda a cada 2 min e
+     setView jogava a rolagem pro topo e fechava a categoria
+     aberta. Dados novos aparecem na proxima navegacao; skin,
+     perfil, conta e musica ja atualizam acima. */
   if (!$('#nowplaying').classList.contains('hidden'))
     drawNowPlaying();
 }

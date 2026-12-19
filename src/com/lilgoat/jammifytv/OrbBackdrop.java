@@ -29,6 +29,8 @@ public class OrbBackdrop extends View {
     private float fade = 1f;
     private float artZoom = 1f;
     private boolean artHidden = false;
+    private boolean ambientOnly = false;
+    private float ambientVeil = 1f;
     private ValueAnimator fadeAnim;
 
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG
@@ -46,6 +48,14 @@ public class OrbBackdrop extends View {
     }
 
     public float getArtZoom() { return artZoom; }
+    /** TV: so o ambiente da capa (blur + cor), sem a capa nitida. */
+    public void setAmbientOnly(boolean ambient) {
+        ambientOnly = ambient; invalidate();
+    }
+    public void setAmbientVeil(float veil) {
+        ambientVeil = Math.max(0.4f, Math.min(1.2f, veil));
+        invalidate();
+    }
     /** Videoclipe no lugar da capa: fundo fica, capa some. */
     public void setArtHidden(boolean hidden) {
         if (artHidden == hidden) return;
@@ -67,7 +77,7 @@ public class OrbBackdrop extends View {
             art = newArt; blur = newBlur; base = newBase;
             fade = 0f;
             fadeAnim = ValueAnimator.ofFloat(0f, 1f);
-            fadeAnim.setDuration(640);
+            fadeAnim.setDuration(ambientOnly ? 900 : 640);
             fadeAnim.setInterpolator(new DecelerateInterpolator());
             fadeAnim.addUpdateListener(
                     new ValueAnimator.AnimatorUpdateListener() {
@@ -126,6 +136,48 @@ public class OrbBackdrop extends View {
         boolean landscape = w > h;
         boolean light = luminance(sceneBase) > 0.5f;
         int a255 = Math.round(255f * alphaMul);
+        if (ambientOnly) {
+            // Apple Music TV: a capa vira o ambiente. Cor base
+            // escurecida em gradiente, blur da capa por cima quase
+            // inteiro e um veu preto leve so pra leitura -- a cor
+            // da capa manda no fundo, sem tinta fixa por cima.
+            int topA = mix(sceneBase, Color.BLACK, 0.42f);
+            int midA = mix(sceneBase, Color.BLACK, 0.58f);
+            int botA = mix(sceneBase, Color.BLACK, 0.78f);
+            paint.setAlpha(a255);
+            paint.setShader(new LinearGradient(0, 0, 0, h,
+                    new int[]{topA, midA, botA},
+                    new float[]{0f, 0.55f, 1f}, Shader.TileMode.CLAMP));
+            c.drawRect(0, 0, w, h, paint);
+            paint.setShader(null); paint.setAlpha(255);
+            if (sceneBlur != null) {
+                float over = Math.max(w, h) * 0.22f;
+                drawCover(c, sceneBlur, -over, -over, w + over,
+                        h + over, Math.round(a255 * 0.80f));
+            }
+            // Brilho suave atras do carrossel, na cor da capa.
+            paint.setAlpha(a255);
+            paint.setShader(new android.graphics.RadialGradient(
+                    w / 2f, h * 0.42f, Math.max(w, h) * 0.55f,
+                    new int[]{alpha(mix(sceneBase, Color.WHITE, 0.35f),
+                            Math.round(36 * ambientVeil)),
+                            alpha(sceneBase, 0)},
+                    new float[]{0f, 1f}, Shader.TileMode.CLAMP));
+            c.drawRect(0, 0, w, h, paint);
+            paint.setShader(null);
+            // Veu de leitura: leve no topo, fecha embaixo.
+            paint.setShader(new LinearGradient(0, 0, 0, h,
+                    new int[]{alpha(Color.BLACK,
+                            Math.round(70 * ambientVeil)),
+                            alpha(Color.BLACK,
+                            Math.round(38 * ambientVeil)),
+                            alpha(Color.BLACK,
+                            Math.round(150 * ambientVeil))},
+                    new float[]{0f, 0.45f, 1f}, Shader.TileMode.CLAMP));
+            c.drawRect(0, 0, w, h, paint);
+            paint.setShader(null); paint.setAlpha(255);
+            return;
+        }
 
         // 1) Cor base: gradiente vertical bem suave, sem degrau.
         int top = mix(sceneBase, light ? Color.WHITE : Color.BLACK, 0.30f);
