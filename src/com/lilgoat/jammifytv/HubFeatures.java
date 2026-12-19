@@ -136,7 +136,8 @@ class HubFeatures {
         lastAutoSyncAt = System.currentTimeMillis();
         if (a.prefs.getBoolean("fb_sync_auto", true) && firebaseLogged())
             firebaseSyncNow(false);
-        maybeLoginReminder();
+        // Login obrigatorio (19/12): sem lembrete ocasional;
+        // o portao na abertura cuida de quem nao entrou.
     }
     void destroy() {
         serverOn = false;
@@ -1809,42 +1810,8 @@ class HubFeatures {
 
 
 
-    // Lembrete ocasional (login opcional): no maximo 1x por semana,
-    // a partir da 3a abertura, e some para sempre se a pessoa pedir.
-    void maybeLoginReminder() {
-        try {
-            int opens = a.prefs.getInt("fb_login_opens", 0) + 1;
-            a.prefs.edit().putInt("fb_login_opens", opens).apply();
-            if (firebaseLogged() || !firebaseConfigured()) return;
-            if (a.prefs.getBoolean("fb_login_reminder_off", false)) return;
-            long last = a.prefs.getLong("fb_login_reminder_at", 0);
-            if (opens < 3) return;
-            if (System.currentTimeMillis() - last < 7L * 24 * 3600 * 1000) return;
-            a.ui.postDelayed(new Runnable() { public void run() {
-                if (!"home".equals(a.screen) || !a.overlayKind.isEmpty()
-                        || firebaseLogged()) return;
-                a.prefs.edit().putLong("fb_login_reminder_at",
-                    System.currentTimeMillis()).apply();
-                new AlertDialog.Builder(a, android.R.style.Theme_Material_Dialog_Alert)
-                    .setTitle("Suas coisas em todos os aparelhos")
-                    .setMessage("Fazendo login, suas músicas curtidas, playlists, "
-                        + "filmes salvos e o ponto onde você parou ficam iguais "
-                        + "no celular e no projetor — e você não perde nada se "
-                        + "trocar de aparelho.\n\nÉ opcional: sem login, o Lil Hub "
-                        + "funciona normalmente neste aparelho.")
-                    .setPositiveButton("Fazer login", new DialogInterface.OnClickListener() {
-                        public void onClick(DialogInterface d, int w) {
-                            showLoginModal(false);
-                        }})
-                    .setNegativeButton("Agora não", null)
-                    .setNeutralButton("Não lembrar", new DialogInterface.OnClickListener() {
-                        public void onClick(DialogInterface d, int w) {
-                            a.prefs.edit().putBoolean("fb_login_reminder_off", true).apply();
-                        }})
-                    .show();
-            }}, 2500);
-        } catch (Exception ignored) {}
-    }
+    // Lembrete ocasional removido em 19/12: login virou
+    // obrigatorio, com portao na abertura (showLoginGate).
 
     // ---------- Firebase Auth + Firestore (REST oficial, sem SDK) ----------
     // Configuracao e do usuario (Ajustes): API key web + project id do
@@ -1853,6 +1820,28 @@ class HubFeatures {
     boolean firebaseLogged() {
         return !a.prefs.getString("fb_uid", "").isEmpty()
             && !a.prefs.getString("fb_refresh_token_enc", "").isEmpty();
+    }
+    // ---------- login obrigatorio (decisao dele 19/12) ----------
+    // Portao na abertura: sem sessao guardada, tela de login em
+    // tela cheia, sem pular. Com sessao guardada entra direto,
+    // inclusive offline (a sincronizacao espera a rede). Trava
+    // de seguranca: build sem configuracao do login NAO tranca
+    // ninguem fora -- libera e registra no log.
+    boolean loginGateActive = false;
+    boolean loginRequired() {
+        if (firebaseLogged()) return false;
+        if (!firebaseConfigured()) {
+            android.util.Log.w("LilHub", "login obrigatorio "
+                + "desligado: configuracao ausente nesta build");
+            return false;
+        }
+        return true;
+    }
+    boolean showLoginGate() {
+        if (!loginRequired()) { loginGateActive = false; return false; }
+        loginGateActive = true;
+        showLoginModal(false);
+        return true;
     }
     JSONObject fbAssetConfig;
     String fbCfg(String key) {
@@ -1972,8 +1961,10 @@ class HubFeatures {
     // esqueceu a senha, botao principal e outras opcoes reais
     // (Google). Sem termo tecnico, sem botao morto.
     void showLoginModal(final boolean register) {
+        final boolean gate = loginGateActive && loginRequired();
         android.widget.FrameLayout fr = new android.widget.FrameLayout(a);
-        fr.setBackgroundColor(0xB3000000);
+        // Portao: fundo opaco cobrindo tudo, nada da home atras.
+        fr.setBackgroundColor(gate ? MainActivity.BG : 0xB3000000);
         LinearLayout panel = a.col();
         panel.setBackground(a.settingsGrad(MainActivity.CARD2, MainActivity.BG, 26));
         if (a.PHONE) a.pad(panel, 40, 34, 40, 36);
@@ -1985,20 +1976,25 @@ class HubFeatures {
         LinearLayout tsp = a.col();
         top.addView(tsp, a.lpM(0, 1, 0, 0, 0, 0));
         ((LinearLayout.LayoutParams) tsp.getLayoutParams()).weight = 1;
-        TextView close = a.tv("{close}", 20, MainActivity.MUT, true);
-        close.setGravity(Gravity.CENTER);
-        a.pad(close, 18, 10, 18, 10);
-        a.focusable(close, MainActivity.CARD2, 40);
-        close.setContentDescription("Fechar");
-        close.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) { a.closeOverlay(); } });
-        top.addView(close);
+        if (!gate) {
+            TextView close = a.tv("{close}", 20, MainActivity.MUT, true);
+            close.setGravity(Gravity.CENTER);
+            a.pad(close, 18, 10, 18, 10);
+            a.focusable(close, MainActivity.CARD2, 40);
+            close.setContentDescription("Fechar");
+            close.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) { a.closeOverlay(); } });
+            top.addView(close);
+        }
         panel.addView(top);
         TextView title = a.tv(register ? "Criar conta" : "Login",
             30, MainActivity.TXT, true);
         title.setGravity(Gravity.CENTER);
         panel.addView(title, a.lpM(-1, -2, 0, 10, 0, 4));
-        TextView sub = a.tv("Suas coisas iguais no celular e no projetor.",
+        TextView sub = a.tv(gate
+            ? "Entre pra guardar seus favoritos e continuar de onde "
+                + "parou em qualquer aparelho."
+            : "Suas coisas iguais no celular e no projetor.",
             14, MainActivity.MUT, false);
         sub.setGravity(Gravity.CENTER);
         panel.addView(sub, a.lpM(-1, -2, 0, 0, 0, 30));
@@ -2117,7 +2113,7 @@ class HubFeatures {
         if (a.PHONE) mp.setMargins(a.s(30), a.s(30), a.s(30), a.s(30));
         mp.gravity = Gravity.CENTER;
         fr.addView(panel, mp);
-        a.overlayKind = "login";
+        a.overlayKind = gate ? "loginGate" : "login";
         a.showOverlay(fr);
         a.ui.post(new Runnable() { public void run() {
             emailEt.requestFocus();
@@ -2146,7 +2142,19 @@ class HubFeatures {
     }
     void closeLoginModal() {
         a.ui.post(new Runnable() { public void run() {
+            if (loginGateActive) {
+                if (!firebaseLogged()) { showLoginModal(false); return; }
+                loginGateActive = false;
+                a.closeOverlay();
+                a.showHome();
+                if (!pendingQrUri.isEmpty()) {
+                    String u = pendingQrUri; pendingQrUri = "";
+                    showQrApproveModal(Uri.parse(u));
+                }
+                return;
+            }
             if ("login".equals(a.overlayKind)
+                    || "loginGate".equals(a.overlayKind)
                     || "googleQr".equals(a.overlayKind)
                     || "qrLogin".equals(a.overlayKind)) a.closeOverlay();
             if (!pendingQrUri.isEmpty() && firebaseLogged()) {
@@ -2221,7 +2229,8 @@ class HubFeatures {
     }
     android.widget.FrameLayout qrFrame(LinearLayout panel) {
         android.widget.FrameLayout fr = new android.widget.FrameLayout(a);
-        fr.setBackgroundColor(0xB3000000);
+        fr.setBackgroundColor(loginGateActive && loginRequired()
+            ? MainActivity.BG : 0xB3000000);
         android.widget.FrameLayout.LayoutParams mp =
             new android.widget.FrameLayout.LayoutParams(
                 a.PHONE ? -1 : a.s(860), -2);
@@ -2466,7 +2475,12 @@ class HubFeatures {
         no.setBackground(a.roundStroke(0x2EFFFFFF, 40, 0x33FFFFFF, 2));
         a.focusable(no, MainActivity.CARD2, 40);
         no.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) { pendingQrUri = ""; a.closeOverlay(); } });
+            public void onClick(View v) {
+                pendingQrUri = "";
+                if (loginGateActive && loginRequired())
+                    showLoginModal(false);
+                else a.closeOverlay();
+            } });
         row.addView(no, a.lpM(-2, -2, 0, 0, 18, 0));
         TextView yes = a.tv(firebaseLogged() ? "Entrar nesse aparelho"
             : "Fazer login", 16, android.graphics.Color.BLACK, true);
@@ -2742,6 +2756,21 @@ class HubFeatures {
                 return o.optString("id_token");
             }
         } catch (Exception ignored) {}
+        if (r.code == 400 || r.code == 401) {
+            // Sessao revogada/expirada de verdade (o servidor
+            // recusou, nao e falta de rede): limpa a sessao e
+            // volta pra tela de entrar, com aviso claro.
+            android.util.Log.w("LilHub", "sessao recusada code=" + r.code);
+            a.prefs.edit().remove("fb_uid")
+                .remove("fb_id_token_enc")
+                .remove("fb_refresh_token_enc")
+                .remove("fb_token_expires_at").apply();
+            a.ui.post(new Runnable() { public void run() {
+                if (showLoginGate())
+                    toast("Sua sessão venceu. Precisa de internet "
+                        + "pra entrar de novo.");
+            }});
+        }
         return "";
     }
     String firestoreDocUrl(String path) {
@@ -2955,7 +2984,7 @@ class HubFeatures {
     void firebaseLogout(final boolean announce, final Runnable after) {
         if (!firebaseLogged()) {
             clearAccountFromDevice();
-            if (after != null) after.run();
+            if (!showLoginGate() && after != null) after.run();
             return;
         }
         toast("Guardando suas coisas na conta…");
@@ -2965,7 +2994,9 @@ class HubFeatures {
                 if (announce)
                     toast("Você saiu. Suas coisas ficaram guardadas na conta.");
                 refreshSettings();
-                if (after != null) after.run();
+                // Login obrigatorio: sair volta pra tela de entrar
+                // (o "depois" de Ajustes so vale sem portao).
+                if (!showLoginGate() && after != null) after.run();
             }
         }, new Runnable() {
             public void run() {

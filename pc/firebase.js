@@ -198,6 +198,14 @@ class Firebase {
       this.saveSession(r.json, '');
       return r.json.id_token;
     }
+    if (r.code === 400 || r.code === 401) {
+      /* Sessao revogada/expirada de verdade (servidor recusou,
+         nao e falta de rede): limpa pra voltar pra tela de
+         entrar. Sem rede o fetch lanca e a sessao fica: entra
+         offline e a sincronizacao espera. */
+      this.store.set(null);
+      this.sessionRevoked = true;
+    }
     return '';
   }
   docUrl(path) {

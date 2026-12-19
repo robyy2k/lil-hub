@@ -6197,6 +6197,38 @@ function karaokeHtml(pos) {
 
 /* ---------- videoclipe / So Clipe ---------- */
 const clipCache = {};
+const clipCands = {};
+/* Qualidade do videoclipe (mesma preferencia do Android,
+   sincronizada): 0 automatica, 1=720p, 2=480p, 3=360p,
+   4=1080p, 5=maxima. No PC a fonte entrega o clipe com
+   som junto (ate 720p); escolhe a maior ate o alvo, ou a
+   mais perto, e o selo mostra a real. */
+const CLIP_Q_NAMES = ['Automática', '720p', '480p', '360p',
+  '1080p', 'Máxima'];
+function clipQualityPrefPc() {
+  return Math.max(0, Math.min(5,
+    Number(P.get('set_clip_quality', 0)) || 0));
+}
+function clipCandHeight(c) {
+  if (!c) return 0;
+  if (c.height) return c.height;
+  if (/\/22$/.test(c.label || '')) return 720;
+  if (/\/18$/.test(c.label || '')) return 360;
+  return 0;
+}
+function pickClipCand(cands) {
+  const list = (cands || []).filter(c => c && c.url);
+  if (!list.length) return '';
+  const qp = clipQualityPrefPc();
+  const target = qp === 5 ? Infinity : qp === 4 ? 1080
+    : qp === 1 ? 720 : qp === 2 ? 480 : qp === 3 ? 360 : 720;
+  const sorted = list.slice().sort((a, b) =>
+    (clipCandHeight(b) - clipCandHeight(a))
+    || ((a.label || '').startsWith('invidious') ? 1 : 0)
+    - ((b.label || '').startsWith('invidious') ? 1 : 0));
+  return sorted.find(c => clipCandHeight(c) <= target)
+    || sorted[sorted.length - 1];
+}
 function looksAudioOnly(s) {
   const t = norm(s.title + ' ' + s.artist);
   return /(official audio|audio oficial|lyric|letra|topic|visualizer)/
@@ -6210,8 +6242,8 @@ function hasClip(s) {
   const job = (async () => {
     if (looksAudioOnly(s)) { clipCache[s.id] = ''; return false; }
     const res = await resolveSong(s);
-    const v = res.video.find(x => !x.label.startsWith('invidious'))
-      || res.video[0];
+    clipCands[s.id] = res.video || [];
+    const v = pickClipCand(res.video);
     clipCache[s.id] = v ? v : '';
     return !!v;
   })().finally(() => {
@@ -6516,7 +6548,23 @@ function drawAccountChip(account, phase) {
   }
 }
 function onSyncUi(account, phase) {
-  drawAccountChip(account || window.Account.state(), phase);
+  const st = account || window.Account.state();
+  drawAccountChip(st, phase);
+  /* Sessao revogada no meio do uso: volta pra tela de entrar
+     com aviso claro. Offline a sessao fica e nada disso roda. */
+  if (appStarted && phase === 'error' && st.configured
+      && !st.logged && !loginGateActive) {
+    toast('Sua sessão venceu. Precisa de internet pra entrar '
+      + 'de novo.');
+    showLoginGate();
+  }
+}
+function startAppServices() {
+  if (appStarted) return;
+  appStarted = true;
+  msStart();
+  setTimeout(() => loadTvChannels().catch(() => {}), 1500);
+  setTimeout(() => { preloadCategories().catch(() => {}); }, 1200);
 }
 function profilesModal() {
   const list = window.Profiles.list();
@@ -6681,7 +6729,22 @@ function editProfileModal(id) {
 }
 
 /* ---------- login / conta ---------- */
+/* Login obrigatorio (19/12): sem sessao guardada, tela de
+   entrar antes da home, sem pular. Com sessao entra direto,
+   inclusive offline. Build sem configuracao do login libera
+   (trava de seguranca: nao tranca ninguem fora). */
 let googleCode = '', googleWaiting = false;
+let loginGateActive = false, appStarted = false;
+function loginRequired() {
+  const account = window.Account.state();
+  return account.configured && !account.logged;
+}
+function showLoginGate() {
+  if (!loginRequired()) { loginGateActive = false; return false; }
+  loginGateActive = true;
+  accountModal();
+  return true;
+}
 function accountModal() {
   const account = window.Account.state();
   if (!account.configured) {
@@ -6738,7 +6801,8 @@ function accountModal() {
         closePlayer();
         if (await window.Account.logout()) {
           drawProfileChip();
-          setView('cine');
+          drawAccountChip(window.Account.state());
+          if (!showLoginGate()) setView('cine');
         }
       });
     return;
@@ -6747,9 +6811,12 @@ function accountModal() {
   const draw = () => {
     openModal('<h1>' + (register ? 'Criar sua conta'
       : 'Entrar na sua conta') + '</h1>'
-      + '<p class="sub">Mesma conta do celular e do projetor: '
-      + 'perfis, curtidas, playlists e continuar assistindo '
-      + 'em todos os aparelhos.</p>'
+      + '<p class="sub">' + (loginGateActive
+        ? 'Entre pra guardar seus favoritos e continuar de onde '
+          + 'parou em qualquer aparelho.'
+        : 'Mesma conta do celular e do projetor: perfis, '
+          + 'curtidas, playlists e continuar assistindo em '
+          + 'todos os aparelhos.') + '</p>'
       + '<label>E-mail</label>'
       + '<input type="email" id="ac-email" autocomplete="username" '
       + 'placeholder="seu@email.com">'
@@ -6796,8 +6863,11 @@ function accountModal() {
       toast(register ? 'Conta criada. Bem-vindo ao Lil Hub!'
         : 'Você entrou. Buscando suas coisas…');
       await window.Account.afterLogin();
+      loginGateActive = false;
       drawProfileChip();
-      setView(view);
+      drawAccountChip(window.Account.state());
+      startAppServices();
+      setView('cine');
     };
     $('#ac-go').onclick = go;
     $('#ac-pass').onkeydown = e => { if (e.key === 'Enter') go(); };
@@ -6823,8 +6893,11 @@ function accountModal() {
       closeModal();
       toast('Você entrou. Buscando suas coisas…');
       await window.Account.afterLogin();
+      loginGateActive = false;
       drawProfileChip();
-      setView(view);
+      drawAccountChip(window.Account.state());
+      startAppServices();
+      setView('cine');
     };
   };
   draw();
@@ -6874,11 +6947,14 @@ function drawNowPlaying() {
   if (!s || np.classList.contains('hidden')) return;
   const a = audio();
   const hasClipNow = !!clipCache[s.id];
+  const clipQH = clipMode && hasClipNow
+    ? clipCandHeight(clipCache[s.id]) : 0;
   const next = queue[queueAt + 1];
   const dl = downloadedEntry('music', s.id);
   np.innerHTML =
-    '<div id="np-bg" style="background-image:url('
+    + '<div id="np-bg" style="background-image:url('
     + esc(songImage(s)) + ')"></div><div id="np-shade"></div>'
+    + (clipQH ? '<div id="np-clip-q">' + clipQH + 'p</div>' : '')
     + '<div id="np-ui"><div id="np-head">'
     + '<button class="ctl" id="np-close" title="Voltar">'
     + icon('shrink') + '</button>'
@@ -7262,7 +7338,7 @@ function renderSettings(el) {
     + setHead('download', 'Atualização',
       'Versão nova sem sair do app')
     + '<p id="set-update-status">Lil Hub PC v'
-    + '<span id="set-update-ver">2.0.21</span>. '
+    + '<span id="set-update-ver">2.0.24</span>. '
     + 'Verifique se tem versão nova e baixe o instalador '
     + 'certo deste sistema sem sair do app.</p>'
     + '<button class="btn green" id="set-update">'
@@ -7278,6 +7354,11 @@ function renderSettings(el) {
     + 's · equalizador ' + EQ_PRESETS[P.get('set_eq_preset', 0)]
     + '.</p></div><button class="btn" id="set-sound">Abrir</button>'
     + '</div>'
+    + '<div class="set-line"><div class="grow"><b>Qualidade do videoclipe</b>'
+    + '<p>' + CLIP_Q_NAMES[clipQualityPrefPc()]
+    + '. Máxima pega a maior que o clipe tiver; vale no '
+    + 'celular, projetor e PC pela sua conta.</p></div>'
+    + '<button class="btn" id="set-clip-q">Trocar</button></div>'
     + '<div class="set-line"><div class="grow"><b>Sleep timer</b>'
     + '<p>' + esc(sleepLabel()) + '.</p></div>'
     + '<button class="btn" id="set-sleep">Abrir</button></div></section>'
@@ -7361,7 +7442,7 @@ function renderSettings(el) {
     + '<section class="set-row">'
     + setHead('panel', 'Sobre', 'Versão e limites honestos')
     + '<p>Lil Hub PC v'
-    + '<span id="set-ver">2.0.21</span> · Windows e Linux.<br>'
+    + '<span id="set-ver">2.0.24</span> · Windows e Linux.<br>'
     + 'Mesma conta do Android. Limitação honesta: fonte só em '
     + 'HEVC/MKV pode não tocar no navegador do app; nesse caso '
     + 'troque a fonte na lista do player ou baixe o título.</p>'
@@ -7370,6 +7451,18 @@ function renderSettings(el) {
   $('#set-skin').onclick = () => {
     P.set('set_skin', ((Number(P.get('set_skin', 0)) || 0) + 1) % 4);
     applySkinPc(); renderSettings(el);
+  };
+  const clipQBtn = $('#set-clip-q');
+  if (clipQBtn) clipQBtn.onclick = () => {
+    const order = [0, 5, 4, 1, 2, 3];
+    const cur = clipQualityPrefPc();
+    P.set('set_clip_quality',
+      order[(order.indexOf(cur) + 1) % order.length]);
+    Object.keys(clipCands).forEach(id => {
+      if (clipCache[id])
+        clipCache[id] = pickClipCand(clipCands[id]) || '';
+    });
+    renderSettings(el);
   };
   $('#set-accent').onclick = () => {
     P.set('set_accent', ((Number(P.get('set_accent', 0)) || 0) + 1) % 6);
@@ -7803,6 +7896,10 @@ function bindEvents() {
     const typing = tag === 'input' || tag === 'textarea'
       || tag === 'select';
     if (e.key === 'Escape') {
+      if (loginGateActive && loginRequired()) {
+        if (googleWaiting) window.lilhub.googleCancel();
+        return;
+      }
       if (!$('#search-pop').classList.contains('hidden'))
         closeSearch();
       else if (!$('#modal').classList.contains('hidden')) {
@@ -7870,29 +7967,16 @@ async function init() {
   drawAccountChip(window.Account.state());
   restoreQueueState();
   updateMusicUi();
-  msStart();
+  if (showLoginGate()) {
+    window.lilhub.version().then(v => {
+      if (v) $('#ver').textContent = 'v' + v;
+    }).catch(() => {});
+    return;
+  }
+  startAppServices();
   setView('cine');
-  /* TV ao vivo pre-aquecida em segundo plano. */
-  setTimeout(() => loadTvChannels().catch(() => {}), 1500);
-  /* Categorias + 4K enchendo por tras, sem mostrar nada e
-     sem pesar na abertura: apertar depois abre de cara. */
-  setTimeout(() => {
-    preloadCategories().catch(() => {});
-  }, 1200);
   window.lilhub.version().then(v => {
     if (v) $('#ver').textContent = 'v' + v;
   }).catch(() => {});
-  const account = window.Account.state();
-  const opens = P.get('fb_login_opens', 0) + 1;
-  P.set('fb_login_opens', opens);
-  if (account.configured && !account.logged
-      && !P.get('fb_login_reminder_off', false) && opens >= 2
-      && Date.now() - P.get('fb_login_reminder_at', 0)
-        > 3 * 24 * 3600 * 1000) {
-    P.set('fb_login_reminder_at', Date.now());
-    setTimeout(() => toast('Entre na sua conta pra ter curtidas, '
-      + 'playlists e continuar assistindo iguais no celular '
-      + 'e no projetor.'), 2500);
-  }
 }
 init();

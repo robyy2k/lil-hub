@@ -306,6 +306,7 @@
       if (announce && window.toast) window.toast('Tudo atualizado');
       return true;
     } catch (e) {
+      await refreshAccount();
       onSyncUi(account, 'error');
       if (announce && window.toast)
         window.toast(e.message
