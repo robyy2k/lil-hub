@@ -1828,8 +1828,40 @@ class HubFeatures {
     // de seguranca: build sem configuracao do login NAO tranca
     // ninguem fora -- libera e registra no log.
     boolean loginGateActive = false;
+    // Convidado (pedido dele 19/12): ID gerado neste aparelho,
+    // guardado nas preferencias. Usa na hora, sem conta; os
+    // dados ficam neste aparelho e mesclam na conta quando a
+    // pessoa fizer login depois. Desinstalar ou trocar de
+    // aparelho sem login perde o convidado -- dito na tela.
+    boolean guestActive() {
+        return a.prefs.getBoolean("guest_active", false)
+            && !a.prefs.getString("guest_id", "").isEmpty();
+    }
+    boolean hasSession() { return firebaseLogged() || guestActive(); }
+    String ensureGuestId() {
+        String id = a.prefs.getString("guest_id", "");
+        if (id.isEmpty()) {
+            id = "convidado-" + java.util.UUID.randomUUID().toString();
+            a.prefs.edit().putString("guest_id", id).apply();
+        }
+        return id;
+    }
+    void enterAsGuest() {
+        ensureGuestId();
+        a.prefs.edit().putBoolean("guest_active", true).apply();
+        toast("Você entrou como convidado.");
+        closeLoginModal();
+    }
+    void exitGuest() {
+        // Sai do convidado sem apagar nada: o ID e os dados
+        // ficam neste aparelho; entrar como convidado de novo
+        // retoma o mesmo ID. Volta pro portao de login.
+        a.prefs.edit().putBoolean("guest_active", false).apply();
+        refreshSettings();
+        showLoginGate();
+    }
     boolean loginRequired() {
-        if (firebaseLogged()) return false;
+        if (hasSession()) return false;
         if (!firebaseConfigured()) {
             android.util.Log.w("LilHub", "login obrigatorio "
                 + "desligado: configuracao ausente nesta build");
@@ -1840,8 +1872,24 @@ class HubFeatures {
     boolean showLoginGate() {
         if (!loginRequired()) { loginGateActive = false; return false; }
         loginGateActive = true;
+        // Nada do app atras: esconde a interface inteira, nao
+        // so cobre. Toque/tecla nao alcanca home, menus nem
+        // player enquanto nao houver sessao.
+        if (a.mainLayout != null)
+            a.mainLayout.setVisibility(View.INVISIBLE);
         showLoginModal(false);
         return true;
+    }
+    // Fundo do portao consome todo toque: apertar em lugar
+    // vazio nao atravessa pra interface de tras (furo que ele
+    // achou na v2.37.42).
+    void sealGateFrame(android.widget.FrameLayout fr) {
+        fr.setClickable(true);
+        fr.setFocusable(true);
+        fr.setOnTouchListener(new View.OnTouchListener() {
+            public boolean onTouch(View v, android.view.MotionEvent e) {
+                return true;
+            }});
     }
     JSONObject fbAssetConfig;
     String fbCfg(String key) {
@@ -1965,7 +2013,9 @@ class HubFeatures {
         android.widget.FrameLayout fr = new android.widget.FrameLayout(a);
         // Portao: fundo opaco cobrindo tudo, nada da home atras.
         fr.setBackgroundColor(gate ? MainActivity.BG : 0xB3000000);
+        if (gate) sealGateFrame(fr);
         LinearLayout panel = a.col();
+        panel.setClickable(true);
         panel.setBackground(a.settingsGrad(MainActivity.CARD2, MainActivity.BG, 26));
         if (a.PHONE) a.pad(panel, 40, 34, 40, 36);
         else a.pad(panel, 54, 40, 54, 44);
@@ -2106,7 +2156,25 @@ class HubFeatures {
         a.focusable(toggle, MainActivity.CARD2, 40);
         toggle.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) { showLoginModal(!register); } });
-        panel.addView(toggle, a.lpM(-1, -2, 0, 0, 0, 0));
+        panel.addView(toggle, a.lpM(-1, -2, 0, 0, 0, gate ? 18 : 0));
+        if (gate) {
+            TextView guest = a.tv("Entrar como convidado", 17,
+                MainActivity.TXT, true);
+            guest.setGravity(Gravity.CENTER);
+            a.pad(guest, 30, 16, 30, 16);
+            guest.setBackground(a.roundStroke(0x2EFFFFFF, 40,
+                0x33FFFFFF, 2));
+            a.focusable(guest, MainActivity.CARD2, 40);
+            guest.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) { enterAsGuest(); } });
+            panel.addView(guest, a.lpM(-1, -2, 0, 0, 0, 12));
+            TextView guestNote = a.tv("Convidado usa na hora, sem "
+                + "conta. Suas coisas ficam só neste aparelho: pra "
+                + "sincronizar e não perder ao trocar de celular, "
+                + "faça login depois.", 13, MainActivity.MUT, false);
+            guestNote.setGravity(Gravity.CENTER);
+            panel.addView(guestNote, a.lpM(-1, -2, 0, 0, 0, 0));
+        }
         android.widget.FrameLayout.LayoutParams mp =
             new android.widget.FrameLayout.LayoutParams(
                 a.PHONE ? -1 : a.s(780), -2);
@@ -2143,8 +2211,13 @@ class HubFeatures {
     void closeLoginModal() {
         a.ui.post(new Runnable() { public void run() {
             if (loginGateActive) {
-                if (!firebaseLogged()) { showLoginModal(false); return; }
+                if (!hasSession()) { showLoginModal(false); return; }
+                if (firebaseLogged() && guestActive())
+                    a.prefs.edit().putBoolean("guest_active", false)
+                        .apply();
                 loginGateActive = false;
+                if (a.mainLayout != null)
+                    a.mainLayout.setVisibility(View.VISIBLE);
                 a.closeOverlay();
                 a.showHome();
                 if (!pendingQrUri.isEmpty()) {
@@ -2231,6 +2304,7 @@ class HubFeatures {
         android.widget.FrameLayout fr = new android.widget.FrameLayout(a);
         fr.setBackgroundColor(loginGateActive && loginRequired()
             ? MainActivity.BG : 0xB3000000);
+        if (loginGateActive && loginRequired()) sealGateFrame(fr);
         android.widget.FrameLayout.LayoutParams mp =
             new android.widget.FrameLayout.LayoutParams(
                 a.PHONE ? -1 : a.s(860), -2);
@@ -2982,6 +3056,7 @@ class HubFeatures {
     // desloga nem apaga nada. Ao logar de novo, volta tudo.
     // Quem usa sem conta nao e afetado: nada e apagado sem login.
     void firebaseLogout(final boolean announce, final Runnable after) {
+        if (!firebaseLogged() && guestActive()) { exitGuest(); return; }
         if (!firebaseLogged()) {
             clearAccountFromDevice();
             if (!showLoginGate() && after != null) after.run();
@@ -3014,7 +3089,8 @@ class HubFeatures {
         String[] ks = {"fb_login_opens", "fb_login_reminder_at",
             "fb_login_reminder_off", "fb_sync_auto", "pluto_client_id",
             "sc_client_id", "proxy_fail_at", "proxy_ok_at",
-            "epg_cache_at", "pluto_dead_cleaned_v280"};
+            "epg_cache_at", "pluto_dead_cleaned_v280",
+            "guest_id"};
         for (String k : ks) keep.add(k);
         // Sem carimbar lilhub_key_at nem agendar sync com as
         // remocoes do logout (senao os timestamps da conta
@@ -3343,6 +3419,7 @@ class HubFeatures {
             }}, 350);
             return;
         }
+        if (loginRequired()) return;
         String code = uri.getQueryParameter("code");
         String state = uri.getQueryParameter("state");
         if (code == null || code.isEmpty()) return;
@@ -4533,9 +4610,14 @@ class HubFeatures {
                 }}));
             return;
         }
-        page.addView(a.tv("Faça login para suas coisas ficarem iguais "
-            + "no celular e no projetor. É opcional: sem login, o "
-            + "Lil Hub funciona normalmente neste aparelho.",
+        page.addView(a.tv(guestActive()
+            ? "Você está como convidado neste aparelho. Suas coisas "
+                + "ficam só aqui: faça login pra sincronizar entre "
+                + "celular e projetor e não perder ao trocar de "
+                + "aparelho. Ao entrar, tudo que você já tem se "
+                + "junta à conta."
+            : "Faça login para suas coisas ficarem iguais "
+                + "no celular e no projetor.",
             15, MainActivity.MUT, false), a.lpM(-1, -2, 0, 8, 0, 22));
         a.addSettingsRow(page, action("set_fb_login", "Entrar",
             "Entrar", "Já tem conta? Entre com e-mail e senha.",
@@ -4547,6 +4629,16 @@ class HubFeatures {
             new View.OnClickListener() { public void onClick(View v) {
                 showLoginModal(true);
             }}));
+        if (guestActive()) {
+            a.addSettingsRow(page, action("set_guest_exit",
+                "Sair do convidado", "Sair",
+                "Volta pra tela de entrar. Suas coisas ficam neste "
+                    + "aparelho e voltam se entrar como convidado "
+                    + "de novo.",
+                new View.OnClickListener() { public void onClick(View v) {
+                    exitGuest();
+                }}));
+        }
     }
     void backupPanel(LinearLayout page) {
         page.addView(a.tv("Backup e downloads", 30, MainActivity.TXT, true));

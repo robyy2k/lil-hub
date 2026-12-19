@@ -818,6 +818,14 @@ public class MainActivity extends Activity {
         // Voltou da permissao de instalar atualizacao: se
         // liberou, a tela de instalar reaparece sozinha.
         if (updater != null) updater.onResume();
+        // Voltou pro app sem sessao: o portao continua de pe,
+        // mesmo se algo fechou a tela de entrar por tras.
+        if (hub != null && hub.loginRequired()
+                && !("loginGate".equals(overlayKind)
+                    || "googleQr".equals(overlayKind)
+                    || "qrLogin".equals(overlayKind)
+                    || "googlePhone".equals(overlayKind)))
+            hub.showLoginGate();
         refreshPlayerBar();
         if (hub != null && hub.syncDeferredBg) {
             hub.syncDeferredBg = false;
@@ -4628,7 +4636,7 @@ public class MainActivity extends Activity {
     @Override public void onBackPressed() {
         // Login obrigatorio: Voltar nao pula a tela de entrar.
         // No QR/Google, Voltar volta pro formulario de login.
-        if (hub != null && hub.loginGateActive && !hub.firebaseLogged()) {
+        if (hub != null && hub.loginGateActive && !hub.hasSession()) {
             if ("googleQr".equals(overlayKind)
                     || "qrLogin".equals(overlayKind)) {
                 hub.googleAuthCancel = true;
@@ -4754,6 +4762,20 @@ public class MainActivity extends Activity {
         if (playerBarHost != null) playerBarHost.setDescendantFocusability(mode);
     }
     void closeOverlay() {
+        // Portao de login nao fecha sem sessao: nenhum caminho
+        // (toque fora, Voltar, codigo de outra tela) derruba a
+        // tela de entrar. Trocar login<->QR usa showOverlay,
+        // que substitui o conteudo sem passar por aqui.
+        if (hub != null && hub.loginGateActive && hub.loginRequired()
+                && ("loginGate".equals(overlayKind)
+                    || "login".equals(overlayKind)
+                    || "googleQr".equals(overlayKind)
+                    || "qrLogin".equals(overlayKind)
+                    || "googlePhone".equals(overlayKind))) {
+            if (mainLayout != null)
+                mainLayout.setVisibility(View.INVISIBLE);
+            return;
+        }
         // Fechar detalhe/fontes (botao voltar da tela, Voltar do
         // controle, trocar de titulo) cancela a busca em andamento.
         if (overlayKind.startsWith("cine")
@@ -4796,6 +4818,18 @@ public class MainActivity extends Activity {
         }});
     }
     void showOverlay(View v) {
+        // Com o portao ativo, so as telas do proprio login
+        // entram por cima (login/QR). Atualizacao, aviso ou
+        // qualquer outra tela espera a pessoa entrar.
+        if (hub != null && hub.loginGateActive && hub.loginRequired()
+                && !("loginGate".equals(overlayKind)
+                    || "login".equals(overlayKind)
+                    || "googleQr".equals(overlayKind)
+                    || "qrLogin".equals(overlayKind)
+                    || "googlePhone".equals(overlayKind)
+                    || "qrApprove".equals(overlayKind))) {
+            return;
+        }
         if (PHONE && phoneMiniHost != null) {
             phoneMiniHost.removeAllViews();
             phoneMiniHost.setVisibility(View.GONE);
@@ -31693,7 +31727,36 @@ public class MainActivity extends Activity {
         return true;
     }
     // ---------- teclas ----------
+    @Override public boolean dispatchTouchEvent(MotionEvent e) {
+        // Portao ativo: toque so existe dentro da tela de
+        // entrar. Lugar vazio nao atravessa pro app atras.
+        if (hub != null && hub.loginGateActive && hub.loginRequired()
+                && overlayHost != null
+                && overlayHost.getVisibility() == View.VISIBLE) {
+            int[] loc = new int[2];
+            overlayHost.getLocationOnScreen(loc);
+            float x = e.getRawX() - loc[0], y = e.getRawY() - loc[1];
+            if (x < 0 || y < 0 || x > overlayHost.getWidth()
+                    || y > overlayHost.getHeight()) return true;
+        }
+        return super.dispatchTouchEvent(e);
+    }
     @Override public boolean onKeyDown(int code, KeyEvent e) {
+        // Portao ativo: tecla so age dentro da tela de entrar;
+        // foco fora dela volta pra dentro e a tecla morre aqui.
+        if (hub != null && hub.loginGateActive && hub.loginRequired()) {
+            View f = getCurrentFocus();
+            if (f == null || !isDescendant(f, overlayHost)) {
+                View first = overlayHost == null ? null
+                    : firstFocusable(overlayHost);
+                if (first != null) first.requestFocus();
+                return true;
+            }
+            if (code == KeyEvent.KEYCODE_BACK) {
+                onBackPressed();
+                return true;
+            }
+        }
         if (code == KeyEvent.KEYCODE_BACK && expandedOpen
                 && tvAppleOpen && !PHONE
                 && overlayHost.getVisibility() == View.VISIBLE) {

@@ -6468,6 +6468,10 @@ function openModal(html, wide) {
   m.classList.remove('hidden');
 }
 function closeModal() {
+  // Portao de login nao fecha sem sessao (conta ou convidado):
+  // clicar fora, Esc ou qualquer codigo nao derruba a tela.
+  if (typeof loginGateActive !== 'undefined' && loginGateActive
+      && loginRequired()) return;
   const m = $('#modal');
   m.classList.add('hidden');
   m.innerHTML = '';
@@ -6735,9 +6739,25 @@ function editProfileModal(id) {
    (trava de seguranca: nao tranca ninguem fora). */
 let googleCode = '', googleWaiting = false;
 let loginGateActive = false, appStarted = false;
+/* Convidado (19/12): ID gerado neste PC, guardado nas
+   preferencias. Usa na hora; dados ficam neste PC e mesclam
+   na conta ao fazer login depois. */
+function guestActive() {
+  return !!P.get('guest_active', false) && !!P.get('guest_id', '');
+}
+function ensureGuestId() {
+  let id = P.get('guest_id', '');
+  if (!id) {
+    id = 'convidado-' + (crypto.randomUUID
+      ? crypto.randomUUID()
+      : Date.now().toString(36) + Math.random().toString(36).slice(2));
+    P.set('guest_id', id);
+  }
+  return id;
+}
 function loginRequired() {
   const account = window.Account.state();
-  return account.configured && !account.logged;
+  return account.configured && !account.logged && !guestActive();
 }
 function showLoginGate() {
   if (!loginRequired()) { loginGateActive = false; return false; }
@@ -6809,6 +6829,28 @@ function accountModal() {
   }
   let register = false;
   const draw = () => {
+    if (!loginGateActive && guestActive() && !register
+        && !draw._guestShown) {
+      draw._guestShown = true;
+      openModal('<h1>Sua conta</h1>'
+        + '<p class="sub">Você está como convidado neste PC. '
+        + 'Suas coisas ficam só aqui: faça login pra sincronizar '
+        + 'e não perder ao trocar de aparelho. Ao entrar, tudo '
+        + 'se junta à conta.</p>'
+        + '<button class="btn green" id="ac-guest-login">'
+        + 'Entrar ou criar conta</button>'
+        + '<button class="link" id="ac-guest-exit">'
+        + 'Sair do convidado</button>'
+        + '<button class="link" onclick="closeModal()">'
+        + 'Fechar</button>');
+      $('#ac-guest-login').onclick = () => draw();
+      $('#ac-guest-exit').onclick = () => {
+        P.set('guest_active', false);
+        draw._guestShown = false;
+        if (!showLoginGate()) closeModal();
+      };
+      return;
+    }
     openModal('<h1>' + (register ? 'Criar sua conta'
       : 'Entrar na sua conta') + '</h1>'
       + '<p class="sub">' + (loginGateActive
@@ -6835,8 +6877,28 @@ function accountModal() {
         ? '<div class="divider">ou</div>'
           + '<button class="google-btn" id="ac-google">'
           + '<span class="g">G</span>Entrar com Google</button>'
-          + '<div id="ac-google-box"></div>' : ''));
+          + '<div id="ac-google-box"></div>' : '')
+      + (loginGateActive
+        ? '<div class="divider">ou</div>'
+          + '<button class="btn" id="ac-guest">'
+          + 'Entrar como convidado</button>'
+          + '<p class="sub" style="margin-top:10px">Convidado '
+          + 'usa na hora, sem conta. Suas coisas ficam só neste '
+          + 'PC: pra sincronizar e não perder ao trocar de '
+          + 'aparelho, faça login depois.</p>' : ''));
     $('#ac-toggle').onclick = () => { register = !register; draw(); };
+    const guestBtn = $('#ac-guest');
+    if (guestBtn) guestBtn.onclick = () => {
+      ensureGuestId();
+      P.set('guest_active', true);
+      loginGateActive = false;
+      closeModal();
+      toast('Você entrou como convidado.');
+      drawProfileChip();
+      drawAccountChip(window.Account.state());
+      startAppServices();
+      setView('cine');
+    };
     const forgot = $('#ac-forgot');
     if (forgot) forgot.onclick = async () => {
       const email = $('#ac-email').value.trim();
@@ -6859,6 +6921,8 @@ function accountModal() {
         $('#ac-email').value = email;
         return;
       }
+      P.set('guest_active', false);
+      loginGateActive = false;
       closeModal();
       toast(register ? 'Conta criada. Bem-vindo ao Lil Hub!'
         : 'Você entrou. Buscando suas coisas…');
@@ -6890,10 +6954,11 @@ function accountModal() {
         if (!$('#modal').classList.contains('hidden')) draw();
         return;
       }
+      P.set('guest_active', false);
+      loginGateActive = false;
       closeModal();
       toast('Você entrou. Buscando suas coisas…');
       await window.Account.afterLogin();
-      loginGateActive = false;
       drawProfileChip();
       drawAccountChip(window.Account.state());
       startAppServices();
@@ -7913,6 +7978,7 @@ function bindEvents() {
         closePlayer();
       return;
     }
+    if (loginGateActive && loginRequired()) return;
     if ((e.ctrlKey || e.metaKey) && (e.key === 'k' || e.key === 'K')) {
       e.preventDefault(); openSearch(view); return;
     }
