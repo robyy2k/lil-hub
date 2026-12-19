@@ -3657,7 +3657,7 @@ async function renderTv(el) {
 const INV = 'https://yt.chocolatemoo53.com';
 let queue = [], queueAt = -1, queueMode = 'radio';
 let shuffleOn = false, repeatMode = 0;
-let clipMode = false, onlyClips = false, clipUrl = '';
+let clipMode = false, clipPref = false, onlyClips = false, clipUrl = '';
 let sleepAtMs = 0, sleepEndOfTrack = false, sleepTimerUi = 0;
 let crossfading = false, fadeNextAt = -1, crossfadeGen = 0;
 let musicWantPlay = false; // intencao, igual Android
@@ -5930,6 +5930,11 @@ async function playSong(opts) {
   crossfading = false;
   setGain(0, 1); setGain(1, 1);
   clipMode = false; clipUrl = '';
+  if (clipPref) detectClip(s).then(had => {
+    if (had && clipPref && currentSong() === s) setClipMode(true);
+    else if (!$('#nowplaying').classList.contains('hidden'))
+      drawNowPlaying();
+  });
   showMusicBar(s);
   addHistory(s);
   recordSongTaste(s, 0.5, 'play');
@@ -6263,14 +6268,18 @@ async function setClipMode(on) {
   const s = currentSong();
   if (!s) return;
   if (!on) {
+    clipPref = false;
     clipMode = false;
     const clip = $('#np-clip');
     if (clip) { clip.pause(); clip.remove(); }
     drawNowPlaying();
     return;
   }
+  clipPref = true;
   if (!(await hasClip(s))) {
-    toast('Esta música não tem videoclipe confirmado.');
+    toast('Sem videoclipe nesta. A próxima que tiver volta '
+      + 'pro clipe sozinha.');
+    drawNowPlaying();
     return;
   }
   clipMode = true;
@@ -6978,7 +6987,7 @@ function openNowPlaying() {
 function closeNowPlaying() {
   const clip = $('#np-clip');
   if (clip) { clip.pause(); clip.remove(); }
-  clipMode = false;
+  clipMode = false; /* preferencia fica pra proxima abertura */
   queueDrawerOpen = false;
   $('#nowplaying').classList.add('hidden');
   $('#nowplaying').innerHTML = '';
@@ -7024,7 +7033,7 @@ function drawNowPlaying() {
     + '<button class="ctl" id="np-close" title="Voltar">'
     + icon('shrink') + '</button>'
     + '<span class="brand">LIL <i>HUB</i></span>'
-    + (hasClipNow
+    + ((hasClipNow || clipPref)
       ? '<div id="np-mode"><button id="np-mode-music" class="'
         + (clipMode ? '' : 'on') + '">Música</button>'
         + '<button id="np-mode-clip" class="' + (clipMode ? 'on' : '')

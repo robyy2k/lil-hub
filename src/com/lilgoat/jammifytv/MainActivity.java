@@ -10426,6 +10426,9 @@ public class MainActivity extends Activity {
         // apertar Videoclipe a troca e imediata.
         prefetchClipSource(x);
         if (!keepResumeOnce) { clipActive = false; clipVideoId = ""; clipSongId = ""; }
+        // Faixa nova: botao nasce no estado real dela (musica
+        // ate o clipe confirmar); preferencia nao muda.
+        if (expandedOpen) { refreshClipToggle(); tvRefreshToggles(); }
         svcStoppedByUser = false;
         if (queueResumePos > 700 && x.id != null
                 && x.id.equals(queueResumeSongId)) {
@@ -11777,8 +11780,9 @@ public class MainActivity extends Activity {
     void setClipMode(boolean on) {
         Song x = currentSong();
         if (x == null || !nowKind.equals("music")) return;
-        // Botao so existe com clipe conhecido; guarda extra aqui.
-        if (on && knownClipVideoId(x) == null && !clipActive) return;
+        // Ligar vale como preferencia persistente: sem clipe
+        // nesta faixa, toca musica e a proxima com clipe volta
+        // sozinha. startClipSwitch detecta e avisa se nao tiver.
         clipMode = on;
         prefs.edit().putBoolean("set_clip_mode", on).apply();
         if (!on && clipOnly) {
@@ -11800,9 +11804,12 @@ public class MainActivity extends Activity {
         // Alternador inteiro so aparece quando a musica atual tem
         // videoclipe de verdade (ou ja esta tocando o clipe).
         Song cur = currentSong();
-        boolean show = clipActive
+        boolean show = clipActive || clipMode
             || (cur != null && nowKind.equals("music")
                 && knownClipVideoId(cur) != null);
+        // Selecionado e o estado REAL da faixa: preferencia
+        // ligada mas faixa sem clipe = Musica acesa.
+        boolean clipOn = clipActive;
         if (expClipToggle != null)
             expClipToggle.setVisibility(show ? View.VISIBLE : View.GONE);
         // Focado acende branco por cima do estado ligado/
@@ -11811,16 +11818,18 @@ public class MainActivity extends Activity {
         if (expMusicBtn != null) {
             boolean f = expMusicBtn.isFocused() && !PHONE;
             expMusicBtn.setTextColor(f ? 0xFF111111
-                : clipMode ? MUT : Color.BLACK);
+                : clipOn ? MUT : Color.BLACK);
             expMusicBtn.setBackground(round(f ? 0xFFFFFFFF
-                : clipMode ? CARD2 : GREEN, 40));
+                : clipOn ? CARD2 : GREEN, 40));
         }
         if (expClipBtn != null) {
             boolean f = expClipBtn.isFocused() && !PHONE;
             expClipBtn.setTextColor(f ? 0xFF111111
-                : clipMode ? Color.BLACK : MUT);
+                : clipOn ? Color.BLACK : MUT);
             expClipBtn.setBackground(round(f ? 0xFFFFFFFF
-                : clipMode ? GREEN : CARD2, 40));
+                : clipOn ? GREEN : CARD2, 40));
+            expClipBtn.setAlpha(clipOn || cur == null
+                || knownClipVideoId(cur) != null ? 1f : 0.55f);
         }
     }
     View clipToggleView() {
@@ -12542,8 +12551,10 @@ public class MainActivity extends Activity {
         refreshClipToggle();
         if (manual) {
             // Aviso honesto e continua a musica de onde estava.
-            clipMode = false;
-            prefs.edit().putBoolean("set_clip_mode", false).apply();
+            // A preferencia de videoclipe FICA ligada (pedido
+            // dele 19/12): esta faixa toca como musica e a
+            // proxima que tiver clipe volta sozinha pro clipe.
+            // So desligar na mao apaga a preferencia.
             refreshClipToggle();
             String hadV = clipLinkCache.get(x.id);
             boolean had = hadV != null && hadV.length() == 11;
@@ -15035,9 +15046,14 @@ public class MainActivity extends Activity {
                 }
                 tvTogClip.setVisibility(View.GONE);
             }
-            tvCircleState(tvTogClip, clipActive || clipMode);
-            tvTogClip.setContentDescription(clipActive || clipMode
-                ? "Voltar pra música" : "Videoclipe");
+            // Aceso = clipe tocando de verdade. Preferencia
+            // ligada em faixa sem clipe: botao apagado (musica),
+            // mas presente; apertar desliga a preferencia.
+            tvCircleState(tvTogClip, clipActive);
+            tvTogClip.setContentDescription(clipActive
+                ? "Voltar pra música"
+                : clipMode ? "Sem videoclipe nesta, tocando música"
+                : "Videoclipe");
         }
         tvRefreshClipSeal();
         Song c = currentSong();
