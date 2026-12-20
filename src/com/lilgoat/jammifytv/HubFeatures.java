@@ -1945,7 +1945,7 @@ class HubFeatures {
         String assetKey = key.equals("fb_api_key") ? "apiKey"
             : key.equals("fb_project_id") ? "projectId"
             : key.equals("fb_google_client_id") ? "googleOAuthClientId"
-            : key.equals("fb_google_client_secret") ? "googleOAuthClientSecret"
+            : key.equals("fb_google_broker_url") ? "googleAuthBrokerUrl"
             : "";
         String v = assetKey.isEmpty() ? "" : fbAssetConfig.optString(assetKey).trim();
         if (!v.isEmpty() && !v.startsWith("COLE_")) return v;
@@ -2748,39 +2748,41 @@ class HubFeatures {
         }
         firebaseResetPasswordWith(email);
     }
-    // Google sem SDK: device flow oficial (TVs e dispositivos limitados)
-    // -> id_token do Google -> signInWithIdp do Firebase Auth.
+    // Google sem segredo no aparelho: o fluxo de codigo pra TVs
+    // exige client_secret na troca do token (conferido no Google:
+    // sem ele volta "Missing required parameter: client_secret"),
+    // entao quem troca e um servidor nosso (auth-broker/, segredo
+    // so la). O app so recebe o codigo pra pessoa autorizar e,
+    // no fim, o id_token pra entrar no Firebase. Sem servidor
+    // configurado, Google fica em manutencao: e-mail e convidado
+    // funcionam, e quem ja esta logado continua logado.
     void firebaseGoogleAuth() {
         if (!firebaseConfigured()) { toast("O login ainda não está liberado nesta versão."); return; }
-        final String clientId = fbCfg("fb_google_client_id");
-        final String clientSecret = fbCfg("fb_google_client_secret");
-        if (clientId.isEmpty() || clientSecret.isEmpty()) {
-            toast("Entrar com Google ainda não está liberado nesta versão.");
+        // Apaga qualquer copia antiga do segredo que tenha ficado
+        // nas preferencias de versoes anteriores.
+        a.prefs.edit().remove("fb_google_client_secret").apply();
+        final String broker = fbCfg("fb_google_broker_url");
+        if (broker.isEmpty() || !broker.startsWith("https://")) {
+            toast("Entrar com Google está em manutenção. Use e-mail ou entre como convidado.");
             return;
         }
+        final String base = broker.endsWith("/")
+            ? broker.substring(0, broker.length() - 1) : broker;
         googleAuthCancel = false;
         toast("Abrindo o login do Google…");
         a.net.execute(new Runnable() { public void run() {
             try {
-                Map<String, String> form = new HashMap<>();
-                form.put("client_id", clientId);
-                form.put("scope", "openid email profile");
-                Resp r = http("https://oauth2.googleapis.com/device/code", "POST",
-                    form(form), "application/x-www-form-urlencoded", null);
+                Resp r = http(base + "/device/start", "POST", "{}",
+                    "application/json", null);
                 JSONObject o = new JSONObject(r.body);
-                final String deviceCode = o.optString("device_code");
-                final String userCode = o.optString("user_code");
-                final String verify = o.optString("verification_url",
+                final String session = o.optString("session");
+                final String userCode = o.optString("userCode");
+                final String qrLink = o.optString("url",
                     "https://www.google.com/device");
-                String complete = o.optString("verification_url_complete");
-                if (complete.isEmpty())
-                    complete = verify + (verify.contains("?") ? "&" : "?")
-                        + "user_code=" + a.enc(userCode);
-                final String qrLink = complete;
                 final int interval = Math.max(5, o.optInt("interval", 5));
                 final long deadline = System.currentTimeMillis()
-                    + Math.max(120, o.optInt("expires_in", 1800)) * 1000L;
-                if (deviceCode.isEmpty()) {
+                    + Math.max(120, o.optInt("expiresIn", 1800)) * 1000L;
+                if (session.isEmpty() || userCode.isEmpty()) {
                     toast("Não consegui abrir o login do Google. Tente de novo.");
                     return;
                 }
@@ -2792,18 +2794,17 @@ class HubFeatures {
                     for (int i = 0; i < interval && !googleAuthCancel; i++)
                         Thread.sleep(1000L);
                     if (googleAuthCancel) return;
-                    Map<String, String> tf = new HashMap<>();
-                    tf.put("client_id", clientId);
-                    tf.put("client_secret", clientSecret);
-                    tf.put("device_code", deviceCode);
-                    tf.put("grant_type", "urn:ietf:params:oauth:grant-type:device_code");
-                    Resp tr = http("https://oauth2.googleapis.com/token", "POST",
-                        form(tf), "application/x-www-form-urlencoded", null);
+                    JSONObject poll = new JSONObject();
+                    poll.put("session", session);
+                    Resp tr = http(base + "/device/poll", "POST",
+                        poll.toString(), "application/json", null);
                     JSONObject to = new JSONObject(tr.body);
-                    String googleIdToken = to.optString("id_token");
-                    if (!googleIdToken.isEmpty()) {
+                    String status = to.optString("status");
+                    String googleIdToken = to.optString("idToken");
+                    if ("ok".equals(status) && !googleIdToken.isEmpty()) {
                         JSONObject body = new JSONObject();
-                        body.put("postBody", "id_token=" + googleIdToken
+                        body.put("postBody", "id_token="
+                            + a.enc(googleIdToken)
                             + "&providerId=google.com");
                         body.put("requestUri", "http://localhost");
                         body.put("returnIdpCredential", true);
@@ -2814,15 +2815,15 @@ class HubFeatures {
                         JSONObject fo = new JSONObject(fr.body);
                         if (fr.code == 200 && !fo.optString("idToken").isEmpty()) {
                             firebaseSaveSession(fo, "google.com");
-                toast("Bem-vindo de volta!");
+                            toast("Bem-vindo de volta!");
                             closeLoginModal();
                             firebaseSyncNow(true);
                         } else toast(firebaseError(fr));
                         refreshSettings();
                         return;
                     }
-                    String err = to.optString("error");
-                    if (!err.equals("authorization_pending") && !err.equals("slow_down")) {
+                    if (!"pending".equals(status)
+                            && !"slow_down".equals(status)) {
                         a.ui.post(new Runnable() { public void run() {
                             if ("googleQr".equals(a.overlayKind)) {
                                 a.closeOverlay(); showLoginModal(false);

@@ -405,6 +405,10 @@ class UpdateChecker {
 
     // ---------- instalar pelo instalador do sistema ----------
     private boolean canInstall() {
+        // Edicao Segura nao pede a permissao de instalar apps
+        // (scanner de TV aponta): chama o instalador do sistema
+        // direto e ele decide na tela.
+        if (Edition.SECURE_ONLY) return true;
         if (Build.VERSION.SDK_INT < 26) return true;
         try { return a.getPackageManager().canRequestPackageInstalls(); }
         catch (Throwable e) { return false; }

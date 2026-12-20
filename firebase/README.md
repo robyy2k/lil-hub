@@ -60,9 +60,12 @@ isso ele precisa de uma credencial OAuth do mesmo projeto:
    **Usuários de teste** enquanto o app estiver em teste.
 3. **APIs e serviços → Credenciais → Criar credenciais → ID do cliente
    OAuth**, tipo **TVs e dispositivos de entrada limitada**.
-4. Copie o **Client ID** e o **Client Secret** para
-   `"googleOAuthClientId"` e `"googleOAuthClientSecret"` em
-   `assets/firebase-config.json`. Nunca commite esse arquivo.
+4. Copie só o **Client ID** (público) para `"googleOAuthClientId"`
+   em `assets/firebase-config.json`. O **Client Secret nunca vai
+   para o app** — segredo dentro de APK/PC distribuído é segredo
+   exposto. Ele fica só no servidor de login: veja
+   [`../auth-broker/README.md`](../auth-broker/README.md) e coloque
+   a URL dele em `"googleAuthBrokerUrl"`.
 
 Sem essa credencial, o login por e-mail/senha funciona normalmente; só o
 botão **Entrar com Google** fica esperando a configuração.
@@ -117,15 +120,19 @@ a partir de um segredo do repositório — nunca commitada:
    New repository secret**.
 2. Nome: `LILHUB_FIREBASE_CONFIG_JSON`
 3. Valor: o conteúdo inteiro do seu `assets/firebase-config.json`
-   (os 4 campos: `apiKey`, `projectId`, `googleOAuthClientId`,
-   `googleOAuthClientSecret`).
+   (campos públicos: `apiKey`, `projectId`, `googleOAuthClientId`,
+   `googleAuthBrokerUrl` — **sem** `googleOAuthClientSecret`; o
+   workflow remove esse campo se ele vier e cancela a release se
+   algum artefato contiver um segredo do Google).
 4. Rode o workflow **Release** (Actions → Release → Run workflow)
    com a tag da versão. Ele injeta o arquivo, confere que os dois
    APKs saíram com login, apaga o arquivo no fim e **falha** se o
    segredo faltar ou estiver incompleto.
 
-Aviso honesto: qualquer configuração dentro de um APK distribuído
-pode ser extraída por quem baixa o arquivo. Isso vale para todo
-app com login Google desse tipo; quem protege os dados de cada
-pessoa são o login dela e as regras do Firestore. Nunca coloque
-nesse arquivo senha da sua conta Google nem chave de serviço.
+Aviso honesto: a configuração pública dentro do APK (apiKey do
+Firebase e Client ID) pode ser lida por quem baixa o arquivo — ela
+é pública por design e não abre os dados de ninguém: quem protege
+são o login de cada pessoa e as regras do Firestore. Já o
+**Client Secret é segredo de verdade** e nunca vai no app: ele
+vive só no servidor de login (`auth-broker/`). Nunca coloque nesse
+arquivo senha da sua conta Google nem chave de serviço.

@@ -297,7 +297,7 @@ assert.deepStrictEqual(restored.map(s => s.id),
   };
   const fb = new Firebase(
     { apiKey: 'k', projectId: 'proj', googleOAuthClientId: 'g',
-      googleOAuthClientSecret: 's' },
+      googleAuthBrokerUrl: 'https://login.exemplo.com' },
     { get: () => session, set: s => { session = s; } }, fakeFetch);
   await assert.rejects(() => fb.emailAuth('a@b.c', 'errada', false),
     /não conferem/);

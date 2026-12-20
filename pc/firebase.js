@@ -32,7 +32,7 @@ function friendlyError(body, code) {
 
 class Firebase {
   /* config: {apiKey, projectId, googleOAuthClientId,
-     googleOAuthClientSecret}; store: {get(), set(session|null)}
+     googleAuthBrokerUrl}; store: {get(), set(session|null)}
      guarda {uid,email,provider,idToken,refreshToken,expiresAt};
      fetchFn injetavel pros testes. */
   constructor(config, store, fetchFn) {
@@ -45,8 +45,12 @@ class Firebase {
       && !String(this.cfg.apiKey).startsWith('COLE_'));
   }
   googleConfigured() {
-    return this.configured() && !!this.cfg.googleOAuthClientId
-      && !!this.cfg.googleOAuthClientSecret;
+    // Sem segredo no aparelho: a troca do codigo do Google roda
+    // no servidor de login (auth-broker/). Sem ele configurado,
+    // Google fica em manutencao e e-mail/convidado funcionam.
+    return this.configured()
+      && String(this.cfg.googleAuthBrokerUrl || '')
+        .startsWith('https://');
   }
   session() { return this.store.get() || null; }
   logged() {
@@ -115,47 +119,40 @@ class Firebase {
     if (r.code !== 200) throw new Error(friendlyError(r.body, r.code));
     return true;
   }
-  /* Google pelo fluxo de codigo pra TVs/dispositivos limitados,
-     igual ao Android. onCode({userCode,url}) mostra o codigo;
-     resolve quando a pessoa autoriza. cancel() interrompe. */
+  /* Google pelo servidor de login (auth-broker/): o segredo do
+     Google fica so no servidor, nunca neste aparelho. onCode
+     mostra o codigo; resolve quando a pessoa autoriza. */
   async googleAuth(onCode) {
     if (!this.googleConfigured())
-      throw new Error('Entrar com Google ainda não está liberado nesta versão.');
+      throw new Error('Entrar com Google está em manutenção. '
+        + 'Use e-mail ou entre como convidado.');
     this.googleCancel = false;
-    const form = m => Object.entries(m)
-      .map(([k, v]) => encodeURIComponent(k) + '='
-        + encodeURIComponent(v)).join('&');
-    const r = await this.req('https://oauth2.googleapis.com/device/code', {
+    const base = String(this.cfg.googleAuthBrokerUrl)
+      .replace(/\/$/, '');
+    const r = await this.req(base + '/device/start', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: form({ client_id: this.cfg.googleOAuthClientId,
-        scope: 'openid email profile' }),
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
     });
     const o = r.json || {};
-    if (!o.device_code)
+    if (!o.session || !o.userCode)
       throw new Error('Não consegui abrir o login do Google. Tente de novo.');
-    const verify = o.verification_url || 'https://www.google.com/device';
-    const complete = o.verification_url_complete
-      || verify + (verify.includes('?') ? '&' : '?')
-        + 'user_code=' + encodeURIComponent(o.user_code || '');
-    if (onCode) onCode({ userCode: o.user_code || '', url: complete });
+    if (onCode) onCode({ userCode: o.userCode,
+      url: o.url || 'https://www.google.com/device' });
     const interval = Math.max(5, Number(o.interval) || 5);
     const deadline = Date.now()
-      + Math.max(120, Number(o.expires_in) || 1800) * 1000;
+      + Math.max(120, Number(o.expiresIn) || 1800) * 1000;
     while (Date.now() < deadline) {
       for (let i = 0; i < interval && !this.googleCancel; i++)
         await new Promise(res => setTimeout(res, 1000));
       if (this.googleCancel) throw new Error('Login cancelado.');
-      const tr = await this.req('https://oauth2.googleapis.com/token', {
+      const tr = await this.req(base + '/device/poll', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: form({ client_id: this.cfg.googleOAuthClientId,
-          client_secret: this.cfg.googleOAuthClientSecret,
-          device_code: o.device_code,
-          grant_type: 'urn:ietf:params:oauth:grant-type:device_code' }),
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session: o.session }),
       });
       const to = tr.json || {};
-      if (to.id_token) {
+      if (to.status === 'ok' && to.idToken) {
         const fr = await this.req(
           'https://identitytoolkit.googleapis.com/v1/'
           + 'accounts:signInWithIdp?key='
@@ -163,7 +160,7 @@ class Firebase {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-              postBody: 'id_token=' + encodeURIComponent(to.id_token)
+              postBody: 'id_token=' + encodeURIComponent(to.idToken)
                 + '&providerId=google.com',
               requestUri: 'http://localhost',
               returnIdpCredential: true, returnSecureToken: true }),
@@ -174,8 +171,7 @@ class Firebase {
         }
         throw new Error(friendlyError(fr.body, fr.code));
       }
-      if (to.error !== 'authorization_pending'
-          && to.error !== 'slow_down')
+      if (to.status !== 'pending' && to.status !== 'slow_down')
         throw new Error('Não consegui entrar com Google. Tente de novo.');
     }
     throw new Error('O código venceu. Tente entrar de novo.');
