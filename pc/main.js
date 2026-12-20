@@ -396,7 +396,19 @@ function registerIpc() {
            se for https de verdade. */
         send('google-code', { userCode: String(
           (code && code.userCode) || '').slice(0, 64) });
-        openExternalHttps(code && code.url);
+        /* Navegador do sistema direto na aprovacao do Google,
+           com a conta ja logada la (seletor de contas dele).
+           Broker comprometido nao manda pra pagina falsa: so
+           google.com/device em https abre. */
+        let dest = 'https://www.google.com/device';
+        try {
+          const u = new URL(String((code && code.url) || ''));
+          if (u.protocol === 'https:'
+              && (u.hostname === 'google.com'
+                || u.hostname === 'www.google.com')
+              && u.pathname.startsWith('/device')) dest = u.href;
+        } catch (e) {}
+        openExternalHttps(dest);
       });
       return { ok: true, state };
     } catch (e) { return { ok: false, error: e.message }; }

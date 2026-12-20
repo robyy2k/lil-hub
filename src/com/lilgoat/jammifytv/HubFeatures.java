@@ -2120,6 +2120,7 @@ class HubFeatures {
             : key.equals("fb_project_id") ? "projectId"
             : key.equals("fb_google_client_id") ? "googleOAuthClientId"
             : key.equals("fb_google_broker_url") ? "googleAuthBrokerUrl"
+            : key.equals("fb_google_web_client_id") ? "googleWebClientId"
             : "";
         String v = assetKey.isEmpty() ? "" : fbAssetConfig.optString(assetKey).trim();
         if (!v.isEmpty() && !v.startsWith("COLE_")) return v;
@@ -3082,11 +3083,134 @@ class HubFeatures {
                 && u.getPath().startsWith("/device");
         } catch (Exception e) { return false; }
     }
+
+    // Troca o id_token do Google por sessao Firebase. Vale pro
+    // seletor nativo do celular e pro broker da TV/PC: mesmo
+    // caminho, mesma mescla de dados e perfil da conta.
+    void firebaseSignInWithGoogleIdToken(final String googleIdToken) {
+        a.net.execute(new Runnable() { public void run() {
+            try {
+                JSONObject body = new JSONObject();
+                body.put("postBody", "id_token="
+                    + a.enc(googleIdToken)
+                    + "&providerId=google.com");
+                body.put("requestUri", "http://localhost");
+                body.put("returnIdpCredential", true);
+                body.put("returnSecureToken", true);
+                Resp fr = http("https://identitytoolkit.googleapis.com/v1/"
+                    + "accounts:signInWithIdp?key=" + a.enc(fbCfg("fb_api_key")),
+                    "POST", body.toString(), "application/json", null);
+                JSONObject fo = new JSONObject(fr.body);
+                if (fr.code == 200 && !fo.optString("idToken").isEmpty()) {
+                    firebaseSaveSession(fo, "google.com");
+                    toast("Bem-vindo de volta!");
+                    closeLoginModal();
+                    firebaseSyncNow(true);
+                } else toast(firebaseError(fr));
+            } catch (Exception e) {
+                toast("Não consegui entrar com Google. Confira a internet e tente de novo.");
+            }
+            refreshSettings();
+        }});
+    }
+    // Celular: seletor de contas nativo do Google (a folha
+    // "Escolha uma conta" com as contas do aparelho, um toque
+    // entra), igual aos apps grandes. Sem navegador, sem
+    // codigo e sem segredo: o id_token vem direto pro Firebase
+    // com o Client ID Web publico, entao o celular nao depende
+    // do servidor de login. TV nao tem seletor: segue QR/broker.
+    void firebaseGoogleNativeAuth(final String webClientId) {
+        try {
+            byte[] nonceBytes = new byte[16];
+            new SecureRandom().nextBytes(nonceBytes);
+            StringBuilder nb = new StringBuilder();
+            for (byte b : nonceBytes) nb.append(String.format("%02x", b));
+            com.google.android.libraries.identity.googleid
+                .GetGoogleIdOption option =
+                new com.google.android.libraries.identity.googleid
+                    .GetGoogleIdOption.Builder()
+                    .setFilterByAuthorizedAccounts(false)
+                    .setServerClientId(webClientId)
+                    .setAutoSelectEnabled(false)
+                    .setNonce(nb.toString())
+                    .build();
+            androidx.credentials.GetCredentialRequest request =
+                new androidx.credentials.GetCredentialRequest.Builder()
+                    .addCredentialOption(option)
+                    .build();
+            androidx.credentials.CredentialManager manager =
+                androidx.credentials.CredentialManager.create(a);
+            java.util.concurrent.Executor executor =
+                new java.util.concurrent.Executor() {
+                    public void execute(final Runnable r) {
+                        a.ui.post(r);
+                    }};
+            manager.getCredentialAsync(a, request, null, executor,
+                new androidx.credentials.CredentialManagerCallback<
+                    androidx.credentials.GetCredentialResponse,
+                    androidx.credentials.exceptions.GetCredentialException>() {
+                    public void onResult(
+                            androidx.credentials.GetCredentialResponse res) {
+                        try {
+                            androidx.credentials.Credential cred =
+                                res.getCredential();
+                            if (cred instanceof androidx.credentials
+                                    .CustomCredential
+                                && com.google.android.libraries.identity
+                                    .googleid.GoogleIdTokenCredential
+                                    .TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
+                                    .equals(cred.getType())) {
+                                com.google.android.libraries.identity
+                                    .googleid.GoogleIdTokenCredential g =
+                                    com.google.android.libraries.identity
+                                        .googleid.GoogleIdTokenCredential
+                                        .createFrom(cred.getData());
+                                String token = g.getIdToken();
+                                if (token == null || token.isEmpty()) {
+                                    toast("Não consegui entrar com Google. Tente de novo.");
+                                    return;
+                                }
+                                toast("Entrando…");
+                                firebaseSignInWithGoogleIdToken(token);
+                            } else {
+                                toast("Não consegui entrar com Google. Tente de novo.");
+                            }
+                        } catch (Exception e) {
+                            toast("Não consegui entrar com Google. Tente de novo.");
+                        }
+                    }
+                    public void onError(androidx.credentials.exceptions
+                            .GetCredentialException e) {
+                        if (e instanceof androidx.credentials.exceptions
+                                .GetCredentialCancellationException) {
+                            toast("Login cancelado.");
+                        } else if (e instanceof androidx.credentials
+                                .exceptions.NoCredentialException) {
+                            toast("Nenhuma conta Google neste aparelho. "
+                                + "Use e-mail ou entre como convidado.");
+                        } else {
+                            toast("Não consegui abrir as contas do Google. "
+                                + "Confira a internet ou use e-mail/convidado.");
+                        }
+                    }
+                });
+        } catch (Exception e) {
+            toast("Não consegui abrir as contas do Google. "
+                + "Use e-mail ou entre como convidado.");
+        }
+    }
     void firebaseGoogleAuth() {
         if (!firebaseConfigured()) { toast("O login ainda não está liberado nesta versão."); return; }
         // Apaga qualquer copia antiga do segredo que tenha ficado
         // nas preferencias de versoes anteriores.
         a.prefs.edit().remove("fb_google_client_secret").apply();
+        if (a.PHONE) {
+            String webClientId = fbCfg("fb_google_web_client_id");
+            if (!webClientId.isEmpty()) {
+                firebaseGoogleNativeAuth(webClientId);
+                return;
+            }
+        }
         final String broker = fbCfg("fb_google_broker_url");
         if (broker.isEmpty() || !broker.startsWith("https://")) {
             toast("Entrar com Google está em manutenção. Use e-mail ou entre como convidado.");

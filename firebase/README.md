@@ -80,6 +80,24 @@ isso ele precisa de uma credencial OAuth do mesmo projeto:
 Sem essa credencial, o login por e-mail/senha funciona normalmente; só o
 botão **Entrar com Google** fica esperando a configuração.
 
+### Celular: seletor de contas nativo (um toque)
+
+No celular o **Entrar com Google** abre o seletor de contas do próprio
+Android ("Escolha uma conta"), sem navegador e sem código, e não depende
+do servidor de login. Pra liberar, uma vez só, no mesmo projeto:
+
+1. **APIs e serviços → Credenciais**: copie o **Client ID do tipo Web**
+   (o que o Firebase cria ao ativar o provedor Google) para
+   `"googleWebClientId"` na config. É público, igual aos outros campos.
+2. Registre o app Android do celular: pacote
+   `com.lilgoat.jammifytv.phone` com o SHA-1 do certificado que assina o
+   APK (Firebase Console → Adicionar app → Android, ou Credenciais →
+   Criar ID do cliente OAuth → Android). Sem isso o seletor abre mas o
+   Google recusa a entrada.
+
+TV/projetor não têm seletor de contas: seguem pelo QR/código com o
+servidor de login.
+
 ## 5. Usar no app
 
 Para quem usa, em cada aparelho (celular e projetor):
@@ -130,7 +148,7 @@ a partir de um segredo do repositório — nunca commitada:
    New repository secret**.
 2. Nome: `LILHUB_FIREBASE_CONFIG_JSON`
 3. Valor: o conteúdo inteiro do seu `assets/firebase-config.json`
-   (campos públicos: `apiKey`, `projectId`, `googleOAuthClientId`,
+   (campos públicos: `apiKey`, `projectId`, `googleOAuthClientId`, `googleWebClientId`,
    `googleAuthBrokerUrl` — **sem** `googleOAuthClientSecret`; o
    workflow só aceita esses 4 campos por allowlist, exige os 4 com
    formato válido e a URL do broker em `https://`, descarta qualquer
