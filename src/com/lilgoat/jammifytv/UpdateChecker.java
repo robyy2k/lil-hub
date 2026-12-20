@@ -81,6 +81,7 @@ class UpdateChecker {
         String version = "";   // sem o "v" da frente
         String downloadUrl = ""; // arquivo certo p/ este aparelho
         long size = -1;
+        String digest = "";    // sha256 da API, quando houver
         String notes = "";     // resumo curto, ja limpo
     }
 
@@ -296,6 +297,16 @@ class UpdateChecker {
                     });
                 // Confere antes de oferecer instalar: mesmo app,
                 // versao maior, mesma assinatura.
+                // Digest da API (quando fornece) confere antes
+                // de qualquer outra conferencia.
+                if (rel.digest != null
+                        && rel.digest.startsWith("sha256:")
+                        && !UpdateCore.sha256Hex(dest).equals(
+                            rel.digest.substring(7))) {
+                    dest.delete();
+                    throw new IllegalStateException(
+                        "conferencia: digest");
+                }
                 UpdateCore.VerifyResult vr = verifyApk(dest);
                 if (!vr.ok) {
                     dest.delete();
@@ -708,19 +719,32 @@ class UpdateChecker {
 
     // ---------- rede / leitura da versao publicada ----------
     private Release fetchLatest() throws Exception {
-        HttpURLConnection c = (HttpURLConnection)
-            new URL(NetGuard.secure(UpdateEndpoint.LATEST_URL))
-                .openConnection();
-        c.setConnectTimeout(8000);
-        c.setReadTimeout(10000);
-        c.setRequestProperty("Accept", "application/vnd.github+json");
-        c.setRequestProperty("User-Agent", "LilHub/" + a.appVersionName());
+        // Manifesto so da fonte permitida (https + host da
+        // lista), redirect idem, teto de 1 MB.
+        if (!UpdateCore.allowedUpdateUrl(UpdateEndpoint.LATEST_URL))
+            return null;
+        HttpURLConnection c = NetGuard.openFollowing(
+            UpdateEndpoint.LATEST_URL, "GET", null, null, null,
+            "LilHub/" + a.appVersionName(),
+            "application/vnd.github+json", 8000, 10000,
+            new java.util.function.Predicate<String>() {
+                public boolean test(String u) {
+                    return UpdateCore.allowedUpdateUrl(u);
+                }
+            });
+        try {
+        if (!UpdateCore.allowedUpdateUrl(c.getURL().toString()))
+            return null;
         if (c.getResponseCode() != 200) return null;
         InputStream in = c.getInputStream();
         BufferedReader r = new BufferedReader(new InputStreamReader(in, "UTF-8"));
         StringBuilder sb = new StringBuilder();
-        String line;
-        while ((line = r.readLine()) != null) sb.append(line).append('\n');
+        char[] buf = new char[16384]; int n;
+        while ((n = r.read(buf)) > 0) {
+            if (sb.length() + n > UpdateCore.MAX_MANIFEST_BYTES)
+                return null;
+            sb.append(buf, 0, n);
+        }
         r.close();
         UpdateCore.Manifest m = UpdateCore.parseManifest(sb.toString());
         if (m.draft || m.prerelease || m.version.isEmpty()) return null;
@@ -730,10 +754,13 @@ class UpdateChecker {
         boolean phone = a.getPackageName().endsWith(".phone") || a.PHONE;
         UpdateCore.Asset asset = UpdateCore.pickAsset(
             m, Edition.SECURE_ONLY, phone);
-        if (asset != null) {
+        if (asset != null
+                && UpdateCore.allowedUpdateUrl(asset.url)) {
             rel.downloadUrl = asset.url;
             rel.size = asset.size;
+            rel.digest = asset.digest;
         }
         return rel;
+        } finally { c.disconnect(); }
     }
 }

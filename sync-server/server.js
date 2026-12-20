@@ -15,15 +15,27 @@
  * Segurança:
  *   - Senha nunca é guardada: só hash scrypt com salt aleatório por usuário.
  *   - Token nunca é guardado: só o hash SHA-256 dele. Vários tokens por
- *     usuário podem coexistir (ex.: celular e projetor logados ao mesmo tempo).
+ *     usuário podem coexistir (ex.: celular e projetor logados ao mesmo
+ *     tempo), com teto por usuário e validade longa renovada no uso.
  *   - Limite de tamanho do corpo da requisição (padrão 5 MiB).
- *   - Limite simples de tentativas de autenticação por IP.
+ *   - Limite de tentativas de autenticação e de PUT /sync por IP.
+ *   - CORS fechado por padrão: só origens listadas em SYNC_CORS_ORIGINS
+ *     recebem Access-Control-Allow-Origin (app nativo não precisa).
+ *   - HTTP PURO: sem HTTPS na frente ou túnel cifrado (Tailscale/
+ *     WireGuard), senha e token trafegam legíveis. Nunca exponha a
+ *     porta direto na internet.
  *
  * Configuração por variáveis de ambiente:
- *   PORT            porta HTTP (padrão 8798)
- *   HOST            endereço de bind (padrão 0.0.0.0)
- *   SYNC_DATA_FILE  arquivo JSON de dados (padrão ./data.json ao lado deste arquivo)
- *   SYNC_MAX_BODY   limite do corpo em bytes (padrão 5242880 = 5 MiB)
+ *   PORT                porta HTTP (padrão 8798)
+ *   HOST                endereço de bind (padrão 0.0.0.0)
+ *   SYNC_DATA_FILE      arquivo JSON de dados (padrão ./data.json)
+ *   SYNC_MAX_BODY       limite do corpo em bytes (padrão 5242880)
+ *   SYNC_CORS_ORIGINS   origens CORS separadas por vírgula (padrão:
+ *                       nenhuma; "*" libera geral, com aviso alto)
+ *   SYNC_MAX_TOKENS     tokens vivos por usuário (padrão 10)
+ *   SYNC_TOKEN_TTL_DAYS validade do token em dias (padrão 180,
+ *                       renovada automaticamente no uso)
+ *   SYNC_PUT_PER_MINUTE teto de PUT /sync por IP/min (padrão 60)
  */
 
 const http = require('http');
@@ -37,6 +49,15 @@ const DATA_FILE = process.env.SYNC_DATA_FILE
   ? path.resolve(process.env.SYNC_DATA_FILE)
   : path.join(__dirname, 'data.json');
 const MAX_BODY = parsePositiveInt(process.env.SYNC_MAX_BODY, 5 * 1024 * 1024);
+const CORS_ORIGINS = (process.env.SYNC_CORS_ORIGINS || '')
+  .split(',').map((o) => o.trim()).filter(Boolean);
+const MAX_TOKENS = parsePositiveInt(process.env.SYNC_MAX_TOKENS, 10);
+const TOKEN_TTL_MS = parsePositiveInt(process.env.SYNC_TOKEN_TTL_DAYS, 180)
+  * 24 * 60 * 60 * 1000;
+const PUT_LIMIT = {
+  max: parsePositiveInt(process.env.SYNC_PUT_PER_MINUTE, 60),
+  windowMs: 60 * 1000,
+};
 
 const SCRYPT = { N: 16384, r: 8, p: 1, keylen: 64, maxmem: 64 * 1024 * 1024 };
 const AUTH_LIMIT = { max: 30, windowMs: 15 * 60 * 1000 };
@@ -101,19 +122,66 @@ function hashToken(token) {
   return crypto.createHash('sha256').update(token, 'utf8').digest('hex');
 }
 
+function pruneTokens(user, now) {
+  // Tira vencidos e, acima do teto, os mais antigos. Token antigo
+  // sem expiresAt (versões anteriores) ganha validade a partir de
+  // agora em vez de vencer na hora da atualização.
+  if (!Array.isArray(user.tokens)) user.tokens = [];
+  let changed = false;
+  for (const t of user.tokens) {
+    if (!t.expiresAt) {
+      t.expiresAt = new Date(now + TOKEN_TTL_MS).toISOString();
+      changed = true;
+    }
+  }
+  const alive = user.tokens.filter(
+    (t) => Date.parse(t.expiresAt) > now);
+  if (alive.length !== user.tokens.length) changed = true;
+  alive.sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+  while (alive.length > MAX_TOKENS) {
+    alive.shift();
+    changed = true;
+  }
+  user.tokens = alive;
+  return changed;
+}
+
 function issueToken(user) {
   const token = crypto.randomBytes(32).toString('base64url');
-  if (!Array.isArray(user.tokens)) user.tokens = [];
-  user.tokens.push({ hash: hashToken(token), createdAt: new Date().toISOString() });
+  const now = Date.now();
+  pruneTokens(user, now);
+  user.tokens.push({
+    hash: hashToken(token),
+    createdAt: new Date(now).toISOString(),
+    expiresAt: new Date(now + TOKEN_TTL_MS).toISOString(),
+  });
+  pruneTokens(user, now); // teto vale já contando o token novo
   return token;
 }
 
 function userFromToken(token) {
   if (!token) return null;
   const hash = hashToken(token);
+  const now = Date.now();
   for (const email of Object.keys(store.users)) {
     const user = store.users[email];
-    if (Array.isArray(user.tokens) && user.tokens.some((t) => t.hash === hash)) return user;
+    if (!Array.isArray(user.tokens)) continue;
+    const entry = user.tokens.find((t) => t.hash === hash);
+    if (!entry) continue;
+    let changed = pruneTokens(user, now);
+    // O token usado pode ter sido podado (vencido ou acima do teto).
+    if (!user.tokens.some((t) => t.hash === hash)) {
+      if (changed) saveStore();
+      return null;
+    }
+    // Renovação deslizante: passou da metade da validade, estende.
+    // Grava no máximo uma vez por metade de período, não a cada uso.
+    if (Date.parse(entry.expiresAt) - now < TOKEN_TTL_MS / 2) {
+      entry.expiresAt = new Date(now + TOKEN_TTL_MS).toISOString();
+      changed = true;
+    }
+    if (changed) saveStore();
+    return user;
   }
   return null;
 }
@@ -122,19 +190,32 @@ function userFromToken(token) {
 // HTTP helpers
 // ---------------------------------------------------------------------------
 
+function corsOriginFor(req) {
+  // Fechado por padrão: sem SYNC_CORS_ORIGINS nenhuma origem de
+  // navegador recebe liberação (o app nativo não usa CORS). "*"
+  // só se o dono pedir explicitamente na variável de ambiente.
+  const origin = req && req.headers ? req.headers.origin : null;
+  if (!origin || CORS_ORIGINS.length === 0) return null;
+  if (CORS_ORIGINS.includes('*')) return '*';
+  return CORS_ORIGINS.includes(origin) ? origin : null;
+}
+
 function sendJson(res, status, obj) {
   const body = status === 204 ? '' : JSON.stringify(obj);
-  res.writeHead(status, {
+  const headers = {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': Buffer.byteLength(body),
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
-    // CORS: permite a futura versão navegador chamar a API de outra origem.
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'GET, PUT, POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
-    'Access-Control-Max-Age': '86400',
-  });
+  };
+  if (res.corsOrigin) {
+    headers['Access-Control-Allow-Origin'] = res.corsOrigin;
+    headers['Access-Control-Allow-Methods'] = 'GET, PUT, POST, OPTIONS';
+    headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization';
+    headers['Access-Control-Max-Age'] = '86400';
+    if (res.corsOrigin !== '*') headers.Vary = 'Origin';
+  }
+  res.writeHead(status, headers);
   res.end(body);
 }
 
@@ -196,18 +277,34 @@ function bearerToken(req) {
   return match ? match[1].trim() : null;
 }
 
-// Limite simples de tentativas de autenticação por IP (memória, janela fixa).
+// Limites simples por IP (memória, janela fixa): autenticação e
+// PUT /sync. Mapas são limpos periodicamente para não crescerem
+// para sempre com IPs que nunca mais voltam.
 const authAttempts = new Map();
-function authRateLimited(ip) {
+const putAttempts = new Map();
+function rateLimited(map, ip, limit) {
   const now = Date.now();
-  let entry = authAttempts.get(ip);
-  if (!entry || now - entry.start >= AUTH_LIMIT.windowMs) {
+  let entry = map.get(ip);
+  if (!entry || now - entry.start >= limit.windowMs) {
     entry = { start: now, count: 0 };
-    authAttempts.set(ip, entry);
+    map.set(ip, entry);
   }
   entry.count += 1;
-  return entry.count > AUTH_LIMIT.max;
+  return entry.count > limit.max;
 }
+function authRateLimited(ip) {
+  return rateLimited(authAttempts, ip, AUTH_LIMIT);
+}
+function sweepRateLimits() {
+  const now = Date.now();
+  for (const [ip, entry] of authAttempts) {
+    if (now - entry.start >= AUTH_LIMIT.windowMs) authAttempts.delete(ip);
+  }
+  for (const [ip, entry] of putAttempts) {
+    if (now - entry.start >= PUT_LIMIT.windowMs) putAttempts.delete(ip);
+  }
+}
+setInterval(sweepRateLimits, 60 * 1000).unref();
 
 // ---------------------------------------------------------------------------
 // Validação
@@ -286,6 +383,7 @@ async function handleAuth(req, res, mode) {
 }
 
 async function handle(req, res) {
+  res.corsOrigin = corsOriginFor(req);
   const url = new URL(req.url, 'http://localhost');
   const route = url.pathname.replace(/\/+$/, '') || '/';
 
@@ -322,6 +420,10 @@ async function handle(req, res) {
         updatedAt: user.updatedAt || null,
       });
     }
+    const ip = req.socket.remoteAddress || 'desconhecido';
+    if (rateLimited(putAttempts, ip, PUT_LIMIT)) {
+      return sendError(res, 429, 'muitas gravações, tente de novo em instantes');
+    }
     const body = await readJsonBody(req);
     if (!Object.prototype.hasOwnProperty.call(body, 'data')) {
       return sendError(res, 400, 'campo "data" é obrigatório');
@@ -357,6 +459,23 @@ const server = http.createServer((req, res) => {
 server.listen(PORT, HOST, () => {
   console.log(`[sync] Lil Hub sync ouvindo em http://${HOST}:${PORT}`);
   console.log(`[sync] dados em ${DATA_FILE} (limite de corpo: ${MAX_BODY} bytes)`);
+  console.warn('[sync] AVISO: servidor HTTP PURO, sem criptografia. '
+    + 'Senha e token trafegam legíveis fora de rede local/túnel '
+    + 'cifrado (Tailscale/WireGuard) ou proxy HTTPS. '
+    + 'NUNCA abra esta porta direto para a internet.');
+  if (HOST === '0.0.0.0' || HOST === '::') {
+    console.warn(`[sync] AVISO: ouvindo em TODAS as interfaces (${HOST}). `
+      + 'Qualquer aparelho da rede alcança o servidor; para limitar, '
+      + 'rode com HOST=<IP do Tailscale/LAN>.');
+  }
+  if (CORS_ORIGINS.includes('*')) {
+    console.warn('[sync] AVISO: SYNC_CORS_ORIGINS=* libera qualquer '
+      + 'site a chamar esta API do navegador. Prefira listar as '
+      + 'origens exatas.');
+  } else if (CORS_ORIGINS.length === 0) {
+    console.log('[sync] CORS fechado (nenhuma origem de navegador '
+      + 'liberada; defina SYNC_CORS_ORIGINS se precisar).');
+  }
 });
 
 for (const signal of ['SIGINT', 'SIGTERM']) {

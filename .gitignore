@@ -1,25 +1,22 @@
-build/
-build-tmp/
-libs/x/
-libs/*.jar
-libs/*.aar
-libs/ffmpeg/*/libffmpegJNI.so
-res/drawable-nodpi/*.png
-res/mipmap-*/ic_launcher.png
+# Configuração de login local (injetada no build a partir de segredo).
 assets/firebase-config.json
-sync-server/data.json
-sync-server/data.json.tmp-*
-sync-server/data.json.corrompido-*
-*.apk
-*.idsig
-*.keystore
-*.jks
-__pycache__/
-*.pyc
-.DS_Store
 pc/firebase-config.json
 pc/dist/
-pc/node_modules/
-pc/icon.png
-pc/icon.ico
-pc/data.json
+
+# Segredos e chaves: nunca versionar.
+.env
+.env.*
+!.env.example
+auth-broker/.dev.vars
+auth-broker/.dev.vars.*
+*.keystore
+*.jks
+*.p12
+*.pfx
+*.pk8
+*.pem
+*.key
+
+# Python
+__pycache__/
+*.py[cod]

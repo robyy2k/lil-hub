@@ -2,6 +2,9 @@
 <html lang="pt-BR">
 <head>
 <meta charset="utf-8">
+<!-- CSP: script so local (sem inline/eval); midia/conexao
+     largos porque as fontes vivem em muitos dominios. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' http: https: data: blob: file:; media-src 'self' http: https: data: blob: lhmedia: file:; connect-src 'self' http: https: data: blob: lhmedia: file:; font-src 'self' data:; object-src 'none'; base-uri 'none'; frame-src 'none'; form-action 'none'">
 <title>Lil Hub</title>
 <link rel="stylesheet" href="style.css">
 </head>

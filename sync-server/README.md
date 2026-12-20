@@ -37,6 +37,10 @@ curl http://localhost:8798/health
 | `HOST`           | `0.0.0.0`           | Endereço de bind (todas as interfaces)                |
 | `SYNC_DATA_FILE` | `./data.json`       | Arquivo JSON onde usuários e dados ficam guardados    |
 | `SYNC_MAX_BODY`  | `5242880` (5 MiB)   | Tamanho máximo do corpo de uma requisição, em bytes   |
+| `SYNC_CORS_ORIGINS` | *(nenhuma)*      | Origens de navegador liberadas, separadas por vírgula. Padrão fechado; `*` libera geral (com aviso no log) |
+| `SYNC_MAX_TOKENS` | `10`               | Tokens vivos por usuário; acima disso os mais antigos caem |
+| `SYNC_TOKEN_TTL_DAYS` | `180`          | Validade do token em dias, renovada automaticamente no uso |
+| `SYNC_PUT_PER_MINUTE` | `60`           | Teto de `PUT /sync` por IP por minuto                 |
 
 Exemplo em outra porta:
 
@@ -84,8 +88,11 @@ systemctl --user status lil-hub-sync
 
 Todas as respostas são JSON. Erros vêm como `{"error": "mensagem"}` com o
 status HTTP correspondente (400, 401, 404, 405, 409, 413, 429, 500).
-CORS está liberado (`Access-Control-Allow-Origin: *`) para a futura versão
-navegador poder chamar a API de outra origem.
+CORS vem **fechado** por padrão: nenhuma origem de navegador recebe
+`Access-Control-Allow-Origin` (o app nativo não precisa de CORS). Para a
+futura versão navegador, liste as origens exatas em
+`SYNC_CORS_ORIGINS=https://exemplo.com` — evite `*`, que libera qualquer
+site a chamar a API.
 
 ### `GET /health`
 
@@ -109,7 +116,10 @@ curl -X POST http://localhost:8798/auth/register \
 Mesmo corpo do cadastro. Resposta `200`: `{ "token": "..." }`.
 E-mail inexistente ou senha errada → `401` (a mesma resposta nos dois casos).
 Cada login gera um **token novo** e os anteriores continuam válidos — é assim
-que celular e projetor ficam logados ao mesmo tempo.
+que celular e projetor ficam logados ao mesmo tempo. Há um teto de tokens
+vivos por usuário (padrão 10; os mais antigos são revogados) e cada token
+vale 180 dias, com renovação automática quando usado (aparelho em uso não
+desloga sozinho; aparelho esquecido expira).
 
 ```bash
 curl -X POST http://localhost:8798/auth/login \
@@ -152,8 +162,12 @@ curl -X PUT http://localhost:8798/sync \
   (permissão `600`, escrita atômica). Ele contém os hashes e o conteúdo
   sincronizado: **não versione nem compartilhe esse arquivo** (já está no
   `.gitignore`). Para backup, copie o arquivo com o servidor parado.
-- Limites: corpo da requisição até 5 MiB (acima disso, `413`) e no máximo
-  30 tentativas de login/cadastro por IP a cada 15 minutos (`429`).
+- Limites: corpo da requisição até 5 MiB (acima disso, `413`), no máximo
+  30 tentativas de login/cadastro por IP a cada 15 minutos e 60
+  `PUT /sync` por IP por minuto (`429`).
+- Ao subir, o servidor avisa alto no log que é **HTTP puro** (e se estiver
+  ouvindo em todas as interfaces, `0.0.0.0`): use só rede local, túnel
+  cifrado ou proxy HTTPS na frente.
 - Os logs mostram só método, rota e status — nunca e-mail, senha, token ou
   conteúdo sincronizado.
 - Se o `data.json` estiver corrompido na subida, ele é preservado como

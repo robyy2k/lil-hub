@@ -12,34 +12,47 @@ cd "$(dirname "$0")"
 # crasha com NoClassDefFoundError (ex.: androidx.collection.CircularIntArray
 # no AsynchronousMediaCodecCallback ao abrir filme/música). Baixa do Google
 # Maven se faltar em libs/x/<nome>/classes.jar (glob entra no javac e no d8).
-fetch_lib() { # nome url tipo(jar|aar)
-  [ -f "libs/x/$1/classes.jar" ] && return 0
+# Checksum pinado do classes.jar de cada lib (o conteudo que
+# entra no APK). Lib baixada ou ja presente que nao bater
+# para o build: nada de codigo trocado em silencio. Ao
+# atualizar versao de lib, atualizar o hash da linha dela.
+lib_sha_ok() { # nome sha256-esperado
+  [ -f "libs/x/$1/classes.jar" ] || return 1
+  [ "$(sha256sum "libs/x/$1/classes.jar" | cut -d' ' -f1)" = "$2" ]
+}
+fetch_lib() { # nome url tipo(jar|aar) sha256-do-classes.jar
+  lib_sha_ok "$1" "$4" && return 0
   echo "Baixando dependência $1..."
   mkdir -p "libs/x/$1" build-tmp
   curl -sfL --retry 5 -o "build-tmp/$1.$3" "$2"
   if [ "$3" = aar ]; then unzip -o -q "build-tmp/$1.aar" classes.jar -d "libs/x/$1";
   else cp "build-tmp/$1.jar" "libs/x/$1/classes.jar"; fi
   rm -rf build-tmp
+  if ! lib_sha_ok "$1" "$4"; then
+    echo "ERRO: checksum da lib $1 nao bate com o pinado." >&2
+    rm -f "libs/x/$1/classes.jar"
+    exit 1
+  fi
 }
 GM=https://dl.google.com/dl/android/maven2
-fetch_lib collection          $GM/androidx/collection/collection/1.2.0/collection-1.2.0.jar jar
-fetch_lib androidx-annotation $GM/androidx/annotation/annotation/1.3.0/annotation-1.3.0.jar jar
-fetch_lib annotation          $GM/androidx/annotation/annotation-experimental/1.3.1/annotation-experimental-1.3.1.aar aar
-fetch_lib media3-common       $GM/androidx/media3/media3-common/1.4.1/media3-common-1.4.1.aar aar
-fetch_lib media3-container    $GM/androidx/media3/media3-container/1.4.1/media3-container-1.4.1.aar aar
-fetch_lib media3-datasource   $GM/androidx/media3/media3-datasource/1.4.1/media3-datasource-1.4.1.aar aar
-fetch_lib media3-database     $GM/androidx/media3/media3-database/1.4.1/media3-database-1.4.1.aar aar
-fetch_lib media3-decoder      $GM/androidx/media3/media3-decoder/1.4.1/media3-decoder-1.4.1.aar aar
-fetch_lib media3-exoplayer    $GM/androidx/media3/media3-exoplayer/1.4.1/media3-exoplayer-1.4.1.aar aar
-fetch_lib media3-exoplayer-hls $GM/androidx/media3/media3-exoplayer-hls/1.4.1/media3-exoplayer-hls-1.4.1.aar aar
-fetch_lib media3-extractor    $GM/androidx/media3/media3-extractor/1.4.1/media3-extractor-1.4.1.aar aar
-fetch_lib core                $GM/androidx/core/core/1.8.0/core-1.8.0.aar aar
-fetch_lib exifinterface       $GM/androidx/exifinterface/exifinterface/1.3.6/exifinterface-1.3.6.aar aar
-fetch_lib versionedparcelable $GM/androidx/versionedparcelable/versionedparcelable/1.1.1/versionedparcelable-1.1.1.aar aar
-fetch_lib lifecycle-common    $GM/androidx/lifecycle/lifecycle-common/2.5.1/lifecycle-common-2.5.1.jar jar
-fetch_lib checkerframework-qual https://repo1.maven.org/maven2/org/checkerframework/checker-qual/3.33.0/checker-qual-3.33.0.jar jar
-fetch_lib zxing-core          https://repo1.maven.org/maven2/com/google/zxing/core/3.5.3/core-3.5.3.jar jar
-fetch_lib concurrent-futures  $GM/androidx/concurrent/concurrent-futures/1.1.0/concurrent-futures-1.1.0.jar jar
+fetch_lib collection          $GM/androidx/collection/collection/1.2.0/collection-1.2.0.jar jar 16d77e8c443fa55fe9a6074d00445d520ca5c9f913cefdbf4828356255214e42
+fetch_lib androidx-annotation $GM/androidx/annotation/annotation/1.3.0/annotation-1.3.0.jar jar 97dc45afefe3a1e421da42b8b6e9f90491477c45fc6178203e3a5e8a05ee8553
+fetch_lib annotation          $GM/androidx/annotation/annotation-experimental/1.3.1/annotation-experimental-1.3.1.aar aar f97daae3e5fa12312593041412661117b7d82fa70ff2a1db45bb7092f1ce19ee
+fetch_lib media3-common       $GM/androidx/media3/media3-common/1.4.1/media3-common-1.4.1.aar aar 13315a8682668ede289517bf4695c5d4ede3d629e8a51ab729cf234bf14818b6
+fetch_lib media3-container    $GM/androidx/media3/media3-container/1.4.1/media3-container-1.4.1.aar aar 62698653350ea2a2eb9eaebb2ab2e2c947bf268b26b9866e9734a1fea6b7c21d
+fetch_lib media3-datasource   $GM/androidx/media3/media3-datasource/1.4.1/media3-datasource-1.4.1.aar aar 8d1ac9f735a523aaeef7152812d4f6880d749c43ed866e21b654a2898dd55d15
+fetch_lib media3-database     $GM/androidx/media3/media3-database/1.4.1/media3-database-1.4.1.aar aar d4b0509ee93605d4d43da2d458e78bbf728f865dbcd00aa2a726f4daf91d5da2
+fetch_lib media3-decoder      $GM/androidx/media3/media3-decoder/1.4.1/media3-decoder-1.4.1.aar aar aae6857b2268f2454da0bdb1668305b24025b673f7e1aa0e8b255961000c7bf0
+fetch_lib media3-exoplayer    $GM/androidx/media3/media3-exoplayer/1.4.1/media3-exoplayer-1.4.1.aar aar ba531728d111e8ee5e47ba3104cd07d37b1346d84268b116d9fef01fdb12182e
+fetch_lib media3-exoplayer-hls $GM/androidx/media3/media3-exoplayer-hls/1.4.1/media3-exoplayer-hls-1.4.1.aar aar 301415ace83f30e2e620f4b3ab5f55522e751b65923818f81e45ec9a50d64877
+fetch_lib media3-extractor    $GM/androidx/media3/media3-extractor/1.4.1/media3-extractor-1.4.1.aar aar 5ee57381fd755fcc9c9d1e576c79490983f97390fd54a1d2f3cbb0fe3bf876bc
+fetch_lib core                $GM/androidx/core/core/1.8.0/core-1.8.0.aar aar 104b4e98655c03dfc1a80fef663953a6fbe778c67c9a52a4bdda324537ab048d
+fetch_lib exifinterface       $GM/androidx/exifinterface/exifinterface/1.3.6/exifinterface-1.3.6.aar aar 074b42b244b390d5f18dc5f75e5d154ee67fb0c5f9626ea06b805b2acf6e1da7
+fetch_lib versionedparcelable $GM/androidx/versionedparcelable/versionedparcelable/1.1.1/versionedparcelable-1.1.1.aar aar 4733ce6afbb1c7941989ae581ca7bfc28925c0afc8f91c3e5f5f0500da6c9f83
+fetch_lib lifecycle-common    $GM/androidx/lifecycle/lifecycle-common/2.5.1/lifecycle-common-2.5.1.jar jar 20ad1520f625cf455e6afd7290988306d3a9886efa993e0860fbabf4bb3f7bda
+fetch_lib checkerframework-qual https://repo1.maven.org/maven2/org/checkerframework/checker-qual/3.33.0/checker-qual-3.33.0.jar jar e316255bbfcd9fe50d165314b85abb2b33cb2a66a93c491db648e498a82c2de1
+fetch_lib zxing-core          https://repo1.maven.org/maven2/com/google/zxing/core/3.5.3/core-3.5.3.jar jar 8d8064c1636fdaef7189dd9055c7d59950a8940a12f2293956446ec3c109fd82
+fetch_lib concurrent-futures  $GM/androidx/concurrent/concurrent-futures/1.1.0/concurrent-futures-1.1.0.jar jar 0ce067c514a0d1049d1bebdf709e344ed3266fe9744275682937cdcb13334e9e
 
 export JAVA_HOME="${JAVA_HOME:-$HOME/workspace/hy320-remote/toolchain/jdk-17.0.21.1+2}"
 export PATH="$JAVA_HOME/bin:$PATH"
@@ -65,6 +78,37 @@ EOF
 # (prova sem publicar). Build final roda sem a variavel e
 # aponta para producao.
 UPDATE_URL="${LILHUB_UPDATE_URL:-https://api.github.com/repos/robyy2k/lil-hub/releases/latest}"
+# O atualizador do app so aceita https em host do GitHub;
+# URL fora disso nunca atualizaria (recusa silenciosa no
+# aparelho). Falha aqui, no build, com o motivo. Build de
+# prova local continua possivel so com LILHUB_UPDATE_TEST=1
+# explicito (nunca em build que vai pro aparelho/publico).
+if [ "${LILHUB_UPDATE_TEST:-}" != "1" ]; then
+  case "$UPDATE_URL" in
+    https://api.github.com/*|https://github.com/*|\
+    https://objects.githubusercontent.com/*|\
+    https://release-assets.githubusercontent.com/*) ;;
+    *)
+      echo "ERRO: LILHUB_UPDATE_URL precisa ser https em" >&2
+      echo "api.github.com, github.com, objects.githubusercontent.com" >&2
+      echo "ou release-assets.githubusercontent.com." >&2
+      echo "Prova local: LILHUB_UPDATE_TEST=1 (nao publicar esse APK)." >&2
+      exit 1 ;;
+  esac
+fi
+# Varredura de segredo antes de compilar: chave/token literal
+# no codigo/assets. So nomes de arquivo no log, nunca o
+# valor. Identificadores publicos (apiKey do Firebase,
+# client id, chave publica do cliente web) nao casam aqui.
+SECRET_HITS="$(grep -rlE \
+  'BEGIN [A-Z ]*PRIVATE KEY|ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|client_secret["'"'"' ]*[:=]["'"'"' ]*[A-Za-z0-9_./+-]{16,}|Bearer [A-Za-z0-9_./+-]{32,}' \
+  src assets AndroidManifest.xml AndroidManifest-phone.xml \
+  AndroidManifest-androidtv-segura.xml 2>/dev/null || true)"
+if [ -n "$SECRET_HITS" ]; then
+  echo "ERRO: possivel segredo literal nestes arquivos:" >&2
+  echo "$SECRET_HITS" >&2
+  exit 1
+fi
 cat > build/gen/com/lilgoat/jammifytv/UpdateEndpoint.java <<EOF2
 package com.lilgoat.jammifytv;
 /** Gerado pelo build: fonte da versao mais recente. */
@@ -101,6 +145,14 @@ if [ ! -f "$KEYS/platform.pk8" ] || [ ! -f "$KEYS/platform.x509.pem" ]; then
     curl -sL "https://android.googlesource.com/platform/build/+/refs/heads/master/target/product/security/$f?format=TEXT" \
       | base64 -d > "build/keys/$f"
   done
+  # Confere o que acabou de baixar (so hash, sem imprimir a
+  # chave): nao bateu, para em vez de assinar com outra.
+  echo "1ad8ef556870edb70f69a9d3c112544c07de5162ba440d84d33f8bb0c5962875  build/keys/platform.pk8" \
+    | sha256sum -c - >/dev/null 2>&1 || {
+      echo "ERRO: platform.pk8 baixado nao bate com o checksum pinado." >&2; exit 1; }
+  echo "9837de028f460c35cc8d3fa45f14eecce30f6fbfe4b93d399aef1acb80c20d14  build/keys/platform.x509.pem" \
+    | sha256sum -c - >/dev/null 2>&1 || {
+      echo "ERRO: platform.x509.pem baixado nao bate com o checksum pinado." >&2; exit 1; }
   KEYS="build/keys"
 fi
 

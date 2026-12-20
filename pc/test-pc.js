@@ -2,7 +2,10 @@
 /* Testes sem rede: mesclagem igual Android, transporte Firebase
    (chunks/generation/erros) e parsers do YouTube Music. */
 const assert = require('assert');
-const { mergeData, exportData, deviceKey } = require('./merge');
+const { mergeData, exportData, deviceKey,
+  sanitizeEntries } = require('./merge');
+const { isPrivateHost, parseHttpUrl, GITHUB_HOSTS,
+  cmpVer, isNewerPc } = require('./security');
 const { Firebase, CHUNK } = require('./firebase');
 const { Ytm, parseSearchRow, parseRadioRow, parseClock,
   parseAlbumSearch, parseAlbumSearchRow,
@@ -135,6 +138,62 @@ assert.strictEqual(m.rd_token.v, 'novo');
 assert.strictEqual(m.set_karaoke.v, false);
 assert.deepStrictEqual(JSON.parse(m.lilhub_key_at.v),
   { rd_token: 900, set_karaoke: 800 });
+
+// barreira de entrada: backup nao injeta segredo nem proto,
+// formato de entrada e conferido, sync mantem segredo da conta
+{
+  const evil = JSON.parse('{"__proto__":{"t":"s","v":"x"},'
+    + '"constructor":{"t":"s","v":"x"},'
+    + '"rd_token":{"t":"s","v":"segredo"},'
+    + '"addons_v2":{"t":"s","v":"[]"},'
+    + '"liked":{"t":"s","v":"[{\\"__proto__\\":'
+    + '{\\"polluted\\":1},\\"id\\":\\"a\\"}]"},'
+    + '"formato":{"t":"x","v":1},"numero":{"t":"i","v":"3"},'
+    + '"ok":{"t":"b","v":true},"chave ruim!":{"t":"s","v":"x"}}');
+  const clean = sanitizeEntries(evil, { dropSecrets: true });
+  assert.ok(!clean.rd_token && !clean.addons_v2);
+  assert.ok(!clean.formato && !clean.numero && clean.ok);
+  assert.ok(!Object.keys(clean).some(k => k.includes(' ')));
+  assert.strictEqual(JSON.parse(clean.liked.v)[0].id, 'a');
+  assert.ok(!JSON.parse(clean.liked.v)[0].__proto__.polluted
+    || JSON.parse(clean.liked.v)[0].__proto__
+      === Object.prototype);
+  assert.strictEqual({}.polluted, undefined);
+  const syncClean = sanitizeEntries(evil);
+  assert.strictEqual(syncClean.rd_token.v, 'segredo');
+  const plEvil = mergeData(
+    { playlists: S(JSON.parse(
+      '{"__proto__":[{"id":"x"}],"Boa":[{"id":"y"}]}')) },
+    {}, true);
+  assert.deepStrictEqual(
+    Object.keys(JSON.parse(plEvil.playlists.v)), ['Boa']);
+  assert.strictEqual({}.polluted, undefined);
+}
+// URLs do main: privado/loopback literal fora, https-only e
+// hosts do atualizador; anti-downgrade do PC
+assert.ok(isPrivateHost('127.0.0.1') && isPrivateHost('10.0.0.5')
+  && isPrivateHost('192.168.1.14') && isPrivateHost('172.16.0.1')
+  && isPrivateHost('169.254.1.1') && isPrivateHost('localhost')
+  && isPrivateHost('::1') && isPrivateHost('fe80::1')
+  && isPrivateHost('fd00::1') && isPrivateHost('::ffff:127.0.0.1'));
+assert.ok(!isPrivateHost('8.8.8.8')
+  && !isPrivateHost('github.com') && !isPrivateHost('172.32.0.1'));
+assert.strictEqual(parseHttpUrl('file:///etc/passwd'), null);
+assert.strictEqual(parseHttpUrl('http://127.0.0.1:8096/x'), null);
+assert.strictEqual(
+  parseHttpUrl('https://user:pass@github.com/x'), null);
+assert.ok(parseHttpUrl('https://github.com/a/b',
+  { httpsOnly: true, hosts: GITHUB_HOSTS }));
+assert.strictEqual(parseHttpUrl('https://evil.example/a',
+  { httpsOnly: true, hosts: GITHUB_HOSTS }), null);
+assert.strictEqual(parseHttpUrl('http://github.com/a',
+  { httpsOnly: true }), null);
+assert.ok(cmpVer('2.0.29', '2.0.28') > 0
+  && cmpVer('v2.0.28', '2.0.28') === 0);
+assert.ok(isNewerPc('2.0.29', '2.0.28'));
+assert.ok(!isNewerPc('2.0.28', '2.0.28'));
+assert.ok(!isNewerPc('2.0.19', '2.0.28'));
+assert.ok(!isNewerPc('', '2.0.28'));
 
 // pular abertura: bases exatas, aprendizado e merge entre aparelhos
 let segs = SS.parseIntroDb({ intro: { start_sec: 274.5, end_sec: 324 },

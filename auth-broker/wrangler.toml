@@ -1,3 +1,22 @@
 name = "lil-hub-login"
 main = "worker.js"
 compatibility_date = "2025-01-01"
+
+# Segredos NUNCA aqui: use `wrangler secret put` (GOOGLE_CLIENT_ID,
+# GOOGLE_CLIENT_SECRET, BROKER_KEY com 32+ caracteres) ou o painel
+# da Cloudflare. Para desenvolvimento local, .dev.vars (fora do Git).
+#
+# Rate limit oficial da Cloudflare (opcional, recomendado): o worker
+# ja tem contador por IP em memoria e consulta estes bindings se
+# existirem. Para ativar, descomente, ajuste e rode `wrangler deploy`:
+#
+# [[ratelimits]]
+# name = "START_LIMITER"
+# simple = { limit = 10, period = 60 }
+#
+# [[ratelimits]]
+# name = "POLL_LIMITER"
+# simple = { limit = 90, period = 60 }
+#
+# Alternativa sem deploy: regra no painel (Security > WAF >
+# Rate limiting rules), passo a passo no README.md.

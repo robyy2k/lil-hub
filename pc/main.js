@@ -10,6 +10,9 @@ const { app, BrowserWindow, Menu, shell, ipcMain, protocol,
   safeStorage, Notification, dialog, session } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const crypto = require('crypto');
+const { parseHttpUrl, GITHUB_HOSTS, cmpVer, isNewerPc } =
+  require('./security');
 const { Firebase } = require('./firebase');
 const { Ytm, UA } = require('./ytm');
 
@@ -66,6 +69,36 @@ function send(channel, payload) {
   if (win && !win.isDestroyed()) win.webContents.send(channel, payload);
 }
 
+/* Abrir fora do app: so https de verdade (URL parseada, sem
+   credencial embutida). Vale pros 3 caminhos: window-open,
+   URL do broker do Google e IPC open-external. */
+function openExternalHttps(raw) {
+  const u = parseHttpUrl(raw, { httpsOnly: true,
+    allowPrivate: true });
+  if (!u) return false;
+  shell.openExternal(u.href);
+  return true;
+}
+
+/* IPC so da janela principal no index.html local. */
+function isMainSender(e) {
+  if (!win || win.isDestroyed() || !e
+      || e.sender !== win.webContents) return false;
+  const frame = e.senderFrame;
+  if (!frame || !frame.url) return true;
+  try {
+    const u = new URL(frame.url);
+    return u.protocol === 'file:'
+      && decodeURIComponent(u.pathname)
+        .endsWith('/index.html');
+  } catch (err) { return false; }
+}
+const strArg = (v, max) => typeof v === 'string'
+  && v.length <= (max || 4096) ? v : null;
+function jsonSize(v) {
+  try { return JSON.stringify(v).length; } catch (e) { return -1; }
+}
+
 /* ---------- downloads offline ---------- */
 const downloadsDir = () => {
   const d = path.join(app.getPath('userData'), 'downloads');
@@ -74,9 +107,14 @@ const downloadsDir = () => {
 };
 const safeName = s => String(s || 'arquivo')
   .replace(/[^\w\- ]+/g, '').trim().slice(0, 80) || 'arquivo';
-async function downloadOne(url, dest, minBytes, onProgress) {
+async function downloadOne(url, dest, minBytes, onProgress, opts) {
+  const o = opts || {};
+  const parsed = parseHttpUrl(url, { httpsOnly: !!o.httpsOnly,
+    hosts: o.hosts || null });
+  if (!parsed) throw new Error('endereco nao permitido');
+  const maxBytes = o.maxBytes || 16 * 1024 * 1024 * 1024;
   const c = new AbortController();
-  const r = await netFetch(url, {
+  const r = await netFetch(parsed.href, {
     signal: c.signal, redirect: 'follow',
     headers: { 'User-Agent': UA, Accept: '*/*' },
   });
@@ -86,11 +124,17 @@ async function downloadOne(url, dest, minBytes, onProgress) {
     throw new Error('nao e arquivo');
   const total = Number(r.headers.get('content-length')) || 0;
   if (total > 0 && total < minBytes) throw new Error('pequeno demais');
+  if (total > maxBytes) throw new Error('grande demais');
+  if (o.expectedSize > 0 && total > 0
+      && total !== o.expectedSize)
+    throw new Error('tamanho nao confere');
   const part = dest + '.part';
   const out = fs.createWriteStream(part);
   let outError = null;
   out.on('error', e => { outError = e; });
   const reader = r.body.getReader();
+  const hash = o.expectedDigest
+    ? crypto.createHash('sha256') : null;
   let done = 0, lastPct = -1, head = Buffer.alloc(0);
   try {
     for (;;) {
@@ -106,6 +150,8 @@ async function downloadOne(url, dest, minBytes, onProgress) {
       const buf = Buffer.from(value);
       if (head.length < 16) head = Buffer.concat([head, buf]).subarray(0, 16);
       done += buf.length;
+      if (done > maxBytes) throw new Error('grande demais');
+      if (hash) hash.update(buf);
       if (!out.write(buf))
         await new Promise(res => out.once('drain', res));
       const pct = total ? Math.floor(done / total * 100) : 0;
@@ -124,7 +170,10 @@ async function downloadOne(url, dest, minBytes, onProgress) {
     out.on('error', rej);
   });
   if (head.toString('utf8').startsWith('#EXTM3U')
-      || done < minBytes) {
+      || done < minBytes
+      || (o.expectedSize > 0 && done !== o.expectedSize)
+      || (hash && hash.digest('hex')
+        !== String(o.expectedDigest).toLowerCase())) {
     fs.rmSync(part, { force: true });
     throw new Error('arquivo invalido');
   }
@@ -134,6 +183,19 @@ async function downloadOne(url, dest, minBytes, onProgress) {
 const activeDownloads = new Map();
 async function startDownload(job) {
   /* job: {id, title, kind:'music'|'movie', urls:[{url,ua}]} */
+  if (!job || typeof job !== 'object'
+      || !strArg(String(job.id || ''), 300)
+      || (job.kind !== 'music' && job.kind !== 'movie')
+      || !Array.isArray(job.urls))
+    return { ok: false, error: 'pedido invalido' };
+  job = { id: String(job.id).slice(0, 300),
+    title: String(job.title || '').slice(0, 300),
+    kind: job.kind,
+    urls: job.urls.slice(0, 12)
+      .filter(cand => cand && strArg(cand.url, 8192)
+        && parseHttpUrl(cand.url)) };
+  if (!job.urls.length)
+    return { ok: false, error: 'nenhuma fonte valida' };
   if (activeDownloads.has(job.id)) return { ok: false, busy: true };
   activeDownloads.set(job.id, true);
   const ext = job.kind === 'music' ? '.m4a' : '.mp4';
@@ -148,7 +210,10 @@ async function startDownload(job) {
           { id: job.id, title: job.title, pct: 0 });
         const size = await downloadOne(cand.url, dest, minBytes,
           (pct, done, total) => send('download-progress',
-            { id: job.id, title: job.title, pct, done, total }));
+            { id: job.id, title: job.title, pct, done, total }),
+          { maxBytes: job.kind === 'music'
+              ? 200 * 1024 * 1024
+              : 16 * 1024 * 1024 * 1024 });
         send('download-done', { id: job.id, title: job.title, ok: true });
         if (Notification.isSupported())
           new Notification({ title: 'Baixado',
@@ -170,12 +235,15 @@ async function startDownload(job) {
    Botao visivel em Ajustes > Atualizacao. Consulta a release
    publica mais recente, escolhe o instalador certo do sistema
    (Windows Setup, Arch .pkg.tar.zst no CachyOS/Arch, AppImage
-   nos outros Linux), baixa em segundo plano com progresso e
-   abre o instalador. Manifesto lil-hub-pc-update.json na
-   release diz a versao do PC; sem ele, compara a tag com a
-   release conhecida desta versao. */
+   nos outros Linux), baixa com progresso, confere tamanho e
+   sha256 da API do GitHub e so abre o instalador depois de
+   confirmacao nativa. O manifesto lil-hub-pc-update.json diz
+   a versao do PC: sem ele nao da pra provar que e mais nova
+   que a instalada, entao nao oferece (anti-downgrade e
+   anti-reinstalar a mesma versao a cada release do Android).
+   A tag conhecida antiga (v2.37.29/PC 2.0.19) saiu: defasada,
+   ela fazia qualquer release parecer atualizacao do PC. */
 const UPDATE_REPO = 'robyy2k/lil-hub';
-const KNOWN_RELEASE_TAG = 'v2.37.29'; // PC 2.0.19
 function isArchLinux() {
   if (process.platform !== 'linux') return false;
   try {
@@ -184,23 +252,32 @@ function isArchLinux() {
       .test(osr);
   } catch (e) { return false; }
 }
+const INSTALLER_RE =
+  /\.(exe|zip|pkg\.tar\.zst|AppImage|deb|tar\.gz)$/i;
+function validAsset(a) {
+  if (!a || typeof a.name !== 'string'
+      || a.name !== path.basename(a.name)
+      || !INSTALLER_RE.test(a.name)) return null;
+  const u = parseHttpUrl(a.browser_download_url,
+    { httpsOnly: true, hosts: GITHUB_HOSTS });
+  if (!u) return null;
+  const digest = /^sha256:([0-9a-f]{64})$/i
+    .exec(String(a.digest || ''));
+  return { name: a.name, url: u.href,
+    size: Number(a.size) || 0,
+    digest: digest ? digest[1].toLowerCase() : '' };
+}
 function pickInstaller(assets) {
-  const by = re => (assets || []).find(a => re.test(a.name || ''));
+  const list = (assets || []).map(validAsset).filter(Boolean);
+  const by = re => list.find(a => re.test(a.name));
   if (process.platform === 'win32')
     return by(/Setup\.exe$/i) || by(/Windows.*\.zip$/i);
   if (isArchLinux())
-    return by(/\.pkg\.tar\.zst$/i) || by(/\.AppImage$/i);
-  return by(/\.AppImage$/i) || by(/\.deb$/i);
+    return by(/\.pkg\.tar\.zst$/i) || by(/\.AppImage$/i)
+      || by(/Linux.*\.tar\.gz$/i);
+  return by(/\.AppImage$/i) || by(/\.deb$/i)
+    || by(/Linux.*\.tar\.gz$/i);
 }
-const cmpVer = (a, b) => {
-  const pa = String(a).split('.').map(Number);
-  const pb = String(b).split('.').map(Number);
-  for (let i = 0; i < 3; i++) {
-    if ((pa[i] || 0) !== (pb[i] || 0))
-      return (pa[i] || 0) - (pb[i] || 0);
-  }
-  return 0;
-};
 let updateCache = null;
 async function checkUpdate() {
   const current = app.getVersion();
@@ -215,23 +292,27 @@ async function checkUpdate() {
     let pcVersion = '';
     const manifest = (rel.assets || []).find(a =>
       a.name === 'lil-hub-pc-update.json');
-    if (manifest) {
+    const manifestUrl = manifest && parseHttpUrl(
+      manifest.browser_download_url,
+      { httpsOnly: true, hosts: GITHUB_HOSTS });
+    if (manifestUrl) {
       try {
-        const m = await (await netFetch(
-          manifest.browser_download_url,
-          { headers: { 'User-Agent': UA } })).json();
-        pcVersion = String(m.pcVersion || '');
+        const mr = await netFetch(manifestUrl.href,
+          { headers: { 'User-Agent': UA } });
+        if (mr.ok) {
+          const text = await mr.text();
+          if (text.length <= 65536)
+            pcVersion = String(
+              JSON.parse(text).pcVersion || '');
+        }
       } catch (e) {}
     }
-    const newer = pcVersion
-      ? cmpVer(pcVersion, current) > 0
-      : rel.tag_name !== KNOWN_RELEASE_TAG;
+    const newer = isNewerPc(pcVersion, current);
     updateCache = { tag: rel.tag_name, pcVersion,
-      asset: asset ? { name: asset.name,
-        url: asset.browser_download_url,
-        size: asset.size } : null };
+      newer: !!(newer && asset), asset: asset || null };
     return { ok: true, current, tag: rel.tag_name, pcVersion,
-      newer: !!(newer && asset),
+      newer: updateCache.newer,
+      unknown: !pcVersion,
       installer: asset ? asset.name : '',
       arch: isArchLinux() };
   } catch (e) {
@@ -242,103 +323,153 @@ async function checkUpdate() {
 let updateDownloading = false;
 async function downloadUpdate() {
   if (updateDownloading) return { ok: false, busy: true };
-  if (!updateCache || !updateCache.asset) {
-    const c = await checkUpdate();
-    if (!c.ok || !updateCache || !updateCache.asset)
-      return { ok: false, error: c.error
-        || 'Nenhum instalador encontrado pra este sistema.' };
-  }
+  /* Reconfere na hora de baixar: cache velho nao baixa
+     versao que ja nao e mais nova que a instalada. */
+  const c = await checkUpdate();
+  if (!c.ok) return { ok: false, error: c.error };
+  if (!c.newer || !updateCache.asset)
+    return { ok: false,
+      error: 'Você já está na versão mais nova do PC.' };
   updateDownloading = true;
   try {
+    const asset = updateCache.asset;
     const dir = app.getPath('downloads');
     fs.mkdirSync(dir, { recursive: true });
-    const dest = path.join(dir,
-      path.basename(updateCache.asset.name));
+    const dest = path.join(dir, path.basename(asset.name));
     send('update-progress', { pct: 0 });
-    await downloadOne(updateCache.asset.url, dest, 1000000,
-      pct => send('update-progress', { pct }));
+    await downloadOne(asset.url, dest, 1000000,
+      pct => send('update-progress', { pct }),
+      { httpsOnly: true, hosts: GITHUB_HOSTS,
+        maxBytes: 1024 * 1024 * 1024,
+        expectedSize: asset.size,
+        expectedDigest: asset.digest });
     send('update-progress', { pct: 100 });
+    const choice = await dialog.showMessageBox(win, {
+      type: 'question',
+      buttons: ['Abrir instalador', 'Agora não'],
+      defaultId: 1, cancelId: 1,
+      title: 'Atualização do Lil Hub',
+      message: 'Abrir o instalador da versão '
+        + updateCache.pcVersion + '?',
+      detail: asset.name + ' foi baixado e conferido'
+        + (asset.digest ? ' (tamanho e sha256).' : ' (tamanho).')
+        + ' Ele fica em ' + dest,
+    });
+    if (choice.response !== 0)
+      return { ok: true, file: dest, opened: false,
+        cancelled: true, arch: isArchLinux() };
     const err = await shell.openPath(dest);
     return { ok: true, file: dest, opened: !err,
       arch: isArchLinux() };
   } catch (e) {
     return { ok: false,
-      error: 'Download não concluído. Tenta de novo.' };
+      error: 'Download não concluído ou não conferiu. '
+        + 'Tenta de novo.' };
   } finally { updateDownloading = false; }
 }
 
 function registerIpc() {
-  ipcMain.handle('account-state', () => firebase.state());
-  ipcMain.handle('account-login', async (_e, email, pass, register) => {
-    try { return { ok: true, state: await firebase.emailAuth(email, pass, register) }; }
+  /* Todo canal confere o remetente (janela principal no
+     index.html local) e o tamanho/tipo dos argumentos. */
+  const handle = (channel, fn) => ipcMain.handle(channel,
+    (e, ...args) => {
+      if (!isMainSender(e)) throw new Error('remetente invalido');
+      return fn(...args);
+    });
+  handle('account-state', () => firebase.state());
+  handle('account-login', async (email, pass, register) => {
+    if (!strArg(email, 320) || !strArg(pass, 1024))
+      return { ok: false, error: 'Preencha e-mail e senha.' };
+    try { return { ok: true, state: await firebase.emailAuth(email, pass, !!register) }; }
     catch (e) { return { ok: false, error: e.message }; }
   });
-  ipcMain.handle('account-reset', async (_e, email) => {
+  handle('account-reset', async email => {
+    if (!strArg(email, 320))
+      return { ok: false, error: 'Escreva seu e-mail primeiro.' };
     try { await firebase.resetPassword(email); return { ok: true }; }
     catch (e) { return { ok: false, error: e.message }; }
   });
-  ipcMain.handle('account-google', async () => {
+  handle('account-google', async () => {
     try {
       const state = await firebase.googleAuth(code => {
-        send('google-code', code);
-        shell.openExternal(code.url);
+        /* So o codigo vai pra tela; a URL do broker so abre
+           se for https de verdade. */
+        send('google-code', { userCode: String(
+          (code && code.userCode) || '').slice(0, 64) });
+        openExternalHttps(code && code.url);
       });
       return { ok: true, state };
     } catch (e) { return { ok: false, error: e.message }; }
   });
-  ipcMain.handle('account-google-cancel', () => {
+  handle('account-google-cancel', () => {
     firebase.googleCancel = true; return true;
   });
-  ipcMain.handle('account-logout', () => {
+  handle('account-logout', () => {
     firebase.logout(); return firebase.state();
   });
-  ipcMain.handle('sync-download', async () => {
+  handle('sync-download', async () => {
     try { return { ok: true, remote: await firebase.download() }; }
     catch (e) { return { ok: false, error: e.message }; }
   });
-  ipcMain.handle('sync-upload', async (_e, data) => {
+  handle('sync-upload', async data => {
+    const size = jsonSize(data);
+    if (!data || typeof data !== 'object' || Array.isArray(data)
+        || size < 0 || size > 24 * 1024 * 1024)
+      return { ok: false, error: 'dados grandes demais' };
     try { return { ok: true, updatedAt: await firebase.upload(data) }; }
     catch (e) { return { ok: false, error: e.message }; }
   });
-  ipcMain.handle('music-now-get', async () => {
+  handle('music-now-get', async () => {
     try { return await firebase.musicNowGet(); }
     catch (e) { return null; }
   });
-  ipcMain.handle('music-now-put', async (_e, now, queue) => {
+  handle('music-now-put', async (now, queue) => {
+    if (jsonSize(now) < 0 || jsonSize(now) > 256 * 1024
+        || jsonSize(queue) < 0 || jsonSize(queue) > 1024 * 1024)
+      return false;
     try { return await firebase.musicNowPut(now, queue); }
     catch (e) { return false; }
   });
-  ipcMain.handle('ytm-search', (_e, q, n) => ytm.searchSongs(q, n));
-  ipcMain.handle('ytm-albums', (_e, q, n) => ytm.searchAlbums(q, n));
-  ipcMain.handle('ytm-suggest', (_e, q) => ytm.suggestions(q));
-  ipcMain.handle('ytm-radio', (_e, id, artist) => ytm.radio(id, artist));
-  ipcMain.handle('ytm-artist', (_e, id) => ytm.artistPage(id));
-  ipcMain.handle('ytm-collection', (_e, id) =>
-    ytm.collectionPage(id));
-  ipcMain.handle('ytm-discography', (_e, id, params) =>
-    ytm.discography(id, params));
-  ipcMain.handle('ytm-resolve', (_e, id) => ytm.resolve(id));
-  ipcMain.handle('download-start', (_e, job) => startDownload(job));
-  ipcMain.handle('download-delete', (_e, file) => {
+  const ytmArg = (v, max) => strArg(v, max || 500) || '';
+  const ytmCount = n => Math.max(1,
+    Math.min(100, Number(n) || 20));
+  handle('ytm-search', (q, n) =>
+    ytm.searchSongs(ytmArg(q), ytmCount(n)));
+  handle('ytm-albums', (q, n) =>
+    ytm.searchAlbums(ytmArg(q), ytmCount(n)));
+  handle('ytm-suggest', q => ytm.suggestions(ytmArg(q, 200)));
+  handle('ytm-radio', (id, artist) =>
+    ytm.radio(ytmArg(id, 200), ytmArg(artist)));
+  handle('ytm-artist', id => ytm.artistPage(ytmArg(id, 200)));
+  handle('ytm-collection', id =>
+    ytm.collectionPage(ytmArg(id, 200)));
+  handle('ytm-discography', (id, params) =>
+    ytm.discography(ytmArg(id, 200), ytmArg(params, 4096)));
+  handle('ytm-resolve', id => ytm.resolve(ytmArg(id, 200)));
+  handle('download-start', job =>
+    jsonSize(job) > 256 * 1024
+      ? { ok: false, error: 'pedido grande demais' }
+      : startDownload(job));
+  handle('download-delete', file => {
     try {
-      const dest = path.join(downloadsDir(), path.basename(file || ''));
+      const name = path.basename(strArg(file, 500) || '');
+      if (!name) return false;
+      const dest = path.join(downloadsDir(), name);
       fs.rmSync(dest, { force: true });
       return true;
     } catch (e) { return false; }
   });
-  ipcMain.handle('download-clear', () => {
+  handle('download-clear', () => {
     try {
       fs.rmSync(downloadsDir(), { recursive: true, force: true });
       return true;
     } catch (e) { return false; }
   });
-  ipcMain.handle('open-external', (_e, url) => {
-    if (/^https:\/\//.test(url || '')) shell.openExternal(url);
-    return true;
-  });
-  ipcMain.handle('app-version', () => app.getVersion());
-  ipcMain.handle('update-check', () => checkUpdate());
-  ipcMain.handle('update-download', () => downloadUpdate());
+  handle('open-external', url =>
+    openExternalHttps(strArg(url, 4096) || ''));
+  handle('app-version', () => app.getVersion());
+  handle('update-check', () => checkUpdate());
+  handle('update-download', () => downloadUpdate());
 }
 
 /* Proxy de midia da musica/clipe: mesma origem pro WebAudio
@@ -347,10 +478,13 @@ function registerMediaProxy() {
   protocol.handle('lhmedia', async req => {
     try {
       const u = new URL(req.url);
-      const target = u.searchParams.get('u') || '';
-      if (!/^https:\/\//.test(target))
-        return new Response('bad', { status: 400 });
-      const headers = { 'User-Agent': u.searchParams.get('ua') || UA };
+      /* So http/https publico: nada de file:, loopback ou
+         rede privada literal pelo proxy de midia. */
+      const target = parseHttpUrl(u.searchParams.get('u') || '');
+      if (!target) return new Response('bad', { status: 400 });
+      const ua = String(u.searchParams.get('ua') || '')
+        .replace(/[\r\n]/g, '').slice(0, 300);
+      const headers = { 'User-Agent': ua || UA };
       const range = req.headers.get('range');
       if (range) headers.Range = range;
       /* Abort do cliente (troca de faixa/fonte) propaga pra
@@ -365,7 +499,7 @@ function registerMediaProxy() {
       const to = setTimeout(() => ctl.abort(), 20000);
       let r;
       try {
-        r = await netFetch(target, { headers, redirect: 'follow',
+        r = await netFetch(target.href, { headers, redirect: 'follow',
           signal: ctl.signal });
       } finally { clearTimeout(to); }
       const out = new Headers();
@@ -393,20 +527,54 @@ function createWindow() {
     webPreferences: {
       /* Fontes de video/HLS de varios dominios, nem todas com
          CORS; igual a v1. Conta/sessao ficam no processo
-         principal, fora da pagina. */
+         principal, fora da pagina. Ao redor: sandbox ligado
+         (preload so usa contextBridge/ipcRenderer), CSP no
+         index.html, navegacao presa no index.html local e
+         permissoes negadas por padrao. */
       webSecurity: false,
+      sandbox: true,
       contextIsolation: true,
       nodeIntegration: false,
       preload: path.join(__dirname, 'preload.js'),
     },
   });
   Menu.setApplicationMenu(null);
+  /* Permissao so o minimo que a interface usa (tela cheia do
+     player e copiar texto); camera/mic/localizacao/etc: nao. */
+  const ALLOWED_PERMISSIONS = new Set(['fullscreen',
+    'clipboard-sanitized-write']);
+  session.defaultSession.setPermissionRequestHandler(
+    (wc, permission, cb) => cb(
+      wc === win.webContents
+        && ALLOWED_PERMISSIONS.has(permission)));
+  session.defaultSession.setPermissionCheckHandler(
+    (wc, permission) => !!wc && wc === win.webContents
+      && ALLOWED_PERMISSIONS.has(permission));
   win.loadFile(path.join(__dirname, 'index.html'));
+  const indexPath = path.join(__dirname, 'index.html');
+  const isIndex = raw => {
+    try {
+      const u = new URL(raw);
+      return u.protocol === 'file:'
+        && path.resolve(decodeURIComponent(u.pathname))
+          === path.resolve(indexPath);
+    } catch (e) { return false; }
+  };
+  win.webContents.on('will-navigate', (e, url) => {
+    if (!isIndex(url)) e.preventDefault();
+  });
+  win.webContents.on('will-redirect', (e, url) => {
+    if (!isIndex(url)) e.preventDefault();
+  });
+  win.webContents.on('will-attach-webview', e =>
+    e.preventDefault());
   win.webContents.setWindowOpenHandler(({ url }) => {
-    shell.openExternal(url);
+    openExternalHttps(url);
     return { action: 'deny' };
   });
-  if (process.env.LILHUB_SMOKE) {
+  /* Smoke (captura/JS por variavel de ambiente) so fora do
+     pacote: no app instalado essas variaveis nao fazem nada. */
+  if (process.env.LILHUB_SMOKE && !app.isPackaged) {
     win.webContents.on('console-message', (_e, level, message) => {
       console.log('[renderer]', level, message);
     });

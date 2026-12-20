@@ -43,8 +43,18 @@ protege os dados são o login e as regras do Firestore abaixo.
    [`firestore.rules`](firestore.rules) deste projeto e clique em
    **Publicar**.
 
-As regras dizem: cada usuário autenticado só lê e escreve dentro de
-`users/{o próprio uid}/...`. Ninguém acessa os dados de outra pessoa.
+As regras dizem: cada usuário autenticado só lê e escreve os três
+documentos que o app realmente usa dentro de `users/{o próprio uid}/`
+(`state/lilhub`, `chunks/{0..49}` e `state/music_now`), com validação
+de campos, tipos e tamanhos conforme o schema que Android e PC
+gravam. Qualquer outro caminho ou campo é recusado, e ninguém acessa
+os dados de outra pessoa.
+
+> **Editar `firestore.rules` no repositório não muda nada sozinho.**
+> Toda alteração precisa ser colada de novo em **Firestore Database →
+> Regras** e publicada com o botão **Publicar**; até lá valem as
+> regras antigas que estão no console. Depois de publicar, teste
+> entrar e sincronizar num aparelho antes de considerar pronto.
 
 ## 4. Entrar com Google (código no celular/PC)
 
@@ -122,8 +132,10 @@ a partir de um segredo do repositório — nunca commitada:
 3. Valor: o conteúdo inteiro do seu `assets/firebase-config.json`
    (campos públicos: `apiKey`, `projectId`, `googleOAuthClientId`,
    `googleAuthBrokerUrl` — **sem** `googleOAuthClientSecret`; o
-   workflow remove esse campo se ele vier e cancela a release se
-   algum artefato contiver um segredo do Google).
+   workflow só aceita esses 4 campos por allowlist, exige os 4 com
+   formato válido e a URL do broker em `https://`, descarta qualquer
+   outro campo e cancela a release se algum artefato contiver padrão
+   de segredo).
 4. Rode o workflow **Release** (Actions → Release → Run workflow)
    com a tag da versão. Ele injeta o arquivo, confere que os dois
    APKs saíram com login, apaga o arquivo no fim e **falha** se o

@@ -108,6 +108,26 @@ final class UpdateCore {
         String name = "";
         String url = "";
         long size = -1;
+        String digest = ""; // "sha256:<hex>" quando a API fornece
+    }
+
+    // ---------- fonte permitida da atualizacao ----------
+    // Manifesto, arquivo e cada redirect: https e host da
+    // lista, nas tres edicoes. Nada de downgrade nem host
+    // estranho no meio do caminho.
+    static final long MAX_MANIFEST_BYTES = 1024 * 1024;
+    static final long MAX_APK_BYTES = 256L * 1024 * 1024;
+    static boolean allowedUpdateUrl(String url) {
+        try {
+            URL u = new URL(url);
+            if (!"https".equalsIgnoreCase(u.getProtocol()))
+                return false;
+            String host = u.getHost().toLowerCase(Locale.ROOT);
+            return host.equals("api.github.com")
+                || host.equals("github.com")
+                || host.equals("objects.githubusercontent.com")
+                || host.equals("release-assets.githubusercontent.com");
+        } catch (Exception e) { return false; }
     }
 
     static class Manifest {
@@ -231,6 +251,8 @@ final class UpdateCore {
                 Object size = a.get("size");
                 if (size instanceof Number)
                     asset.size = ((Number) size).longValue();
+                asset.digest = str(a.get("digest"))
+                    .trim().toLowerCase(Locale.ROOT);
                 m.assets.add(asset);
             }
         }
@@ -273,13 +295,24 @@ final class UpdateCore {
     static long download(String url, File dest, long expectedSize,
             Progress progress, Cancel cancel, Rewriter rewriter)
             throws IOException {
+        // Caminho do app: fonte conferida a cada salto.
         return download(url, dest, expectedSize, progress, cancel,
-            rewriter, new HttpTransport());
+            rewriter, new HttpTransport(), true);
     }
 
     static long download(String url, File dest, long expectedSize,
             Progress progress, Cancel cancel, Rewriter rewriter,
             Transport transport) throws IOException {
+        // Transporte injetado so existe no harness de prova
+        // local (tools/prova-item13), fora do app.
+        return download(url, dest, expectedSize, progress, cancel,
+            rewriter, transport, false);
+    }
+
+    private static long download(String url, File dest,
+            long expectedSize, Progress progress, Cancel cancel,
+            Rewriter rewriter, Transport transport,
+            boolean enforceSource) throws IOException {
         File part = new File(dest.getParentFile(), dest.getName() + ".part");
         File parent = dest.getParentFile();
         if (parent != null && !parent.exists()) parent.mkdirs();
@@ -289,6 +322,8 @@ final class UpdateCore {
                 throw new CancelledException();
             String target = rewriter != null ? rewriter.rewrite(current)
                 : current;
+            if (enforceSource && !allowedUpdateUrl(target))
+                throw new IOException("fonte de atualizacao recusada");
             Response resp = transport.open(target);
             int code = resp.code;
             if (code == 301 || code == 302 || code == 303
@@ -306,6 +341,10 @@ final class UpdateCore {
             }
             long total = resp.contentLength;
             if (total <= 0) total = expectedSize;
+            long cap = MAX_APK_BYTES;
+            if (expectedSize > 0) cap = Math.min(cap, expectedSize);
+            if (total > cap)
+                throw new IOException("atualizacao grande demais");
             long done = 0;
             InputStream in = resp.body;
             OutputStream out = new FileOutputStream(part);
@@ -315,6 +354,11 @@ final class UpdateCore {
                 while ((n = in.read(buf)) > 0) {
                     if (cancel != null && cancel.cancelled())
                         throw new CancelledException();
+                    // Aborta ao passar do tamanho anunciado/teto,
+                    // sem encher o aparelho.
+                    if (done + n > cap)
+                        throw new IOException(
+                            "atualizacao passou do tamanho");
                     out.write(buf, 0, n);
                     done += n;
                     if (progress != null) progress.onProgress(done, total);
@@ -349,6 +393,14 @@ final class UpdateCore {
      * instalado. Certificados comparados como conjunto de
      * impressoes SHA-256 (hex minusculo).
      */
+    // Migracao de assinatura (linhagem v3): preparada e
+    // DESLIGADA. Enquanto o fingerprint pinado estiver vazio,
+    // vale a regra de sempre (mesma assinatura). Trocar a
+    // chave e decisao/planejamento do dono: preencher aqui o
+    // SHA-256 (hex) do certificado NOVO so junto da release
+    // assinada com linhagem v3 a partir da chave atual.
+    static final String ROTATED_CERT_SHA256 = "";
+
     static VerifyResult verify(String expectedPackage, long installedCode,
             String archivePackage, long archiveCode,
             Set<String> installedCerts, Set<String> archiveCerts) {
@@ -360,8 +412,13 @@ final class UpdateCore {
         if (archiveCode <= installedCode)
             return new VerifyResult(false, "code");
         if (installedCerts == null || archiveCerts == null
-                || installedCerts.isEmpty() || archiveCerts.isEmpty()
-                || !installedCerts.equals(archiveCerts))
+                || installedCerts.isEmpty() || archiveCerts.isEmpty())
+            return new VerifyResult(false, "signature");
+        boolean sameSigner = installedCerts.equals(archiveCerts);
+        boolean rotated = !ROTATED_CERT_SHA256.isEmpty()
+            && archiveCerts.contains(
+                ROTATED_CERT_SHA256.toLowerCase(Locale.ROOT));
+        if (!sameSigner && !rotated)
             return new VerifyResult(false, "signature");
         return new VerifyResult(true, "ok");
     }
@@ -420,7 +477,13 @@ final class UpdateCore {
             while (i < s.length() && s.charAt(i) <= ' ') i++;
         }
 
+        private int depth = 0;
         private Object value() throws IOException {
+            if (++depth > 32) throw new IOException("json: fundo");
+            try { return valueInner(); }
+            finally { depth--; }
+        }
+        private Object valueInner() throws IOException {
             ws();
             if (i >= s.length()) throw new IOException("json: fim");
             char c = s.charAt(i);

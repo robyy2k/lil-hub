@@ -824,6 +824,7 @@ public class MainActivity extends Activity {
                 && !("loginGate".equals(overlayKind)
                     || "googleQr".equals(overlayKind)
                     || "qrLogin".equals(overlayKind)
+                    || "qrConfirm".equals(overlayKind)
                     || "googlePhone".equals(overlayKind)))
             hub.showLoginGate();
         refreshPlayerBar();
@@ -1198,6 +1199,64 @@ public class MainActivity extends Activity {
         {"robot", "Robô DJ"}, {"cat", "Gato lo-fi"},
         {"samurai", "Samurai"}, {"lion", "Leão"}};
     final Map<String, Bitmap> avatarBmpCache = new HashMap<>();
+    // Decode com bounds + sample: imagem gigante (conta/
+    // backup) nao estoura a memoria virando avatar.
+    Bitmap decodeSampled(InputStream in, byte[] data, int maxSide) {
+        try {
+            BitmapFactory.Options bo = new BitmapFactory.Options();
+            bo.inJustDecodeBounds = true;
+            if (data != null)
+                BitmapFactory.decodeByteArray(data, 0, data.length, bo);
+            else {
+                // Stream nao rebobina: le com teto e decodifica
+                // dos bytes.
+                byte[] all = readAll(in, 4 * 1024 * 1024);
+                return decodeSampled(null, all, maxSide);
+            }
+            if (bo.outWidth <= 0 || bo.outHeight <= 0
+                    || bo.outWidth > 16384 || bo.outHeight > 16384)
+                return null;
+            BitmapFactory.Options o = new BitmapFactory.Options();
+            o.inSampleSize = 1;
+            while (Math.max(bo.outWidth, bo.outHeight)
+                    / (o.inSampleSize * 2) >= maxSide
+                    && o.inSampleSize < 64)
+                o.inSampleSize *= 2;
+            return BitmapFactory.decodeByteArray(data, 0,
+                data.length, o);
+        } catch (Throwable e) { return null; }
+    }
+    // Logout: nenhum cache em memoria com dado da conta fica.
+    void clearAccountCaches() {
+        try { avatarBmpCache.clear(); } catch (Exception ignored) {}
+        try { imgCache.evictAll(); } catch (Exception ignored) {}
+        try { searchCache.clear(); } catch (Exception ignored) {}
+        try { candCache.clear(); candCacheAt.clear(); }
+        catch (Exception ignored) {}
+        try { clipSrcCache.clear(); clipLinkCache.clear(); }
+        catch (Exception ignored) {}
+        try { lyricCache.clear(); } catch (Exception ignored) {}
+        try { suggestCache.clear(); } catch (Exception ignored) {}
+        try { albumSearchCache.clear(); albumSearchCacheAt.clear(); }
+        catch (Exception ignored) {}
+        try { relatedArtistsCache.clear(); }
+        catch (Exception ignored) {}
+        try { cineSearchMem.clear(); } catch (Exception ignored) {}
+        try { cineSrcCache.clear(); cineSrcCacheAt.clear(); }
+        catch (Exception ignored) {}
+        try { cineProbeCache.clear(); } catch (Exception ignored) {}
+        try { cineAvailCache.clear(); } catch (Exception ignored) {}
+        // Cache em disco de busca (termo da pessoa) tambem sai.
+        try {
+            for (String kind : new String[]{"search",
+                    "cinesearch"}) {
+                java.io.File[] fs = new java.io.File(
+                    getCacheDir(), kind).listFiles();
+                if (fs != null) for (java.io.File f : fs)
+                    f.delete();
+            }
+        } catch (Exception ignored) {}
+    }
     Bitmap avatarBitmap(String avatar) {
         if (avatar == null || avatar.isEmpty()) return null;
         Bitmap hit = avatarBmpCache.get(avatar);
@@ -1205,16 +1264,26 @@ public class MainActivity extends Activity {
         Bitmap bmp = null;
         try {
             if (avatar.startsWith("preset:")) {
+                // So preset conhecido: valor vindo da conta nao
+                // vira caminho de asset arbitrario.
+                String id = avatar.substring(7);
+                boolean known = false;
+                for (String[] pr : AVATAR_PRESETS)
+                    if (pr[0].equals(id)) known = true;
+                if (!known) return null;
                 InputStream in = getAssets().open("avatars/preset-"
-                    + avatar.substring(7) + ".jpg");
-                bmp = BitmapFactory.decodeStream(in);
+                    + id + ".jpg");
+                bmp = decodeSampled(in, null, 512);
                 in.close();
             } else if (avatar.startsWith("data:image")) {
                 int comma = avatar.indexOf(',');
+                if (comma < 0 || avatar.length() > 2 * 1024 * 1024)
+                    return null;
                 byte[] data = android.util.Base64.decode(
                     avatar.substring(comma + 1),
                     android.util.Base64.DEFAULT);
-                bmp = BitmapFactory.decodeByteArray(data, 0, data.length);
+                if (data.length > 1536 * 1024) return null;
+                bmp = decodeSampled(null, data, 512);
             }
         } catch (Throwable ignored) { bmp = null; }
         if (bmp != null) {
@@ -2164,50 +2233,56 @@ public class MainActivity extends Activity {
 
     interface Cb<T> { void ok(T v); }
     String httpGet(String url) throws Exception {
-        HttpURLConnection c = (HttpURLConnection) new URL(NetGuard.secure(url)).openConnection();
-        c.setConnectTimeout(5000); c.setReadTimeout(8000);
-        c.setRequestProperty("Accept-Encoding", "gzip");
-        c.setRequestProperty("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) LilHub/1.0");
-        c.setRequestProperty("Accept", "application/json,text/plain,*/*");
-        InputStream in = c.getInputStream();
-        if ("gzip".equalsIgnoreCase(c.getContentEncoding()))
-            in = new java.util.zip.GZIPInputStream(in);
-        BufferedReader r = new BufferedReader(new InputStreamReader(in, "UTF-8"));
-        StringBuilder sb = new StringBuilder();
-        char[] buf = new char[16384]; int n;
-        while ((n = r.read(buf)) > 0) {
-            if (sb.length() + n > 24 * 1024 * 1024)
-                throw new java.io.IOException("resposta grande demais");
-            sb.append(buf, 0, n);
-        }
-        r.close(); return sb.toString();
+        // Redirect manual seguro (NetGuard): sem rebaixar
+        // https com credencial, sem levar Authorization/Cookie
+        // pra outro host.
+        HttpURLConnection c = NetGuard.openFollowing(url, "GET",
+            null, null, null,
+            "Mozilla/5.0 (X11; Linux x86_64) LilHub/1.0",
+            "application/json,text/plain,*/*", 5000, 8000);
+        try {
+            c.setRequestProperty("Accept-Encoding", "gzip");
+            InputStream in = c.getInputStream();
+            if ("gzip".equalsIgnoreCase(c.getContentEncoding()))
+                in = new java.util.zip.GZIPInputStream(in);
+            BufferedReader r = new BufferedReader(
+                new InputStreamReader(in, "UTF-8"));
+            StringBuilder sb = new StringBuilder();
+            char[] buf = new char[16384]; int n;
+            while ((n = r.read(buf)) > 0) {
+                if (sb.length() + n > 24 * 1024 * 1024)
+                    throw new java.io.IOException(
+                        "resposta grande demais");
+                sb.append(buf, 0, n);
+            }
+            r.close(); return sb.toString();
+        } finally { c.disconnect(); }
     }
     String httpReq(String url, String method, java.util.Map<String,String> headers,
                    String body) throws Exception {
-        HttpURLConnection c = (HttpURLConnection) new URL(NetGuard.secure(url)).openConnection();
-        c.setConnectTimeout(6000); c.setReadTimeout(10000);
-        c.setRequestMethod(method);
-        c.setRequestProperty("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) LilHub/1.0");
-        c.setRequestProperty("Accept", "application/json,text/plain,*/*");
-        if (headers != null) for (Map.Entry<String,String> e : headers.entrySet())
-            c.setRequestProperty(e.getKey(), e.getValue());
-        if (body != null) {
-            c.setDoOutput(true);
-            c.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
-            java.io.OutputStream os = c.getOutputStream();
-            os.write(body.getBytes("UTF-8")); os.close();
-        }
-        InputStream in = c.getResponseCode() >= 400 ? c.getErrorStream() : c.getInputStream();
-        if (in == null) return "";
-        BufferedReader r = new BufferedReader(new InputStreamReader(in, "UTF-8"));
-        StringBuilder sb = new StringBuilder();
-        char[] buf = new char[16384]; int n;
-        while ((n = r.read(buf)) > 0) {
-            if (sb.length() + n > 24 * 1024 * 1024)
-                throw new java.io.IOException("resposta grande demais");
-            sb.append(buf, 0, n);
-        }
-        r.close(); return sb.toString();
+        HttpURLConnection c = NetGuard.openFollowing(url, method,
+            headers,
+            body == null ? null : body.getBytes("UTF-8"),
+            body == null ? null
+                : "application/x-www-form-urlencoded",
+            "Mozilla/5.0 (X11; Linux x86_64) LilHub/1.0",
+            "application/json,text/plain,*/*", 6000, 10000);
+        try {
+            InputStream in = c.getResponseCode() >= 400
+                ? c.getErrorStream() : c.getInputStream();
+            if (in == null) return "";
+            BufferedReader r = new BufferedReader(
+                new InputStreamReader(in, "UTF-8"));
+            StringBuilder sb = new StringBuilder();
+            char[] buf = new char[16384]; int n;
+            while ((n = r.read(buf)) > 0) {
+                if (sb.length() + n > 24 * 1024 * 1024)
+                    throw new java.io.IOException(
+                        "resposta grande demais");
+                sb.append(buf, 0, n);
+            }
+            r.close(); return sb.toString();
+        } finally { c.disconnect(); }
     }
     void getJson(final String url, final Cb<JSONObject> cb) {
         net.execute(new Runnable() { public void run() {
@@ -2905,7 +2980,7 @@ public class MainActivity extends Activity {
             }
             searchCache.put(q.toLowerCase() + "|" + n, songs);
             searchDiskPut(q, n, songs);
-            android.util.Log.i("LilHub", "busca musica '" + q + "' "
+            android.util.Log.i("LilHub", "busca musica "
                 + songs.size() + " em "
                 + (System.currentTimeMillis() - t0) + "ms");
             cb.ok(songs);
@@ -3560,7 +3635,7 @@ public class MainActivity extends Activity {
                 try { got = cache.getCachedBytes(key, 0, len); }
                 catch (Exception ignored) {}
                 android.util.Log.i("LilHub", "pre-carga "
-                    + (full ? "inteira " : "") + x.title
+                    + (full ? "inteira " : "")
                     + " " + (got / 1024) + "KiB via " + cand.label
                     + " em " + (System.currentTimeMillis() - t0) + "ms");
                 return;
@@ -3657,8 +3732,7 @@ public class MainActivity extends Activity {
             if (pos >= 100000) {
                 try { new java.io.FileOutputStream(doneMark).close(); }
                 catch (Exception ignored) {}
-                android.util.Log.i("LilHub", "pre-carga inteira "
-                    + x.title + " " + (pos / 1024) + "KiB via "
+                android.util.Log.i("LilHub", "pre-carga inteira " + " " + (pos / 1024) + "KiB via "
                     + cand.label);
                 pruneGvCache();
             } else if (!doneMark.exists()
@@ -4244,7 +4318,7 @@ public class MainActivity extends Activity {
         if (curCand < 0 || curCand >= curCands.size()) { onAllSourcesFailed(); return; }
         final Cand c = curCands.get(curCand);
         curSource = c.label; x.stream = c.url;
-        android.util.Log.i("LilHub", "tocando " + x.title + " via " + c.label + " (" + (curCand + 1) + "/" + curCands.size() + ")"
+        android.util.Log.i("LilHub", "tocando via " + c.label + " (" + (curCand + 1) + "/" + curCands.size() + ")"
             + (playReqAt > 0 ? " etapa +" + (System.currentTimeMillis() - playReqAt) + "ms" : ""));
         refreshPlayerBar();
         if (!c.url.contains("googlevideo")) {
@@ -4349,7 +4423,7 @@ public class MainActivity extends Activity {
                     try { new java.io.FileOutputStream(doneMark)
                         .close(); }
                     catch (Exception ignored) {}
-                    android.util.Log.i("LilHub", "baixado " + x.title
+                    android.util.Log.i("LilHub", "baixado"
                         + " " + pos + " bytes via " + c.label);
                     pruneGvCache();
                 }
@@ -4638,6 +4712,7 @@ public class MainActivity extends Activity {
         // No QR/Google, Voltar volta pro formulario de login.
         if (hub != null && hub.loginGateActive && !hub.hasSession()) {
             if ("googleQr".equals(overlayKind)
+                    || "qrConfirm".equals(overlayKind)
                     || "qrLogin".equals(overlayKind)) {
                 hub.googleAuthCancel = true;
                 hub.cancelQrLogin();
@@ -4771,6 +4846,7 @@ public class MainActivity extends Activity {
                     || "login".equals(overlayKind)
                     || "googleQr".equals(overlayKind)
                     || "qrLogin".equals(overlayKind)
+                    || "qrConfirm".equals(overlayKind)
                     || "googlePhone".equals(overlayKind))) {
             if (mainLayout != null)
                 mainLayout.setVisibility(View.INVISIBLE);
@@ -4826,6 +4902,7 @@ public class MainActivity extends Activity {
                     || "login".equals(overlayKind)
                     || "googleQr".equals(overlayKind)
                     || "qrLogin".equals(overlayKind)
+                    || "qrConfirm".equals(overlayKind)
                     || "googlePhone".equals(overlayKind)
                     || "qrApprove".equals(overlayKind))) {
             return;
@@ -7808,8 +7885,20 @@ public class MainActivity extends Activity {
     java.io.File downloadFile(Song x) {
         java.io.File dir = new java.io.File(getExternalFilesDir(null), "musicas");
         if (!dir.exists()) dir.mkdirs();
-        String safe = (x.id == null ? "musica" : x.id).replaceAll("[^A-Za-z0-9_-]", "_");
-        return new java.io.File(dir, safe + ".audio");
+        String safe = (x == null || x.id == null ? "musica" : x.id)
+            .replaceAll("[^A-Za-z0-9_-]", "_");
+        if (safe.isEmpty() || safe.equals(".") || safe.equals(".."))
+            safe = "musica";
+        if (safe.length() > 100) safe = safe.substring(0, 100);
+        java.io.File f = new java.io.File(dir, safe + ".audio");
+        try {
+            if (!f.getCanonicalPath().startsWith(
+                    dir.getCanonicalPath() + java.io.File.separator))
+                return new java.io.File(dir, "musica.audio");
+        } catch (Exception e) {
+            return new java.io.File(dir, "musica.audio");
+        }
+        return f;
     }
     boolean isDownloaded(Song x) {
         if (x == null) return false;
@@ -7880,15 +7969,25 @@ public class MainActivity extends Activity {
             toast("Não consegui baixar esta música."); return; }
         net.execute(new Runnable() { public void run() {
             boolean done = false;
+            java.io.File dlDir = downloadFile(x).getParentFile();
+            long dlCap = Math.min(512L * 1024 * 1024,
+                Math.max(0, (dlDir == null ? 0
+                    : dlDir.getUsableSpace())
+                    - 100L * 1024 * 1024));
             for (Cand c : cands) {
+                if (!NetGuard.isHttpUrl(c.url) || dlCap < 100000)
+                    continue;
                 java.io.File tmp = new java.io.File(downloadFile(x).getAbsolutePath()
                     + "." + System.nanoTime() + ".tmp");
                 try {
-                    HttpURLConnection conn = (HttpURLConnection) new URL(NetGuard.secure(c.url)).openConnection();
-                    conn.setConnectTimeout(10000); conn.setReadTimeout(30000);
-                    conn.setRequestProperty("User-Agent", c.ua != null ? c.ua
-                        : "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36");
-                    if (conn.getResponseCode() >= 400) continue;
+                    HttpURLConnection conn = NetGuard.openFollowing(
+                        c.url, "GET", null, null, null,
+                        c.ua != null ? c.ua
+                            : "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36",
+                        null, 10000, 30000);
+                    if (conn.getResponseCode() >= 400) {
+                        conn.disconnect(); continue;
+                    }
                     String ctype = conn.getContentType();
                     String ctl = ctype == null ? ""
                         : ctype.toLowerCase(Locale.ROOT);
@@ -7899,6 +7998,7 @@ public class MainActivity extends Activity {
                         conn.disconnect(); continue;
                     }
                     long len = conn.getContentLengthLong();
+                    if (len > dlCap) { conn.disconnect(); continue; }
                     InputStream in = conn.getInputStream();
                     java.io.FileOutputStream out = new java.io.FileOutputStream(tmp);
                     byte[] buf = new byte[65536]; int n; long total = 0; int lastPct = -1;
@@ -7915,6 +8015,9 @@ public class MainActivity extends Activity {
                                             .equals("#EXTM3U")))) {
                                 badType = true; break;
                             }
+                        }
+                        if (total + n > dlCap) {
+                            badType = true; break;
                         }
                         out.write(buf, 0, n); total += n;
                         if (len > 0) {
@@ -8060,14 +8163,21 @@ public class MainActivity extends Activity {
     }
     View settingsRow(final String label, final String prefKey, final boolean secret,
             final String dialogTitle, String sub) {
-        final String cur = prefs.getString(prefKey, "");
+        // Segredo: mostra so "Configurado", sem nem os ultimos
+        // caracteres; o valor guardado e cifrado (HubFeatures).
+        final String cur = secret && hub != null
+            ? hub.secretPref(prefKey) : prefs.getString(prefKey, "");
         String shown = cur.isEmpty() ? "Não configurado"
-            : secret ? "Configurado  ••••" + (cur.length() > 4 ? cur.substring(cur.length() - 4) : "")
-            : cur;
+            : secret ? "Configurado  ••••" : cur;
         String hint = (sub == null || sub.isEmpty() ? "" : sub + "  ")
-            + "OK para editar · vazio desativa · fica só neste aparelho.";
+            + (secret
+                ? "OK para trocar · deixe vazio para manter · "
+                    + "sincroniza na sua conta entre aparelhos."
+                : "OK para editar · vazio desativa.");
         return settingsValueRow("set_" + prefKey, label, shown, hint,
             new View.OnClickListener() { public void onClick(View v) {
+                if (secret) { secretInputDialog(label, prefKey,
+                    dialogTitle); return; }
                 textInputDialog(dialogTitle, prefs.getString(prefKey, ""), new Cb<String>() {
                     public void ok(String val) {
                         prefs.edit().putString(prefKey, val.trim()).apply();
@@ -8077,6 +8187,55 @@ public class MainActivity extends Activity {
                     }
                 });
             }});
+    }
+    // Campo de segredo mascarado e vazio: digitar troca,
+    // vazio mantem o atual, Remover apaga de verdade.
+    void secretInputDialog(final String label, final String prefKey,
+            String dialogTitle) {
+        final android.widget.EditText et = new android.widget.EditText(this);
+        et.setHint("Deixe vazio para manter o atual");
+        et.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+            | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        et.setTransformationMethod(
+            android.text.method.PasswordTransformationMethod
+                .getInstance());
+        et.setSingleLine(true);
+        android.app.AlertDialog dlg = new android.app.AlertDialog.Builder(this,
+            android.R.style.Theme_Material_Dialog_Alert)
+            .setTitle(dialogTitle).setView(et)
+            .setPositiveButton("Salvar",
+                new android.content.DialogInterface.OnClickListener() {
+                    public void onClick(
+                            android.content.DialogInterface d, int w) {
+                        String val = et.getText().toString().trim();
+                        if (val.isEmpty()) {
+                            toast(label + " mantido");
+                        } else {
+                            if (hub != null)
+                                hub.saveSecretPref(prefKey, val);
+                            else prefs.edit()
+                                .putString(prefKey, val).apply();
+                            toast(label + " salvo");
+                        }
+                        settingsFocusTag = "set_" + prefKey;
+                        showSettings();
+                    } })
+            .setNeutralButton("Remover",
+                new android.content.DialogInterface.OnClickListener() {
+                    public void onClick(
+                            android.content.DialogInterface d, int w) {
+                        prefs.edit().putString(prefKey, "").apply();
+                        toast(label + " removido");
+                        settingsFocusTag = "set_" + prefKey;
+                        showSettings();
+                    } })
+            .setNegativeButton("Cancelar", null).show();
+        if (!PHONE) {
+            et.requestFocus();
+            ui.post(new Runnable() { public void run() {
+                if (dlg.isShowing()) et.requestFocus();
+            }});
+        }
     }
     View actionRow(String label, String sub, View.OnClickListener click) {
         return settingsValueRow(null, label, "{chevronRight}", sub, click);
@@ -8687,17 +8846,17 @@ public class MainActivity extends Activity {
             addonsSettingsPage(page);
         } else if (cat == 3) {
             page.addView(tv("Contas e fontes", 30, TXT, true));
-            page.addView(tv("Suas contas e bibliotecas viram fontes no detalhe do filme. Tudo fica só neste aparelho.",
+            page.addView(tv("Suas contas e bibliotecas viram fontes no detalhe do filme. Tokens ficam cifrados neste aparelho e sincronizam na sua conta do Lil Hub entre seus aparelhos.",
                 15, MUT, false), lpM(-1, -2, 0, 8, 0, 22));
             addSettingsRow(page, settingsRow("Real-Debrid (token)", "rd_token", true,
-                "Cole o token de real-debrid.com/apitoken (vazio desativa)",
+                "Cole o token de real-debrid.com/apitoken",
                 "Libera as fontes premium do Torrentio."));
             addSettingsRow(page, settingsInfo("Sua biblioteca",
                 "Se o título estiver no seu Jellyfin, ele aparece como fonte no detalhe."));
             addSettingsRow(page, settingsRow("Jellyfin (URL do servidor)", "jelly_url", false,
                 "Ex.: http://100.x.x.x:8096 (vazio desativa)", null));
             addSettingsRow(page, settingsRow("Jellyfin (chave de API)", "jelly_key", true,
-                "Chave criada no painel do Jellyfin (vazio desativa)", null));
+                "Chave criada no painel do Jellyfin", null));
             addSettingsRow(page, settingsInfo("Outras fontes de filmes (sem addons)",
                 "Pluto TV (acima) e Archive.org entram sozinhos na busca de fontes. "
                 + "Abaixo: seu Plex, sua lista VOD e sua biblioteca do Real-Debrid "
@@ -8705,7 +8864,7 @@ public class MainActivity extends Activity {
             addSettingsRow(page, settingsRow("Plex (URL do servidor)", "plex_url", false,
                 "Ex.: http://100.x.x.x:32400 (vazio desativa)", null));
             addSettingsRow(page, settingsRow("Plex (token)", "plex_token", true,
-                "X-Plex-Token da sua conta/servidor (vazio desativa)", null));
+                "X-Plex-Token da sua conta/servidor", null));
             addSettingsRow(page, settingsRow("Minha lista VOD M3U (URL)", "vod_m3u_url", false,
                 "URL de playlist M3U de filmes/séries (vazio desativa)",
                 "A lista é procurada pelo nome do título ao abrir as fontes."));
@@ -9620,7 +9779,7 @@ public class MainActivity extends Activity {
             queue = new ArrayList<>(); queue.add(songs.get(idx)); qIndex = 0;
         }
         android.util.Log.i("LilHub", "playQueue modo=" + (mode == MODE_ORDERED ? "ordenado" : "radio")
-            + " fila=" + queue.size() + " idx=" + qIndex + " " + songs.get(idx).title);
+            + " fila=" + queue.size() + " idx=" + qIndex);
         // Clicou numa musica: comeca do comeco, sem minuto guardado
         // de outra faixa (nem dela mesma de uma sessao anterior).
         clearMusicResume();
@@ -9720,8 +9879,7 @@ public class MainActivity extends Activity {
         lastRelatedFetchAt = nowMs;
         fetchingRelated = true;
         fetchingRelatedSince = nowMs;
-        android.util.Log.i("LilHub", "autoplay buscando relacionadas seed=" + seed.title
-            + " artista=" + seed.artist + " round=" + round);
+        android.util.Log.i("LilHub", "autoplay buscando relacionadas round=" + round);
         fetchRelated(seed, round, new Cb<List<Song>>() {
             public void ok(final List<Song> found) {
                 if (gen != queueGen) return; // nao desliga trava da busca nova
@@ -9763,7 +9921,7 @@ public class MainActivity extends Activity {
         if (nx == null)
             nx = qIndex + 1 < queue.size() ? queue.get(qIndex + 1) : null;
                 android.util.Log.i("LilHub", "autoplay relacionadas +" + added
-                    + " fila=" + queue.size() + " proxima=" + (nx == null ? "-" : nx.title)
+                    + " fila=" + queue.size()
                     + " pool=" + ranked.size());
                 refreshPlayerBar(); refreshUpNext();
                 if (added > 0) {
@@ -10096,8 +10254,7 @@ public class MainActivity extends Activity {
                             if (!n.isEmpty() && !n.equalsIgnoreCase(artist)) names.add(n);
                         }
                         relatedArtistsCache.put(artist.toLowerCase(Locale.ROOT), names);
-                        android.util.Log.i("LilHub", "radio artistas relacionados de "
-                            + artist + ": " + names);
+                        android.util.Log.i("LilHub", "radio artistas relacionados=" + names.size());
                         cb.ok(names);
                     }});
             }});
@@ -10125,8 +10282,7 @@ public class MainActivity extends Activity {
                 for (Song x : radio) similar.add(artistKey(x));
                 List<Song> out = new ArrayList<>(radio);
                 out.addAll(knownSongsForRadio(seed, round, similar));
-                android.util.Log.i("LilHub", "radio YTM +" + radio.size()
-                    + " semente=" + seed.title);
+                android.util.Log.i("LilHub", "radio YTM +" + radio.size());
                 cb.ok(out);
                 return;
             }
@@ -10431,7 +10587,7 @@ public class MainActivity extends Activity {
         fadeTriedKey = "";
         if (player != null && sleepAtMs <= 0) player.setVolume(1f);
         final Song x = currentSong();
-        android.util.Log.i("LilHub", "playCurrent idx=" + qIndex + " " + (x == null ? "null" : x.title));
+        android.util.Log.i("LilHub", "playCurrent idx=" + qIndex);
         if (x == null) return;
         // Escolha manual que comecou a tocar vira o novo estilo do
         // momento; automatica nao arrasta o contexto sozinha.
@@ -10613,9 +10769,11 @@ public class MainActivity extends Activity {
             java.util.Map<String,String> headers, boolean music) {
         java.util.Map<String,String> hdrs = null;
         String effUa = ua;
-        if (headers != null && !headers.isEmpty()) {
+        java.util.Map<String,String> cleanHeaders =
+            NetGuard.sanitizeAddonHeaders(headers);
+        if (cleanHeaders != null && !cleanHeaders.isEmpty()) {
             hdrs = new java.util.HashMap<>();
-            for (Map.Entry<String,String> e : headers.entrySet()) {
+            for (Map.Entry<String,String> e : cleanHeaders.entrySet()) {
                 if (e.getKey() != null && e.getKey().equalsIgnoreCase("User-Agent")
                         && e.getValue() != null && !e.getValue().isEmpty())
                     effUa = e.getValue();
@@ -10625,7 +10783,8 @@ public class MainActivity extends Activity {
         }
         DefaultHttpDataSource.Factory http = new DefaultHttpDataSource.Factory()
             .setUserAgent(effUa != null && !effUa.isEmpty() ? effUa : "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36")
-            .setAllowCrossProtocolRedirects(!Edition.SECURE_ONLY) // edicao segura: sem downgrade https->http; normal: como sempre
+            .setAllowCrossProtocolRedirects(!Edition.SECURE_ONLY
+                && !NetGuard.hasSensitiveHeader(headers))
             .setConnectTimeoutMs(6000).setReadTimeoutMs(30000);
         if (hdrs != null && !hdrs.isEmpty())
             http.setDefaultRequestProperties(hdrs);
@@ -10671,6 +10830,33 @@ public class MainActivity extends Activity {
         // rodadas de range no proxy lento = stall na troca).
         player.setMediaSource(ms, Math.max(0, pos));
     }
+    boolean playableSourceUrl(String url) {
+        if (NetGuard.isHttpUrl(url)) return true;
+        try {
+            android.net.Uri u = android.net.Uri.parse(url);
+            String scheme = u.getScheme() == null ? ""
+                : u.getScheme().toLowerCase(Locale.ROOT);
+            if (scheme.equals("content")) {
+                String auth = u.getAuthority() == null ? ""
+                    : u.getAuthority();
+                return auth.equals(getPackageName()
+                    + ".fileprovider");
+            }
+            if (!scheme.equals("file")) return false;
+            String path = new java.io.File(u.getPath())
+                .getCanonicalPath();
+            java.io.File[] roots = {getFilesDir(), getCacheDir(),
+                getExternalFilesDir(null), getExternalCacheDir()};
+            for (java.io.File r : roots) {
+                if (r == null) continue;
+                String rp = r.getCanonicalPath();
+                if (path.equals(rp)
+                        || path.startsWith(rp + java.io.File.separator))
+                    return true;
+            }
+            return false;
+        } catch (Exception e) { return false; }
+    }
     void setSource(String url) { setSource(url, null); }
     void setSource(String url, String ua) { setSource(url, ua, null); }
     void setSource(String url, String ua, java.util.Map<String,String> headers) {
@@ -10686,14 +10872,22 @@ public class MainActivity extends Activity {
             hideLoading(); toast("Fonte sem endereço de reprodução.");
             return;
         }
+        if (!playableSourceUrl(url)) {
+            android.util.Log.e("LilHub", "setSource esquema recusado");
+            hideLoading();
+            toast("Fonte com endereço não permitido.");
+            return;
+        }
         // proxyHeaders do addon (King Cine etc.): Referer/Origin vao
         // como header padrao e o User-Agent vira o UA do player
         // (duplicar UA em defaultProperties conflita).
         java.util.Map<String,String> hdrs = null;
         String effUa = ua;
-        if (headers != null && !headers.isEmpty()) {
+        java.util.Map<String,String> cleanHeaders =
+            NetGuard.sanitizeAddonHeaders(headers);
+        if (cleanHeaders != null && !cleanHeaders.isEmpty()) {
             hdrs = new java.util.HashMap<>();
-            for (Map.Entry<String,String> e : headers.entrySet()) {
+            for (Map.Entry<String,String> e : cleanHeaders.entrySet()) {
                 if (e.getKey() != null && e.getKey().equalsIgnoreCase("User-Agent")
                         && e.getValue() != null && !e.getValue().isEmpty())
                     effUa = e.getValue();
@@ -10703,7 +10897,8 @@ public class MainActivity extends Activity {
         }
         DefaultHttpDataSource.Factory http = new DefaultHttpDataSource.Factory()
             .setUserAgent(effUa != null && !effUa.isEmpty() ? effUa : "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36")
-            .setAllowCrossProtocolRedirects(!Edition.SECURE_ONLY) // edicao segura: sem downgrade https->http; normal: como sempre
+            .setAllowCrossProtocolRedirects(!Edition.SECURE_ONLY
+                && !NetGuard.hasSensitiveHeader(headers))
             .setConnectTimeoutMs(6000).setReadTimeoutMs(30000); // stitcher frio demora
         if (hdrs != null && !hdrs.isEmpty())
             http.setDefaultRequestProperties(hdrs);
@@ -10787,8 +10982,7 @@ public class MainActivity extends Activity {
             if (ni < 0) { appendClipPool(); ni = clipOnlyNextIndex(); }
             if (ni >= 0) {
                 qIndex = ni;
-                android.util.Log.i("LilHub", "so clipe next idx=" + qIndex
-                    + " " + queue.get(qIndex).title);
+                android.util.Log.i("LilHub", "so clipe next idx=" + qIndex);
                 playCurrentFresh(); ensureRelated(); return;
             }
             clipOnly = false;
@@ -10799,8 +10993,7 @@ public class MainActivity extends Activity {
         // reordenacao + toast + save na UI a cada next).
         if (qIndex + 1 < queue.size()) {
             qIndex++;
-            android.util.Log.i("LilHub", "next idx=" + qIndex + "/" + queue.size()
-                + " " + queue.get(qIndex).title);
+            android.util.Log.i("LilHub", "next idx=" + qIndex + "/" + queue.size());
             playCurrentFresh(); ensureRelated(); return;
         }
         // Fim da fila: NUNCA volta pro inicio sozinho. A reposicao
@@ -11728,8 +11921,7 @@ public class MainActivity extends Activity {
             notifyClipWaiters(x.id, false);
         } else if (clip != null) {
             putClipLink(x.id, clip.id);
-            android.util.Log.i("LilHub", "videoclipe oficial: "
-                + x.title + " -> " + clip.id + " (" + clip.title + ")");
+            android.util.Log.i("LilHub", "videoclipe oficial ok");
             refreshClipIcons(x.id);
             notifyClipWaiters(x.id, true);
             Song cur = currentSong();
@@ -12066,8 +12258,7 @@ public class MainActivity extends Activity {
             long got = 0;
             try { got = cache.getCachedBytes(key, 0, len); }
             catch (Exception ignored) {}
-            android.util.Log.i("LilHub", "pre-carga videoclipe "
-                + x.title + " " + key + " " + (got / 1024)
+            android.util.Log.i("LilHub", "pre-carga videoclipe " + " " + (got / 1024)
                 + "KiB em " + (System.currentTimeMillis() - t0) + "ms");
         } catch (Exception e) {
             android.util.Log.i("LilHub", "pre-carga videoclipe parou "
@@ -12511,8 +12702,7 @@ public class MainActivity extends Activity {
         src.effLabel = alt && !nz(src.altLabel).isEmpty()
             ? src.altLabel : src.label;
         curSource = src.effLabel + (alt ? "-reserva" : "");
-        android.util.Log.i("LilHub", "videoclipe " + x.title
-            + " via " + curSource + " em " + pos + "ms");
+        android.util.Log.i("LilHub", "videoclipe via " + curSource + " em " + pos + "ms");
         // Surface primeiro, fonte depois: o primeiro frame ja nasce
         // na tela. Fora da tela cheia, o video toca e a surface
         // entra quando a pessoa abrir o player.
@@ -12567,7 +12757,7 @@ public class MainActivity extends Activity {
         clipResolving = false;
         clipFailedSongId = x.id;
         hideLoading();
-        android.util.Log.i("LilHub", "sem videoclipe para " + x.title);
+        android.util.Log.i("LilHub", "sem videoclipe");
         refreshClipToggle();
         if (manual) {
             // Aviso honesto e continua a musica de onde estava.
@@ -13149,8 +13339,7 @@ public class MainActivity extends Activity {
             fadeNextSongId = nz(nx.id);
             Song curF = currentSong();
             fadeFromSongId = curF == null ? "" : nz(curF.id);
-            android.util.Log.i("LilHub", "crossfade preparando " + nx.title
-                + " via " + cand.label);
+            android.util.Log.i("LilHub", "crossfade preparando via " + cand.label);
         } catch (Exception e) {
             android.util.Log.i("LilHub", "crossfade nao preparou: " + e);
             cancelFade();
@@ -13238,7 +13427,7 @@ public class MainActivity extends Activity {
         saveQueueState();
         ensureRelated(); prefetchNext();
         enqueueClipDetect(nx, false);
-        android.util.Log.i("LilHub", "crossfade terminou, agora " + nx.title);
+        android.util.Log.i("LilHub", "crossfade terminou");
         refreshPlayerBar();
         if (expandedOpen) showExpanded();
     }
@@ -22872,7 +23061,9 @@ public class MainActivity extends Activity {
                     java.util.Map<String,String> hdrs = null;
                     if (streams != null) for (int i = 0; i < streams.length(); i++) {
                         JSONObject st = streams.optJSONObject(i);
-                        if (st != null && !st.optString("url").isEmpty()) {
+                        if (st != null && !st.optString("url").isEmpty()
+                                && NetGuard.isHttpUrl(cineEncodeUrl(
+                                    st.optString("url")))) {
                             url = cineEncodeUrl(st.optString("url"));
                             hdrs = cineStreamHeaders(st);
                             break;
@@ -24600,8 +24791,7 @@ public class MainActivity extends Activity {
                             cineCacheKey(it, season, episode, false));
                         cinePrefetching.remove(
                             cineCacheKey(it, season, episode, true));
-                        android.util.Log.i("LilHub", "disponibilidade "
-                            + it.title + " dub=" + a.dub + " leg=" + a.leg
+                        android.util.Log.i("LilHub", "disponibilidade" + " dub=" + a.dub + " leg=" + a.leg
                             + " completa=" + complete
                             + " respondeu=" + a.anyResponsive);
                         List<Cb<CineAvail>> w;
@@ -24721,6 +24911,7 @@ public class MainActivity extends Activity {
                             src.name = addon.origin + " · " + name;
                             src.title = title;
                             src.url = cineEncodeUrl(st.optString("url"));
+                            if (!NetGuard.isHttpUrl(src.url)) continue;
                             src.headers = cineStreamHeaders(st);
                             cineClassify(src);
                             if (addon.dubbedOnly
@@ -27433,7 +27624,7 @@ public class MainActivity extends Activity {
     // catalogos e devolve resumo. cb(null) = invalido/sem resposta.
     void addonValidate(final String manifestUrl, final Cb<JSONObject> cb) {
         final String base = cineManifestBase(manifestUrl);
-        if (base.isEmpty() || !base.startsWith("http")) { cb.ok(null); return; }
+        if (!NetGuard.isHttpUrl(base)) { cb.ok(null); return; }
         getJson(base + "/manifest.json", new Cb<JSONObject>() {
             public void ok(JSONObject m) {
                 if (m == null || m.optString("name").isEmpty()
@@ -27469,7 +27660,7 @@ public class MainActivity extends Activity {
     }
     List<JamAddon> cineAddons() {
         List<JamAddon> out = new ArrayList<>();
-        String rd = prefs.getString("rd_token", "").trim();
+        String rd = hub == null ? "" : hub.secretPref("rd_token").trim();
         if (!rd.isEmpty()) {
             JamAddon a = new JamAddon(); a.origin = "Torrentio";
             a.base = "https://torrentio.strem.fun/realdebrid=" + rd; out.add(a);
@@ -27490,6 +27681,13 @@ public class MainActivity extends Activity {
             if (o == null || !o.optBoolean("enabled", true)) continue;
             String base = cineManifestBase(o.optString("base"));
             if (base.isEmpty() || !seenBase.add(base)) continue;
+            // Addon embutido nao aponta pra rede local: base
+            // privada com selo builtin (ex.: vinda da conta)
+            // e recusada. Addon instalado pela pessoa pode
+            // ser o servidor dela na LAN.
+            if (o.optBoolean("builtin", false)
+                    && NetGuard.isLocalHost(
+                        NetGuard.hostOfUrl(base))) continue;
             JamAddon a = new JamAddon();
             a.origin = o.optString("name", "Addon");
             a.base = base;
@@ -27523,6 +27721,7 @@ public class MainActivity extends Activity {
                     }
                 }
             }
+            out = NetGuard.sanitizeAddonHeaders(out);
         } catch (Exception ignored) {}
         return out;
     }
@@ -27589,10 +27788,11 @@ public class MainActivity extends Activity {
             src.dubbedOnly = o.optBoolean("dubbedOnly");
             JSONObject h = o.optJSONObject("headers");
             if (h != null) {
-                src.headers = new HashMap<>();
+                java.util.Map<String,String> rawH = new HashMap<>();
                 java.util.Iterator<String> ks = h.keys();
                 while (ks.hasNext()) { String k = ks.next();
-                    src.headers.put(k, h.optString(k)); }
+                    rawH.put(k, h.optString(k)); }
+                src.headers = NetGuard.sanitizeAddonHeaders(rawH);
             }
             return src.url.isEmpty() ? null : src;
         } catch (Exception e) { return null; }
@@ -27618,11 +27818,11 @@ public class MainActivity extends Activity {
         if (found >= 0) {
             CineSource x = out.remove(found);
             out.add(0, x);
-            android.util.Log.i("LilHub", "lilcine continuar na mesma fonte: " + x.name);
+            android.util.Log.i("LilHub", "lilcine continuar na mesma fonte");
         } else if (resumeMs > 0 && !pickSource) {
             out.add(0, saved);
             android.util.Log.i("LilHub",
-                "lilcine fonte salva fora da lista, tentando ela primeiro: " + saved.name);
+                "lilcine fonte salva fora da lista, tentando ela primeiro");
         }
         return out;
     }
@@ -27673,8 +27873,7 @@ public class MainActivity extends Activity {
         }
         String title = it.title + ("series".equals(it.kind2)
             ? " T" + season + ":E" + episode : "");
-        android.util.Log.i("LilHub", "download candidatas=" + cands.size()
-            + " " + title);
+        android.util.Log.i("LilHub", "download candidatas=" + cands.size());
         if (hub != null) hub.downloadMovieList(title, cands, it.image);
         return true;
     }
@@ -27747,8 +27946,7 @@ public class MainActivity extends Activity {
                 cached = cinePreferSaved(cached, it, season, episode, resumeMs, pickSource);
                 cineCands = cached; cineSources = cached;
                 cineTotalFound = cached.size();
-                android.util.Log.i("LilHub", "lilcine cache quente fontes="
-                    + cached.size() + " " + it.title);
+                android.util.Log.i("LilHub", "lilcine cache quente fontes=" + cached.size());
                 if (cineTryDownload(cached, it, season, episode)) return;
                 if (pickSource) cineSourcePicker(); else cineRaceAndStart();
                 return;
@@ -27811,8 +28009,7 @@ public class MainActivity extends Activity {
             });
             int labeled = 0;
             for (CineSource s2 : dedup) if (s2.dubbed) labeled++;
-            android.util.Log.i("LilHub", "lilcine fontes=" + dedup.size()
-                + " rotuladasPT=" + labeled + " " + it.title);
+            android.util.Log.i("LilHub", "lilcine fontes=" + dedup.size() + " rotuladasPT=" + labeled);
             if (dedup.isEmpty()) {
                 cineDownloadOnly = false;
                 cineSessionActive = false;
@@ -27901,6 +28098,7 @@ public class MainActivity extends Activity {
                     src.name = addon.origin + " · " + name;
                     src.title = title;
                     src.url = cineEncodeUrl(st.optString("url"));
+                    if (!NetGuard.isHttpUrl(src.url)) continue;
                     src.headers = cineStreamHeaders(st);
                     if (src.headers != null && !src.headers.isEmpty())
                         android.util.Log.i("LilHub", "lilcine headers origem="
@@ -28054,7 +28252,7 @@ public class MainActivity extends Activity {
     }
     void cineExtraRd(final Item it, final int season, final int episode,
                     final List<CineSource> all, final Runnable done) {
-        final String rd = prefs.getString("rd_token", "").trim();
+        final String rd = hub == null ? "" : hub.secretPref("rd_token").trim();
         if (rd.isEmpty()) { ui.post(done); return; }
         net.execute(new Runnable() { public void run() {
             int added = 0;
@@ -28107,7 +28305,7 @@ public class MainActivity extends Activity {
     void cineExtraJellyfin(final Item it, final int season, final int episode,
                           final List<CineSource> all, final Runnable done) {
         final String base = prefs.getString("jelly_url", "").trim().replaceAll("/+$", "");
-        final String key = prefs.getString("jelly_key", "").trim();
+        final String key = hub == null ? "" : hub.secretPref("jelly_key").trim();
         if (base.isEmpty() || key.isEmpty()) { ui.post(done); return; }
         String types = "series".equals(it.kind2) ? "Episode,Series" : "Movie";
         getJson(base + "/Items?Recursive=true&IncludeItemTypes=" + types
@@ -28138,7 +28336,7 @@ public class MainActivity extends Activity {
     void cineExtraPlex(final Item it, final int season, final int episode,
                       final List<CineSource> all, final Runnable done) {
         final String base = prefs.getString("plex_url", "").trim().replaceAll("/+$", "");
-        final String token = prefs.getString("plex_token", "").trim();
+        final String token = hub == null ? "" : hub.secretPref("plex_token").trim();
         if (base.isEmpty() || token.isEmpty()) { ui.post(done); return; }
         net.execute(new Runnable() { public void run() {
             int added = 0;
@@ -28420,8 +28618,7 @@ public class MainActivity extends Activity {
                         int dot = path.lastIndexOf('.');
                         if (dot > 0 && path.length() - dot <= 6) ext = path.substring(dot);
                     } catch (Exception ignored) {}
-                    android.util.Log.i("LilHub", "lilcine probe FALHOU origem=" + src.origin
-                        + " host=" + host + " porta=" + port + " ext=" + ext
+                    android.util.Log.i("LilHub", "lilcine probe FALHOU origem=" + src.origin + " ext=" + ext
                         + " erro=" + (o == null ? "sem resposta" : o.optString("error")));
                     cineProbeCache.put(src.url, src);
                     cb.ok(false); return;
@@ -28703,7 +28900,7 @@ public class MainActivity extends Activity {
     }
     void cineJellyfinButton(final Item it, final LinearLayout actions) {
         final String base = prefs.getString("jelly_url", "").trim().replaceAll("/+$", "");
-        final String key = prefs.getString("jelly_key", "").trim();
+        final String key = hub == null ? "" : hub.secretPref("jelly_key").trim();
         if (base.isEmpty() || key.isEmpty() || "archive".equals(it.kind2)) return;
         String url = base + "/Items?Recursive=true&IncludeItemTypes=Movie,Series&SearchTerm=" +
             enc(it.title) + "&Fields=ProductionYear&api_key=" + enc(key);
@@ -29257,9 +29454,7 @@ public class MainActivity extends Activity {
         refreshPlayerBar();
         showJamPlayer();
         cineFetchSubtitles();
-        android.util.Log.i("LilHub", "lilcine play "
-            + (cineItem == null ? "?" : nz(cineItem.title))
-            + " direto codec=" + src.codec + " fonte=" + src.name);
+        android.util.Log.i("LilHub", "lilcine play direto codec=" + src.codec);
     }
     void cinePlayTranscoded(CineSource src, long startMs) {
         showLoading();
@@ -29281,10 +29476,7 @@ public class MainActivity extends Activity {
         refreshPlayerBar();
         showJamPlayer();
         cineFetchSubtitles();
-        android.util.Log.i("LilHub", "lilcine play "
-            + (cineItem == null ? "?" : nz(cineItem.title))
-            + " transcode faixa=" + src.audioStream + " codec=" + src.codec
-            + " start=" + (startMs / 1000) + "s fonte=" + src.name);
+        android.util.Log.i("LilHub", "lilcine play transcode faixa=" + src.audioStream + " codec=" + src.codec + " start=" + (startMs / 1000) + "s");
     }
     // Depois do READY, confirma que existe faixa de audio selecionada e
     // suportada. Sem isso o filme tocava MUDO (AC3/DTS sem decoder).
@@ -29436,6 +29628,14 @@ public class MainActivity extends Activity {
     void launchExternal(String url, String title, long posMs, String subUrl,
                         java.util.Map<String,String> headers, String kind) {
         if (url == null || url.isEmpty()) { toast("Fonte sem endereço."); return; }
+        // Player externo so recebe http/https: file/content/
+        // intent de fonte remota nao sai do app.
+        if (!NetGuard.isHttpUrl(url)) {
+            toast("Fonte com endereço não permitido."); return;
+        }
+        if (subUrl != null && !subUrl.isEmpty()
+                && !NetGuard.isHttpUrl(subUrl)) subUrl = "";
+        headers = NetGuard.sanitizeAddonHeaders(headers);
         int mode = playerMode();
         player.pause();
         hideLoading();

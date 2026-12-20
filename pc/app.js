@@ -9,6 +9,21 @@ const $ = s => document.querySelector(s);
 const esc = s => String(s == null ? '' : s)
   .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
   .replace(/"/g, '&quot;');
+/* Tipo de titulo vindo de fora (sync/backup/catalogo) so pode
+   ser movie ou series: qualquer outra coisa vira movie, nunca
+   entra cru em HTML/atributo. */
+const normType = t => t === 'series' ? 'series' : 'movie';
+const numOr0 = v => Number.isFinite(Number(v)) ? Number(v) : 0;
+/* Fundo via CSS so com https parseado e atribuido pelo DOM
+   (sem url(...) montado em string de HTML). */
+function setCssBg(el, url, gradient) {
+  if (!el) return;
+  let u = null;
+  try { u = new URL(String(url || '')); } catch (e) {}
+  if (!u || u.protocol !== 'https:') return;
+  el.style.backgroundImage = (gradient ? gradient + ',' : '')
+    + 'url(' + JSON.stringify(u.href) + ')';
+}
 const norm = s => String(s || '').toLowerCase()
   .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
   .replace(/[^a-z0-9 ]/g, ' ').replace(/ +/g, ' ').trim();
@@ -21,6 +36,12 @@ window.toast = function (msg) {
   toastTimer = setTimeout(() => t.classList.add('hidden'), 3400);
 };
 const toast = window.toast;
+/* Logo quebrada some sem handler inline (CSP bloqueia). */
+document.addEventListener('error', e => {
+  const t = e.target;
+  if (t && t.tagName === 'IMG'
+      && t.classList.contains('js-remove-on-error')) t.remove();
+}, true);
 async function fetchTimed(url, ms, signal) {
   const c = new AbortController();
   const to = setTimeout(() => c.abort(), ms || 15000);
@@ -321,6 +342,10 @@ try {
     || JSON.parse(localStorage.getItem('ptmeta') || '{}');
 } catch (e) {}
 function ptPrepare(it) {
+  it.type = normType(it.type);
+  if (it.seasonHint != null) it.seasonHint = numOr0(it.seasonHint);
+  if (it.episodeHint != null)
+    it.episodeHint = numOr0(it.episodeHint);
   it.origTitle = it.origTitle || it.title;
   const known = knownTitle(it.origTitle) || knownTitle(it.title);
   if (known) it.title = known;
@@ -515,7 +540,8 @@ function parseMeta(m, type) {
   const yearM = String(m.releaseInfo || m.year || '')
     .match(/(19|20)\d\d/);
   const it = {
-    id: m.id, type, title: m.name || '', origTitle: m.name || '',
+    id: m.id, type: normType(type), title: m.name || '',
+    origTitle: m.name || '',
     poster: m.poster || '', backdrop: m.background || m.poster || '',
     syn: m.description || '', genres: m.genres || m.genre || [],
     year: yearM ? yearM[0] : '',
@@ -577,10 +603,12 @@ function posterSmall(url) {
 }
 function cardHtml(it) {
   const cont = it.continueInfo;
-  const pct = cont && cont.dur > 0
-    ? Math.min(100, cont.pos / cont.dur * 100) : 0;
+  const dur = cont ? numOr0(cont.dur) : 0;
+  const pos = cont ? numOr0(cont.pos) : 0;
+  const pct = dur > 0
+    ? Math.max(0, Math.min(100, pos / dur * 100)) : 0;
   return '<div class="card" data-id="' + esc(it.id)
-    + '" data-type="' + it.type + '">'
+    + '" data-type="' + esc(normType(it.type)) + '">'
     + '<div class="poster-wrap"><img loading="lazy" '
     + 'decoding="async" fetchpriority="low" src="'
     + esc(posterSmall(it.poster)) + '" alt="">'
@@ -589,9 +617,10 @@ function cardHtml(it) {
     + (pct ? '<div class="prog"><i style="width:' + pct
       + '%"></i></div>' : '') + '</div>'
     + '<div class="t">' + esc(it.title) + '</div>'
-    + '<div class="s">' + (cont && it.type === 'series'
-      ? esc('T' + cont.season + ':E' + cont.episode + ' · faltam '
-        + fmtT(Math.max(0, (cont.dur - cont.pos) / 1000)))
+    + '<div class="s">' + (cont && normType(it.type) === 'series'
+      ? esc('T' + numOr0(cont.season) + ':E'
+        + numOr0(cont.episode) + ' · faltam '
+        + fmtT(Math.max(0, (dur - pos) / 1000)))
       : metaLineHtml(it)) + '</div></div>';
 }
 function rowHtml(title, items) {
@@ -913,13 +942,17 @@ async function personalizedRows() {
 
 /* ---------- dados da conta (formatos do Android) ---------- */
 function myList() {
-  return P.getJson('jam_mylist', []).map(o => ptPrepare({
-    id: o.id, type: o.kind2 || 'movie', title: o.title,
+  const raw = P.getJson('jam_mylist', []);
+  return (Array.isArray(raw) ? raw : [])
+    .filter(o => o && typeof o === 'object')
+    .map(o => ptPrepare({
+    id: o.id, type: normType(o.kind2), title: o.title,
     origTitle: o.origTitle || o.title, poster: o.image,
     backdrop: o.backdrop, syn: o.origSyn || '',
     genres: String(o.extra || '').split(',').map(s => s.trim())
       .filter(Boolean), year: (String(o.sub || '')
-      .match(/(19|20)\d\d/) || [''])[0], rating: o.rating || 0,
+      .match(/(19|20)\d\d/) || [''])[0],
+    rating: numOr0(o.rating),
     imdbId: String(o.id).startsWith('tt') ? o.id : '',
   }));
 }
@@ -931,7 +964,7 @@ function toggleList(it) {
   const had = list.some(x => x.id === it.id);
   list = list.filter(x => x.id !== it.id);
   if (!had) list.unshift(window.LilData.itemJson(Object.assign({},
-    it, { kind2: it.type, image: it.poster,
+    it, { kind2: normType(it.type), image: it.poster,
       extra: (it.genres || []).join(', '), origSyn: it.syn })));
   P.set('jam_mylist', list.slice(0, 200));
   if (!had) recordVideoTaste(it, 0.7);
@@ -950,20 +983,28 @@ function toggleFavorite(it) {
 }
 function continueEntries() {
   const prof = window.Profiles.active().id;
-  return P.getJson('jam_continue', [])
-    .filter(o => !o.profile || o.profile === prof)
-    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  const raw = P.getJson('jam_continue', []);
+  return (Array.isArray(raw) ? raw : [])
+    .filter(o => o && typeof o === 'object'
+      && (!o.profile || o.profile === prof))
+    .map(o => Object.assign({}, o, {
+      type: normType(o.type),
+      season: numOr0(o.season), episode: numOr0(o.episode),
+      pos: numOr0(o.pos), dur: numOr0(o.dur),
+      updatedAt: numOr0(o.updatedAt) }))
+    .sort((a, b) => b.updatedAt - a.updatedAt);
 }
 function continueItems() {
   return continueEntries().slice(0, 15).map(o => {
     const it = ptPrepare({
-      id: o.id, type: o.type || 'movie', title: o.title,
+      id: o.id, type: normType(o.type), title: o.title,
       origTitle: o.origTitle || o.title, poster: o.image,
       backdrop: o.backdrop, syn: o.origSyn || '',
       genres: String(o.extra || '').split(',').map(s => s.trim())
         .filter(Boolean), year: '', rating: 0,
       imdbId: String(o.id).startsWith('tt') ? o.id : '',
-      seasonHint: o.season, episodeHint: o.episode,
+      seasonHint: numOr0(o.season),
+      episodeHint: numOr0(o.episode),
     });
     it.continueInfo = o;
     return it;
@@ -977,13 +1018,15 @@ function savedProgress(it, season, episode) {
   return o ? o.pos / 1000 : 0;
 }
 function saveContinue(it, season, episode, posSec, durSec) {
+  season = numOr0(season); episode = numOr0(episode);
   if (!it || durSec <= 0) return;
   const pos = Math.floor(posSec * 1000), dur = Math.floor(durSec * 1000);
   const finished = pos > dur * 0.95;
   const old = P.getJson('jam_continue', []);
   const out = [];
   if (pos > 60000 && !finished) out.push({
-    id: it.id, type: it.type, title: it.title, image: it.poster,
+    id: it.id, type: normType(it.type), title: it.title,
+    image: it.poster,
     backdrop: it.backdrop || '', season, episode,
     profile: window.Profiles.active().id, pos, dur,
     updatedAt: Date.now(), extra: (it.genres || []).join(', '),
@@ -2438,7 +2481,8 @@ async function openDetail(it, autoplay) {
     const o = await getJson(metaUrl, 15000);
     const vids = (o && o.meta && o.meta.videos) || [];
     detailEps = vids.map(v => ({
-      season: v.season || 1, episode: v.episode || v.number,
+      season: numOr0(v.season) || 1,
+      episode: numOr0(v.episode || v.number),
       name: v.name || v.title || '', thumb: v.thumbnail || '',
       overview: looksPt(v.overview || v.description)
         ? (v.overview || v.description) : '',
@@ -2487,6 +2531,7 @@ function closeDetail() {
 /* Assistir pergunta igual episodio de serie no Android:
    Dublado / Legendado / Personalizado / Baixar. */
 function watchChoice(it, season, episode) {
+  season = numOr0(season); episode = numOr0(episode);
   const label = it.title + (it.type === 'series'
     ? ' · T' + season + ' E' + episode : '');
   openModal('<h1 style="text-align:left;font-size:23px">'
@@ -2552,11 +2597,50 @@ function addonBase(u) {
   return String(u || '').replace(/\/manifest\.json$/, '')
     .replace(/\/+$/, '');
 }
+/* Base de addon so http/https parseada e sem credencial.
+   Instalado antigo em http continua (grandfather); instalacao
+   nova exige https, com excecao consciente pra addon na rede
+   local (loopback/privado literal, ex.: servidor em casa). */
+function parseAddonUrl(raw) {
+  try {
+    const u = new URL(addonBase(String(raw || '').trim()));
+    if ((u.protocol !== 'http:' && u.protocol !== 'https:')
+        || u.username || u.password) return null;
+    return u;
+  } catch (e) { return null; }
+}
+function isLanHost(host) {
+  const h = String(host || '').toLowerCase()
+    .replace(/^\[|\]$/g, '');
+  if (h === 'localhost' || h.endsWith('.localhost')
+      || h.endsWith('.local')) return true;
+  const m = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(h);
+  if (m) {
+    const a = Number(m[1]), b = Number(m[2]);
+    return a === 10 || a === 127 || (a === 192 && b === 168)
+      || (a === 172 && b >= 16 && b <= 31)
+      || (a === 169 && b === 254);
+  }
+  return h === '::1' || h.startsWith('fe8') || h.startsWith('fe9')
+    || h.startsWith('fea') || h.startsWith('feb')
+    || h.startsWith('fc') || h.startsWith('fd');
+}
+const validAddonBase = raw => {
+  const u = parseAddonUrl(raw);
+  return u ? addonBase(u.href) : '';
+};
+/* Ajustes mostra so o host do addon: o caminho do link pessoal
+   costuma carregar a chave da pessoa. */
+const addonHostLabel = raw => {
+  const u = parseAddonUrl(raw);
+  return u ? u.host : 'link pessoal guardado';
+};
 function addonList() {
   const out = [];
   const rd = String(P.get('rd_token', '') || '').trim();
   if (rd) out.push({ name: 'Torrentio/RD',
-    base: 'https://torrentio.strem.fun/realdebrid=' + rd });
+    base: 'https://torrentio.strem.fun/realdebrid='
+      + encodeURIComponent(rd) });
   const fromAccount = P.getJson('addons_v2', null);
   const account = Array.isArray(fromAccount) ? fromAccount : [];
   const disabledBases = new Set(account
@@ -2567,25 +2651,39 @@ function addonList() {
   });
   account.filter(a => a && a.base && !a.builtin
       && a.enabled !== false)
-    .forEach(a => out.push({ name: a.name || 'Addon',
-      base: addonBase(a.base), dubbedOnly: !!a.dubbedOnly }));
+    .forEach(a => {
+      const base = validAddonBase(a.base);
+      if (base) out.push({ name: a.name || 'Addon',
+        base, dubbedOnly: !!a.dubbedOnly });
+    });
   const extraRaw = String(P.get('extra_manifests', '')
     || P.get('pc_extra_addon', '') || '');
   extraRaw.split(/[\n,]/).map(x => x.trim()).filter(Boolean)
-    .forEach((u, i) => out.push({
-      name: 'Addon extra' + (i ? ' ' + (i + 1) : ''),
-      base: addonBase(u) }));
+    .forEach((u, i) => {
+      const base = validAddonBase(u);
+      if (base) out.push({
+        name: 'Addon extra' + (i ? ' ' + (i + 1) : ''),
+        base });
+    });
   const seen = new Set();
   return out.filter(a => !seen.has(a.base) && seen.add(a.base));
 }
 /* Instala addon colado (generico ou de link pessoal), conferindo
    o manifest antes. Embutido nao instala de novo. */
 async function installAddonLink(raw, forced) {
-  const base = addonBase(String(raw || '').trim()
+  const parsed = parseAddonUrl(String(raw || '').trim()
     .replace(/^stremio:\/\//, 'https://'));
-  if (!/^https?:\/\//.test(base)) {
+  if (!parsed) {
     toast('Cole o link inteiro do addon.'); return false;
   }
+  if (parsed.protocol !== 'https:'
+      && !isLanHost(parsed.hostname)) {
+    toast('Por segurança, addon novo só com link https '
+      + '(ou da sua rede local). Gere o link https e cole '
+      + 'de novo.');
+    return false;
+  }
+  const base = addonBase(parsed.href);
   toast('Conferindo addon…');
   const m = await getJson(base + '/manifest.json', 20000);
   if (!m || !m.name) {
@@ -3424,10 +3522,21 @@ async function plutoSessionPc() {
     20000);
   if (!boot || !boot.sessionToken) throw new Error('pluto');
   const srv = boot.servers || {};
+  /* Token da sessao so vai pra host *.pluto.tv em https: o
+     boot nao pode redirecionar o Bearer pra outro dominio. */
+  const plutoUrl = raw => {
+    try {
+      const u = new URL(String(raw || ''));
+      const h = u.hostname.toLowerCase();
+      return u.protocol === 'https:'
+        && (h === 'pluto.tv' || h.endsWith('.pluto.tv'))
+        ? addonBase(u.href) : '';
+    } catch (e) { return ''; }
+  };
   plutoSess = { token: boot.sessionToken,
-    stitcher: srv.stitcher || '',
+    stitcher: plutoUrl(srv.stitcher),
     params: boot.stitcherParams || '',
-    channels: srv.channels
+    channels: plutoUrl(srv.channels)
       || 'https://service-channels.clusters.pluto.tv',
     expiry: Date.now()
       + Math.min(28800, boot.refreshInSec || 28800) * 1000 };
@@ -3457,6 +3566,7 @@ async function plutoChannelsPc() {
 }
 async function plutoChannelUrl(id) {
   const sess = await plutoSessionPc();
+  if (!sess.stitcher) throw new Error('pluto');
   return sess.stitcher + '/v2/stitch/hls/channel/'
     + encodeURIComponent(id) + '/master.m3u8?'
     + (sess.params ? sess.params + '&' : '')
@@ -3605,7 +3715,7 @@ async function renderTv(el) {
       + '<div class="chan-grid">' + items.map((c, i) =>
         '<div class="chan" data-i="' + i + '">'
         + (c.logo ? '<img loading="lazy" decoding="async" src="'
-          + esc(c.logo) + '" alt="" onerror="this.remove()">'
+          + esc(c.logo) + '" alt="" class="js-remove-on-error">'
           : '<div class="chan-noimg">'
             + esc(c.name.slice(0, 1).toUpperCase()) + '</div>')
         + '<div class="chan-meta"><div class="ct">' + esc(c.name)
@@ -4893,10 +5003,7 @@ function renderArtistPage(page, backFn) {
     page.views || ''].filter(Boolean).join(' · ');
   let html = '<button class="mback" id="m-back">' + icon('back')
     + ' Voltar</button>'
-    + '<div class="artist-hero"'
-    + (page.image ? ' style="background-image:linear-gradient('
-      + '180deg,rgba(10,10,15,.25),rgba(10,10,15,.92)),url('
-      + esc(page.image) + ')"' : '') + '>'
+    + '<div class="artist-hero" id="ar-hero">'
     + '<div class="artist-hero-info"><div class="mcoll-kind">'
     + 'Artista</div><h1>' + esc(page.name) + '</h1>'
     + (meta ? '<p>' + esc(meta) + '</p>' : '')
@@ -4943,6 +5050,9 @@ function renderArtistPage(page, backFn) {
       + '<p>Não consegui carregar as músicas deste artista '
       + 'agora. Confira a internet e tente de novo.</p></div>';
   out.innerHTML = html;
+  setCssBg($('#ar-hero'), page.image,
+    'linear-gradient(180deg,rgba(10,10,15,.25),'
+    + 'rgba(10,10,15,.92))');
   $('#m-back').onclick = back;
   const pb = $('#ar-play');
   if (pb) pb.onclick = () => playQueue(page.top, 0, 'context');
@@ -6487,6 +6597,8 @@ function openModal(html, wide) {
   m.innerHTML = '<div class="modal-card' + (wide ? ' wide' : '')
     + '">' + html + '</div>';
   m.classList.remove('hidden');
+  m.querySelectorAll('.js-close-modal').forEach(b =>
+    b.addEventListener('click', closeModal));
 }
 function closeModal() {
   // Portao de login nao fecha sem sessao (conta ou convidado):
@@ -6797,7 +6909,7 @@ function accountModal() {
     openModal('<h1>Sua conta</h1><p class="sub">O login não veio '
       + 'configurado nesta cópia do app. Suas coisas ficam salvas '
       + 'só neste PC.</p>'
-      + '<button class="btn green" onclick="closeModal()">'
+      + '<button class="btn green js-close-modal">'
       + 'Entendi</button>');
     return;
   }
@@ -6822,7 +6934,7 @@ function accountModal() {
       + (P.get('sync_music_live', true) ? ' on' : '')
       + '" id="ac-music-live"></button></div>'
       + '<button class="link" id="ac-logout">Sair da conta</button>'
-      + '<button class="link" onclick="closeModal()">Fechar</button>');
+      + '<button class="link js-close-modal">Fechar</button>');
     $('#ac-sync').onclick = async () => {
       closeModal();
       await window.Account.syncNow(true);
@@ -6867,7 +6979,7 @@ function accountModal() {
         + 'Entrar ou criar conta</button>'
         + '<button class="link" id="ac-guest-exit">'
         + 'Sair do convidado</button>'
-        + '<button class="link" onclick="closeModal()">'
+        + '<button class="link js-close-modal">'
         + 'Fechar</button>');
       $('#ac-guest-login').onclick = () => draw();
       $('#ac-guest-exit').onclick = () => {
@@ -7043,8 +7155,7 @@ function drawNowPlaying() {
   const next = queue[queueAt + 1];
   const dl = downloadedEntry('music', s.id);
   np.innerHTML =
-    + '<div id="np-bg" style="background-image:url('
-    + esc(songImage(s)) + ')"></div><div id="np-shade"></div>'
+    '<div id="np-bg"></div><div id="np-shade"></div>'
     + (clipQH ? '<div id="np-clip-q">' + clipQH + 'p</div>' : '')
     + '<div id="np-ui"><div id="np-head">'
     + '<button class="ctl" id="np-close" title="Voltar">'
@@ -7108,6 +7219,7 @@ function drawNowPlaying() {
     + (repeatMode === 2 ? '<small>1</small>' : '') + '</button>'
     + '</div></div>'
     + (queueDrawerOpen ? queueDrawerHtml() : '');
+  setCssBg($('#np-bg'), songImage(s));
   if (clipMode) mountClip();
   $('#np-close').onclick = closeNowPlaying;
   const npArtist = $('#np-artist');
@@ -7315,7 +7427,7 @@ function soundModal() {
       + '<input type="range" min="-100" max="100" value="'
       + bandVal(i) + '" data-band="' + i + '"><span>'
       + (f >= 1000 ? (f / 1000) + 'k' : f) + ' Hz</span></div>').join('')
-    + '</div><button class="btn green" onclick="closeModal()">'
+    + '</div><button class="btn green js-close-modal">'
     + 'Pronto</button>', true);
   document.querySelectorAll('#sm-fade .chip').forEach(b => {
     b.onclick = () => {
@@ -7509,7 +7621,8 @@ function renderSettings(el) {
     + (accountAddons.length
       ? accountAddons.map(({ a, i }) =>
         '<div class="set-line"><div class="grow"><b>'
-        + esc(a.name || 'Addon') + '</b><p>' + esc(a.base || '')
+        + esc(a.name || 'Addon') + '</b><p>'
+        + esc(addonHostLabel(a.base))
         + '</p></div><button class="switch'
         + (a.enabled !== false ? ' on' : '')
         + '" data-addon="' + i + '"></button> '
@@ -7519,8 +7632,10 @@ function renderSettings(el) {
         + 'ou instale um addon pelo link.</p>')
     + '<label style="display:block;font-weight:700;margin:14px 0 6px">'
     + 'Real-Debrid (token)</label>'
-    + '<input type="text" id="set-rd" placeholder="Cole seu token" '
+    + '<input type="password" id="set-rd" '
+    + 'autocomplete="off" placeholder="Cole seu token" '
     + 'value="' + esc(P.get('rd_token', '')) + '">'
+    + '<button class="btn" id="set-rd-show">Mostrar</button> '
     + '<button class="btn green" id="set-sources">Salvar fontes'
     + '</button></section>'
     + '<section class="set-row">'
@@ -7595,7 +7710,13 @@ function renderSettings(el) {
         updBtn.textContent = 'Baixando…';
         const r = await window.lilhub.updateDownload();
         updBtn.disabled = false;
-        if (r && r.ok) {
+        if (r && r.ok && r.cancelled) {
+          updBtn.textContent = 'Baixar e instalar de novo';
+          updReady = true;
+          if (st) st.textContent = 'Instalador baixado e '
+            + 'conferido, mas não aberto. Ele ficou em '
+            + r.file + '.';
+        } else if (r && r.ok) {
           updBtn.textContent = 'Instalador aberto';
           if (st) st.textContent = r.arch
             ? 'Instalador baixado e aberto. Se abrir só o '
@@ -7631,8 +7752,12 @@ function renderSettings(el) {
           + '. Instalador: ' + c.installer + '.';
       } else {
         updBtn.textContent = 'Verificar atualização';
-        if (st) st.textContent = 'Você já está na versão '
-          + 'mais nova (PC v' + c.current + ').';
+        if (st) st.textContent = c.unknown
+          ? 'Não consegui confirmar a versão do PC nesta '
+            + 'release, então não vou baixar nada por cima '
+            + 'da sua (PC v' + c.current + ').'
+          : 'Você já está na versão mais nova (PC v'
+            + c.current + ').';
       }
     };
   }
@@ -7653,6 +7778,13 @@ function renderSettings(el) {
   $('#set-sources').onclick = () => {
     P.set('rd_token', $('#set-rd').value.trim());
     toast('Fontes salvas.');
+  };
+  const rdShow = $('#set-rd-show');
+  if (rdShow) rdShow.onclick = () => {
+    const input = $('#set-rd');
+    const show = input.type === 'password';
+    input.type = show ? 'text' : 'password';
+    rdShow.textContent = show ? 'Ocultar' : 'Mostrar';
   };
   $('#set-addon-add').onclick = () => promptModal(
     'Link do addon', 'Cole o link do addon', async v => {
@@ -7710,10 +7842,18 @@ function renderSettings(el) {
     const f = e.target.files[0];
     if (!f) return;
     try {
+      /* Backup e arquivo de fora: teto de tamanho, app certo,
+         entradas bem formadas e nenhum segredo (token/addon)
+         entra por importacao. */
+      if (f.size > 10 * 1024 * 1024) throw new Error('grande');
       const parsed = JSON.parse(await f.text());
-      const incoming = parsed.data || parsed;
+      if (!parsed || parsed.app !== 'lilhub' || !parsed.data)
+        throw new Error('formato');
+      const incoming = window.LilMerge.sanitizeEntries(
+        parsed.data, { dropSecrets: true });
       const local = window.LilMerge.exportData(P.all(), true, false);
-      const merged = window.LilMerge.mergeData(local, incoming, true);
+      const merged = window.LilMerge.sanitizeEntries(
+        window.LilMerge.mergeData(local, incoming, true));
       Object.keys(merged).forEach(k => {
         if (!window.LilMerge.deviceKey(k))
           P.set(k, merged[k].v, merged[k].t);
@@ -7991,9 +8131,9 @@ function bindEvents() {
       drawNowPlaying();
   });
   window.lilhub.onGoogleCode(code => {
-    googleCode = code;
+    googleCode = String((code && code.userCode) || code || '');
     const el = $('#google-code');
-    if (el) el.textContent = code;
+    if (el) el.textContent = googleCode;
   });
   document.addEventListener('keydown', e => {
     const tag = (e.target.tagName || '').toLowerCase();

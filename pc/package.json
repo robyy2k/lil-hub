@@ -1,14 +1,14 @@
 {
   "name": "lil-hub-pc",
-  "version": "2.0.28",
+  "version": "2.0.29",
   "description": "Lil Hub para PC (Windows e Linux): filmes, series, doramas, musica e TV ao vivo",
   "main": "main.js",
   "author": "Lil Goat",
   "license": "MIT",
   "scripts": {
     "start": "electron .",
-    "pack:linux": "electron-packager . LilHub --platform=linux --arch=x64 --out=dist --overwrite --icon=icon.png --ignore='^/dist' --ignore='^/data.json' --ignore='^/test-pc.js'",
-    "pack:win": "electron-packager . LilHub --platform=win32 --arch=x64 --out=dist --overwrite --icon=icon.ico --ignore='^/dist' --ignore='^/data.json' --ignore='^/test-pc.js'",
+    "pack:linux": "electron-packager . LilHub --platform=linux --arch=x64 --out=dist --overwrite --asar --icon=icon.png --ignore='^/dist' --ignore='^/dist-installer' --ignore='^/data.json' --ignore='^/test-pc.js' --ignore='^/installer.nsi' --ignore='^/README.md' --ignore='^/package-lock.json'",
+    "pack:win": "electron-packager . LilHub --platform=win32 --arch=x64 --out=dist --overwrite --asar --icon=icon.ico --ignore='^/dist' --ignore='^/dist-installer' --ignore='^/data.json' --ignore='^/test-pc.js' --ignore='^/installer.nsi' --ignore='^/README.md' --ignore='^/package-lock.json'",
     "test": "node test-pc.js",
     "dist:linux": "electron-builder --linux AppImage deb --x64",
     "dist:win": "electron-builder --win nsis --x64"
@@ -28,12 +28,24 @@
       "output": "dist-installer"
     },
     "files": [
-      "**/*",
-      "!dist/**",
-      "!dist-installer/**",
-      "!data.json",
-      "!test-pc.js",
-      "!package-lock.json"
+      "main.js",
+      "preload.js",
+      "security.js",
+      "index.html",
+      "style.css",
+      "app.js",
+      "sync.js",
+      "merge.js",
+      "reco.js",
+      "skip.js",
+      "data.js",
+      "firebase.js",
+      "ytm.js",
+      "firebase-config.json",
+      "avatars/**",
+      "icon.png",
+      "icon.ico",
+      "package.json"
     ],
     "asar": true,
     "win": {

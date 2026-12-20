@@ -1,12 +1,88 @@
 rules_version = '2';
 
-// Lil Hub: cada pessoa só lê e escreve os próprios dados.
-// Cole em Firebase Console > Firestore Database > Regras > Publicar.
+// Lil Hub: cada pessoa só lê e escreve os próprios documentos, e só
+// os três documentos que o app realmente usa (Android e PC gravam o
+// mesmo schema via REST, com updateMask):
+//   users/{uid}/state/lilhub    meta do pacote sincronizado
+//   users/{uid}/chunks/{0..49}  pacote dividido em partes de 400 mil
+//   users/{uid}/state/music_now música sincronizada em tempo real
+// Qualquer outro caminho, campo extra ou tipo/tamanho fora do schema
+// é recusado. Sem list/delete: o cliente só faz GET/PATCH de documento
+// conhecido.
+//
+// ATENÇÃO: editar este arquivo NÃO muda nada sozinho. É preciso colar
+// em Firebase Console > Firestore Database > Regras e clicar em
+// Publicar (ver firebase/README.md). Até publicar, valem as regras
+// que estiverem no console.
 service cloud.firestore {
   match /databases/{database}/documents {
-    match /users/{userId}/{document=**} {
-      allow read, write: if request.auth != null
-        && request.auth.uid == userId;
+
+    function dono(userId) {
+      return request.auth != null && request.auth.uid == userId;
     }
+    function texto(v, max) {
+      return v is string && v.size() > 0 && v.size() <= max;
+    }
+
+    // Meta do pacote: generation/chunks/updatedAt/version são os
+    // campos que Android e PC gravam. dataJson é legado (versões
+    // antigas gravavam o pacote direto aqui; os clientes atuais só
+    // leem) — precisa continuar permitido porque o PATCH com
+    // updateMask mantém o campo antigo no documento resultante, e
+    // recusá-lo travaria a sincronização dessas contas para sempre.
+    match /users/{userId}/state/lilhub {
+      allow get: if dono(userId);
+      allow create, update: if dono(userId)
+        && request.resource.data.keys().hasOnly(
+             ['generation', 'chunks', 'updatedAt', 'version', 'dataJson'])
+        && request.resource.data.keys().hasAll(
+             ['generation', 'chunks', 'updatedAt', 'version'])
+        && texto(request.resource.data.generation, 128)
+        && request.resource.data.chunks is int
+        && request.resource.data.chunks >= 1
+        && request.resource.data.chunks <= 50
+        && request.resource.data.updatedAt is int
+        && request.resource.data.updatedAt > 0
+        && request.resource.data.updatedAt < 4102444800000
+        && request.resource.data.version is int
+        && request.resource.data.version >= 1
+        && request.resource.data.version <= 2
+        && (!('dataJson' in request.resource.data)
+            || texto(request.resource.data.dataJson, 1000000));
+    }
+
+    // Parte do pacote: no máximo 50 partes (índice 0..49), cada uma
+    // com até 400 mil caracteres, igual ao CHUNK dos clientes.
+    match /users/{userId}/chunks/{n} {
+      allow get: if dono(userId);
+      allow create, update: if dono(userId)
+        && n.matches('^(0|[1-9]|[1-4][0-9])$')
+        && request.resource.data.keys().hasOnly(
+             ['generation', 'index', 'data'])
+        && request.resource.data.keys().hasAll(
+             ['generation', 'index', 'data'])
+        && texto(request.resource.data.generation, 128)
+        && request.resource.data.index is int
+        && request.resource.data.index >= 0
+        && request.resource.data.index <= 49
+        && request.resource.data.data is string
+        && request.resource.data.data.size() <= 400000;
+    }
+
+    // Música em tempo real: now (JSON da música atual) sempre;
+    // queue (JSON da fila, até 80 músicas) só quando muda, por isso
+    // é opcional no documento — o PATCH parcial mantém a anterior.
+    match /users/{userId}/state/music_now {
+      allow get: if dono(userId);
+      allow create, update: if dono(userId)
+        && request.resource.data.keys().hasOnly(['now', 'queue'])
+        && request.resource.data.keys().hasAll(['now'])
+        && texto(request.resource.data.now, 131072)
+        && (!('queue' in request.resource.data)
+            || texto(request.resource.data.queue, 524288));
+    }
+
+    // Todo o resto (inclusive users/{uid} e listagens) fica negado
+    // por padrão: sem match, sem acesso.
   }
 }

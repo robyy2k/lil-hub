@@ -85,6 +85,7 @@ class HubFeatures {
     static final int LAN_PORT = 8799;
     ServerSocket server;
     volatile boolean serverOn = false;
+    java.util.concurrent.ThreadPoolExecutor lanPool;
     Equalizer equalizer;
     BassBoost bassBoost;
     int eqSession = -1;
@@ -106,6 +107,9 @@ class HubFeatures {
     volatile boolean googleAuthCancel = false;
     // Login pelo celular (QR): sessao temporaria de uso unico.
     volatile String qrSession = "", qrKey = "";
+    volatile int qrAttempts = 0;
+    JSONObject pendingQrSession; // aguardando OK na TV
+    String pendingQrProvider = "";
     volatile long qrExpiresAt = 0;
     volatile int qrGeneration = 0;
     String pendingQrUri = "";
@@ -655,16 +659,142 @@ class HubFeatures {
         // troca em todos. A fila (queue_state/index) tambem
         // sincroniza: da pra continuar no outro aparelho.
         return k.startsWith("sync_") || k.startsWith("fb_")
+            || k.startsWith("guest_") || k.startsWith("jam_src_")
+            || k.startsWith("clipvid2_")
             || k.startsWith("remote_")
             || k.startsWith("oauth_") || k.startsWith("last_crash")
             || k.startsWith("proxy_") || k.startsWith("upd_")
             || k.startsWith("goodsrc_") || k.startsWith("addons_defaults_")
             || k.startsWith("skip_cache_") || k.startsWith("catcache_")
-            || k.equals("tv_dead_urls")
+            || k.equals("tv_dead_urls") || k.equals("tv_dead_map")
             || k.equals("movie_downloads") || k.equals("music_downloads")
             || k.equals("pluto_client_id") || k.equals("sc_client_id")
             || k.equals("epg_cache_at") || k.equals("sleep_deadline");
     }
+    // ---------- allowlist do applyData (auditoria 20/12) ----------
+    // So chave conhecida, com o tipo certo, entra vinda de
+    // fora (conta/backup/servidor). Chave desconhecida do PC
+    // nao e aplicada aqui, mas continua no pacote mesclado
+    // que volta pra conta (mergeData), entao nada se perde.
+    // Tipo errado e ignorado sem crash (confusao de tipo de
+    // backup/sync hostil nao derruba nem corrompe a pref).
+    static final Map<String, String> APPLY_ALLOW = new HashMap<>();
+    static {
+        String[][] rows = {
+            {"s", "addons_deleted addons_v2 epg_reminders "
+                + "epg_url extra_manifests fastcine_manifest "
+                + "followed_artists frost_manifest hero_seen history "
+                + "jam_continue jam_favorites jam_mylist jelly_key "
+                + "jelly_url liked lilhub_key_at lilhub_readded "
+                + "lilhub_tombstones plex_token plex_url playlists "
+                + "recent_searches resolver_url saved_albums "
+                + "skip_segments_v2 spotify_client_id spotify_refresh "
+                + "spotify_token sync_token taste_profile "
+                + "taste_profiles_deleted taste_profiles_v2 "
+                + "tv_custom_m3u tv_favorites tv_last_channel "
+                + "vod_m3u_url wol_mac wol_relay_url yt_client_id "
+                + "yt_client_secret yt_refresh yt_token rd_token"},
+            {"b", "backup_include_secrets pluto_cine queue_shuffle "
+                + "set_auto_episode set_auto_quality set_auto_source "
+                + "set_autoplay_radio set_boot_start set_clip_mode "
+                + "set_clip_only set_karaoke set_music_cover_bg "
+                + "set_player_v240 set_skip_intro set_tv_hide_dead "
+                + "set_tv_lyrics taste_enabled wol_auto"},
+            {"i", "crossfade_secs eq_bass eq_preset jam_aspect "
+                + "queue_index queue_repeat set_accent "
+                + "set_audio_quality set_buffer set_clip_quality "
+                + "set_crossfade_sec set_ctrl_hide set_decoder "
+                + "set_default_mode set_eq_preset set_player "
+                + "set_quality set_skin set_sub_default sleep_minutes "
+                + "sub_bg sub_color sub_pos"},
+            {"l", "queue_pos queue_updated_at spotify_token_at "
+                + "sub_offset yt_token_at"},
+            {"f", "jam_speed sub_size"},
+        };
+        for (String[] row : rows)
+            for (String k : row[1].split(" "))
+                if (!k.isEmpty())
+                    APPLY_ALLOW.put(k, row[0]);
+    }
+    // Prefixos dinamicos legitimos (perfil/fonte de TV/EQ).
+    static String applyAllowType(String k) {
+        String t = APPLY_ALLOW.get(k);
+        if (t != null) return t;
+        if (k.startsWith("taste_") && k.length() > 6
+                && k.length() <= 80) return "s";
+        if (k.startsWith("cine_finished_") && k.length() <= 80)
+            return "s";
+        if (k.startsWith("skip_intro_") && k.length() <= 120)
+            return "s";
+        if (k.startsWith("tv_src_") && k.length() <= 40) return "b";
+        if (k.startsWith("eq_custom_") && k.length() <= 20)
+            return "i";
+        return null;
+    }
+    // Origem do pacote aplicado: conta (segredos/addons da
+    // propria pessoa continuam), backup importado (segredo
+    // so com o toggle ligado), servidor proprio/LAN (sem
+    // segredo). guest_* e jam_src_* sao deviceKey: nunca
+    // entram por nenhuma origem.
+    static final int APPLY_ACCOUNT = 0, APPLY_IMPORT = 1,
+        APPLY_SERVER = 2;
+    boolean applySecretAllowed(int origin) {
+        if (origin == APPLY_ACCOUNT) return true;
+        if (origin == APPLY_IMPORT)
+            return a.prefs.getBoolean("backup_include_secrets",
+                false);
+        return false;
+    }
+
+    // ---------- segredos de terceiros cifrados nas prefs ----------
+    // Token guardado vira "enc1:" + AES/GCM do AndroidKeyStore
+    // (mesmo helper da sessao). Leitura migra o texto puro
+    // antigo na hora. Exportar (conta ou backup com toggle)
+    // decifra: o outro aparelho recebe o token utilizavel e
+    // cifra com a chave dele ao aplicar -- por isso a dica
+    // honesta nos Ajustes de que token sincroniza na conta.
+    static final Set<String> ENCRYPTED_KEYS = new HashSet<>();
+    static {
+        String[] ks = {"rd_token", "jelly_key", "plex_token",
+            "spotify_token", "spotify_refresh", "yt_token",
+            "yt_refresh", "yt_client_secret", "sync_token"};
+        for (String k : ks) ENCRYPTED_KEYS.add(k);
+    }
+    String secretPref(String key) {
+        String raw = "";
+        try { raw = a.prefs.getString(key, ""); }
+        catch (Exception e) { return ""; }
+        if (raw == null || raw.isEmpty()) return "";
+        if (raw.startsWith("enc1:")) return fbDecrypt(raw.substring(5));
+        // Migracao transparente: texto puro antigo cifra agora,
+        // sem carimbar sync (o valor logico nao mudou).
+        String enc = fbEncrypt(raw);
+        if (!enc.isEmpty()) {
+            boolean prev = applyingRemote;
+            applyingRemote = true;
+            try {
+                a.prefs.edit().putString(key, "enc1:" + enc).apply();
+            } finally { applyingRemote = prev; }
+        }
+        return raw;
+    }
+    void putSecretPref(SharedPreferences.Editor ed, String key,
+            String plain) {
+        if (plain == null || plain.isEmpty()) {
+            ed.putString(key, "");
+            return;
+        }
+        String enc = fbEncrypt(plain);
+        // Cifra falhou (KeyStore fora): guarda como veio pra
+        // nao quebrar a funcao; a proxima leitura tenta migrar.
+        ed.putString(key, enc.isEmpty() ? plain : "enc1:" + enc);
+    }
+    void saveSecretPref(String key, String plain) {
+        SharedPreferences.Editor ed = a.prefs.edit();
+        putSecretPref(ed, key, plain);
+        ed.apply();
+    }
+
     static final String[] UNION_KEYS = {"liked", "history",
         "jam_mylist", "jam_favorites", "tv_favorites"};
     void snapshotLists() {
@@ -800,6 +930,15 @@ class HubFeatures {
                 if (account && NEVER_ACCOUNT_KEYS.contains(k)) continue;
                 if (!includeSecrets && SECRET_KEYS.contains(k)) continue;
                 Object v = e.getValue();
+                if (ENCRYPTED_KEYS.contains(k) && v instanceof String) {
+                    String raw = (String) v;
+                    if (raw.startsWith("enc1:")) {
+                        String plain = fbDecrypt(raw.substring(5));
+                        if (plain.isEmpty() && raw.length() > 5)
+                            continue; // cifra de outro aparelho
+                        v = plain;
+                    }
+                }
                 JSONObject o = new JSONObject();
                 if (v instanceof String) { o.put("t", "s"); o.put("v", v); }
                 else if (v instanceof Boolean) { o.put("t", "b"); o.put("v", v); }
@@ -828,6 +967,9 @@ class HubFeatures {
         return root;
     }
     void applyData(JSONObject data, boolean replace) {
+        applyData(data, replace, APPLY_ACCOUNT);
+    }
+    void applyData(JSONObject data, boolean replace, int origin) {
         if (data == null) return;
         int skinBefore = a.prefs.getInt("set_skin", 0);
         int accentBefore = a.prefs.getInt("set_accent", 0);
@@ -839,7 +981,7 @@ class HubFeatures {
         String queueBefore = a.prefs.getString("queue_state", "")
             + a.prefs.getLong("queue_updated_at", 0);
         applyingRemote = true;
-        try { applyDataInner(data, replace); }
+        try { applyDataInner(data, replace, origin); }
         finally { applyingRemote = false; }
         snapshotLists();
         boolean profilesChanged = !profilesBefore.equals(
@@ -878,7 +1020,7 @@ class HubFeatures {
         else if (skinChanged || profilesChanged)
             a.redrawCurrentScreen();
     }
-    void applyDataInner(JSONObject data, boolean replace) {
+    void applyDataInner(JSONObject data, boolean replace, int origin) {
         SharedPreferences.Editor ed = a.prefs.edit();
         if (replace) {
             for (String k : new ArrayList<>(a.prefs.getAll().keySet())) {
@@ -886,27 +1028,63 @@ class HubFeatures {
                 // Backup sem segredos nao apaga addons/tokens/links
                 // pessoais que ja estao neste aparelho.
                 if (SECRET_KEYS.contains(k)) continue;
+                if (applyAllowType(k) == null) continue;
                 ed.remove(k);
             }
         }
+        boolean secretsOk = applySecretAllowed(origin);
         Iterator<String> it = data.keys();
         while (it.hasNext()) {
             String k = it.next();
             if (deviceKey(k)) continue;
+            String want = applyAllowType(k);
+            if (want == null) continue;
+            if (SECRET_KEYS.contains(k) && !secretsOk) continue;
             JSONObject o = data.optJSONObject(k);
             if (o == null) continue;
             String t = o.optString("t");
+            if (!want.equals(t)) continue; // tipo errado: ignora
+            Object v = o.opt("v");
             try {
-                if (t.equals("s")) ed.putString(k, o.optString("v"));
-                else if (t.equals("b")) ed.putBoolean(k, o.optBoolean("v"));
-                else if (t.equals("i")) ed.putInt(k, o.optInt("v"));
-                else if (t.equals("l")) ed.putLong(k, o.optLong("v"));
-                else if (t.equals("f")) ed.putFloat(k, (float) o.optDouble("v"));
-                else if (t.equals("set")) {
-                    Set<String> s = new HashSet<>();
+                if (t.equals("s")) {
+                    if (!(v instanceof String)) continue;
+                    String sv = (String) v;
+                    if (sv.length() > 8 * 1024 * 1024) continue;
+                    if (ENCRYPTED_KEYS.contains(k)) {
+                        // Cifra de outro aparelho nao abre aqui:
+                        // nao sobrescreve o token bom local.
+                        if (sv.startsWith("enc1:")) continue;
+                        putSecretPref(ed, k, sv);
+                    } else ed.putString(k, sv);
+                } else if (t.equals("b")) {
+                    if (!(v instanceof Boolean)) continue;
+                    ed.putBoolean(k, (Boolean) v);
+                } else if (t.equals("i")) {
+                    if (!(v instanceof Number)) continue;
+                    long lv = ((Number) v).longValue();
+                    if (lv < Integer.MIN_VALUE
+                            || lv > Integer.MAX_VALUE) continue;
+                    ed.putInt(k, (int) lv);
+                } else if (t.equals("l")) {
+                    if (!(v instanceof Number)) continue;
+                    ed.putLong(k, ((Number) v).longValue());
+                } else if (t.equals("f")) {
+                    if (!(v instanceof Number)) continue;
+                    double dv = ((Number) v).doubleValue();
+                    if (Double.isNaN(dv) || Double.isInfinite(dv))
+                        continue;
+                    ed.putFloat(k, (float) dv);
+                } else if (t.equals("set")) {
                     JSONArray arr = o.optJSONArray("v");
-                    if (arr != null) for (int i = 0; i < arr.length(); i++) s.add(arr.optString(i));
-                    ed.putStringSet(k, s);
+                    if (arr == null || arr.length() > 1000) continue;
+                    Set<String> set = new HashSet<>();
+                    for (int i = 0; i < arr.length(); i++) {
+                        Object x = arr.opt(i);
+                        if (x instanceof String
+                                && ((String) x).length() <= 4096)
+                            set.add((String) x);
+                    }
+                    ed.putStringSet(k, set);
                 }
             } catch (Exception ignored) {}
         }
@@ -1695,20 +1873,15 @@ class HubFeatures {
     Resp http(String url, String method, String body, String contentType,
               Map<String, String> headers) {
         Resp r = new Resp();
+        HttpURLConnection c = null;
         try {
-            HttpURLConnection c = (HttpURLConnection) new URL(NetGuard.secure(url)).openConnection();
-            c.setConnectTimeout(10000); c.setReadTimeout(30000);
-            c.setRequestMethod(method);
-            c.setRequestProperty("User-Agent", "LilHub/2.15");
-            c.setRequestProperty("Accept", "application/json");
-            if (headers != null) for (Map.Entry<String, String> e : headers.entrySet())
-                c.setRequestProperty(e.getKey(), e.getValue());
-            if (body != null) {
-                c.setDoOutput(true);
-                if (contentType != null) c.setRequestProperty("Content-Type", contentType);
-                OutputStream os = c.getOutputStream();
-                os.write(body.getBytes("UTF-8")); os.close();
-            }
+            // Redirect manual: https->http com credencial e
+            // recusado; trocar de host derruba Authorization/
+            // Cookie (NetGuard.openFollowing).
+            c = NetGuard.openFollowing(url, method, headers,
+                body == null ? null : body.getBytes("UTF-8"),
+                contentType, "LilHub/2.15", "application/json",
+                10000, 30000);
             r.code = c.getResponseCode();
             InputStream in = r.code >= 400 ? c.getErrorStream() : c.getInputStream();
             if (in != null) {
@@ -1725,6 +1898,7 @@ class HubFeatures {
                 br.close(); r.body = sb.toString();
             }
         } catch (Exception e) { r.code = -1; r.body = String.valueOf(e.getMessage()); }
+        finally { if (c != null) c.disconnect(); }
         return r;
     }
     String form(Map<String, String> m) {
@@ -1782,7 +1956,7 @@ class HubFeatures {
                             "POST", body.toString(), "application/json", null);
                         JSONObject o = new JSONObject(r.body);
                         if ((r.code == 200 || r.code == 201) && !o.optString("token").isEmpty()) {
-                            a.prefs.edit().putString("sync_token", o.optString("token")).apply();
+                            saveSecretPref("sync_token", o.optString("token"));
                             toast(register ? "Conta criada. Guardando suas coisas…" : "Bem-vindo de volta!");
                             syncNow(true);
                         } else toast("Não deu: " + o.optString("error", "servidor respondeu " + r.code));
@@ -1795,7 +1969,7 @@ class HubFeatures {
     }
     void syncNow(final boolean announce) {
         final String base = syncBase();
-        final String token = a.prefs.getString("sync_token", "");
+        final String token = secretPref("sync_token");
         if (base.isEmpty() || token.isEmpty()) {
             if (announce) toast("Entre na conta e configure o servidor para sincronizar.");
             return;
@@ -1813,7 +1987,7 @@ class HubFeatures {
                 JSONObject merged = remoteData == null ? local
                     : mergeData(local, remoteData, remoteAt > localAt);
                 final JSONObject fMerged = merged;
-                a.ui.post(new Runnable() { public void run() { applyData(fMerged, false); }});
+                a.ui.post(new Runnable() { public void run() { applyData(fMerged, false, APPLY_SERVER); }});
                 JSONObject put = new JSONObject();
                 put.put("data", merged);
                 Resp p = http(base + "/sync", "PUT", put.toString(),
@@ -2262,6 +2436,7 @@ class HubFeatures {
             if ("login".equals(a.overlayKind)
                     || "loginGate".equals(a.overlayKind)
                     || "googleQr".equals(a.overlayKind)
+                    || "qrConfirm".equals(a.overlayKind)
                     || "qrLogin".equals(a.overlayKind)) a.closeOverlay();
             if (!pendingQrUri.isEmpty() && firebaseLogged()) {
                 String u = pendingQrUri; pendingQrUri = "";
@@ -2443,6 +2618,7 @@ class HubFeatures {
             qrSession = b64Url(sid);
             qrKey = b64Url(key);
             qrExpiresAt = System.currentTimeMillis() + 5 * 60 * 1000L;
+            qrAttempts = 0; pendingQrSession = null;
             final int gen = ++qrGeneration;
             startLanServer();
             String name = deviceDisplayName();
@@ -2456,8 +2632,8 @@ class HubFeatures {
                 "Abra a câmera do celular, aponte para o código "
                 + "e aprove a entrada neste aparelho.",
                 link, a.s(430));
-            final TextView confirm = a.tv("Confira no celular: "
-                + qrConfirmCode(qrSession), 16, MainActivity.GREEN, true);
+            final TextView confirm = a.tv("Digite no celular o código: "
+                + qrConfirmCode(qrSession), 18, MainActivity.GREEN, true);
             confirm.setGravity(Gravity.CENTER);
             panel.addView(confirm, a.lpM(-1, -2, 0, 26, 0, 8));
             final TextView wait = a.tv("Esperando o celular… vale por 5 minutos. "
@@ -2497,12 +2673,15 @@ class HubFeatures {
     void cancelQrLogin() {
         qrGeneration++;
         qrSession = ""; qrKey = ""; qrExpiresAt = 0;
+        qrAttempts = 0; pendingQrSession = null;
+        pendingQrProvider = "";
         stopLanServer();
     }
     void stopLanServer() {
         serverOn = false;
         try { if (server != null) server.close(); } catch (Exception ignored) {}
         server = null;
+        if (lanPool != null) { lanPool.shutdownNow(); lanPool = null; }
     }
     byte[] b64UrlDecode(String s) {
         String b = s.replace('-', '+').replace('_', '/');
@@ -2530,9 +2709,22 @@ class HubFeatures {
             android.util.Base64.NO_WRAP)), "UTF-8");
     }
     boolean isPrivateIpv4(String ip) {
+        // So IPv4 numerico literal privado: nome, forma curta,
+        // hex ou zero a esquerda nao passam (a sessao nao vai
+        // pra endereco disfarcado).
+        return NetGuard.isPrivateIpv4Literal(ip);
+    }
+    boolean qrParamSizeOk(String v, int bytes) {
         try {
-            InetAddress addr = InetAddress.getByName(ip);
-            return addr instanceof Inet4Address && addr.isSiteLocalAddress();
+            if (v == null || v.isEmpty()) return false;
+            for (int i = 0; i < v.length(); i++) {
+                char c = v.charAt(i);
+                boolean ok = (c >= 'A' && c <= 'Z')
+                    || (c >= 'a' && c <= 'z')
+                    || (c >= '0' && c <= '9') || c == '-' || c == '_';
+                if (!ok) return false;
+            }
+            return b64UrlDecode(v).length == bytes;
         } catch (Exception e) { return false; }
     }
     // Celular: escaneou o QR da TV -> janelinha de aprovacao.
@@ -2540,14 +2732,20 @@ class HubFeatures {
         final String ip = nz(uri.getQueryParameter("ip"));
         final String session = nz(uri.getQueryParameter("s"));
         final String key = nz(uri.getQueryParameter("k"));
-        String name = nz(uri.getQueryParameter("name"));
+        String name = nz(uri.getQueryParameter("name"))
+            .replaceAll("[\\p{Cntrl}]", " ").trim();
         if (name.isEmpty()) name = "outro aparelho";
         if (name.length() > 40) name = name.substring(0, 40);
         long exp = 0;
         try { exp = Long.parseLong(nz(uri.getQueryParameter("exp"))); }
         catch (Exception ignored) {}
-        if (session.isEmpty() || key.isEmpty() || !isPrivateIpv4(ip)
-                || exp < System.currentTimeMillis()) {
+        String port = nz(uri.getQueryParameter("port"));
+        long nowMs = System.currentTimeMillis();
+        if (!qrParamSizeOk(session, 16) || !qrParamSizeOk(key, 32)
+                || !isPrivateIpv4(ip)
+                || (!port.isEmpty() && !port.equals(
+                    String.valueOf(LAN_PORT)))
+                || exp < nowMs || exp > nowMs + 15 * 60 * 1000L) {
             toast("Esse código já venceu. Gere outro na TV.");
             return;
         }
@@ -2570,10 +2768,21 @@ class HubFeatures {
             15, MainActivity.MUT, false);
         sub.setGravity(Gravity.CENTER);
         panel.addView(sub, a.lpM(-1, -2, 0, 0, 0, 14));
-        TextView confirm = a.tv("Confira na TV: " + qrConfirmCode(session),
-            16, MainActivity.GREEN, true);
+        TextView dest = a.tv("Aparelho: " + fName + " · IP " + ip,
+            14, MainActivity.MUT, false);
+        dest.setGravity(Gravity.CENTER);
+        panel.addView(dest, a.lpM(-1, -2, 0, 0, 0, 18));
+        TextView confirm = a.tv(
+            "Digite o código de 4 dígitos que aparece na TV:",
+            15, MainActivity.TXT, true);
         confirm.setGravity(Gravity.CENTER);
-        panel.addView(confirm, a.lpM(-1, -2, 0, 0, 0, 30));
+        panel.addView(confirm, a.lpM(-1, -2, 0, 0, 0, 10));
+        final EditText codeEt = loginField("0000", false);
+        codeEt.setInputType(InputType.TYPE_CLASS_NUMBER);
+        codeEt.setGravity(Gravity.CENTER);
+        codeEt.setFilters(new android.text.InputFilter[]{
+            new android.text.InputFilter.LengthFilter(4)});
+        panel.addView(codeEt, a.lpM(-1, -2, 0, 0, 0, 26));
         LinearLayout row = a.row();
         row.setGravity(Gravity.CENTER);
         TextView no = a.tv("Agora não", 16, MainActivity.TXT, true);
@@ -2597,6 +2806,13 @@ class HubFeatures {
         a.focusable(yes, MainActivity.GREEN, 40);
         yes.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
+                String typed = codeEt.getText().toString().trim();
+                if (!typed.equals(qrConfirmCode(session))) {
+                    toast("Código não confere. Veja os 4 dígitos "
+                        + "na tela da TV e digite de novo.");
+                    codeEt.requestFocus();
+                    return;
+                }
                 if (!firebaseLogged()) {
                     pendingQrUri = uri.toString();
                     showLoginModal(false);
@@ -2608,7 +2824,9 @@ class HubFeatures {
         panel.addView(row);
         a.overlayKind = "qrApprove";
         a.showOverlay(qrFrame(panel));
-        a.ui.post(new Runnable() { public void run() { yes.requestFocus(); }});
+        a.ui.post(new Runnable() { public void run() {
+            codeEt.requestFocus();
+        }});
     }
     void approveQrLogin(final String ip, final String session,
             final String key, final String name) {
@@ -2639,7 +2857,8 @@ class HubFeatures {
                     a.ui.post(new Runnable() { public void run() {
                         if ("qrApprove".equals(a.overlayKind)) a.closeOverlay();
                     }});
-                    toast("Pronto! " + name + " entrou na sua conta.");
+                    toast("Confira na TV e aperte OK no controle "
+                        + "para concluir a entrada.");
                 } else {
                     toast("Não consegui entrar em " + name
                         + ". Mesmo Wi-Fi e código ainda na tela?");
@@ -2650,38 +2869,135 @@ class HubFeatures {
             }
         }});
     }
-    // TV: recebe a aprovacao do celular (rota /qr-login da rede local).
+    // TV: recebe a aprovacao do celular (rota /qr-login da
+    // rede local). NAO aplica direto: mostra o e-mail recebido
+    // e so entra depois do OK no controle (quem esta na frente
+    // da TV confirma que e a conta dele).
     boolean handleQrLogin(String bodyJson) {
         try {
             if (qrSession.isEmpty()
-                    || System.currentTimeMillis() > qrExpiresAt) return false;
-            JSONObject body = new JSONObject(bodyJson);
-            if (!qrSession.equals(body.optString("s"))) return false;
-            String plain = qrDecrypt(body.optString("data"), qrKey);
-            JSONObject payload = new JSONObject(plain);
-            if (payload.optString("uid").isEmpty()
-                    || payload.optString("refreshToken").isEmpty())
+                    || System.currentTimeMillis() > qrExpiresAt)
                 return false;
-            // Uso unico: fecha a sessao antes de aplicar.
+            JSONObject body = new JSONObject(bodyJson);
+            String sent = body.optString("s");
+            boolean same = sent.length() == qrSession.length()
+                && MessageDigest.isEqual(sent.getBytes("UTF-8"),
+                    qrSession.getBytes("UTF-8"));
+            if (!same) { qrBadAttempt(); return false; }
+            String data = body.optString("data");
+            if (data.isEmpty() || data.length() > 16384) {
+                qrBadAttempt(); return false;
+            }
+            String plain = qrDecrypt(data, qrKey);
+            JSONObject payload = new JSONObject(plain);
+            String uid = payload.optString("uid");
+            String email = payload.optString("email");
+            String refresh = payload.optString("refreshToken");
+            String idToken = payload.optString("idToken");
+            if (uid.isEmpty() || uid.length() > 128
+                    || refresh.isEmpty() || refresh.length() > 4096
+                    || idToken.length() > 8192
+                    || email.length() > 254
+                    || (!email.isEmpty() && !email.contains("@")))
+                { qrBadAttempt(); return false; }
+            // Uso unico: fecha a sessao antes de confirmar.
             qrGeneration++;
             qrSession = ""; qrKey = ""; qrExpiresAt = 0;
             JSONObject session = new JSONObject();
-            session.put("localId", payload.optString("uid"));
-            session.put("email", payload.optString("email"));
-            session.put("idToken", payload.optString("idToken"));
-            session.put("refreshToken", payload.optString("refreshToken"));
-            session.put("expiresIn", payload.optLong("expiresIn", 3600));
-            firebaseSaveSession(session,
-                payload.optString("provider", "password"));
+            session.put("localId", uid);
+            session.put("email", email);
+            session.put("idToken", idToken);
+            session.put("refreshToken", refresh);
+            long expIn = payload.optLong("expiresIn", 3600);
+            session.put("expiresIn",
+                Math.max(60, Math.min(86400, expIn)));
+            pendingQrSession = session;
+            String prov = payload.optString("provider", "password");
+            pendingQrProvider = prov.length() <= 32 ? prov
+                : "password";
+            final String fEmail = email;
             a.ui.post(new Runnable() { public void run() {
                 stopLanServer();
+                showQrConfirmModal(fEmail);
+            }});
+            return true;
+        } catch (Exception e) { qrBadAttempt(); return false; }
+    }
+    void qrBadAttempt() {
+        if (++qrAttempts >= 5) {
+            cancelQrLogin();
+            a.ui.post(new Runnable() { public void run() {
+                if ("qrLogin".equals(a.overlayKind)) {
+                    a.closeOverlay();
+                    toast("Muitas tentativas. Gere um código novo.");
+                    showLoginModal(false);
+                }
+            }});
+        }
+    }
+    void showQrConfirmModal(String email) {
+        LinearLayout panel = a.col();
+        panel.setBackground(a.settingsGrad(MainActivity.CARD2,
+            MainActivity.BG, 26));
+        if (a.PHONE) a.pad(panel, 40, 34, 40, 36);
+        else a.pad(panel, 54, 40, 54, 44);
+        panel.setGravity(Gravity.CENTER_HORIZONTAL);
+        TextView t = a.tv("Entrar neste aparelho?", 26,
+            MainActivity.TXT, true);
+        t.setGravity(Gravity.CENTER);
+        panel.addView(t, a.lpM(-1, -2, 0, 0, 0, 14));
+        TextView sub = a.tv("O celular aprovou a conta"
+            + (email == null || email.isEmpty() ? ""
+                : " " + email)
+            + ". Aperte OK no controle para entrar aqui.",
+            15, MainActivity.MUT, false);
+        sub.setGravity(Gravity.CENTER);
+        panel.addView(sub, a.lpM(-1, -2, 0, 0, 0, 30));
+        LinearLayout row = a.row();
+        row.setGravity(Gravity.CENTER);
+        TextView no = a.tv("Não fui eu", 16, MainActivity.TXT, true);
+        no.setGravity(Gravity.CENTER);
+        a.pad(no, 36, 16, 36, 16);
+        no.setBackground(a.roundStroke(0x2EFFFFFF, 40,
+            0x33FFFFFF, 2));
+        a.focusable(no, MainActivity.CARD2, 40);
+        no.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                pendingQrSession = null; pendingQrProvider = "";
+                toast("Entrada recusada neste aparelho.");
+                if (loginGateActive && loginRequired())
+                    showLoginModal(false);
+                else a.closeOverlay();
+            } });
+        row.addView(no, a.lpM(-2, -2, 0, 0, 18, 0));
+        TextView yes = a.tv("Entrar", 16,
+            android.graphics.Color.BLACK, true);
+        yes.setGravity(Gravity.CENTER);
+        a.pad(yes, 44, 16, 44, 16);
+        yes.setBackground(a.settingsGrad(MainActivity.GREEN,
+            0xFF0E9F6E, 40));
+        a.focusable(yes, MainActivity.GREEN, 40);
+        yes.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                JSONObject session = pendingQrSession;
+                String prov = pendingQrProvider;
+                pendingQrSession = null; pendingQrProvider = "";
+                if (session == null) {
+                    showLoginModal(false); return;
+                }
+                firebaseSaveSession(session, prov);
                 toast("Bem-vindo de volta!");
                 closeLoginModal();
                 firebaseSyncNow(true);
                 refreshSettings();
-            }});
-            return true;
-        } catch (Exception e) { return false; }
+            } });
+        row.addView(yes);
+        panel.addView(row);
+        a.overlayKind = "qrConfirm";
+        a.showOverlay(qrFrame(panel));
+        a.ui.post(new Runnable() { public void run() {
+            yes.requestFocus();
+        }});
     }
 
     void firebaseEmailAuthWith(final String email, final String pass,
@@ -2756,6 +3072,16 @@ class HubFeatures {
     // no fim, o id_token pra entrar no Firebase. Sem servidor
     // configurado, Google fica em manutencao: e-mail e convidado
     // funcionam, e quem ja esta logado continua logado.
+    boolean isGoogleDeviceUrl(String url) {
+        try {
+            java.net.URL u = new java.net.URL(url);
+            String host = u.getHost().toLowerCase(Locale.ROOT);
+            return "https".equalsIgnoreCase(u.getProtocol())
+                && (host.equals("google.com")
+                    || host.equals("www.google.com"))
+                && u.getPath().startsWith("/device");
+        } catch (Exception e) { return false; }
+    }
     void firebaseGoogleAuth() {
         if (!firebaseConfigured()) { toast("O login ainda não está liberado nesta versão."); return; }
         // Apaga qualquer copia antiga do segredo que tenha ficado
@@ -2777,11 +3103,18 @@ class HubFeatures {
                 JSONObject o = new JSONObject(r.body);
                 final String session = o.optString("session");
                 final String userCode = o.optString("userCode");
-                final String qrLink = o.optString("url",
+                String rawLink = o.optString("url",
                     "https://www.google.com/device");
-                final int interval = Math.max(5, o.optInt("interval", 5));
+                // Broker comprometido nao manda a pessoa pra
+                // pagina falsa: so google.com/device (https).
+                final String qrLink = isGoogleDeviceUrl(rawLink)
+                    ? rawLink : "https://www.google.com/device";
+                final int interval = Math.max(5,
+                    Math.min(60, o.optInt("interval", 5)));
                 final long deadline = System.currentTimeMillis()
-                    + Math.max(120, o.optInt("expiresIn", 1800)) * 1000L;
+                    + Math.max(120,
+                        Math.min(1800, o.optInt("expiresIn", 1800)))
+                        * 1000L;
                 if (session.isEmpty() || userCode.isEmpty()) {
                     toast("Não consegui abrir o login do Google. Tente de novo.");
                     return;
@@ -3144,6 +3477,11 @@ class HubFeatures {
         a.queue.clear(); a.qIndex = -1; a.setNowKind(""); a.nowItem = null;
         a.likedIdCache = null;
         a.tvAll = null;
+        // Caches em memoria com dado da conta nao sobrevivem
+        // ao logout (capa/avatar/fonte/clipe/busca).
+        try { a.clearAccountCaches(); } catch (Exception ignored) {}
+        lastKnownLists.clear();
+        epgProgrammes = null; epgChannelNames = null;
         deleteDir(new File(a.getExternalFilesDir(null), "filmes"));
         deleteDir(new File(a.getExternalFilesDir(null), "musicas"));
     }
@@ -3182,21 +3520,45 @@ class HubFeatures {
         } catch (Exception ignored) {}
         return "";
     }
+    // Servidor local SO durante o login por QR: duas rotas
+    // (/qr-login e /health). As rotas legadas /sync e /remote
+    // foram removidas -- pareamento/sync local nao tem mais
+    // interface e nao fica escutando na rede. Executor
+    // limitado, teto de header/corpo e bind no IP da rede
+    // local (nao em todas as interfaces).
     void startLanServer() {
         if (serverOn) return;
         serverOn = true;
+        lanPool = new java.util.concurrent.ThreadPoolExecutor(
+            1, 4, 30, java.util.concurrent.TimeUnit.SECONDS,
+            new java.util.concurrent.ArrayBlockingQueue<Runnable>(8),
+            new java.util.concurrent.ThreadFactory() {
+                public Thread newThread(Runnable r) {
+                    Thread th = new Thread(r);
+                    th.setDaemon(true);
+                    return th;
+                }
+            });
         Thread t = new Thread(new Runnable() { public void run() {
             try {
-                server = new ServerSocket(LAN_PORT);
+                String ip = localIp();
+                server = ip.isEmpty()
+                    ? new ServerSocket(LAN_PORT, 8)
+                    : new ServerSocket(LAN_PORT, 8,
+                        InetAddress.getByName(ip));
                 while (serverOn) {
                     final Socket s = server.accept();
-                    Thread h = new Thread(new Runnable() { public void run() {
-                        handleLan(s);
-                    }});
-                    h.setDaemon(true); h.start();
+                    try {
+                        lanPool.execute(new Runnable() {
+                            public void run() { handleLan(s); }
+                        });
+                    } catch (Exception full) {
+                        try { s.close(); } catch (Exception ignored) {}
+                    }
                 }
             } catch (Exception e) {
-                android.util.Log.i("LilHub", "servidor local nao subiu: " + e.getMessage());
+                if (serverOn) android.util.Log.i("LilHub",
+                    "servidor local nao subiu");
             }
             serverOn = false;
         }});
@@ -3204,68 +3566,84 @@ class HubFeatures {
     }
     void handleLan(Socket s) {
         try {
-            s.setSoTimeout(15000);
-            BufferedReader br = new BufferedReader(
-                new InputStreamReader(s.getInputStream(), "UTF-8"));
-            String first = br.readLine();
-            if (first == null) { s.close(); return; }
-            String[] parts = first.split(" ");
+            s.setSoTimeout(10000);
+            InputStream raw = s.getInputStream();
+            // Header com teto: le byte a byte ate a linha vazia.
+            java.io.ByteArrayOutputStream head =
+                new java.io.ByteArrayOutputStream();
+            int matched = 0;
+            while (head.size() <= 16384) {
+                int b = raw.read();
+                if (b < 0) break;
+                head.write(b);
+                if ((matched == 0 || matched == 2) && b == '\r')
+                    matched++;
+                else if ((matched == 1 || matched == 3) && b == '\n')
+                    matched++;
+                else matched = b == '\r' ? 1 : 0;
+                if (matched == 4) break;
+            }
+            if (head.size() > 16384 || matched != 4) {
+                s.close(); return;
+            }
+            String[] lines = new String(head.toByteArray(), "UTF-8")
+                .split("\r\n");
+            if (lines.length == 0 || lines[0].length() > 2048) {
+                s.close(); return;
+            }
+            String[] parts = lines[0].split(" ");
             String method = parts.length > 0 ? parts[0] : "";
             String path = parts.length > 1 ? parts[1] : "/";
-            int len = 0; String line;
-            while ((line = br.readLine()) != null && !line.isEmpty()) {
-                if (line.toLowerCase(Locale.ROOT).startsWith("content-length:"))
-                    try { len = Integer.parseInt(line.substring(15).trim()); }
-                    catch (Exception ignored) {}
-            }
-            StringBuilder body = new StringBuilder();
-            if (len > 0 && len < 8 * 1024 * 1024) {
-                char[] buf = new char[8192]; int left = len;
-                while (left > 0) {
-                    int n = br.read(buf, 0, Math.min(buf.length, left));
-                    if (n < 0) break;
-                    body.append(buf, 0, n); left -= n;
-                }
+            if (path.length() > 2048) { s.close(); return; }
+            int len = 0;
+            for (int i = 1; i < lines.length; i++) {
+                if (lines[i].length() > 4096) { s.close(); return; }
+                if (lines[i].toLowerCase(Locale.ROOT)
+                        .startsWith("content-length:"))
+                    try {
+                        len = Integer.parseInt(
+                            lines[i].substring(15).trim());
+                    } catch (Exception e) { len = -1; }
             }
             String route = path.split("\\?")[0];
-            String code = queryParam(path, "code");
-            boolean okCode = ensurePairCode().equals(code);
             int status = 200; String out;
-            if (route.equals("/qr-login") && method.equals("POST")) {
-                if (handleQrLogin(body.toString())) out = "{\"ok\":true}";
-                else { status = 401; out = "{\"error\":\"codigo vencido\"}"; }
-            } else if (route.equals("/health")) {
+            if (route.equals("/health") && method.equals("GET")) {
                 out = "{\"ok\":true,\"app\":\"lilhub\",\"device\":\""
                     + (a.PHONE ? "celular" : "tv") + "\"}";
-            } else if (!okCode) {
-                status = 401; out = "{\"error\":\"codigo de pareamento invalido\"}";
-            } else if (route.equals("/sync") && method.equals("GET")) {
-                JSONObject o = new JSONObject();
-                o.put("data", exportData(false));
-                o.put("updatedAt", a.prefs.getLong("sync_updated_at", 0));
-                out = o.toString();
-            } else if (route.equals("/sync") && method.equals("POST")) {
-                JSONObject remote = new JSONObject(body.toString());
-                JSONObject remoteData = remote.optJSONObject("data");
-                if (remoteData != null) {
-                    final JSONObject merged = mergeData(exportData(false), remoteData, true);
-                    a.ui.post(new Runnable() { public void run() {
-                        applyData(merged, false);
-            toast("Sincronizado pela rede local");
-                    }});
-                    out = "{\"ok\":true}";
-                } else { status = 400; out = "{\"error\":\"sem data\"}"; }
-            } else if (route.equals("/remote") && method.equals("POST")) {
-                JSONObject o = new JSONObject(body.toString());
-                final String key = o.optString("key");
-                a.ui.post(new Runnable() { public void run() { remoteKey(key); }});
-                out = "{\"ok\":true}";
-            } else { status = 404; out = "{\"error\":\"rota nao encontrada\"}"; }
+            } else if (route.equals("/qr-login")
+                    && method.equals("POST")) {
+                if (len <= 0 || len > 32768) {
+                    status = 413;
+                    out = "{\"error\":\"corpo grande demais\"}";
+                } else {
+                    byte[] buf = new byte[len];
+                    int got = 0;
+                    while (got < len) {
+                        int n = raw.read(buf, got, len - got);
+                        if (n < 0) break;
+                        got += n;
+                    }
+                    String body = got == len
+                        ? new String(buf, "UTF-8") : "";
+                    if (!body.isEmpty() && handleQrLogin(body))
+                        out = "{\"ok\":true}";
+                    else {
+                        status = 401;
+                        out = "{\"error\":\"codigo vencido\"}";
+                    }
+                }
+            } else {
+                status = 404;
+                out = "{\"error\":\"rota nao encontrada\"}";
+            }
             OutputStream os = s.getOutputStream();
             byte[] bytes = out.getBytes("UTF-8");
-            String head = "HTTP/1.1 " + status + " OK\r\nContent-Type: application/json\r\n"
-                + "Content-Length: " + bytes.length + "\r\nConnection: close\r\n\r\n";
-            os.write(head.getBytes("UTF-8")); os.write(bytes); os.flush();
+            String respHead = "HTTP/1.1 " + status
+                + " OK\r\nContent-Type: application/json\r\n"
+                + "Content-Length: " + bytes.length
+                + "\r\nConnection: close\r\n\r\n";
+            os.write(respHead.getBytes("UTF-8"));
+            os.write(bytes); os.flush();
             s.close();
         } catch (Exception e) {
             try { s.close(); } catch (Exception ignored) {}
@@ -3334,7 +3712,7 @@ class HubFeatures {
                 JSONObject merged = mergeData(exportData(false),
                     remote.optJSONObject("data"), true);
                 final JSONObject fMerged = merged;
-                a.ui.post(new Runnable() { public void run() { applyData(fMerged, false); }});
+                a.ui.post(new Runnable() { public void run() { applyData(fMerged, false, APPLY_SERVER); }});
                 JSONObject put = new JSONObject(); put.put("data", merged);
                 Resp p = http(base + "/sync?code=" + code, "POST",
                     put.toString(), "application/json", null);
@@ -3426,11 +3804,15 @@ class HubFeatures {
         }
         try {
             byte[] rnd = new byte[32];
-            new SecureRandom().nextBytes(rnd);
+            SecureRandom sr = new SecureRandom();
+            sr.nextBytes(rnd);
             String verifier = b64Url(rnd);
             MessageDigest md = MessageDigest.getInstance("SHA-256");
             String challenge = b64Url(md.digest(verifier.getBytes("UTF-8")));
-            String state = b64Url(rnd).substring(0, 16);
+            // State independente do verifier, 32 bytes proprios.
+            byte[] stateRnd = new byte[32];
+            sr.nextBytes(stateRnd);
+            String state = b64Url(stateRnd);
             a.prefs.edit().putString("oauth_spotify_verifier", verifier)
                 .putString("oauth_spotify_state", state).apply();
             String url = "https://accounts.spotify.com/authorize?client_id=" + clientId
@@ -3454,12 +3836,27 @@ class HubFeatures {
             return;
         }
         if (loginRequired()) return;
+        // So o retorno do Spotify (host oauth) entra aqui.
+        if (!"oauth".equals(uri.getHost())) return;
         String code = uri.getQueryParameter("code");
         String state = uri.getQueryParameter("state");
+        String savedState = a.prefs.getString("oauth_spotify_state", "");
+        String savedVerifier =
+            a.prefs.getString("oauth_spotify_verifier", "");
+        // Uso unico: limpa state/verifier antes de qualquer
+        // caminho, certo ou errado.
+        a.prefs.edit().remove("oauth_spotify_state")
+            .remove("oauth_spotify_verifier").apply();
         if (code == null || code.isEmpty()) return;
-        if (!nz(state).equals(a.prefs.getString("oauth_spotify_state", ""))) {
+        if (savedState.isEmpty() || state == null || state.isEmpty()
+                || !MessageDigest.isEqual(
+                    state.getBytes(java.nio.charset.Charset
+                        .forName("UTF-8")),
+                    savedState.getBytes(java.nio.charset.Charset
+                        .forName("UTF-8")))) {
             toast("Retorno do Spotify não confere. Tente conectar de novo."); return;
         }
+        final String fVerifier = savedVerifier;
         final String fCode = code;
         toast("Conectando Spotify…");
         a.net.execute(new Runnable() { public void run() {
@@ -3468,17 +3865,19 @@ class HubFeatures {
             form.put("code", fCode);
             form.put("redirect_uri", "lilhub://oauth/spotify");
             form.put("client_id", a.prefs.getString("spotify_client_id", "").trim());
-            form.put("code_verifier", a.prefs.getString("oauth_spotify_verifier", ""));
+            form.put("code_verifier", fVerifier);
             Resp r = http("https://accounts.spotify.com/api/token", "POST",
                 form(form), "application/x-www-form-urlencoded", null);
             try {
                 JSONObject o = new JSONObject(r.body);
                 if (!o.optString("access_token").isEmpty()) {
-                    a.prefs.edit()
-                        .putString("spotify_token", o.optString("access_token"))
-                        .putString("spotify_refresh", o.optString("refresh_token"))
-                        .putLong("spotify_token_at", System.currentTimeMillis())
-                        .apply();
+                    SharedPreferences.Editor ed = a.prefs.edit();
+                    putSecretPref(ed, "spotify_token",
+                        o.optString("access_token"));
+                    putSecretPref(ed, "spotify_refresh",
+                        o.optString("refresh_token"));
+                    ed.putLong("spotify_token_at",
+                        System.currentTimeMillis()).apply();
           toast("Spotify conectado Importando biblioteca…");
                     importSpotifyLibrary();
                 } else toast("Spotify recusou: " + o.optString("error_description",
@@ -3490,9 +3889,9 @@ class HubFeatures {
     String spotifyToken() {
         // Token dura 1h; refresh com PKCE nao pede segredo.
         long at = a.prefs.getLong("spotify_token_at", 0);
-        String token = a.prefs.getString("spotify_token", "");
+        String token = secretPref("spotify_token");
         if (!token.isEmpty() && System.currentTimeMillis() - at < 50 * 60 * 1000) return token;
-        String refresh = a.prefs.getString("spotify_refresh", "");
+        String refresh = secretPref("spotify_refresh");
         if (refresh.isEmpty()) return token;
         Map<String, String> form = new HashMap<>();
         form.put("grant_type", "refresh_token");
@@ -3503,8 +3902,11 @@ class HubFeatures {
         try {
             JSONObject o = new JSONObject(r.body);
             if (!o.optString("access_token").isEmpty()) {
-                a.prefs.edit().putString("spotify_token", o.optString("access_token"))
-                    .putLong("spotify_token_at", System.currentTimeMillis()).apply();
+                SharedPreferences.Editor ed = a.prefs.edit();
+                putSecretPref(ed, "spotify_token",
+                    o.optString("access_token"));
+                ed.putLong("spotify_token_at",
+                    System.currentTimeMillis()).apply();
                 return o.optString("access_token");
             }
         } catch (Exception ignored) {}
@@ -3520,7 +3922,10 @@ class HubFeatures {
                 // Curtidas
                 List<String[]> liked = new ArrayList<>();
                 String next = "https://api.spotify.com/v1/me/tracks?limit=50";
-                while (next != null && !next.isEmpty() && liked.size() < 200) {
+                while (next != null && !next.isEmpty() && liked.size() < 200
+                        && "api.spotify.com".equals(
+                            NetGuard.hostOfUrl(next))
+                        && NetGuard.schemeOf(next).equals("https")) {
                     Resp r = http(next, "GET", null, null, bearer(token));
                     if (r.code != 200) break;
                     JSONObject o = new JSONObject(r.body);
@@ -3552,7 +3957,11 @@ class HubFeatures {
                         List<String[]> pairs = new ArrayList<>();
                         String n2 = "https://api.spotify.com/v1/playlists/" + pid
                             + "/tracks?limit=100";
-                        while (n2 != null && !n2.isEmpty() && pairs.size() < 200) {
+                        while (n2 != null && !n2.isEmpty() && pairs.size() < 200
+                                && "api.spotify.com".equals(
+                                    NetGuard.hostOfUrl(n2))
+                                && NetGuard.schemeOf(n2)
+                                    .equals("https")) {
                             Resp rt = http(n2, "GET", null, null, bearer(token));
                             if (rt.code != 200) break;
                             JSONObject ot = new JSONObject(rt.body);
@@ -3590,7 +3999,7 @@ class HubFeatures {
     }
     void connectYoutube() {
         final String clientId = a.prefs.getString("yt_client_id", "").trim();
-        final String clientSecret = a.prefs.getString("yt_client_secret", "").trim();
+        final String clientSecret = secretPref("yt_client_secret").trim();
         if (clientId.isEmpty() || clientSecret.isEmpty()) {
             toast("Configure Client ID e Secret do seu app Google (TVs e dispositivos).");
             return;
@@ -3606,8 +4015,11 @@ class HubFeatures {
                 JSONObject o = new JSONObject(r.body);
                 final String deviceCode = o.optString("device_code");
                 final String userCode = o.optString("user_code");
-                final String verify = o.optString("verification_url", "https://www.google.com/device");
-                final int interval = Math.max(5, o.optInt("interval", 5));
+                String rawVerify = o.optString("verification_url", "https://www.google.com/device");
+                final String verify = isGoogleDeviceUrl(rawVerify)
+                    ? rawVerify : "https://www.google.com/device";
+                final int interval = Math.max(5,
+                    Math.min(60, o.optInt("interval", 5)));
                 if (deviceCode.isEmpty()) {
                     toast("Não consegui abrir o login do Google. Tente de novo.");
                     return;
@@ -3631,11 +4043,13 @@ class HubFeatures {
                         form(tf), "application/x-www-form-urlencoded", null);
                     JSONObject to = new JSONObject(tr.body);
                     if (!to.optString("access_token").isEmpty()) {
-                        a.prefs.edit()
-                            .putString("yt_token", to.optString("access_token"))
-                            .putString("yt_refresh", to.optString("refresh_token"))
-                            .putLong("yt_token_at", System.currentTimeMillis())
-                            .apply();
+                        SharedPreferences.Editor ed = a.prefs.edit();
+                        putSecretPref(ed, "yt_token",
+                            to.optString("access_token"));
+                        putSecretPref(ed, "yt_refresh",
+                            to.optString("refresh_token"));
+                        ed.putLong("yt_token_at",
+                            System.currentTimeMillis()).apply();
             toast("YouTube conectado Importando biblioteca…");
                         importYoutubeLibrary();
                         refreshSettings();
@@ -3654,13 +4068,13 @@ class HubFeatures {
     }
     String youtubeToken() {
         long at = a.prefs.getLong("yt_token_at", 0);
-        String token = a.prefs.getString("yt_token", "");
+        String token = secretPref("yt_token");
         if (!token.isEmpty() && System.currentTimeMillis() - at < 50 * 60 * 1000) return token;
-        String refresh = a.prefs.getString("yt_refresh", "");
+        String refresh = secretPref("yt_refresh");
         if (refresh.isEmpty()) return token;
         Map<String, String> form = new HashMap<>();
         form.put("client_id", a.prefs.getString("yt_client_id", "").trim());
-        form.put("client_secret", a.prefs.getString("yt_client_secret", "").trim());
+        form.put("client_secret", secretPref("yt_client_secret").trim());
         form.put("refresh_token", refresh);
         form.put("grant_type", "refresh_token");
         Resp r = http("https://oauth2.googleapis.com/token", "POST",
@@ -3668,8 +4082,11 @@ class HubFeatures {
         try {
             JSONObject o = new JSONObject(r.body);
             if (!o.optString("access_token").isEmpty()) {
-                a.prefs.edit().putString("yt_token", o.optString("access_token"))
-                    .putLong("yt_token_at", System.currentTimeMillis()).apply();
+                SharedPreferences.Editor ed = a.prefs.edit();
+                putSecretPref(ed, "yt_token",
+                    o.optString("access_token"));
+                ed.putLong("yt_token_at",
+                    System.currentTimeMillis()).apply();
                 return o.optString("access_token");
             }
         } catch (Exception ignored) {}
@@ -3991,7 +4408,8 @@ class HubFeatures {
         java.util.Set<String> seen = new java.util.HashSet<>();
         for (MainActivity.CineSource c : candidates) {
             String low = nz(c.url).toLowerCase(Locale.ROOT);
-            if (low.isEmpty() || low.contains(".m3u8")
+            if (!NetGuard.isHttpUrl(c.url)
+                    || low.contains(".m3u8")
                     || low.contains("/m3u8/") || low.contains("master.txt"))
                 continue;
             if (seen.add(c.url)) list.add(c);
@@ -4013,9 +4431,7 @@ class HubFeatures {
             for (int i = 0; i < list.size(); i++) {
                 MainActivity.CineSource c = list.get(i);
                 try {
-                    android.util.Log.i("LilHub", "download tentativa "
-                        + (i + 1) + "/" + list.size() + " fonte="
-                        + nz(c.origin) + " " + nz(c.name));
+                    android.util.Log.i("LilHub", "download tentativa " + (i + 1) + "/" + list.size() + " fonte=" + nz(c.origin));
                     saveMovieProgress(title, "", image, "downloading", 0, 0);
                     a.showDownloadProgress(title, 0);
                     long done = attemptDownload(title, c, image);
@@ -4027,8 +4443,7 @@ class HubFeatures {
                     return;
                 } catch (Exception e) {
                     last = e;
-                    android.util.Log.i("LilHub", "download fonte pulada ("
-                        + nz(c.origin) + " " + nz(c.name) + "): "
+                    android.util.Log.i("LilHub", "download fonte pulada (" + nz(c.origin) + "): "
                         + e.getMessage());
                 }
             }
@@ -4054,7 +4469,19 @@ class HubFeatures {
         else if (low.contains(".webm")) ext = ".webm";
         String safe = title.replaceAll("[^A-Za-z0-9 _-]", "_").trim();
         if (safe.isEmpty()) safe = "filme";
-        File out = new File(movieDir(), safe + ext);
+        if (safe.length() > 120) safe = safe.substring(0, 120).trim();
+        File dir = movieDir();
+        File out = new File(dir, safe + ext);
+        // Caminho canonico dentro da pasta de filmes, sempre.
+        if (!out.getCanonicalPath().startsWith(
+                dir.getCanonicalPath() + File.separator))
+            throw new Exception("caminho invalido");
+        // Teto: espaco livre menos reserva, no maximo 32 GB.
+        long free = dir.getUsableSpace();
+        long cap = Math.min(32L * 1024 * 1024 * 1024,
+            Math.max(0, free - 200L * 1024 * 1024));
+        if (cap < 1000000)
+            throw new Exception("sem espaco livre no aparelho");
         File tmp = new File(out.getAbsolutePath() + "."
             + System.nanoTime() + ".tmp");
         HttpURLConnection c = null;
@@ -4064,14 +4491,18 @@ class HubFeatures {
             // Segue redirect manual (inclusive http<->https): varias
             // fontes respondem 302 pra CDN e o automatico nao cruza.
             String cur = url;
+            Map<String, String> dlHeaders =
+                NetGuard.sanitizeAddonHeaders(src.headers);
             for (int hop = 0; hop < 6; hop++) {
+                if (!NetGuard.isHttpUrl(cur))
+                    throw new Exception("fonte com endereco invalido");
                 c = (HttpURLConnection) new URL(NetGuard.secure(cur)).openConnection();
                 c.setInstanceFollowRedirects(false);
                 c.setConnectTimeout(15000); c.setReadTimeout(45000);
                 c.setRequestProperty("User-Agent",
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36");
-                if (src.headers != null)
-                    for (Map.Entry<String, String> e : src.headers.entrySet())
+                if (dlHeaders != null)
+                    for (Map.Entry<String, String> e : dlHeaders.entrySet())
                         c.setRequestProperty(e.getKey(), e.getValue());
                 int code = c.getResponseCode();
                 if (code >= 300 && code < 400) {
@@ -4079,7 +4510,27 @@ class HubFeatures {
                     c.disconnect();
                     if (loc == null || loc.isEmpty())
                         throw new Exception("redirect sem destino");
-                    cur = new URL(NetGuard.secure(new URL(new URL(cur), loc).toString())).toString();
+                    String next = new URL(NetGuard.secure(
+                        new URL(new URL(cur), loc).toString()))
+                        .toString();
+                    if (!NetGuard.isHttpUrl(next))
+                        throw new Exception("redirect invalido");
+                    if (NetGuard.schemeOf(cur).equals("https")
+                            && NetGuard.schemeOf(next).equals("http")
+                            && NetGuard.hasSensitiveHeader(dlHeaders))
+                        throw new Exception("redirect rebaixaria");
+                    if (!NetGuard.hostOfUrl(cur).equals(
+                            NetGuard.hostOfUrl(next))
+                            && dlHeaders != null) {
+                        Map<String, String> kept = new HashMap<>();
+                        for (Map.Entry<String, String> e
+                                : dlHeaders.entrySet())
+                            if (!NetGuard.isSensitiveHeader(
+                                    e.getKey()))
+                                kept.put(e.getKey(), e.getValue());
+                        dlHeaders = kept;
+                    }
+                    cur = next;
                     continue;
                 }
                 if (code >= 400) throw new Exception("HTTP " + code);
@@ -4092,6 +4543,8 @@ class HubFeatures {
             long total = c.getContentLengthLong();
             if (total > 0 && total < 1000000)
                 throw new Exception("arquivo pequeno demais (" + total + ")");
+            if (total > cap)
+                throw new Exception("arquivo maior que o espaco livre");
             in = c.getInputStream();
             fos = new FileOutputStream(tmp);
             byte[] buf = new byte[131072]; int n; long done = 0; int lastPct = -1;
@@ -4105,6 +4558,9 @@ class HubFeatures {
                             || head.startsWith("{"))
                         throw new Exception("fonte nao e arquivo de video");
                 }
+                if (done + n > cap)
+                    throw new Exception(
+                        "download passou do teto de espaco");
                 fos.write(buf, 0, n); done += n;
                 if (total > 0) {
                     int pct = (int) (done * 100 / total);
@@ -4153,7 +4609,16 @@ class HubFeatures {
         if (!o.optString("state", "done").equals("done")) {
             toast("Ainda baixando: " + o.optInt("pct") + "%"); return;
         }
-        File f = new File(movieDir(), o.optString("file"));
+        File dir = movieDir();
+        File f = new File(dir, o.optString("file"));
+        try {
+            if (!f.getCanonicalPath().startsWith(
+                    dir.getCanonicalPath() + File.separator)) {
+                toast("Arquivo não está mais no aparelho."); return;
+            }
+        } catch (Exception e) {
+            toast("Arquivo não está mais no aparelho."); return;
+        }
         if (!f.exists()) { toast("Arquivo não está mais no aparelho."); return; }
         MainActivity.Item it = new MainActivity.Item();
         it.title = o.optString("title");
@@ -4175,6 +4640,28 @@ class HubFeatures {
 
     // ---------- backup exportar / importar (SAF) ----------
     void exportBackup() {
+        // Aviso ANTES de exportar com segredos: o arquivo vira
+        // a chave das contas da pessoa.
+        if (a.prefs.getBoolean("backup_include_secrets", false)) {
+            new AlertDialog.Builder(a,
+                    android.R.style.Theme_Material_Dialog_Alert)
+                .setTitle("Backup com tokens?")
+                .setMessage("Este arquivo vai conter seus tokens "
+                    + "(Real-Debrid, Jellyfin, Plex) e links de "
+                    + "addon em texto legível. Quem tiver o arquivo "
+                    + "usa suas contas. Guarde em lugar seguro e "
+                    + "não envie para ninguém.")
+                .setPositiveButton("Exportar assim mesmo",
+                    new DialogInterface.OnClickListener() {
+                        public void onClick(DialogInterface d, int w) {
+                            exportBackupNow();
+                        } })
+                .setNegativeButton("Cancelar", null).show();
+            return;
+        }
+        exportBackupNow();
+    }
+    void exportBackupNow() {
         try {
             Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
             i.addCategory(Intent.CATEGORY_OPENABLE);
@@ -4230,10 +4717,17 @@ class HubFeatures {
                             .setTitle("Importar backup?")
                             .setMessage("Substitui configurações, perfis, curtidas, "
                                 + "playlists e continuar pelos do arquivo. "
-                                + "Conta e pareamento deste aparelho ficam.")
+                                + "Conta e pareamento deste aparelho ficam. "
+                                + (a.prefs.getBoolean(
+                                        "backup_include_secrets", false)
+                                    ? "Tokens do arquivo também entram "
+                                        + "(opção ligada nos Ajustes)."
+                                    : "Tokens do arquivo NÃO entram "
+                                        + "(ligue \"Incluir tokens no "
+                                        + "backup\" para importar)."))
                             .setPositiveButton("Importar", new DialogInterface.OnClickListener() {
                                 public void onClick(DialogInterface d, int w) {
-                                    applyData(fData, true);
+                                    applyData(fData, true, APPLY_IMPORT);
                   toast("Backup importado");
                                     refreshSettings();
                                 }
@@ -4685,7 +5179,8 @@ class HubFeatures {
         a.addSettingsRow(page, a.toggleRow("set_backup_secrets",
             "Incluir tokens no backup", "backup_include_secrets",
             "Real-Debrid, Jellyfin, Plex e links de addon. Arquivo vira segredo: "
-            + "guarde com cuidado.", false));
+            + "guarde com cuidado. Na conta do Lil Hub esses tokens "
+            + "também sincronizam entre seus aparelhos.", false));
         a.addSettingsRow(page, action("set_backup_import", "Importar backup",
             "Importar", "Substitui os dados pelos do arquivo (conta/pareamento ficam).",
             new View.OnClickListener() { public void onClick(View v) { importBackup(); } }));

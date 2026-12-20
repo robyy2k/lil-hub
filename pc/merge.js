@@ -29,6 +29,71 @@
       || k === 'pluto_client_id' || k === 'sc_client_id'
       || k === 'epg_cache_at' || k === 'sleep_deadline';
   }
+  const BAD_KEYS = new Set(['__proto__', 'constructor',
+    'prototype']);
+  const ENTRY_TYPES = new Set(['s', 'b', 'i', 'l', 'f', 'set']);
+  /* Remove __proto__/constructor/prototype de qualquer nivel
+     de um JSON ja parseado (backup/sync sao entrada externa). */
+  function cleanDeep(v, depth) {
+    if (!v || typeof v !== 'object' || depth > 12) return v;
+    if (Array.isArray(v))
+      return v.map(x => cleanDeep(x, depth + 1));
+    const out = {};
+    Object.keys(v).forEach(k => {
+      if (!BAD_KEYS.has(k)) out[k] = cleanDeep(v[k], depth + 1);
+    });
+    return out;
+  }
+  function hasBadDeep(v, depth) {
+    if (!v || typeof v !== 'object' || depth > 12) return false;
+    if (Array.isArray(v))
+      return v.some(x => hasBadDeep(x, depth + 1));
+    return Object.keys(v).some(k => BAD_KEYS.has(k)
+      || hasBadDeep(v[k], depth + 1));
+  }
+  /* Barreira de entrada (import de backup e applyMerged do
+     sync): so entradas {t,v} bem formadas, chave saneada e
+     tamanho por entrada limitado. dropSecrets=true no backup
+     (arquivo de fora nao injeta token/addon); no sync da conta
+     os segredos sao da propria pessoa e precisam passar. */
+  function sanitizeEntries(data, opts) {
+    const dropSecrets = !!(opts && opts.dropSecrets);
+    const out = {};
+    if (!data || typeof data !== 'object' || Array.isArray(data))
+      return out;
+    Object.keys(data).slice(0, 2000).forEach(k => {
+      if (BAD_KEYS.has(k) || !k || k.length > 256
+          || /[\s\u0000-\u001f\u007f]/.test(k)) return;
+      if (dropSecrets && SECRET_KEYS.has(k)) return;
+      const e = data[k];
+      if (!e || typeof e !== 'object' || Array.isArray(e)
+          || !ENTRY_TYPES.has(e.t)) return;
+      let v = e.v;
+      if (e.t === 's') {
+        if (typeof v !== 'string' || v.length > 16 * 1024 * 1024)
+          return;
+        const head = v.trimStart().charAt(0);
+        if (head === '{' || head === '[') {
+          try {
+            const parsed = JSON.parse(v);
+            if (hasBadDeep(parsed, 0))
+              v = JSON.stringify(cleanDeep(parsed, 0));
+          } catch (err) { /* string comum, segue */ }
+        }
+      } else if (e.t === 'b') {
+        if (typeof v !== 'boolean') return;
+      } else if (e.t === 'set') {
+        if (!Array.isArray(v) || v.length > 10000
+            || v.some(x => typeof x !== 'string'
+              && typeof x !== 'number')) return;
+        v = v.slice();
+      } else if (typeof v !== 'number' || !Number.isFinite(v)) {
+        return;
+      }
+      out[k] = { t: e.t, v };
+    });
+    return out;
+  }
   const strEntry = v => ({ t: 's', v: typeof v === 'string' ? v : JSON.stringify(v) });
   function entryJson(data, key, fallback) {
     try {
@@ -49,10 +114,12 @@
     [lo, ro].forEach(src => {
       if (!src) return;
       Object.keys(src).forEach(k => {
+        if (BAD_KEYS.has(k)) return;
         const inner = src[k];
         if (!inner || typeof inner !== 'object') return;
         out[k] = out[k] || {};
         Object.keys(inner).forEach(id => {
+          if (BAD_KEYS.has(id)) return;
           if (Number(inner[id]) > (Number(out[k][id]) || 0))
             out[k][id] = Number(inner[id]);
         });
@@ -68,6 +135,7 @@
     [lo, ro].forEach(src => {
       if (!src) return;
       Object.keys(src).forEach(id => {
+        if (BAD_KEYS.has(id)) return;
         if (Number(src[id]) > (Number(out[id]) || 0))
           out[id] = Number(src[id]);
       });
@@ -107,6 +175,7 @@
     [lo, ro].forEach(src => {
       if (!src) return;
       Object.keys(src).forEach(name => {
+        if (BAD_KEYS.has(name)) return;
         const add = Array.isArray(src[name]) ? src[name] : [];
         if (!out[name]) { out[name] = add.slice(); return; }
         const seen = new Set(out[name].map(itemKey));
@@ -258,7 +327,8 @@
     [lo, ro].forEach(src => {
       if (!src || typeof src !== 'object') return;
       Object.keys(src).forEach(k => {
-        if (k !== 'profiles' && !(k in out)) out[k] = src[k];
+        if (!BAD_KEYS.has(k) && k !== 'profiles'
+            && !(k in out)) out[k] = src[k];
       });
     });
     const lProf = (lo && lo.profiles) || {};
@@ -267,6 +337,7 @@
     const profiles = {};
     new Set([...Object.keys(lProf), ...Object.keys(rProf)])
       .forEach(pid => {
+        if (BAD_KEYS.has(pid)) return;
         const lp = lProf[pid] || null;
         const rp = rProf[pid] || null;
         const seenMap = {};
@@ -274,6 +345,7 @@
           const seen = pr && pr.seen;
           if (!seen || typeof seen !== 'object') return;
           Object.keys(seen).forEach(id => {
+            if (BAD_KEYS.has(id)) return;
             const ts = Number(seen[id]) || 0;
             if (ts > (seenMap[id] || 0)) seenMap[id] = ts;
           });
@@ -299,7 +371,8 @@
         [lp, rp].forEach(pr => {
           if (!pr) return;
           Object.keys(pr).forEach(k => {
-            if (k !== 'seen' && !(k in profOut))
+            if (!BAD_KEYS.has(k) && k !== 'seen'
+                && !(k in profOut))
               profOut[k] = pr[k];
           });
         });
@@ -319,8 +392,12 @@
     const out = {};
     const base = remoteNewer ? local : remote;
     const top = remoteNewer ? remote : local;
-    Object.keys(base).forEach(k => { out[k] = base[k]; });
-    Object.keys(top).forEach(k => { out[k] = top[k]; });
+    Object.keys(base).forEach(k => {
+      if (!BAD_KEYS.has(k)) out[k] = base[k];
+    });
+    Object.keys(top).forEach(k => {
+      if (!BAD_KEYS.has(k)) out[k] = top[k];
+    });
     /* Chave generica vence quem mexeu por ultimo NAQUELA chave
        (lilhub_key_at), nao o pacote inteiro: mexer num addon no
        PC nao apaga token/config mexido no celular. */
@@ -328,7 +405,7 @@
     const keyAtR = entryJson(remote, 'lilhub_key_at', null) || {};
     new Set([...Object.keys(local), ...Object.keys(remote)])
       .forEach(k => {
-        if (k === 'lilhub_key_at') return;
+        if (k === 'lilhub_key_at' || BAD_KEYS.has(k)) return;
         const lt = Number(keyAtL[k]) || 0;
         const rt = Number(keyAtR[k]) || 0;
         if (lt === rt) return;
@@ -427,7 +504,7 @@
   function exportData(prefs, includeSecrets, account) {
     const data = {};
     Object.keys(prefs || {}).forEach(k => {
-      if (deviceKey(k)) return;
+      if (BAD_KEYS.has(k) || deviceKey(k)) return;
       if (account && NEVER_ACCOUNT_KEYS.has(k)) return;
       if (!includeSecrets && SECRET_KEYS.has(k)) return;
       const e = prefs[k];
@@ -438,7 +515,7 @@
   }
   const api = { UNION_KEYS, SECRET_KEYS, NEVER_ACCOUNT_KEYS,
     deviceKey, mergeData, exportData, itemKey, entryJson,
-    addonKey, mergeHeroSeen, fnv1a };
+    addonKey, mergeHeroSeen, fnv1a, sanitizeEntries };
   if (typeof module !== 'undefined' && module.exports)
     module.exports = api;
   root.LilMerge = api;

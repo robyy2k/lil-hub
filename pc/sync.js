@@ -265,7 +265,12 @@
     return account;
   }
   function exportAccount() { return M.exportData(prefs, true, true); }
-  function applyMerged(merged) {
+  function applyMerged(rawMerged) {
+    /* Mesma barreira do import de backup (formato das entradas
+       e __proto__/constructor/prototype em qualquer nivel). Os
+       segredos da conta (token/addons) passam: sao da propria
+       pessoa e o sync entre aparelhos depende deles. */
+    const merged = M.sanitizeEntries(rawMerged);
     const beforeList = profiles();
     const generic = p => !p || (!String(p.avatar || '').trim()
       && (!String(p.name || '').trim()
@@ -308,7 +313,7 @@
       const local = exportAccount();
       const localAt = get('fb_data_changed_at', 0);
       const merged = !remote || !remote.data ? local
-        : M.mergeData(local, remote.data,
+        : M.mergeData(local, M.sanitizeEntries(remote.data),
             !localWins && remote.updatedAt > localAt);
       if (!localWins) applyMerged(merged);
       const up = await window.lilhub.syncUpload(merged);

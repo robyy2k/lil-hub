@@ -125,12 +125,41 @@ public class PoToken {
                     webView.getSettings().setJavaScriptEnabled(true);
                     webView.getSettings().setUserAgentString(UA);
                     webView.getSettings().setBlockNetworkLoads(true);
+                    // So o HTML embutido roda: sem arquivo local,
+                    // sem content provider, sem acesso universal
+                    // de file URL, sem DOM storage/banco.
+                    webView.getSettings().setAllowFileAccess(false);
+                    webView.getSettings().setAllowContentAccess(false);
+                    webView.getSettings()
+                        .setAllowFileAccessFromFileURLs(false);
+                    webView.getSettings()
+                        .setAllowUniversalAccessFromFileURLs(false);
+                    webView.getSettings().setDomStorageEnabled(false);
+                    webView.getSettings().setDatabaseEnabled(false);
+                    webView.getSettings().setSavePassword(false);
+                    webView.getSettings().setSaveFormData(false);
+                    // Nenhuma navegacao: a pagina e a embutida,
+                    // qualquer tentativa de sair e recusada.
+                    webView.setWebViewClient(
+                        new android.webkit.WebViewClient() {
+                            public boolean shouldOverrideUrlLoading(
+                                    WebView view,
+                                    android.webkit
+                                        .WebResourceRequest req) {
+                                return true;
+                            }
+                            public boolean shouldOverrideUrlLoading(
+                                    WebView view, String url) {
+                                return true;
+                            }
+                        });
                     webView.setVisibility(View.INVISIBLE);
                     webView.setLayoutParams(new FrameLayout.LayoutParams(1, 1));
                     webView.addJavascriptInterface(new Bridge(bgLatch, bgResp, bgErr), "PoTokenBridge");
                     webView.setWebChromeClient(new WebChromeClient() {
                         public boolean onConsoleMessage(ConsoleMessage m) {
-                            Log.i(TAG, "pot JS: " + m.message());
+                            // Sem log de console: mensagem da VM
+                            // pode carregar dado da sessao.
                             return true;
                         }
                     });
@@ -239,6 +268,7 @@ public class PoToken {
         for (String base : bases) {
             try {
                 HttpURLConnection c = (HttpURLConnection) new URL(NetGuard.secure(base + method)).openConnection();
+                c.setInstanceFollowRedirects(false);
                 c.setRequestMethod("POST");
                 c.setConnectTimeout(10000); c.setReadTimeout(15000);
                 c.setRequestProperty("Content-Type", "application/json+protobuf");
