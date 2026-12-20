@@ -3175,7 +3175,7 @@ class HubFeatures {
                             } else {
                                 toast("Não consegui entrar com Google. Tente de novo.");
                             }
-                        } catch (Exception e) {
+                        } catch (Throwable e) {
                             toast("Não consegui entrar com Google. Tente de novo.");
                         }
                     }
@@ -3194,7 +3194,7 @@ class HubFeatures {
                         }
                     }
                 });
-        } catch (Exception e) {
+        } catch (Throwable e) {
             toast("Não consegui abrir as contas do Google. "
                 + "Use e-mail ou entre como convidado.");
         }

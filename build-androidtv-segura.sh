@@ -144,7 +144,12 @@ python3 - <<'EOF'
 import shutil, zipfile
 shutil.copy('build/base.apk', 'build/unsigned.apk')
 with zipfile.ZipFile('build/unsigned.apk', 'a', zipfile.ZIP_DEFLATED) as z:
-    z.write('build/dex/classes.dex', 'classes.dex')
+    # d8 pode gerar classes2.dex+ (login Google estourou o
+    # limite de metodos): TODOS os dex entram, senao classe
+    # some do APK e crasha com NoClassDefFoundError.
+    import glob, os
+    for dex in sorted(glob.glob('build/dex/classes*.dex')):
+        z.write(dex, os.path.basename(dex))
     for abi in ('arm64-v8a', 'armeabi-v7a'):
         z.write(f'libs/ffmpeg/{abi}/libffmpegJNI.so',
                 f'lib/{abi}/libffmpegJNI.so', compress_type=zipfile.ZIP_STORED)
