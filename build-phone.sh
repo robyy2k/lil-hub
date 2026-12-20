@@ -33,7 +33,7 @@ fetch_lib() { # nome url tipo(jar|aar) sha256-do-classes.jar
 GM=https://dl.google.com/dl/android/maven2
 fetch_lib collection          $GM/androidx/collection/collection/1.2.0/collection-1.2.0.jar jar 16d77e8c443fa55fe9a6074d00445d520ca5c9f913cefdbf4828356255214e42
 fetch_lib androidx-annotation $GM/androidx/annotation/annotation/1.3.0/annotation-1.3.0.jar jar 97dc45afefe3a1e421da42b8b6e9f90491477c45fc6178203e3a5e8a05ee8553
-fetch_lib annotation          $GM/androidx/annotation/annotation-experimental/1.3.1/annotation-experimental-1.3.1.aar aar f97daae3e5fa12312593041412661117b7d82fa70ff2a1db45bb7092f1ce19ee
+fetch_lib annotation          $GM/androidx/annotation/annotation-experimental/1.3.1/annotation-experimental-1.3.1.aar aar ff935d769cc61ee5b6315767059bc31e33ca38edf80b609d9e1724258ceca746
 fetch_lib media3-common       $GM/androidx/media3/media3-common/1.4.1/media3-common-1.4.1.aar aar 13315a8682668ede289517bf4695c5d4ede3d629e8a51ab729cf234bf14818b6
 fetch_lib media3-container    $GM/androidx/media3/media3-container/1.4.1/media3-container-1.4.1.aar aar 62698653350ea2a2eb9eaebb2ab2e2c947bf268b26b9866e9734a1fea6b7c21d
 fetch_lib media3-datasource   $GM/androidx/media3/media3-datasource/1.4.1/media3-datasource-1.4.1.aar aar 8d1ac9f735a523aaeef7152812d4f6880d749c43ed866e21b654a2898dd55d15
@@ -49,6 +49,18 @@ fetch_lib lifecycle-common    $GM/androidx/lifecycle/lifecycle-common/2.5.1/life
 fetch_lib checkerframework-qual https://repo1.maven.org/maven2/org/checkerframework/checker-qual/3.33.0/checker-qual-3.33.0.jar jar e316255bbfcd9fe50d165314b85abb2b33cb2a66a93c491db648e498a82c2de1
 fetch_lib zxing-core          https://repo1.maven.org/maven2/com/google/zxing/core/3.5.3/core-3.5.3.jar jar 8d8064c1636fdaef7189dd9055c7d59950a8940a12f2293956446ec3c109fd82
 fetch_lib concurrent-futures  $GM/androidx/concurrent/concurrent-futures/1.1.0/concurrent-futures-1.1.0.jar jar 0ce067c514a0d1049d1bebdf709e344ed3266fe9744275682937cdcb13334e9e
+fetch_lib credentials $GM/androidx/credentials/credentials/1.3.0/credentials-1.3.0.aar aar ad750026922afb34f432a47b715bb087caac39c01e65e7116876ea20491247e4
+fetch_lib cred-psa $GM/androidx/credentials/credentials-play-services-auth/1.3.0/credentials-play-services-auth-1.3.0.aar aar ce96e8679b37d8f94c853df14ff16eea5c8a72c7acaaee9af95d2b4438bb6e44
+fetch_lib googleid $GM/com/google/android/libraries/identity/googleid/googleid/1.1.1/googleid-1.1.1.aar aar d19d60e4028242161c9aefddd6e5b1f6c25378d0df306542bc0f2eedfbdc8c97
+fetch_lib ps-auth $GM/com/google/android/gms/play-services-auth/21.1.1/play-services-auth-21.1.1.aar aar b8d023bad64ba3ecab8c95262ee58ba4e034b65fea06a3f5e7615ccfd017e16e
+fetch_lib ps-fido $GM/com/google/android/gms/play-services-fido/21.0.0/play-services-fido-21.0.0.aar aar 4a1dbd0bbf3faf1f02a576e732bfc770b0df89125ca8d0067d12f7746da490f4
+fetch_lib ps-basement $GM/com/google/android/gms/play-services-basement/18.3.0/play-services-basement-18.3.0.aar aar d528f182e0b26751dbb35b4ac9b291b9b8249ba84262d5aeb50ec58ab241618b
+fetch_lib ps-base $GM/com/google/android/gms/play-services-base/18.3.0/play-services-base-18.3.0.aar aar 7fcfff9c7de6e5518c50c119706d1d2c01a7775ea2d2d9f3380b601b4580e35e
+fetch_lib ps-tasks $GM/com/google/android/gms/play-services-tasks/18.1.0/play-services-tasks-18.1.0.aar aar a576259c11eb1bf437d3292c30c84b1e19d9fae008685046435d4d98dec28a12
+fetch_lib ps-auth-base $GM/com/google/android/gms/play-services-auth-base/18.0.10/play-services-auth-base-18.0.10.aar aar 10f9ff295e20356af8d06e438375c0a89630fd977e62bfa36057059cf4566dbe
+fetch_lib ps-auth-phone $GM/com/google/android/gms/play-services-auth-api-phone/18.0.2/play-services-auth-api-phone-18.0.2.aar aar ba96307e12cc83a49dd427864e7b4e18ed8b915f0a948e59b968be937b7604c1
+fetch_lib kotlin-stdlib https://repo1.maven.org/maven2/org/jetbrains/kotlin/kotlin-stdlib/1.8.22/kotlin-stdlib-1.8.22.jar jar 03a5c3965cc37051128e64e46748e394b6bd4c97fa81c6de6fc72bfd44e3421b
+fetch_lib coroutines-core https://repo1.maven.org/maven2/org/jetbrains/kotlinx/kotlinx-coroutines-core-jvm/1.7.3/kotlinx-coroutines-core-jvm-1.7.3.jar jar 1ab3acc38f3e7355c4f9d1ec62107a46fa73c899f3070d055e5d4373dfe67e12
 
 export JAVA_HOME="${JAVA_HOME:-$HOME/workspace/hy320-remote/toolchain/jdk-17.0.21.1+2}"
 export PATH="$JAVA_HOME/bin:$PATH"
