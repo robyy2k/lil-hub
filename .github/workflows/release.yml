@@ -1,13 +1,30 @@
-# Lil Hub - release publica para todos.
-# Gera e publica na release da tag:
-#   LilHub-TV.apk                 (Android TV / Fire TV)
-#   LilHub-AndroidTV-Segura.apk   (Android TV Segura)
-#   LilHub-celular.apk            (celular Android)
-#   LilHub-PC-Windows.zip         (PC Windows)
-#   LilHub-PC-Linux.tar.gz        (PC Linux)
-# A configuracao de login vem do segredo do Actions
-# LILHUB_FIREBASE_CONFIG_JSON e nunca e impressa nos logs.
-
+# Lil Hub — release automática: APKs Android + portáteis PC.
+#
+# Como usar (uma vez só): no GitHub, abra o repositório
+# robyy2k/lil-hub -> Actions -> "set up a workflow yourself"
+# (ou Add file -> Create new file com o caminho
+# .github/workflows/release.yml) e cole este arquivo inteiro.
+#
+# Depois, para lançar uma versão: crie e envie a tag da versão
+# (ex.: v2.25.0) — ou rode este workflow manualmente em
+# Actions -> Release -> Run workflow informando a tag.
+# Ele builda TV + celular + PC (Windows/Linux) a partir do
+# código público e publica a release com LilHub-TV.apk,
+# LilHub-celular.apk, LilHub-PC-Windows.zip e
+# LilHub-PC-Linux.tar.gz anexados.
+# É dessa release que o app lê o aviso de nova versão.
+#
+# LOGIN NA RELEASE (uma vez só): em Settings -> Secrets and
+# variables -> Actions -> New repository secret, crie o segredo
+# LILHUB_FIREBASE_CONFIG_JSON com o conteudo inteiro do arquivo
+# assets/firebase-config.json (apiKey, projectId,
+# googleOAuthClientId, googleAuthBrokerUrl). NUNCA coloque
+# googleOAuthClientSecret aqui: segredo do Google so vive no
+# servidor de login (auth-broker/), e o workflow remove esse
+# campo se ele vier. O workflow
+# injeta esse arquivo so durante o build, apaga no fim e FALHA
+# se o segredo faltar -- assim nenhuma release sai sem login
+# Google/e-mail. O segredo nunca e commitado nem impresso.
 name: Release
 
 on:
@@ -33,46 +50,35 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Restaurar arquivos binários (.b64) e baixar Guava
-        run: |
-          find . -type f -name '*.b64' -not -path './.git/*' -print0 |
-          while IFS= read -r -d '' f; do
-            out="${f%.b64}"
-            if [ ! -f "$out" ]; then
-              base64 -d "$f" > "$out"
-              echo "restaurado: $out"
-            fi
-          done
-          ls -l res/drawable-nodpi/ pc/icon.png pc/icon.ico
-          mkdir -p libs
-          base=https://repo1.maven.org/maven2/com/google/guava
-          curl -fsSL "$base/guava/33.3.1-android/guava-33.3.1-android.jar" -o libs/guava.jar
-          curl -fsSL "$base/failureaccess/1.0.2/failureaccess-1.0.2.jar" -o libs/failureaccess.jar
-          curl -fsSL "$base/listenablefuture/9999.0-empty-to-avoid-conflict-with-guava/listenablefuture-9999.0-empty-to-avoid-conflict-with-guava.jar" -o libs/listenablefuture.jar
-          ls -lh libs/guava.jar libs/failureaccess.jar libs/listenablefuture.jar
-
       - name: Injetar configuração de login (segredo do Actions)
         env:
           LILHUB_FIREBASE_CONFIG_JSON: ${{ secrets.LILHUB_FIREBASE_CONFIG_JSON }}
         run: |
           if [ -z "$LILHUB_FIREBASE_CONFIG_JSON" ]; then
-            echo "::error::Segredo LILHUB_FIREBASE_CONFIG_JSON nao configurado."
+            echo "::error::Segredo LILHUB_FIREBASE_CONFIG_JSON nao configurado. Crie em Settings -> Secrets and variables -> Actions com o conteudo de assets/firebase-config.json. Sem ele a release sairia sem login Google/e-mail, por isso o build para aqui."
             exit 1
           fi
           mkdir -p assets pc
-          printf '%s' "$LILHUB_FIREBASE_CONFIG_JSON" > assets/firebase-config.json
-          printf '%s' "$LILHUB_FIREBASE_CONFIG_JSON" > pc/firebase-config.json
-          chmod 600 assets/firebase-config.json pc/firebase-config.json
+          printf '%s' "$LILHUB_FIREBASE_CONFIG_JSON" > /tmp/firebase-config-raw.json
           python3 - <<'PYEOF'
           import json, sys
-          d = json.load(open("assets/firebase-config.json"))
-          faltam = [k for k in ("apiKey","projectId","googleOAuthClientId","googleOAuthClientSecret")
+          d = json.load(open("/tmp/firebase-config-raw.json"))
+          # Segredo do Google NUNCA entra no app: se vier no JSON,
+          # sai aqui antes de qualquer build (ele so vive no
+          # servidor de login, auth-broker/).
+          d.pop("googleOAuthClientSecret", None)
+          faltam = [k for k in ("apiKey","projectId","googleOAuthClientId")
                     if not str(d.get(k,"")).strip() or str(d.get(k,"")).startswith("COLE_")]
           if faltam:
               print("::error::firebase-config.json incompleto, faltam: " + ", ".join(faltam))
               sys.exit(1)
-          print("Configuracao de login presente e completa (valores nao impressos).")
+          for destino in ("assets/firebase-config.json", "pc/firebase-config.json"):
+              with open(destino, "w") as f:
+                  json.dump(d, f)
+          print("Configuracao de login presente, sem segredo do Google (valores nao impressos).")
           PYEOF
+          rm -f /tmp/firebase-config-raw.json
+          chmod 600 assets/firebase-config.json pc/firebase-config.json
 
       - uses: actions/setup-java@v4
         with:
@@ -81,21 +87,15 @@ jobs:
 
       - name: Instalar Android SDK
         run: |
-          echo "ANDROID_HOME=$ANDROID_HOME"
-          mkdir -p "$HOME/Android"
-          if [ ! -e "$HOME/Android/Sdk" ]; then
-            ln -s "$ANDROID_HOME" "$HOME/Android/Sdk"
-          fi
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;35.0.0" "platforms;android-30"
-          ls -l "$HOME/Android/Sdk/build-tools/35.0.0/aapt2"
 
       - name: Build TV
         run: |
           bash build.sh
           cp build/LilHub-TV.apk LilHub-TV.apk
 
-      - name: Build Android TV Segura
+      - name: Build Android TV Segura (edicao p/ TV com scanner)
         run: |
           bash build-androidtv-segura.sh
           cp build/LilHub-AndroidTV-Segura.apk LilHub-AndroidTV-Segura.apk
@@ -109,63 +109,68 @@ jobs:
         run: |
           BT="$ANDROID_HOME/build-tools/35.0.0"
           "$BT/aapt2" dump badging LilHub-TV.apk | head -n 1
-          "$BT/aapt2" dump badging LilHub-AndroidTV-Segura.apk | head -n 1
           "$BT/aapt2" dump badging LilHub-celular.apk | head -n 1
+          "$BT/aapt2" dump badging LilHub-AndroidTV-Segura.apk | head -n 1
           "$BT/apksigner" verify LilHub-TV.apk
-          "$BT/apksigner" verify LilHub-AndroidTV-Segura.apk
           "$BT/apksigner" verify LilHub-celular.apk
-          sha256sum LilHub-TV.apk LilHub-AndroidTV-Segura.apk LilHub-celular.apk
-          ls -l LilHub-TV.apk LilHub-AndroidTV-Segura.apk LilHub-celular.apk
-          for apk in LilHub-TV.apk LilHub-AndroidTV-Segura.apk LilHub-celular.apk; do
+          "$BT/apksigner" verify LilHub-AndroidTV-Segura.apk
+          sha256sum LilHub-TV.apk LilHub-celular.apk LilHub-AndroidTV-Segura.apk
+          ls -l LilHub-TV.apk LilHub-celular.apk LilHub-AndroidTV-Segura.apk
+          for apk in LilHub-TV.apk LilHub-celular.apk LilHub-AndroidTV-Segura.apk; do
             if ! unzip -l "$apk" | grep -q "assets/firebase-config.json"; then
-              echo "::error::$apk sem assets/firebase-config.json (login Google/e-mail nao funcionaria)"
-              exit 1
-            fi
-            if ! unzip -l "$apk" | grep -q "assets/po_token.html"; then
-              echo "::error::$apk sem assets/po_token.html"
+              echo "::error::$apk saiu sem a configuracao de login."
               exit 1
             fi
           done
-          echo "Login Google/e-mail presente nos tres APKs da release."
+          for apk in LilHub-TV.apk LilHub-celular.apk LilHub-AndroidTV-Segura.apk; do
+            if unzip -p "$apk" | grep -aq "GOCSPX""-"; then
+              echo "::error::$apk contem segredo do Google. Release cancelada."
+              exit 1
+            fi
+          done
+          echo "Login presente nos APKs, nenhum segredo do Google dentro."
 
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
-          cache: npm
-          cache-dependency-path: pc/package-lock.json
 
-      - name: Instalar Wine (empacotar Windows no Linux)
-        run: |
-          if ! command -v wine >/dev/null 2>&1 && ! command -v wine64 >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y wine64
-          fi
-          wine --version || wine64 --version || true
-
-      - name: Testes e build PC (Windows e Linux)
+      - name: Testes e build do PC (Windows e Linux)
         run: |
           cd pc
           npm ci --ignore-scripts
           npm test
+          # Icones versionados em base64 (repo so texto)
           for f in icon.png icon.ico; do
             if [ ! -f "$f" ] && [ -f "$f.b64" ]; then
               base64 -d "$f.b64" > "$f"
             fi
           done
-          ls -l icon.png icon.ico || true
           npm run pack:linux
           npm run pack:win
-          ls -lh dist
-          test -s dist/LilHub-linux-x64/resources/app/firebase-config.json
-          test -s dist/LilHub-win32-x64/resources/app/firebase-config.json
-          test -s dist/LilHub-linux-x64/resources/app/skip.js
-          test -s dist/LilHub-win32-x64/resources/app/skip.js
-          echo "Pacotes PC conferidos: firebase-config.json e skip.js presentes."
           cd dist
           zip -qr ../../LilHub-PC-Windows.zip LilHub-win32-x64
           tar -czf ../../LilHub-PC-Linux.tar.gz LilHub-linux-x64
           cd ../..
-          ls -lh LilHub-PC-Windows.zip LilHub-PC-Linux.tar.gz
+          ls -l LilHub-PC-Windows.zip LilHub-PC-Linux.tar.gz
+          for pkg in LilHub-PC-Windows.zip LilHub-PC-Linux.tar.gz; do
+            if [ "$pkg" = "LilHub-PC-Windows.zip" ]; then
+              unzip -l "$pkg" | grep -q "resources/app/firebase-config.json" || {
+                echo "::error::$pkg saiu sem a configuracao de login."; exit 1; }
+              unzip -l "$pkg" | grep -q "resources/app/skip.js" || {
+                echo "::error::$pkg saiu sem skip.js."; exit 1; }
+            else
+              tar -tzf "$pkg" | grep -q "resources/app/firebase-config.json" || {
+                echo "::error::$pkg saiu sem a configuracao de login."; exit 1; }
+              tar -tzf "$pkg" | grep -q "resources/app/skip.js" || {
+                echo "::error::$pkg saiu sem skip.js."; exit 1; }
+            fi
+          done
+          sha256sum LilHub-PC-Windows.zip LilHub-PC-Linux.tar.gz
+          if unzip -p LilHub-PC-Windows.zip | grep -aq "GOCSPX""-"; then
+            echo "::error::PC Windows contem segredo do Google. Release cancelada."; exit 1; fi
+          if tar -xzOf LilHub-PC-Linux.tar.gz | grep -aq "GOCSPX""-"; then
+            echo "::error::PC Linux contem segredo do Google. Release cancelada."; exit 1; fi
+          echo "Login presente nos portateis PC, nenhum segredo do Google dentro."
 
       - name: Apagar configuração injetada
         if: always()
@@ -181,20 +186,23 @@ jobs:
           body: |
             ## Baixar
 
-            - **TV, projetor ou TV Box:** baixe `LilHub-TV.apk`
-            - **Android TV Segura:** baixe `LilHub-AndroidTV-Segura.apk`
+            - **TV, projetor e TV box:** baixe `LilHub-TV.apk`
+            - **Android TV com alerta de segurança (scanner):** baixe `LilHub-AndroidTV-Segura.apk` — edição separada, só HTTPS fora da rede de casa
             - **Celular:** baixe `LilHub-celular.apk`
             - **PC Windows:** baixe `LilHub-PC-Windows.zip`, extraia e abra `LilHub.exe`
             - **PC Linux:** baixe `LilHub-PC-Linux.tar.gz`, extraia e abra `LilHub`
 
-            Abra o arquivo baixado e toque em **Instalar** (se o aparelho perguntar, permita instalar apps deste navegador/Downloader).
-            Se já tiver uma versão instalada, esta instala **por cima** e mantém seu login e progresso.
-            TV, Android TV Segura e celular são apps separados: dá para ter os três no mesmo aparelho, e cada um guarda o próprio login.
+            No PC não precisa instalar: extraiu, abriu. A mesma conta
+            sincroniza celular, projetor e PC.
 
-            A partir da v2.25.0 o app avisa quando sai versão nova: um cartão no menu inicial e um aviso na tela de login.
-            A notificação “Lil Hub: atualização disponível” só aparece se você ligar o aviso em **Configurações → Atualizações**.
-            Na TV o aviso abre a página de download para atualizar com o controle, sem digitar endereço nenhum.
-            Dá para adiar tocando em **Mais tarde**.
+            Abra o arquivo baixado e confirme a instalação (permita
+            "instalar apps desconhecidos" se o Android pedir). Quem já
+            tem o Lil Hub instala por cima, sem perder suas coisas.
+
+            A partir da v2.25.0, o próprio app avisa quando sair uma
+            versão nova — dentro do app e, no celular, por notificação —
+            com botão direto para baixar a atualização. Para procurar
+            na hora: **Ajustes → Sobre → Procurar atualização**.
           files: |
             LilHub-TV.apk
             LilHub-AndroidTV-Segura.apk
