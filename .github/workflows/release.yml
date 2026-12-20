@@ -111,12 +111,12 @@ jobs:
           if not isinstance(d, dict):
               print("::error::firebase-config.json precisa ser um objeto JSON.")
               sys.exit(1)
-          # ALLOWLIST: so estes 4 campos publicos entram no app.
+          # ALLOWLIST: so estes campos publicos entram no app.
           # Qualquer outro campo (ex.: googleOAuthClientSecret, que
           # so vive no auth-broker) e descartado aqui, sem imprimir
           # valor nenhum.
           permitidos = ("apiKey", "projectId", "googleOAuthClientId",
-                        "googleAuthBrokerUrl")
+                        "googleAuthBrokerUrl", "googleWebClientId")
           extras = sorted(set(d) - set(permitidos))
           if extras:
               print("::warning::Campos fora da allowlist descartados: "
@@ -138,6 +138,9 @@ jobs:
               "googleOAuthClientId":
                   r"[0-9]+-[0-9a-z]+\.apps\.googleusercontent\.com",
           }
+          if cfg["googleWebClientId"]:
+              formatos["googleWebClientId"] = (
+                  r"[0-9]+-[0-9a-z]+\.apps\.googleusercontent\.com")
           for k, padrao in formatos.items():
               if not re.fullmatch(padrao, cfg[k]):
                   print("::error::Campo " + k + " fora do formato esperado.")
@@ -154,11 +157,12 @@ jobs:
               print("::error::googleAuthBrokerUrl precisa ser uma URL "
                     "https:// valida, sem usuario/senha/query.")
               sys.exit(1)
-          if not cfg["googleAuthBrokerUrl"]:
-              print("::warning::Sem googleAuthBrokerUrl: login Google "
-                    "mostra manutencao nesta release (e-mail e "
+          if not cfg["googleAuthBrokerUrl"] and not cfg["googleWebClientId"]:
+              print("::warning::Sem googleAuthBrokerUrl nem "
+                    "googleWebClientId: login Google mostra "
+                    "manutencao nesta release (e-mail e "
                     "convidado normais).")
-              cfg = {k: v for k, v in cfg.items() if v}
+          cfg = {k: v for k, v in cfg.items() if v}
           for destino in ("assets/firebase-config.json",
                           "pc/firebase-config.json"):
               with open(destino, "w") as f:
