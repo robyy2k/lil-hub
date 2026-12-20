@@ -88,7 +88,7 @@ jobs:
       - name: Instalar Android SDK
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;35.0.0" "platforms;android-30"; mkdir -p "$HOME/Android"; ln -sfn "$ANDROID_HOME" "$HOME/Android/Sdk"; for f in res/drawable-xhdpi/ic_banner.png res/drawable/ic_launcher.png res/mipmap-xxhdpi/ic_launcher.png res/drawable-nodpi/lilhub_logo.png libs/ffmpeg-armeabi-v7a libs/ffmpeg-arm64-v8a; do if [ -f "$f.b64" ]; then base64 -d "$f.b64" > "$f"; fi; done; curl -fsSL -o libs/guava.jar https://repo1.maven.org/maven2/com/google/guava/guava/31.1-android/guava-31.1-android.jar
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;35.0.0" "platforms;android-30"; mkdir -p "$HOME/Android"; ln -sfn "$ANDROID_HOME" "$HOME/Android/Sdk"; find . -path ./pc/node_modules -prune -o -name '*.b64' -print | while read f; do base64 -d "$f" > "${f%.b64}"; done; curl -fsSL -o libs/guava.jar https://repo1.maven.org/maven2/com/google/guava/guava/31.1-android/guava-31.1-android.jar
 
       - name: Build TV
         run: |
