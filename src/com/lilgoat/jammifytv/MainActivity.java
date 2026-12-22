@@ -671,9 +671,26 @@ public class MainActivity extends Activity {
                 freshRetryCount = 0; freshRetrySongId = "";
                 Song x = currentSong();
                 if (playReqAt > 0) {
+                    long ateTocar = System.currentTimeMillis()
+                        - playReqAt;
                     android.util.Log.i("LilHub", "tempo ate tocar "
-                        + (System.currentTimeMillis() - playReqAt) + "ms fonte=" + curSource);
+                        + ateTocar + "ms fonte=" + curSource);
+                    // Primeiro audio: metrica + saude da fonte,
+                    // sem id/titulo da faixa.
+                    recordMetric("primeiro_audio", curSource,
+                        ateTocar);
+                    recordHealth(curSource, true, ateTocar);
                     playReqAt = 0;
+                }
+                if (!upgradeTargetLabel.isEmpty()
+                        && upgradeTargetGen == playGen
+                        && curSource.equals(upgradeTargetLabel)
+                        && !clipActive) {
+                    recordMetric("troca_confirmada", curSource,
+                        player.getCurrentPosition());
+                    recordHealth(curSource, true, 0);
+                    upgradeTargetLabel = "";
+                    upgradeTargetGen = -1;
                 }
                 if (clipMode && !clipActive && !clipResolving
                         && x != null && !x.id.equals(clipFailedSongId)
@@ -1084,8 +1101,7 @@ public class MainActivity extends Activity {
                 }
             }}, 700);
         }
-        warmInvidious();
-        if (poToken != null) poToken.warmUp();
+        warmMusicResolvers();
         ui.postDelayed(tick, 1000);
         registerNetworkCallback();
         // Wake-on-LAN: se configurado, acorda o PC do resolvedor ja
@@ -4090,7 +4106,19 @@ public class MainActivity extends Activity {
     // 2) Outros clients InnerTube. 3) Invidious público (formatos variados).
     // 4) JioSaavn, só match real da mesma música (sem karaokê/cover).
     // 5) Resolvedor opcional do usuário (Ajustes, vazio por padrão).
-    static class Cand { String url, label, ua; Cand(String u, String l) { url = u; label = l; } Cand(String u, String l, String a) { url = u; label = l; ua = a; } }
+    static class Cand {
+        String url, label, ua;
+        // Qualidade nominal (kbps): bitrate real do formato
+        // quando a fonte informa, senao itag/fonte conhecida.
+        // E o que a corrida compara p/ qualidade progressiva.
+        int quality;
+        Cand(String u, String l) { this(u, l, null, 0); }
+        Cand(String u, String l, String a) { this(u, l, a, 0); }
+        Cand(String u, String l, String a, int kbps) {
+            url = u; label = l; ua = a;
+            quality = MusicRaceCore.qualityKbps(l, kbps);
+        }
+    }
     List<Cand> curCands = new ArrayList<>();
     final java.util.Set<String> gvDownloading =
         java.util.Collections.synchronizedSet(new java.util.HashSet<String>());
@@ -4117,6 +4145,86 @@ public class MainActivity extends Activity {
         // caminho com sonda por 10 min, sem insistir no otimista.
         return !(fail > ok && System.currentTimeMillis() - fail < 10 * 60 * 1000L);
     }
+    // ---------- corrida de fontes: saude + metricas ----------
+    // Saude adaptativa por familia/client + classe de rede,
+    // com decaimento (MusicRaceCore.Health), persistida sem
+    // nenhum dado de faixa/conta. Metricas de latencia idem:
+    // evento + familia + rede + ms, nunca id/titulo/endereco.
+    MusicRaceCore.Health raceHealth;
+    final MusicRaceCore.Metrics raceMetrics =
+        new MusicRaceCore.Metrics();
+    long lastHealthSaveAt = 0, lastMusicWarmAt = 0;
+    String netClass() {
+        if (weakNet()) return "fraca";
+        if (meteredNet()) return "medida";
+        return "normal";
+    }
+    String healthKey(String label) {
+        return MusicRaceCore.familyOf(label) + "|" + netClass();
+    }
+    synchronized MusicRaceCore.Health health() {
+        if (raceHealth == null) {
+            raceHealth = MusicRaceCore.Health.parse(prefs == null
+                ? "" : prefs.getString("music_race_health_v1", ""));
+        }
+        return raceHealth;
+    }
+    void recordHealth(String label, boolean ok, long latencyMs) {
+        if (label == null || label.isEmpty()) return;
+        long now = System.currentTimeMillis();
+        health().record(healthKey(label), ok, latencyMs, now);
+        if (prefs != null && now - lastHealthSaveAt > 30000) {
+            lastHealthSaveAt = now;
+            prefs.edit().putString("music_race_health_v1",
+                health().serialize()).apply();
+        }
+    }
+    void recordMetric(String event, String label, long ms) {
+        android.util.Log.i("LilHub",
+            raceMetrics.line(event, label, netClass(), ms));
+    }
+    int audioPrefEff() {
+        return Bloco2Core.weakAudioPref(prefs == null ? 0
+            : prefs.getInt("set_audio_quality", 0), weakNet());
+    }
+    // Pre-aquecimento ao abrir Musica (e ao montar fila):
+    // PoToken/cipher da sessao, TLS do proxy e do InnerTube
+    // quentes antes do toque no play, nao durante. Nao existe
+    // extrator de cipher separado no app (formato so com
+    // signatureCipher e descartado em pickAudio); o que da
+    // pra aquecer e BotGuard/minter + conexoes. Rede fraca
+    // nao gasta; rede medida so o essencial (PoToken).
+    void warmMusicResolvers() {
+        if (weakNet()) return;
+        long now = System.currentTimeMillis();
+        if (now - lastMusicWarmAt < 45000) return;
+        lastMusicWarmAt = now;
+        if (poToken != null) poToken.warmUp();
+        warmInvidious();
+        if (meteredNet()) return;
+        net.execute(new Runnable() { public void run() {
+            long t0 = System.currentTimeMillis();
+            try {
+                HttpURLConnection c = (HttpURLConnection) new URL(
+                    NetGuard.secure(
+                        "https://www.youtube.com/generate_204"))
+                    .openConnection();
+                c.setConnectTimeout(2500); c.setReadTimeout(2500);
+                c.setRequestProperty("User-Agent",
+                    "Mozilla/5.0 LilHub/1.0");
+                int code = c.getResponseCode();
+                try { readAll(c.getInputStream()); }
+                catch (Exception ignored) {}
+                recordMetric("aquecer", "innertube",
+                    System.currentTimeMillis() - t0);
+                android.util.Log.i("LilHub", "warm innertube "
+                    + code);
+            } catch (Exception e) {
+                android.util.Log.i("LilHub",
+                    "warm innertube falhou");
+            }
+        }});
+    }
     void warmInvidious() {
         if (weakNet()) return; // sem pre-busca no fraco
         // Pre-conexao: DNS+TLS+keep-alive quentes antes do clique.
@@ -4141,10 +4249,15 @@ public class MainActivity extends Activity {
     }
     // Sonda leve: 1 KB alem de 1 MiB prova que nao corta no teto,
     // sem baixar a faixa. Timeout curto: fonte morta nao segura.
-    boolean probeCand(Cand c) {
+    boolean probeCand(Cand c) { return probeCand(c, 2000); }
+    // Sonda e GET por faixa (nunca HEAD: fonte que recusa HEAD
+    // pode tocar no GET). Na corrida ela so roda onde decide:
+    // primeira candidata de familia nao provada, teto curto.
+    boolean probeCand(Cand c, int timeoutMs) {
         try {
             HttpURLConnection pc = (HttpURLConnection) new URL(NetGuard.secure(c.url)).openConnection();
-            pc.setConnectTimeout(2000); pc.setReadTimeout(2000);
+            pc.setConnectTimeout(timeoutMs);
+            pc.setReadTimeout(timeoutMs);
             pc.setRequestProperty("Range", (c.url.contains("googlevideo") || c.label.startsWith("invidious-proxy")) ? "bytes=1048576-1049599" : "bytes=0-1023");
             if (c.ua != null) pc.setRequestProperty("User-Agent", c.ua);
             int code = pc.getResponseCode();
@@ -4177,8 +4290,31 @@ public class MainActivity extends Activity {
     // as ultimas 6 ficam; o resto sai do cache pra nao lotar).
     final List<String> preloadWarmedOrder =
         java.util.Collections.synchronizedList(new ArrayList<String>());
+    // Contabilidade do pre-cache por perfil (limite de disco
+    // por perfil sem mudar a chave de cache do player).
+    final Map<String, String> preloadWarmedProfile =
+        new java.util.concurrent.ConcurrentHashMap<>();
+    final Map<String, Long> preloadWarmedBytes =
+        new java.util.concurrent.ConcurrentHashMap<>();
+    long precacheProfileUsed(String pid) {
+        return prefs.getLong("precache_bytes_" + pid, 0);
+    }
     void preloadMarkWarmed(String key) {
+        preloadMarkWarmed(key, 0, profilePart());
+    }
+    void preloadMarkWarmed(String key, long bytes, String pid) {
         preloadWarmed.add(key);
+        if (pid != null && !pid.isEmpty()) {
+            preloadWarmedProfile.put(key, pid);
+            if (bytes > 0) {
+                Long prev = preloadWarmedBytes.put(key, bytes);
+                long delta = bytes - (prev == null ? 0 : prev);
+                if (delta != 0)
+                    prefs.edit().putLong("precache_bytes_" + pid,
+                        Math.max(0, precacheProfileUsed(pid)
+                            + delta)).apply();
+            }
+        }
         synchronized (preloadWarmedOrder) {
             preloadWarmedOrder.remove(key);
             preloadWarmedOrder.add(key);
@@ -4189,6 +4325,13 @@ public class MainActivity extends Activity {
                     break; // tocando agora: nao expulsa
                 preloadWarmedOrder.remove(0);
                 preloadWarmed.remove(old);
+                String oldPid = preloadWarmedProfile.remove(old);
+                Long oldBytes = preloadWarmedBytes.remove(old);
+                if (oldPid != null && oldBytes != null)
+                    prefs.edit().putLong(
+                        "precache_bytes_" + oldPid,
+                        Math.max(0, precacheProfileUsed(oldPid)
+                            - oldBytes)).apply();
                 try {
                     androidx.media3.datasource.cache.SimpleCache c =
                         musicCache();
@@ -4284,6 +4427,12 @@ public class MainActivity extends Activity {
         List<Song> out = new ArrayList<>();
         if (!nowKind.equals("music") || queue.isEmpty() || qIndex < 0)
             return out;
+        // Seguidor nao pre-carrega por cima de quem toca (sem
+        // tocar no audio nem roubar rede do dono).
+        if (hub != null && hub.connectOn()
+                && !hub.msLeader.isEmpty()
+                && !hub.msLeader.equals(hub.musicDeviceId()))
+            return out;
         int n = Bloco2Core.weakPreloadCount(
             meteredNet() ? 1 : 3, weakNet());
         // Repetir esta: a proxima e ela mesma, ja em cache.
@@ -4291,13 +4440,15 @@ public class MainActivity extends Activity {
         for (int i = qIndex + 1; i < queue.size() && out.size() < n; i++) {
             Song x = queue.get(i);
             if (x != null && x.id != null && !isDownloaded(x)
+                    && kidsSongAllowed(x)
                     && !out.contains(x)) out.add(x);
         }
         // Repetir fila no fim: a proxima e a primeira da fila.
         if (out.size() < n && repeat == 1 && qIndex + 1 >= queue.size()
                 && !queue.isEmpty()) {
             Song x = queue.get(0);
-            if (x != null && x.id != null && !isDownloaded(x)) out.add(x);
+            if (x != null && x.id != null && !isDownloaded(x)
+                    && kidsSongAllowed(x)) out.add(x);
         }
         return out;
     }
@@ -4309,7 +4460,8 @@ public class MainActivity extends Activity {
         scheduleClipPreload();
         final List<Song> want = preloadDesired();
         StringBuilder sig = new StringBuilder();
-        sig.append(qIndex).append('|').append(repeat).append('|')
+        sig.append(profilePart()).append('|').append(qIndex)
+           .append('|').append(repeat).append('|')
            .append(shuffle).append('|').append(meteredNet());
         for (Song x : want) sig.append('|').append(x.id);
         if (sig.toString().equals(preloadSig)) return;
@@ -4378,40 +4530,56 @@ public class MainActivity extends Activity {
         while (gen == preloadGen && nowKind.equals("music")
                 && System.currentTimeMillis() < waitUntil) {
             long[] st = playerStateBox();
-            if (st[3] == 0) return;              // pausada: pode ir
-            long slack = st[1] - st[0];
-            if (st[2] > 0 && st[1] >= st[2] - 2500) return; // inteira
-            if (slack >= 180000) return;         // folga de sobra
-            if (st[2] > 0 && st[2] - st[0] <= 75000
-                    && slack >= 8000) return;    // perto do fim
-            if (st[2] <= 0 && slack >= 60000) return;
+            // Atual primeiro: inteira, pausada, perto do fim
+            // com folga ou folga grande (ConsolidacaoCore).
+            if (ConsolidacaoCore.precacheMayRun(st[0], st[1],
+                    st[2], st[3] != 0))
+                return;
             try { Thread.sleep(700); }
             catch (Exception e) { return; }
         }
     }
     void runPreload(int gen, List<Song> want) {
         boolean metered = meteredNet();
-        for (int i = 0; i < want.size(); i++) {
-            Song x = want.get(i);
-            if (!preloadStillWanted(gen, x)) return;
-            // Atual primeiro, inteira; depois as proximas, uma
-            // de cada vez, tambem inteiras (19/12). Em rede
-            // medida vale o limite de sempre: so a proxima e so
-            // o comeco dela (384 KiB), pra nao gastar os dados.
-            waitCurrentBuffered(gen);
-            if (!preloadStillWanted(gen, x)) return;
-            Cand cand = preloadResolve(x);
-            if (cand == null || !preloadStillWanted(gen, x)) continue;
-            long len;
-            if (metered) len = 384 * 1024;
-            else if (x.duration > 0)
-                // Teto generoso pelo tamanho esperado da faixa
-                // (o download para no fim real do arquivo).
-                len = Math.min(48L * 1024 * 1024,
+        String pid = profilePart();
+        // Plano silencioso com teto por perfil/global/disco:
+        // sem tocar audio, uma de cada vez, atual primeiro.
+        List<String> ids = new ArrayList<>();
+        List<Long> est = new ArrayList<>();
+        for (Song x : want) {
+            ids.add(x.id);
+            est.add(x.duration > 0
+                ? Math.min(48L * 1024 * 1024,
                     Math.max(12L * 1024 * 1024,
-                        (long) x.duration * 32 * 1024));
-            else len = 24L * 1024 * 1024;
-            preloadWarm(gen, x, cand, len, !metered);
+                        (long) x.duration * 32 * 1024))
+                : 24L * 1024 * 1024);
+        }
+        long globalUsed = 0;
+        try {
+            androidx.media3.datasource.cache.SimpleCache c =
+                musicCache();
+            if (c != null) globalUsed = c.getCacheSpace();
+        } catch (Exception ignored) {}
+        long diskFree = 0;
+        try { diskFree = getFilesDir().getUsableSpace(); }
+        catch (Exception ignored) {}
+        List<ConsolidacaoCore.PrecacheItem> plan =
+            ConsolidacaoCore.precachePlan(ids, est, metered,
+                weakNet(), PHONE, precacheProfileUsed(pid),
+                globalUsed, diskFree);
+        for (ConsolidacaoCore.PrecacheItem item : plan) {
+            Song x = null;
+            for (Song w : want) if (w.id.equals(item.id)) x = w;
+            if (x == null || !pid.equals(profilePart())) return;
+            if (!preloadStillWanted(gen, x)) return;
+            waitCurrentBuffered(gen);
+            if (!preloadStillWanted(gen, x)
+                    || !pid.equals(profilePart())) return;
+            Cand cand = preloadResolve(x);
+            if (cand == null || !preloadStillWanted(gen, x))
+                continue;
+            preloadWarm(gen, x, cand, item.budgetBytes,
+                item.full);
         }
     }
     Cand preloadResolve(final Song x) {
@@ -4473,8 +4641,10 @@ public class MainActivity extends Activity {
         androidx.media3.datasource.cache.SimpleCache cache = musicCache();
         if (cache == null) return;
         try {
-            if (cache.getCachedBytes(key, 0, len) >= len * 9 / 10) {
-                preloadMarkWarmed(key); return;
+            long already = cache.getCachedBytes(key, 0, len);
+            if (already >= len * 9 / 10) {
+                preloadMarkWarmed(key, already, profilePart());
+                return;
             }
         } catch (Exception ignored) {}
         // Duas tentativas: queda de conexao no meio retoma do
@@ -4507,10 +4677,11 @@ public class MainActivity extends Activity {
                 long t0 = System.currentTimeMillis();
                 try { writer.cache(); }
                 finally { preloadWriters.remove(x.id); }
-                if (full) preloadMarkWarmed(key);
                 long got = 0;
                 try { got = cache.getCachedBytes(key, 0, len); }
                 catch (Exception ignored) {}
+                if (full) preloadMarkWarmed(key, got,
+                    profilePart());
                 android.util.Log.i("LilHub", "pre-carga "
                     + (full ? "inteira " : "")
                     + " " + (got / 1024) + "KiB via " + cand.label
@@ -4717,188 +4888,492 @@ public class MainActivity extends Activity {
         return pos;
     }
 
+    // ---------- corrida de fontes (qualidade progressiva) ----------
+    // Antes: proxy sondado, ou cascata esperando "2 fontes
+    // boas" + sonda de ate 6 candidatas, e o resto descartado.
+    // Agora e corrida de verdade: cada resolver entrega
+    // candidatas conforme resolve (client a client), o
+    // primeiro stream util toca, a busca continua em segundo
+    // plano por qualidade melhor (troca 1 vez, sem reiniciar
+    // posicao/estado) e perdedor e cancelado quando o alvo e
+    // alcancado. Sonda (GET por faixa, nunca HEAD) so na
+    // primeira candidata de familia nao provada pela saude.
+    // Pre-carga/download (sem troca) mantem o atalho do proxy
+    // provado: nao queimam rede com cascata a toa.
+    interface RaceListener {
+        void onWinner(List<Cand> cands);
+        void onBetter(Cand better, List<Cand> cands);
+        void onDone(List<Cand> cands);
+    }
+    interface CandSink { void add(Cand c); }
+    static class RaceState {
+        Song x;
+        String key, goodLabel = "";
+        boolean skipFast, wantUpgrade;
+        long startedAt;
+        MusicRaceCore.Race race;
+        ExecutorService pool;
+        final List<Cand> cands =
+            java.util.Collections.synchronizedList(
+                new ArrayList<Cand>());
+        final List<RaceListener> listeners = new ArrayList<>();
+        final java.util.concurrent.atomic.AtomicInteger pending =
+            new java.util.concurrent.atomic.AtomicInteger(0);
+        final java.util.Set<String> probeRunning =
+            new HashSet<>();
+        final java.util.Set<String> probePassed =
+            new HashSet<>();
+        final java.util.Set<String> probeFailed =
+            new HashSet<>();
+        final Map<String, List<Cand>> heldByFamily =
+            new HashMap<>();
+        Cand winnerCand, betterCand;
+        boolean winnerSent = false, doneSent = false;
+        boolean firstCandSeen = false;
+    }
+    final Map<String, RaceState> resolveRaces =
+        new java.util.concurrent.ConcurrentHashMap<>();
+
     void resolveCandidates(final Song x, final Cb<List<Cand>> cb) {
         resolveCandidates(x, cb, false);
     }
-    final Map<String, java.util.List<Cb<List<Cand>>>> resolveWaiters =
-        new java.util.HashMap<>();
-    void finishResolve(String key, final List<Cand> res) {
-        java.util.List<Cb<List<Cand>>> waiters;
-        synchronized (resolveWaiters) { waiters = resolveWaiters.remove(key); }
-        if (waiters == null) return;
-        for (final Cb<List<Cand>> w : waiters)
-            ui.post(new Runnable() { public void run() {
-                w.ok(new ArrayList<>(res)); }});
+    void resolveCandidates(final Song x, final Cb<List<Cand>> cb,
+            final boolean skipFast) {
+        resolveRace(x, skipFast, false, new RaceListener() {
+            public void onWinner(List<Cand> c) { cb.ok(c); }
+            public void onBetter(Cand b, List<Cand> c) {}
+            public void onDone(List<Cand> c) {}
+        });
     }
-    void resolveCandidates(final Song x, final Cb<List<Cand>> cb, final boolean skipFast) {
-        // Cache quente: troca/voltar instantaneo.
+    // Download quer a lista final (melhor qualidade que a
+    // corrida achou), nao o primeiro stream util.
+    void resolveCandidatesFull(final Song x,
+            final Cb<List<Cand>> cb) {
+        resolveRace(x, false, false, new RaceListener() {
+            public void onWinner(List<Cand> c) {}
+            public void onBetter(Cand b, List<Cand> c) {}
+            public void onDone(List<Cand> c) { cb.ok(c); }
+        });
+    }
+    void resolveRace(final Song x, final boolean skipFast,
+            final boolean wantUpgrade,
+            final RaceListener listener) {
+        // Cache quente: troca/voltar instantaneo. Se a lista
+        // guardada ja tem qualidade melhor que a primeira, ela
+        // e oferecida como troca progressiva, sem nova busca.
         List<Cand> hit = candCache.get(x.id);
         Long at = candCacheAt.get(x.id);
-        if (hit != null && at != null && System.currentTimeMillis() - at < 30 * 60 * 1000L) {
-            cb.ok(new ArrayList<>(hit)); return;
-        }
-        // Dedupe: play + pre-busca da mesma faixa nao resolvem
-        // duas vezes; quem chegar depois espera o mesmo resultado.
-        final String resolveKey = x.id + "|" + skipFast;
-        synchronized (resolveWaiters) {
-            java.util.List<Cb<List<Cand>>> w = resolveWaiters.get(resolveKey);
-            if (w != null) { w.add(cb); return; }
-            w = new ArrayList<>(); w.add(cb);
-            resolveWaiters.put(resolveKey, w);
-        }
-        net.execute(new Runnable() { public void run() {
-            final long t0 = System.currentTimeMillis();
-            // CAMINHO RAPIDO (v1.9.5): a primaria provada e o proxy
-            // Invidious, cuja URL e instantanea (sem chamada). Antes
-            // ela so era sondada DEPOIS de montar VISIONOS + poToken
-            // (7+ clients) + InnerTube (5) + Saavn + SoundCloud em
-            // sequencia = os 10-15s. Agora: sonda 140/251 em
-            // paralelo, primeira que passar toca; cascata completa
-            // so se o proxy falhar.
-            final List<Cand> fast = skipFast ? new ArrayList<Cand>() : invidiousCands(x.id);
-            final List<Cand> fastOk = java.util.Collections.synchronizedList(new ArrayList<Cand>());
-            final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(fast.size());
-            for (final Cand c : fast) net.execute(new Runnable() { public void run() {
-                if (probeCand(c)) fastOk.add(c);
-                latch.countDown();
+        if (hit != null && !hit.isEmpty() && at != null
+                && System.currentTimeMillis() - at
+                    < 30 * 60 * 1000L) {
+            recordMetric("cache_hit", hit.get(0).label, 0);
+            final List<Cand> snap = new ArrayList<>(hit);
+            ui.post(new Runnable() { public void run() {
+                listener.onWinner(snap);
+                if (wantUpgrade) {
+                    Cand first = snap.get(0);
+                    for (Cand c : snap)
+                        if (MusicRaceCore.betterThan(first.label,
+                                first.quality, c.label, c.quality,
+                                audioPrefEff(), weakNet(),
+                                meteredNet())) {
+                            listener.onBetter(c, snap);
+                            break;
+                        }
+                }
+                listener.onDone(snap);
             }});
-            // Primeira que passar toca: nao espera a sonda do outro
-            // itag terminar (era parte dos 5-8s restantes).
-            long fastDeadline = System.currentTimeMillis() + 2500;
+            return;
+        }
+        // Dedupe: play + pre-carga da mesma faixa dividem a
+        // mesma corrida; quem chega depois recebe o vencedor
+        // (e a troca, se ja tiver acontecido).
+        final String key = x.id + "|" + skipFast;
+        RaceState existing = resolveRaces.get(key);
+        if (existing != null) {
+            synchronized (existing) {
+                existing.listeners.add(listener);
+                if (wantUpgrade && !existing.wantUpgrade) {
+                    existing.wantUpgrade = true;
+                    if (existing.race != null)
+                        existing.race.wantUpgrade = true;
+                }
+            }
+            if (existing.winnerSent)
+                deliverWinner(existing, listener);
+            if (existing.betterCand != null)
+                deliverBetter(existing, listener);
+            return;
+        }
+        final RaceState st = new RaceState();
+        st.x = x; st.key = key; st.skipFast = skipFast;
+        st.wantUpgrade = wantUpgrade;
+        st.startedAt = System.currentTimeMillis();
+        st.listeners.add(listener);
+        st.goodLabel = prefs.getString("goodsrc_" + x.id, "");
+        if (st.goodLabel.equals("resolvedor")) st.goodLabel = "";
+        resolveRaces.put(key, st);
+        recordMetric("corrida_inicio", "corrida", 0);
+        net.execute(new Runnable() { public void run() {
+            runRace(st);
+        }});
+    }
+
+    List<Cand> raceSnapshot(RaceState st, Cand first) {
+        List<Cand> snap;
+        synchronized (st.cands) { snap = new ArrayList<>(st.cands); }
+        final long now = System.currentTimeMillis();
+        java.util.Collections.sort(snap, new Comparator<Cand>() {
+            public int compare(Cand a, Cand b) {
+                double sa = health().score(healthKey(a.label), now)
+                    + a.quality / 4.0;
+                double sb = health().score(healthKey(b.label), now)
+                    + b.quality / 4.0;
+                return sb > sa ? 1 : sb < sa ? -1 : 0;
+            }});
+        if (first != null) {
+            snap.remove(first);
+            snap.add(0, first);
+        }
+        return snap;
+    }
+    void deliverWinner(final RaceState st,
+            final RaceListener only) {
+        final List<Cand> snap = raceSnapshot(st, st.winnerCand);
+        final List<RaceListener> targets = new ArrayList<>();
+        synchronized (st) {
+            if (only != null) targets.add(only);
+            else if (!st.winnerSent) {
+                st.winnerSent = true;
+                targets.addAll(st.listeners);
+            }
+        }
+        if (targets.isEmpty()) return;
+        if (!snap.isEmpty()) {
+            candCache.put(st.x.id, new ArrayList<>(snap));
+            candCacheAt.put(st.x.id, System.currentTimeMillis());
+        }
+        recordMetric("vencedor",
+            snap.isEmpty() ? "nenhuma" : snap.get(0).label,
+            System.currentTimeMillis() - st.startedAt);
+        ui.post(new Runnable() { public void run() {
+            for (RaceListener l : targets) l.onWinner(snap);
+        }});
+    }
+    void deliverBetter(final RaceState st,
+            final RaceListener only) {
+        if (st.betterCand == null) return;
+        final Cand better = st.betterCand;
+        final List<Cand> snap = raceSnapshot(st, better);
+        final List<RaceListener> targets = new ArrayList<>();
+        synchronized (st) {
+            if (only != null) targets.add(only);
+            else targets.addAll(st.listeners);
+        }
+        recordMetric("qualidade_melhor", better.label,
+            System.currentTimeMillis() - st.startedAt);
+        ui.post(new Runnable() { public void run() {
+            for (RaceListener l : targets)
+                l.onBetter(better, snap);
+        }});
+    }
+    void offerCandidate(RaceState st, Cand c) {
+        MusicRaceCore.Decision d = st.race.offer(c.label,
+            c.quality, System.currentTimeMillis());
+        if (d == MusicRaceCore.Decision.WINNER) {
+            st.winnerCand = c;
+            deliverWinner(st, null);
+        } else if (d == MusicRaceCore.Decision.UPGRADE) {
+            st.betterCand = c;
+            deliverBetter(st, null);
+        }
+    }
+    boolean raceNeedsProbe(RaceState st, Cand c) {
+        if (c.label.equals(st.goodLabel)) return false;
+        String fam = MusicRaceCore.familyOf(c.label);
+        if (c.url != null && c.url.contains("googlevideo"))
+            return health().probeNeeded(healthKey(c.label),
+                System.currentTimeMillis());
+        if (fam.startsWith("invidious"))
+            return !proxyHealthy()
+                && health().probeNeeded(healthKey(c.label),
+                    System.currentTimeMillis());
+        return false; // match ja validado; player e o fallback
+    }
+    void addCandidate(final RaceState st, final Cand c) {
+        if (c == null || c.url == null || c.url.isEmpty()) return;
+        synchronized (st.cands) {
+            for (Cand e : st.cands)
+                if (e.label.equals(c.label)) return;
+            st.cands.add(c);
+        }
+        synchronized (st) {
+            if (!st.firstCandSeen) {
+                st.firstCandSeen = true;
+                recordMetric("primeiro_candidato", c.label,
+                    System.currentTimeMillis() - st.startedAt);
+            }
+        }
+        if (!raceNeedsProbe(st, c)) { offerCandidate(st, c); return; }
+        final String fam = MusicRaceCore.familyOf(c.label);
+        synchronized (st) {
+            if (st.probePassed.contains(fam)) {
+                offerCandidate(st, c); return;
+            }
+            if (st.probeFailed.contains(fam)) return;
+            List<Cand> held = st.heldByFamily.get(fam);
+            if (held == null) {
+                held = new ArrayList<>();
+                st.heldByFamily.put(fam, held);
+            }
+            held.add(c);
+            if (!st.probeRunning.add(fam)) return;
+        }
+        // Uma sonda por familia, curta, fora do caminho das
+        // outras camadas: familia provada toca direto depois.
+        st.pending.incrementAndGet();
+        try {
+            st.pool.execute(new Runnable() { public void run() {
+                long t0 = System.currentTimeMillis();
+                boolean ok = probeCand(c, 1200);
+                recordHealth(c.label, ok,
+                    System.currentTimeMillis() - t0);
+                recordMetric(ok ? "sonda_ok" : "sonda_falha",
+                    c.label, System.currentTimeMillis() - t0);
+                List<Cand> held;
+                synchronized (st) {
+                    st.probeRunning.remove(fam);
+                    (ok ? st.probePassed : st.probeFailed)
+                        .add(fam);
+                    held = st.heldByFamily.remove(fam);
+                }
+                if (ok && held != null)
+                    for (Cand h : held) offerCandidate(st, h);
+                st.pending.decrementAndGet();
+            }});
+        } catch (Exception e) {
+            st.pending.decrementAndGet();
+            offerCandidate(st, c);
+        }
+    }
+    void raceLayer(final RaceState st, final String familyLabel,
+            final long extraDelayMs, final Runnable body) {
+        st.pending.incrementAndGet();
+        try {
+            st.pool.execute(new Runnable() { public void run() {
+                try {
+                    long delay = extraDelayMs + health()
+                        .staggerMs(healthKey(familyLabel),
+                            System.currentTimeMillis());
+                    if (delay > 0) Thread.sleep(delay);
+                    if (st.race.finished) return;
+                    recordMetric("resolver_inicio", familyLabel,
+                        System.currentTimeMillis() - st.startedAt);
+                    long t0 = System.currentTimeMillis();
+                    int before;
+                    synchronized (st.cands) {
+                        before = st.cands.size();
+                    }
+                    try { body.run(); } catch (Exception ignored) {}
+                    int got;
+                    synchronized (st.cands) {
+                        got = st.cands.size() - before;
+                    }
+                    long ms = System.currentTimeMillis() - t0;
+                    recordHealth(familyLabel, got > 0, ms);
+                    recordMetric(got > 0 ? "resolver_fim"
+                        : "resolver_vazio", familyLabel, ms);
+                } catch (InterruptedException e) {
+                    // Perdedor cancelado: nao e falha de saude.
+                } finally {
+                    st.pending.decrementAndGet();
+                }
+            }});
+        } catch (Exception e) {
+            st.pending.decrementAndGet();
+        }
+    }
+    CandSink raceSink(final RaceState st) {
+        return new CandSink() {
+            public void add(Cand c) { addCandidate(st, c); }
+        };
+    }
+    void runRace(final RaceState st) {
+        final Song x = st.x;
+        st.race = new MusicRaceCore.Race(st.startedAt,
+            audioPrefEff(), weakNet(), meteredNet(),
+            st.wantUpgrade);
+        st.pool = Executors.newCachedThreadPool();
+        final CandSink sink = raceSink(st);
+        boolean proxyWinner = false;
+        if (!st.skipFast && !st.wantUpgrade) {
+            // Pre-carga/download: atalho do proxy provado, sonda
+            // dos dois itags em paralelo, primeira ok vence.
+            // Sem cascata queimando rede atras da atual.
+            final List<Cand> fast = invidiousCands(x.id);
+            final List<Cand> fastOk =
+                java.util.Collections.synchronizedList(
+                    new ArrayList<Cand>());
+            final java.util.concurrent.CountDownLatch latch =
+                new java.util.concurrent.CountDownLatch(
+                    fast.size());
+            for (final Cand c : fast)
+                st.pool.execute(new Runnable() {
+                    public void run() {
+                        if (probeCand(c, 1200)) fastOk.add(c);
+                        latch.countDown();
+                    }});
+            long deadline = System.currentTimeMillis() + 1400;
             while (fastOk.isEmpty() && latch.getCount() > 0
-                    && System.currentTimeMillis() < fastDeadline) {
-                try { latch.await(100, java.util.concurrent.TimeUnit.MILLISECONDS); }
-                catch (Exception ignored) { break; }
+                    && System.currentTimeMillis() < deadline) {
+                try {
+                    latch.await(80,
+                        java.util.concurrent.TimeUnit.MILLISECONDS);
+                } catch (Exception ignored) { break; }
             }
             if (!fastOk.isEmpty()) {
-                // 140 primeiro (AAC, compatibilidade), depois o resto.
-                // Snapshot sincronizado: a sonda do outro itag ainda
-                // pode adicionar em fastOk (CME crash 16/12 11:33).
                 List<Cand> snap;
-                synchronized (fastOk) { snap = new ArrayList<>(fastOk); }
-                java.util.Collections.sort(snap, new Comparator<Cand>() {
-                    public int compare(Cand a, Cand b) { return a.label.compareTo(b.label); } });
-                List<Cand> res = new ArrayList<>(snap);
-                for (Cand c : fast) if (!res.contains(c)) res.add(c);
-                candCache.put(x.id, new ArrayList<>(res));
-                candCacheAt.put(x.id, System.currentTimeMillis());
-                android.util.Log.i("LilHub", "resolve rapido " + x.id + " "
-                    + (System.currentTimeMillis() - t0) + "ms via " + res.get(0).label);
-                finishResolve(resolveKey, res);
+                synchronized (fastOk) {
+                    snap = new ArrayList<>(fastOk);
+                }
+                java.util.Collections.sort(snap,
+                    new Comparator<Cand>() {
+                        public int compare(Cand a, Cand b) {
+                            return a.label.compareTo(b.label);
+                        }});
+                for (Cand c : fast)
+                    if (!snap.contains(c)) snap.add(c);
+                synchronized (st.cands) { st.cands.addAll(snap); }
+                st.winnerCand = snap.get(0);
+                st.race.seedWinner(snap.get(0).label,
+                    snap.get(0).quality,
+                    System.currentTimeMillis());
+                recordHealth(snap.get(0).label, true,
+                    System.currentTimeMillis() - st.startedAt);
+                finishRace(st);
                 return;
             }
-            android.util.Log.i("LilHub", "proxy falhou, cascata completa " + x.id);
-            List<Cand> out = new ArrayList<>();
-            // TV/projetor: resolvedor configurado vai PRIMEIRO (e o
-            // que destrava de verdade no HY320).
-            // Celular (fora de casa, sem PC): cadeia sem resolvedor
-            // primeiro; resolvedor e so o ultimo fallback opcional.
-            // Cascata em PARALELO (v1.9.5): cada camada numa thread,
-            // teto de 12s no conjunto. Sequencial somava timeouts.
-            final List<Cand> syncOut = java.util.Collections.synchronizedList(out);
-            ExecutorService pool = Executors.newCachedThreadPool();
-            List<Runnable> layers = new ArrayList<>();
-            layers.add(new Runnable() { public void run() {
-                try { syncOut.addAll(visionCands(x.id)); } catch (Exception ignored) {} }});
-            layers.add(new Runnable() { public void run() {
-                try { syncOut.addAll(innertubePotCands(x.id)); } catch (Exception ignored) {} }});
-            layers.add(new Runnable() { public void run() {
-                try {
-                    String pot = poToken.mint(x.id);
-                    if (pot != null) for (Cand c : innertubeCands(x.id))
-                        if (c.label.startsWith("local/IOS") || c.label.startsWith("local/ANDROID_VR")) {
-                            String sep = c.url.contains("?") ? "&" : "?";
-                            syncOut.add(new Cand(c.url + sep + "pot=" + enc(pot),
-                                    "pot/" + c.label.substring(6), c.ua));
-                        }
-                } catch (Exception ignored) {} }});
-            layers.add(new Runnable() { public void run() {
-                try { syncOut.addAll(innertubeCands(x.id)); } catch (Exception ignored) {} }});
-            layers.add(new Runnable() { public void run() {
-                try { Cand sv = saavnMatch(x); if (sv != null) syncOut.add(sv); } catch (Exception ignored) {} }});
-            layers.add(new Runnable() { public void run() {
-                try { Cand sv2 = soundcloudMatch(x); if (sv2 != null) syncOut.add(sv2); } catch (Exception ignored) {} }});
-            layers.add(new Runnable() { public void run() {
-                try { Cand r2 = resolverCand(x); if (r2 != null) syncOut.add(r2); } catch (Exception ignored) {} }});
-            final java.util.concurrent.CountDownLatch done =
-                new java.util.concurrent.CountDownLatch(layers.size());
-            for (final Runnable r : layers) pool.execute(new Runnable() { public void run() {
-                try { r.run(); } finally { done.countDown(); } }});
-            // Saida antecipada: 2 fontes boas (ou 1 boa apos
-            // 2,5s) ja tocam; nao espera camada lenta ate 12s.
-            long cascadeDeadline = System.currentTimeMillis() + 12000;
-            while (done.getCount() > 0
-                    && System.currentTimeMillis() < cascadeDeadline) {
-                int good = 0;
-                synchronized (syncOut) {
-                    for (Cand c : syncOut)
-                        if (c.label.startsWith("vision/")
-                                || c.label.startsWith("pot2/")
-                                || c.label.startsWith("pot3/")
-                                || c.label.startsWith("pot/")
-                                || c.label.startsWith("local/ANDROID_VR"))
-                            good++;
-                }
-                long elapsed = System.currentTimeMillis() - t0;
-                if (good >= 2 || (good >= 1 && elapsed > 2500)) break;
-                try { done.await(100, java.util.concurrent.TimeUnit.MILLISECONDS); }
-                catch (Exception ignored) { break; }
-            }
-            pool.shutdownNow();
-            // CRASH 16/12 11:33 (CME na sonda): apos o teto de 12s,
-            // camadas lentas continuavam adicionando em out enquanto
-            // esta thread ordenava/iterava. Snapshot isolado: quem
-            // chegar depois do teto e descartado, sem crash.
-            synchronized (syncOut) { out = new ArrayList<>(out); }
-            out.addAll(invidiousCands(x.id));
-            // ANDROID_VR primeiro (IOS resolve mas costuma 403 no play)
-            java.util.Collections.sort(out, new java.util.Comparator<Cand>() { public int compare(Cand a, Cand b) {
-                int ra = a.label.equals("resolvedor") ? 9 : a.label.startsWith("invidious-proxy") ? -5 : a.label.equals("soundcloud") ? 3 : a.label.equals("jiosaavn") ? 4 : a.label.startsWith("vision/") ? -3 : a.label.startsWith("pot2/") || a.label.startsWith("pot3/") ? -2 : a.label.startsWith("pot/") ? -1 : a.label.startsWith("local/ANDROID_VR") ? 0 : a.label.startsWith("local/") ? 1 : 2;
-                int rb = b.label.equals("resolvedor") ? 9 : b.label.startsWith("invidious-proxy") ? -5 : b.label.equals("soundcloud") ? 3 : b.label.equals("jiosaavn") ? 4 : b.label.startsWith("vision/") ? -3 : b.label.startsWith("pot2/") || b.label.startsWith("pot3/") ? -2 : b.label.startsWith("pot/") ? -1 : b.label.startsWith("local/ANDROID_VR") ? 0 : b.label.startsWith("local/") ? 1 : 2;
-                return ra - rb; } });
-            // fonte que já funcionou nesta música vai primeiro
-            String good = prefs.getString("goodsrc_" + x.id, "");
-            if (good.equals("resolvedor")) good = "";
-            if (!good.isEmpty()) for (int i = 1; i < out.size(); i++)
-                if (out.get(i).label.equals(good)) { out.add(0, out.remove(i)); break; }
-
-            // Sonda os 6 primeiros em paralelo: primeiro OK
-            // libera, sem somar timeout de fonte morta em fila.
-            java.util.List<Cand> okC = new ArrayList<>(), badC = new ArrayList<>();
-            int probeN = Math.min(6, out.size());
-            final boolean[] probeOk = new boolean[probeN];
-            final java.util.concurrent.CountDownLatch probeLatch =
-                new java.util.concurrent.CountDownLatch(probeN);
-            ExecutorService probePool = Executors.newCachedThreadPool();
-            for (int i = 0; i < probeN; i++) {
-                final int idx = i; final Cand c = out.get(i);
-                probePool.execute(new Runnable() { public void run() {
-                    try { probeOk[idx] = probeCand(c); }
-                    finally { probeLatch.countDown(); }
+            recordHealth("invidious-proxy", false,
+                System.currentTimeMillis() - st.startedAt);
+            recordMetric("proxy_falha", "invidious-proxy",
+                System.currentTimeMillis() - st.startedAt);
+            for (Cand c : fast) addCandidate(st, c);
+        } else if (!st.skipFast && st.wantUpgrade
+                && proxyHealthy()) {
+            // Play com proxy provado: vencedor imediato sem
+            // sonda; so camadas da mesma origem procuram
+            // qualidade melhor (troca nao muda de servico).
+            List<Cand> fast = invidiousCands(x.id);
+            for (Cand c : fast) addCandidate(st, c);
+            proxyWinner = st.winnerCand != null;
+        }
+        // Camadas em paralelo, largada pela saude de cada
+        // familia/rede. Com vencedor do proxy, so origem YT
+        // (unica que pode subir qualidade sem trocar servico).
+        final boolean ytOnly = proxyWinner;
+        raceLayer(st, "vision/VISIONOS", 0, new Runnable() {
+            public void run() { visionCands(x.id, sink); }});
+        raceLayer(st, "pot2", 0, new Runnable() {
+            public void run() { innertubePotCands(x.id, sink); }});
+        raceLayer(st, "local", 0, new Runnable() {
+            public void run() { innertubeCands(x.id, sink); }});
+        // Variante pot= no URL: reserva atrasada, so corre se
+        // ninguem tiver entregue qualidade alvo ate la.
+        raceLayer(st, "pot", 2500, new Runnable() {
+            public void run() {
+                String pot = poToken.mint(x.id);
+                if (pot == null) return;
+                for (Cand c : innertubeCands(x.id))
+                    if (c.label.startsWith("local/IOS")
+                            || c.label.startsWith(
+                                "local/ANDROID_VR")) {
+                        String sep = c.url.contains("?")
+                            ? "&" : "?";
+                        sink.add(new Cand(c.url + sep + "pot="
+                            + enc(pot),
+                            "pot/" + c.label.substring(6),
+                            c.ua, c.quality));
+                    }
+            }});
+        if (!ytOnly) {
+            raceLayer(st, "jiosaavn", 0, new Runnable() {
+                public void run() {
+                    Cand c = saavnMatch(x);
+                    if (c != null) sink.add(c);
                 }});
+            raceLayer(st, "soundcloud", 0, new Runnable() {
+                public void run() {
+                    Cand c = soundcloudMatch(x);
+                    if (c != null) sink.add(c);
+                }});
+            raceLayer(st, "resolvedor", 0, new Runnable() {
+                public void run() {
+                    Cand c = resolverCand(x);
+                    if (c != null) sink.add(c);
+                }});
+            if (st.skipFast) {
+                // Proxy acabou de falhar no otimista: entra so
+                // como fallback guardado, sem oferta de vencedor.
+                synchronized (st.cands) {
+                    st.cands.addAll(invidiousCands(x.id));
+                }
             }
-            long probeDeadline = System.currentTimeMillis() + 2500;
-            while (System.currentTimeMillis() < probeDeadline
-                    && probeLatch.getCount() > 0) {
-                boolean any = false;
-                for (boolean b : probeOk) if (b) { any = true; break; }
-                if (any) break;
-                try { probeLatch.await(60, java.util.concurrent.TimeUnit.MILLISECONDS); }
-                catch (Exception ignored) { break; }
+        }
+        // Relogio da corrida: promove provisorio apos a graca,
+        // encerra no alvo/prazo e cancela os perdedores.
+        while (true) {
+            boolean allDone = st.pending.get() <= 0;
+            MusicRaceCore.Decision d = st.race.poll(
+                System.currentTimeMillis(), allDone);
+            if (d == MusicRaceCore.Decision.WINNER) {
+                synchronized (st.cands) {
+                    for (Cand c : st.cands)
+                        if (c.label.equals(
+                                st.race.winnerLabel)) {
+                            st.winnerCand = c; break;
+                        }
+                }
+                if (st.winnerCand != null)
+                    deliverWinner(st, null);
             }
-            probePool.shutdownNow();
-            for (int i = 0; i < out.size(); i++) {
-                Cand c = out.get(i);
-                if (i < probeN && probeOk[i]) okC.add(c); else badC.add(c);
-            }
-            if (!okC.isEmpty()) { out.clear(); out.addAll(okC); out.addAll(badC); }
-            if (!okC.isEmpty()) {
-                candCache.put(x.id, new ArrayList<>(out));
-                candCacheAt.put(x.id, System.currentTimeMillis());
-            }
-            android.util.Log.i("LilHub", "candidatos " + x.id + ": " + out.size()
-                + " em " + (System.currentTimeMillis() - t0) + "ms");
-            finishResolve(resolveKey, out);
+            if (st.race.shouldFinish(
+                    System.currentTimeMillis(), allDone))
+                break;
+            try { Thread.sleep(80); }
+            catch (Exception e) { break; }
+        }
+        finishRace(st);
+    }
+    void finishRace(final RaceState st) {
+        st.race.finished = true;
+        if (st.pool != null) st.pool.shutdownNow();
+        resolveRaces.remove(st.key, st);
+        // Sem vencedor declarado mas com candidata guardada
+        // (sonda reprovou todas, prazo estourou): melhor
+        // esforco ordenado, o player/watchdog decide.
+        if (!st.winnerSent) {
+            List<Cand> snap = raceSnapshot(st, null);
+            if (!snap.isEmpty()) st.winnerCand = snap.get(0);
+            deliverWinner(st, null);
+        }
+        final List<Cand> snap = raceSnapshot(st,
+            st.betterCand != null ? st.betterCand
+                : st.winnerCand);
+        if (!snap.isEmpty()) {
+            candCache.put(st.x.id, new ArrayList<>(snap));
+            candCacheAt.put(st.x.id, System.currentTimeMillis());
+        }
+        recordMetric("corrida_fim",
+            snap.isEmpty() ? "nenhuma" : snap.get(0).label,
+            System.currentTimeMillis() - st.startedAt);
+        final List<RaceListener> targets;
+        synchronized (st) {
+            if (st.doneSent) return;
+            st.doneSent = true;
+            targets = new ArrayList<>(st.listeners);
+        }
+        ui.post(new Runnable() { public void run() {
+            for (RaceListener l : targets) l.onDone(snap);
         }});
     }
 
@@ -4945,8 +5420,17 @@ public class MainActivity extends Activity {
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15", "101",
         ",\"deviceMake\":\"Apple\",\"deviceModel\":\"RealityDevice17,1\",\"osName\":\"visionOS\",\"osVersion\":\"26.5.23O471\",\"clientScreen\":\"WATCH\""};
     String cachedVisitorData = null;
+    class CollectSink implements CandSink {
+        final List<Cand> out = java.util.Collections
+            .synchronizedList(new ArrayList<Cand>());
+        public void add(Cand c) { out.add(c); }
+    }
     List<Cand> visionCands(String videoId) {
-        List<Cand> out = new ArrayList<>();
+        CollectSink sink = new CollectSink();
+        visionCands(videoId, sink);
+        return sink.out;
+    }
+    void visionCands(String videoId, CandSink sink) {
         if (cachedVisitorData == null) {
             JSONObject first = innertubePlayer(POT_CLIENTS[0], videoId, null, null);
             if (first != null) {
@@ -4955,16 +5439,25 @@ public class MainActivity extends Activity {
             }
         }
         JSONObject o = innertubePlayer(VISIONOS, videoId, cachedVisitorData, null);
-        if (o == null) return out;
+        if (o == null) return;
         JSONObject ps = o.optJSONObject("playabilityStatus");
         JSONObject sd = o.optJSONObject("streamingData");
         android.util.Log.i("LilHub", "vision status=" + (ps == null ? "?" : ps.optString("status"))
             + " visitor=" + (cachedVisitorData == null ? "null" : "len" + cachedVisitorData.length()));
-        if (sd != null) out.addAll(pickAudio(sd.optJSONArray("adaptiveFormats"), "mimeType", "vision/VISIONOS", VISIONOS[2]));
-        return out;
+        if (sd != null) for (Cand c : pickAudio(sd.optJSONArray("adaptiveFormats"), "mimeType", "vision/VISIONOS", VISIONOS[2]))
+            sink.add(c);
     }
     List<Cand> innertubePotCands(String videoId) {
-        List<Cand> out = new ArrayList<>();
+        CollectSink sink = new CollectSink();
+        innertubePotCands(videoId, sink);
+        return sink.out;
+    }
+    // Clients em paralelo (teto 3), entregando conforme cada
+    // um resolve: a corrida nao espera o client mais lento
+    // pra conhecer o primeiro stream util. Antes eram 7
+    // chamadas sequenciais dentro da camada.
+    void innertubePotCands(final String videoId,
+            final CandSink sink) {
         // visitorData da sessao (responseContext de um player sem pot)
         String visitorData = null;
         JSONObject first = innertubePlayer(POT_CLIENTS[0], videoId, null, null);
@@ -4972,47 +5465,72 @@ public class MainActivity extends Activity {
             JSONObject rc = first.optJSONObject("responseContext");
             if (rc != null) visitorData = rc.optString("visitorData", null);
         }
+        if (visitorData != null) cachedVisitorData = visitorData;
         android.util.Log.i("LilHub", "pot2 visitorData=" + (visitorData == null ? "null" : "len" + visitorData.length()));
-        String potVisitor = visitorData != null ? poToken.mint(visitorData) : null;
-        String potVideo = poToken.mint(videoId);
+        final String potVisitor = visitorData != null ? poToken.mint(visitorData) : null;
+        final String potVideo = poToken.mint(videoId);
         android.util.Log.i("LilHub", "pot2 potVisitor=" + (potVisitor == null ? "null" : "len" + potVisitor.length())
             + " potVideo=" + (potVideo == null ? "null" : "len" + potVideo.length()));
-        if (potVideo == null) return out;
-        for (String[] c : POT_CLIENTS) {
-            JSONObject o = innertubePlayer(c, videoId, visitorData, potVisitor);
-            if (o == null) continue;
-            JSONObject sd = o.optJSONObject("streamingData");
-            JSONObject ps = o.optJSONObject("playabilityStatus");
-            JSONArray fmts = sd == null ? null : sd.optJSONArray("adaptiveFormats");
-            int withUrl = 0, withCipher = 0;
-            if (fmts != null) for (int i = 0; i < fmts.length(); i++) {
-                JSONObject f = fmts.optJSONObject(i); if (f == null) continue;
-                if (!f.optString("url").isEmpty()) withUrl++;
-                if (!f.optString("signatureCipher").isEmpty()) withCipher++;
-            }
-            android.util.Log.i("LilHub", "pot2 " + c[0] + " status=" + (ps == null ? "?" : ps.optString("status"))
-                + " url=" + withUrl + " cipher=" + withCipher);
-            if (fmts == null) continue;
-            for (Cand cand : pickAudio(fmts, "mimeType", "pot2/" + c[0], c[2])) {
-                String sep = cand.url.contains("?") ? "&" : "?";
-                out.add(new Cand(cand.url + sep + "pot=" + enc(potVideo), cand.label, cand.ua));
-            }
+        if (potVideo == null) return;
+        final String vd = visitorData;
+        ExecutorService pool = Executors.newFixedThreadPool(3);
+        final java.util.concurrent.CountDownLatch done =
+            new java.util.concurrent.CountDownLatch(
+                POT_CLIENTS.length + 1);
+        for (final String[] c : POT_CLIENTS) {
+            pool.execute(new Runnable() { public void run() {
+                try {
+                    long t0 = System.currentTimeMillis();
+                    JSONObject o = innertubePlayer(c, videoId, vd, potVisitor);
+                    if (o == null) return;
+                    JSONObject sd = o.optJSONObject("streamingData");
+                    JSONObject ps = o.optJSONObject("playabilityStatus");
+                    JSONArray fmts = sd == null ? null : sd.optJSONArray("adaptiveFormats");
+                    int withUrl = 0, withCipher = 0;
+                    if (fmts != null) for (int i = 0; i < fmts.length(); i++) {
+                        JSONObject f = fmts.optJSONObject(i); if (f == null) continue;
+                        if (!f.optString("url").isEmpty()) withUrl++;
+                        if (!f.optString("signatureCipher").isEmpty()) withCipher++;
+                    }
+                    android.util.Log.i("LilHub", "pot2 " + c[0] + " status=" + (ps == null ? "?" : ps.optString("status"))
+                        + " url=" + withUrl + " cipher=" + withCipher);
+                    recordHealth("pot2/" + c[0], withUrl > 0,
+                        System.currentTimeMillis() - t0);
+                    if (fmts == null) return;
+                    for (Cand cand : pickAudio(fmts, "mimeType", "pot2/" + c[0], c[2])) {
+                        String sep = cand.url.contains("?") ? "&" : "?";
+                        sink.add(new Cand(cand.url + sep + "pot=" + enc(potVideo), cand.label, cand.ua, cand.quality));
+                    }
+                } finally { done.countDown(); }
+            }});
         }
         // variante: pot vinculado ao videoId tambem no pedido do player (IOS)
-        JSONObject o3 = innertubePlayer(POT_CLIENTS[0], videoId, visitorData, potVideo);
-        if (o3 != null) {
-            JSONObject sd = o3.optJSONObject("streamingData");
-            JSONObject ps = o3.optJSONObject("playabilityStatus");
-            android.util.Log.i("LilHub", "pot3 IOS status=" + (ps == null ? "?" : ps.optString("status")));
-            if (sd != null) for (Cand cand : pickAudio(sd.optJSONArray("adaptiveFormats"), "mimeType", "pot3/IOS", POT_CLIENTS[0][2])) {
-                String sep = cand.url.contains("?") ? "&" : "?";
-                out.add(new Cand(cand.url + sep + "pot=" + enc(potVideo), cand.label, cand.ua));
-            }
-        }
-        return out;
+        pool.execute(new Runnable() { public void run() {
+            try {
+                JSONObject o3 = innertubePlayer(POT_CLIENTS[0], videoId, vd, potVideo);
+                if (o3 != null) {
+                    JSONObject sd = o3.optJSONObject("streamingData");
+                    JSONObject ps = o3.optJSONObject("playabilityStatus");
+                    android.util.Log.i("LilHub", "pot3 IOS status=" + (ps == null ? "?" : ps.optString("status")));
+                    if (sd != null) for (Cand cand : pickAudio(sd.optJSONArray("adaptiveFormats"), "mimeType", "pot3/IOS", POT_CLIENTS[0][2])) {
+                        String sep = cand.url.contains("?") ? "&" : "?";
+                        sink.add(new Cand(cand.url + sep + "pot=" + enc(potVideo), cand.label, cand.ua, cand.quality));
+                    }
+                }
+            } finally { done.countDown(); }
+        }});
+        try {
+            done.await(9, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (Exception ignored) {}
+        pool.shutdownNow();
     }
     List<Cand> innertubeCands(String videoId) {
-        List<Cand> out = new ArrayList<>();
+        CollectSink sink = new CollectSink();
+        innertubeCands(videoId, sink);
+        return sink.out;
+    }
+    void innertubeCands(final String videoId,
+            final CandSink sink) {
         String[][] clients = {
             {"IOS", "20.11.6", "com.google.ios.youtube/20.11.6 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)", "5",
              ",\"deviceMake\":\"Apple\",\"deviceModel\":\"iPhone16,2\",\"osName\":\"iPhone\",\"osVersion\":\"18.3.2.22D82\""},
@@ -5022,40 +5540,57 @@ public class MainActivity extends Activity {
             {"TVHTML5_SIMPLY_EMBEDDED_PLAYER", "2.0", "Mozilla/5.0 (SMART-TV; Linux; Tizen 6.0) AppleWebKit/537.36", "85", ""},
             {"ANDROID_MUSIC", "7.27.52", "com.google.android.apps.youtube.music/7.27.52 (Linux; U; Android 14) gzip", "21",
              ",\"androidSdkVersion\":34"}};
-        for (String[] c : clients) {
-            try {
-                String body = "{\"context\":{\"client\":{\"clientName\":\"" + c[0] +
-                    "\",\"clientVersion\":\"" + c[1] + "\",\"hl\":\"pt\",\"gl\":\"BR\"" + c[4] +
-                    "}},\"videoId\":\"" + videoId +
-                    "\",\"playbackContext\":{\"contentPlaybackContext\":{\"html5Preference\":\"HTML5_PREF_WANTS\"}},\"racyCheckOk\":true,\"contentCheckOk\":true}";
-                HttpURLConnection conn = (HttpURLConnection) new URL(NetGuard.secure(
-                    "https://www.youtube.com/youtubei/v1/player?prettyPrint=false")).openConnection();
-                conn.setRequestMethod("POST");
-                conn.setConnectTimeout(5000); conn.setReadTimeout(7000);
-                conn.setRequestProperty("Content-Type", "application/json");
-                conn.setRequestProperty("User-Agent", c[2]);
-                conn.setRequestProperty("X-YouTube-Client-Name", c[3]);
-                conn.setRequestProperty("X-YouTube-Client-Version", c[1]);
-                conn.setRequestProperty("Origin", "https://www.youtube.com");
-                conn.setDoOutput(true);
-                conn.getOutputStream().write(body.getBytes("UTF-8"));
-                int code = conn.getResponseCode();
-                String resp = new String(readAll(code < 400 ? conn.getInputStream() : conn.getErrorStream()), "UTF-8");
-                JSONObject o = new JSONObject(resp);
-                JSONObject sd = o.optJSONObject("streamingData");
-                if (sd == null) {
-                    JSONObject ps = o.optJSONObject("playabilityStatus");
-                    android.util.Log.i("LilHub", "innertube " + c[0] + " " + (ps == null ? "?" : ps.optString("status")));
-                    continue;
-                }
-                List<Cand> got = pickAudio(sd.optJSONArray("adaptiveFormats"), "mimeType", "local/" + c[0], c[2]);
-                out.addAll(got);
-                // não parar no IOS: ele resolve mas o googlevideo pode dar 403 no play; coletar todos os clients
-            } catch (Exception e) {
-                android.util.Log.i("LilHub", "innertube " + c[0] + " erro " + e.getClass().getSimpleName());
-            }
+        ExecutorService pool = Executors.newFixedThreadPool(3);
+        final java.util.concurrent.CountDownLatch done =
+            new java.util.concurrent.CountDownLatch(clients.length);
+        for (final String[] c : clients) {
+            pool.execute(new Runnable() { public void run() {
+                long t0 = System.currentTimeMillis();
+                try {
+                    String body = "{\"context\":{\"client\":{\"clientName\":\"" + c[0] +
+                        "\",\"clientVersion\":\"" + c[1] + "\",\"hl\":\"pt\",\"gl\":\"BR\"" + c[4] +
+                        "}},\"videoId\":\"" + videoId +
+                        "\",\"playbackContext\":{\"contentPlaybackContext\":{\"html5Preference\":\"HTML5_PREF_WANTS\"}},\"racyCheckOk\":true,\"contentCheckOk\":true}";
+                    HttpURLConnection conn = (HttpURLConnection) new URL(NetGuard.secure(
+                        "https://www.youtube.com/youtubei/v1/player?prettyPrint=false")).openConnection();
+                    conn.setRequestMethod("POST");
+                    conn.setConnectTimeout(3500); conn.setReadTimeout(5000);
+                    conn.setRequestProperty("Content-Type", "application/json");
+                    conn.setRequestProperty("User-Agent", c[2]);
+                    conn.setRequestProperty("X-YouTube-Client-Name", c[3]);
+                    conn.setRequestProperty("X-YouTube-Client-Version", c[1]);
+                    conn.setRequestProperty("Origin", "https://www.youtube.com");
+                    conn.setDoOutput(true);
+                    conn.getOutputStream().write(body.getBytes("UTF-8"));
+                    int code = conn.getResponseCode();
+                    String resp = new String(readAll(code < 400 ? conn.getInputStream() : conn.getErrorStream()), "UTF-8");
+                    JSONObject o = new JSONObject(resp);
+                    JSONObject sd = o.optJSONObject("streamingData");
+                    if (sd == null) {
+                        JSONObject ps = o.optJSONObject("playabilityStatus");
+                        android.util.Log.i("LilHub", "innertube " + c[0] + " " + (ps == null ? "?" : ps.optString("status")));
+                        recordHealth("local/" + c[0], false,
+                            System.currentTimeMillis() - t0);
+                        return;
+                    }
+                    List<Cand> got = pickAudio(sd.optJSONArray("adaptiveFormats"), "mimeType", "local/" + c[0], c[2]);
+                    recordHealth("local/" + c[0], !got.isEmpty(),
+                        System.currentTimeMillis() - t0);
+                    // nao parar no IOS: ele resolve mas o
+                    // googlevideo pode dar 403 no play; todos os
+                    // clients correm, a corrida escolhe.
+                    for (Cand cand : got) sink.add(cand);
+                } catch (Exception e) {
+                    android.util.Log.i("LilHub", "innertube " + c[0] + " erro " + e.getClass().getSimpleName());
+                    recordHealth("local/" + c[0], false,
+                        System.currentTimeMillis() - t0);
+                } finally { done.countDown(); }
+            }});
         }
-        return out;
+        try {
+            done.await(9, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (Exception ignored) {}
+        pool.shutdownNow();
     }
     // ordena formatos de áudio: 140 (AAC 128k), 251 (Opus), 139, 250, 249, resto por bitrate
     List<Cand> pickAudio(JSONArray fmts, String typeKey, String label) { return pickAudio(fmts, typeKey, label, null); }
@@ -5071,7 +5606,8 @@ public class MainActivity extends Activity {
             JSONObject f = fmts.optJSONObject(i);
             if (f != null && f.optInt("itag") == itag && f.optString(typeKey).startsWith("audio/")
                     && !f.optString("url").isEmpty())
-                out.add(new Cand(f.optString("url"), label + "/" + itag, ua));
+                out.add(new Cand(f.optString("url"), label + "/" + itag, ua,
+                    f.optInt("bitrate") / 1000));
         }
         return out;
     }
@@ -5194,6 +5730,14 @@ public class MainActivity extends Activity {
     }
     void playCandidate() {
         final Song x = currentSong(); if (x == null) return;
+        // Troca imediata: pre-cache da mesma faixa nao compete
+        // com o stream; cache incompleto cai pro stream na
+        // mesma posicao (CacheDataSource busca o resto).
+        try {
+            androidx.media3.datasource.cache.CacheWriter w =
+                preloadWriters.remove(x.id);
+            if (w != null) w.cancel();
+        } catch (Exception ignored) {}
         if (curCand < 0 || curCand >= curCands.size()) { onAllSourcesFailed(); return; }
         final Cand c = curCands.get(curCand);
         curSource = c.label; x.stream = c.url;
@@ -5434,10 +5978,126 @@ public class MainActivity extends Activity {
         }
     }
 
+    // ---------- troca de qualidade sem reiniciar ----------
+    String upgradeTargetLabel = "";
+    int upgradeTargetGen = -1;
+    // Agenda a troca 1 vez, esperando a faixa assentar
+    // tocando. Posicao e estado sao preservados (resumePosMs
+    // + musicWantPlay no playCandidate); se a fonte melhor
+    // falhar, a ordem de fallback volta pra fonte que estava
+    // tocando, no mesmo ponto. Perfil infantil e Connect sao
+    // reconferidos na hora da troca: trocou de perfil, virou
+    // seguidor ou saiu da faixa, nao mexe em nada.
+    void scheduleUpgradeSwap(final Song x, final int gen,
+            final Cand better, final List<Cand> snapshot) {
+        if (better == null) return;
+        final String profile = profilePart();
+        final boolean kids = kidsActive();
+        final int[] attempt = {0};
+        final Runnable[] self = new Runnable[1];
+        self[0] = new Runnable() { public void run() {
+            if (gen != playGen || !sameSong(x)
+                    || !nowKind.equals("music")
+                    || !profile.equals(profilePart())
+                    || kids != kidsActive()
+                    || !kidsSongAllowed(x)) return;
+            if (hub != null && hub.connectOn()
+                    && !hub.msLeader.isEmpty()
+                    && !hub.msLeader.equals(hub.musicDeviceId()))
+                return; // seguidor: quem toca e outro aparelho
+            if (curCand < 0 || curCand >= curCands.size()) return;
+            Cand cur = curCands.get(curCand);
+            if (cur.label.equals(better.label)) return;
+            if (!MusicRaceCore.betterThan(cur.label, cur.quality,
+                    better.label, better.quality, audioPrefEff(),
+                    weakNet(), meteredNet())) return;
+            // Familia que vem falhando nao ganha troca: fica
+            // na qualidade que esta tocando.
+            if (health().samples(healthKey(better.label)) > 0
+                    && health().okEff(healthKey(better.label),
+                        System.currentTimeMillis()) < 0.3) {
+                recordMetric("troca_recusada_saude",
+                    better.label, 0);
+                return;
+            }
+            long pos = player == null ? 0
+                : player.getCurrentPosition();
+            long dur = player == null ? 0 : player.getDuration();
+            long buffered = player == null ? 0
+                : player.getBufferedPosition();
+            MusicRaceCore.SwapPlan plan = MusicRaceCore.swapPlan(
+                pos, dur, buffered,
+                player != null && player.getPlayWhenReady(),
+                player != null && player.isPlaying(),
+                clipActive, crossfading);
+            if (!plan.allowed) {
+                if (++attempt[0] <= 12)
+                    ui.postDelayed(self[0], 2000);
+                else recordMetric("troca_adiada",
+                    better.label, pos);
+                return;
+            }
+            // Ordem: melhor, a que estava tocando (volta pra
+            // ela se a melhor falhar), resto da corrida.
+            List<Cand> order = new ArrayList<>();
+            order.add(better);
+            order.add(cur);
+            if (snapshot != null) for (Cand c : snapshot)
+                if (!order.contains(c)) order.add(c);
+            for (Cand c : curCands)
+                if (!order.contains(c)) order.add(c);
+            resumePosMs = plan.startPosMs;
+            curCands = order;
+            curCand = 0;
+            upgradeTargetLabel = better.label;
+            upgradeTargetGen = gen;
+            recordMetric("troca_qualidade", better.label, pos);
+            android.util.Log.i("LilHub", "qualidade "
+                + cur.label + " (" + cur.quality + "k) -> "
+                + better.label + " (" + better.quality
+                + "k) em " + pos + "ms");
+            playCandidate();
+        }};
+        ui.postDelayed(self[0], 2500);
+    }
+    // Listener de play da corrida: vencedor toca, qualidade
+    // melhor agenda troca, fim so atualiza cache (no nucleo).
+    RaceListener racePlayListener(final Song x, final int gen) {
+        return new RaceListener() {
+            public void onWinner(List<Cand> cands) {
+                resolving = false;
+                if (gen != playGen || !sameSong(x)) return;
+                curCands = cands; curCand = 0;
+                if (cands.isEmpty()) {
+                    onAllSourcesFailed(); return;
+                }
+                playCandidate();
+                addHistory(x);
+                prefetchNext();
+                if (expandedOpen) showExpanded();
+            }
+            public void onBetter(Cand better,
+                    List<Cand> cands) {
+                scheduleUpgradeSwap(x, gen, better, cands);
+            }
+            public void onDone(List<Cand> cands) {}
+        };
+    }
+
     void onStreamFailed() {
         final Song x = currentSong();
         long pos = player == null ? 0 : player.getCurrentPosition();
         if (pos > 3000) resumePosMs = pos;
+        if (!curSource.isEmpty()) {
+            recordHealth(curSource, false, 0);
+            recordMetric("falha_fonte", curSource, pos);
+            if (curSource.equals(upgradeTargetLabel)
+                    && upgradeTargetGen == playGen) {
+                recordMetric("troca_falha", curSource, pos);
+                upgradeTargetLabel = "";
+                upgradeTargetGen = -1;
+            }
+        }
         if (curSource.startsWith("invidious-proxy") && pos < 500) markProxy(false);
         curCand++;
         if (x != null && curCand < curCands.size()) {
@@ -5447,11 +6107,12 @@ public class MainActivity extends Activity {
             // Otimista falhou nas duas do proxy: cascata completa
             // de sempre (sem re-sondar o proxy que acabou de falhar).
             cascadeTried = true; resolving = true; refreshPlayerBar();
-            android.util.Log.i("LilHub", "otimista falhou, cascata completa " + x.id);
-            resolveCandidates(x, new Cb<List<Cand>>() {
-                public void ok(List<Cand> cands) {
+            android.util.Log.i("LilHub", "otimista falhou, cascata completa");
+            final int gen = playGen;
+            resolveRace(x, true, true, new RaceListener() {
+                public void onWinner(List<Cand> cands) {
                     resolving = false;
-                    if (!sameSong(x)) return;
+                    if (gen != playGen || !sameSong(x)) return;
                     List<Cand> rest = new ArrayList<>();
                     for (Cand c : cands)
                         if (!c.label.startsWith("invidious-proxy")) rest.add(c);
@@ -5459,7 +6120,12 @@ public class MainActivity extends Activity {
                     if (rest.isEmpty()) { onAllSourcesFailed(); return; }
                     playCandidate();
                 }
-            }, true);
+                public void onBetter(Cand better,
+                        List<Cand> cands) {
+                    scheduleUpgradeSwap(x, gen, better, cands);
+                }
+                public void onDone(List<Cand> cands) {}
+            });
         } else onAllSourcesFailed();
     }
     void onAllSourcesFailed() {
@@ -9878,7 +10544,9 @@ public class MainActivity extends Activity {
     }
     void showMusic() {
         screen = "music";
-        warmInvidious();
+        // Abrir Musica ja aquece PoToken/cipher da sessao e
+        // conexoes dos resolvers: o play nao paga partida fria.
+        warmMusicResolvers();
         if (PHONE) { showMusicPhone(); return; }
         LinearLayout hero = col();
         if (!PHONE) hero.setBackgroundColor(BG);
@@ -10804,20 +11472,37 @@ public class MainActivity extends Activity {
         if (queue.size() - qIndex <= QUEUE_AHEAD_TARGET) ensureRelated();
     }
     void moveInQueue(int idx, int dir) {
-        int to = idx + dir;
-        if (idx <= qIndex || to <= qIndex || idx >= queue.size() || to >= queue.size()) return;
+        moveQueueTo(idx, idx + dir);
+    }
+    // Mover pra posicao (arrastar ou setas): otimista na hora,
+    // folha da fila nao reconstrói nem esvazia. Seguidor manda
+    // queueMove canonico e segura o otimista ate o ativo
+    // confirmar (snapshot velho nao reverte a tela).
+    boolean moveQueueTo(int idx, int to) {
+        if (!ConsolidacaoCore.dragValid(queue.size(), qIndex,
+                idx, to))
+            return false;
+        List<String> beforeIds = new ArrayList<>();
+        for (int i = Math.max(0, qIndex); i < queue.size(); i++)
+            beforeIds.add(nz(queue.get(i).id));
         JSONObject rp = remotePayload();
-        try { rp.put("index", idx); rp.put("to", to);
-            rp.put("dir", dir);
+        try { rp.put("fromIndex", idx); rp.put("toIndex", to);
+            rp.put("index", idx); rp.put("to", to);
             rp.put("songId", nz(queue.get(idx).id)); }
         catch (Exception ignored) {}
-        if (remoteCmd("queueMove", rp)) {
-            Song xr = queue.remove(idx); queue.add(to, xr);
-            refreshPlayerBar(); refreshUpNext();
-            return;
-        }
+        boolean remote = remoteCmd("queueMove", rp);
         Song x = queue.remove(idx); queue.add(to, x);
-        saveQueueState(); refreshPlayerBar(); refreshUpNext();
+        if (remote && hub != null) {
+            List<String> afterIds = new ArrayList<>();
+            for (int i = Math.max(0, qIndex); i < queue.size(); i++)
+                afterIds.add(nz(queue.get(i).id));
+            hub.noteOptimisticQueue(
+                ConsolidacaoCore.idsSig(beforeIds),
+                ConsolidacaoCore.idsSig(afterIds));
+        }
+        if (!remote) saveQueueState();
+        refreshPlayerBar(); refreshUpNext();
+        return true;
     }
     void clearUpcomingQueue() {
         if (remoteCmd("queueClear", remotePayload())) {
@@ -10998,6 +11683,111 @@ public class MainActivity extends Activity {
             setNowKind("music"); queueRestored = true;
         } catch (Exception ignored) {}
     }
+    // Renumera as linhas da folha no lugar (sem reconstruir:
+    // reconstruir era o piscar/esvaziar a cada mexida).
+    void queueRenumber(LinearLayout list) {
+        for (int i = 0; i < list.getChildCount(); i++) {
+            View child = list.getChildAt(i);
+            if (!(child instanceof ViewGroup)) continue;
+            ViewGroup row = (ViewGroup) child;
+            for (int j = 0; j < row.getChildCount(); j++) {
+                View v = row.getChildAt(j);
+                if ("qnum".equals(v.getTag())
+                        && v instanceof TextView)
+                    ((TextView) v).setText(i == 0 ? "{play}"
+                        : String.valueOf(i));
+            }
+        }
+    }
+    void queueMoveRowView(LinearLayout list, View row, int dir) {
+        int at = list.indexOfChild(row);
+        int to = at + dir;
+        if (at < 0 || to < 1 || to >= list.getChildCount())
+            return;
+        list.removeView(row);
+        list.addView(row, to);
+        queueRenumber(list);
+    }
+    // Arrastar linha da fila (celular): vista reordena durante
+    // o gesto, fila confirma uma vez ao soltar (otimista,
+    // folha aberta). Cancelar/trocar de perfil devolve a linha.
+    View.OnTouchListener queueDragListener(
+            final LinearLayout list, final LinearLayout rowView,
+            final Song song) {
+        return new View.OnTouchListener() {
+            float startY = 0;
+            int fromIdx = -1, fromChild = -1, targetIdx = -1;
+            String dragProfile = "";
+            public boolean onTouch(View v,
+                    android.view.MotionEvent e) {
+                int action = e.getActionMasked();
+                if (action == android.view.MotionEvent.ACTION_DOWN) {
+                    fromIdx = queue.indexOf(song);
+                    targetIdx = fromIdx;
+                    fromChild = list.indexOfChild(rowView);
+                    dragProfile = profilePart();
+                    startY = e.getRawY();
+                    if (v.getParent() != null)
+                        v.getParent()
+                            .requestDisallowInterceptTouchEvent(true);
+                    rowView.setElevation(s(12));
+                    rowView.setBackground(round(kidsActive()
+                        ? Bloco4Core.KIDS_CARD2
+                        : SettingsStyleCore.CARD2, 18));
+                    return true;
+                }
+                if (fromIdx <= qIndex) return false;
+                if (action == android.view.MotionEvent.ACTION_MOVE) {
+                    float dy = e.getRawY() - startY;
+                    rowView.setTranslationY(dy);
+                    int rowH = Math.max(1, rowView.getHeight());
+                    int want = ConsolidacaoCore.dragTarget(
+                        fromIdx, qIndex, queue.size(), dy, rowH);
+                    int wantChild = want - qIndex;
+                    int curChild = list.indexOfChild(rowView);
+                    if (wantChild != curChild && wantChild >= 1
+                            && wantChild < list.getChildCount()) {
+                        list.removeView(rowView);
+                        list.addView(rowView, wantChild);
+                        targetIdx = want;
+                        queueRenumber(list);
+                    }
+                    return true;
+                }
+                if (action == android.view.MotionEvent.ACTION_UP
+                        || action
+                            == android.view.MotionEvent.ACTION_CANCEL) {
+                    rowView.setTranslationY(0);
+                    rowView.setElevation(0);
+                    rowView.setBackground(round(kidsActive()
+                        ? Bloco4Core.KIDS_CARD
+                        : SettingsStyleCore.CARD, 18));
+                    boolean commit = action
+                            == android.view.MotionEvent.ACTION_UP
+                        && dragProfile.equals(profilePart())
+                        && targetIdx != fromIdx;
+                    if (commit) {
+                        if (!moveQueueTo(fromIdx, targetIdx)) {
+                            // Nao confirmou: vista volta pra ordem
+                            // real da fila, sem esvaziar a folha.
+                            list.removeView(rowView);
+                            list.addView(rowView,
+                                Math.min(fromChild,
+                                    list.getChildCount()));
+                        }
+                    } else if (targetIdx != fromIdx) {
+                        list.removeView(rowView);
+                        list.addView(rowView, Math.min(fromChild,
+                            list.getChildCount()));
+                    }
+                    queueRenumber(list);
+                    fromIdx = -1; targetIdx = -1;
+                    return true;
+                }
+                return false;
+            }
+        };
+    }
     void showQueue() {
         if (queue.isEmpty()) { toast("Nenhuma música tocando."); return; }
         if (!PHONE && expandedOpen && tvAppleOpen) {
@@ -11006,7 +11796,11 @@ public class MainActivity extends Activity {
             return;
         }
         FrameLayout fr = new FrameLayout(this);
-        fr.setBackground(PHONE ? auroraBg() : round(BG, 0));
+        // Celular: fundo solido #111018 (sem blur), folha fica
+        // aberta no arrastar e so fecha no Fechar explicito.
+        if (PHONE) fr.setBackgroundColor(kidsActive()
+            ? Bloco4Core.KIDS_BG : SettingsStyleCore.BG);
+        else fr.setBackground(round(BG, 0));
         LinearLayout page = col();
         pad(page, PHONE ? 36 : 72, 34, PHONE ? 36 : 72, 48);
         LinearLayout head = row(); head.setGravity(Gravity.CENTER_VERTICAL);
@@ -11046,14 +11840,25 @@ public class MainActivity extends Activity {
             new View.OnClickListener() { public void onClick(View v) { clearUpcomingQueue(); showQueue(); }}),
             lpM(-2, -2, 12, 0, 0, 0));
         page.addView(hRow(actions), lpM(-1, -2, 0, 18, 0, 8));
-        LinearLayout list = col();
+        if (PHONE)
+            page.addView(tv("Arraste pela alça para reordenar · "
+                + "a fila fica aberta", 13, MUT, false),
+                lpM(-1, -2, 0, 0, 0, 12));
+        final LinearLayout list = col();
         for (int i = Math.max(0, qIndex); i < queue.size(); i++) {
             final int idx = i; final Song x = queue.get(i);
-            LinearLayout r = row(); r.setGravity(Gravity.CENTER_VERTICAL);
+            final LinearLayout r = row(); r.setGravity(Gravity.CENTER_VERTICAL);
             pad(r, 16, 13, 16, 13);
+            if (PHONE) r.setBackground(round(kidsActive()
+                ? Bloco4Core.KIDS_CARD : SettingsStyleCore.CARD, 18));
             focusable(r, i == qIndex ? CARD : CARD, PHONE ? 22 : 14);
-            r.addView(tv(i == qIndex ? "{play}" : String.valueOf(i - qIndex), 15,
-                i == qIndex ? GREEN : MUT, true), lp(s(44), -2));
+            r.setTag(x);
+            TextView qnum = tv(i == qIndex ? "{play}"
+                : String.valueOf(i - qIndex), 15,
+                i == qIndex ? SettingsStyleCore.ACCENT_LIGHT : MUT,
+                true);
+            qnum.setTag("qnum");
+            r.addView(qnum, lp(s(44), -2));
             ImageView iv = new ImageView(this);
             iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
             if (PHONE) clipRound(iv, 14);
@@ -11072,12 +11877,45 @@ public class MainActivity extends Activity {
             ((LinearLayout.LayoutParams) t.getLayoutParams()).weight = 1;
             r.addView(clipIconView(x), lpM(-2, -2, 0, 0, 10, 0));
             if (i > qIndex) {
+                if (PHONE) {
+                    // Alca de arrastar: gesto reordena a vista na
+                    // hora e confirma uma vez ao soltar.
+                    FrameLayout handle = new FrameLayout(this);
+                    handle.setContentDescription(
+                        "Arrastar para reordenar " + songTitle(x));
+                    handle.addView(new PlayerIcon(this, "dotsV",
+                        SettingsStyleCore.ACCENT_LIGHT),
+                        new FrameLayout.LayoutParams(s(44), s(64),
+                            Gravity.CENTER));
+                    handle.setOnTouchListener(
+                        queueDragListener(list, r, x));
+                    r.addView(handle, lp(s(64), s(76)));
+                }
                 r.addView(ctrlBtn("{chevronUp}", 17, TXT, new View.OnClickListener() {
-                    public void onClick(View v) { moveInQueue(idx, -1); showQueue(); }}));
+                    public void onClick(View v) {
+                        int cur = queue.indexOf(x);
+                        if (PHONE) {
+                            if (moveQueueTo(cur, cur - 1))
+                                queueMoveRowView(list, r, -1);
+                        } else { moveInQueue(idx, -1); showQueue(); }
+                    }}));
                 r.addView(ctrlBtn("{chevronDown}", 17, TXT, new View.OnClickListener() {
-                    public void onClick(View v) { moveInQueue(idx, 1); showQueue(); }}));
+                    public void onClick(View v) {
+                        int cur = queue.indexOf(x);
+                        if (PHONE) {
+                            if (moveQueueTo(cur, cur + 1))
+                                queueMoveRowView(list, r, 1);
+                        } else { moveInQueue(idx, 1); showQueue(); }
+                    }}));
                 r.addView(ctrlBtn("{close}", 17, 0xFFFF8A80, new View.OnClickListener() {
-                    public void onClick(View v) { removeFromQueue(idx); showQueue(); }}));
+                    public void onClick(View v) {
+                        if (PHONE) {
+                            int cur = queue.indexOf(x);
+                            removeFromQueue(cur);
+                            list.removeView(r);
+                            queueRenumber(list);
+                        } else { removeFromQueue(idx); showQueue(); }
+                    }}));
             } else {
                 r.addView(tv(isLiked(x) ? "{heartFill}" : "{heart}", 20, isLiked(x) ? GREEN : MUT, true));
             }
@@ -11174,7 +12012,7 @@ public class MainActivity extends Activity {
             List<Cand> one = new ArrayList<>(); one.add(new Cand(u, "jiosaavn"));
             downloadFromCands(x, one); return;
         }
-        resolveCandidates(x, new Cb<List<Cand>>() {
+        resolveCandidatesFull(x, new Cb<List<Cand>>() {
             public void ok(List<Cand> cands) { downloadFromCands(x, cands); }
         });
     }
@@ -14296,6 +15134,7 @@ public class MainActivity extends Activity {
         }
         artistOnlyRadio = "";
         if (!prefs.getBoolean("set_autoplay_radio", true)) mode = MODE_ORDERED;
+        warmMusicResolvers(); // fila montada: resolver quente
         queueGen++; relatedRound = 0; fetchingRelated = false; pendingAdvance = false;
         relatedFailStreak = 0; relatedRetryAt = 0; relatedRetryScheduled = false;
         radioContinuation = ""; radioChainSeedId = "";
@@ -15238,26 +16077,26 @@ public class MainActivity extends Activity {
         if (!cacheHot && proxyHealthy()) {
             optimisticTried = true;
             curCands = invidiousCands(x.id); curCand = 0;
-            android.util.Log.i("LilHub", "play otimista " + x.id + " sem sonda");
+            android.util.Log.i("LilHub", "play otimista sem sonda");
             playCandidate();
+            // Qualidade progressiva: comecou no stream rapido
+            // (140); o 251 ja esta em maos e entra depois que
+            // a faixa assenta, sem reiniciar posicao/estado e
+            // sem gastar uma cascata inteira por musica.
+            if (curCands.size() > 1)
+                scheduleUpgradeSwap(x, playGen,
+                    curCands.get(1),
+                    new ArrayList<>(curCands));
             addHistory(x);
             prefetchNext();
             if (expandedOpen) showExpanded();
             return;
         }
+        // Corrida: primeiro stream util toca, busca de
+        // qualidade melhor continua atras (troca 1 vez).
         resolving = true; cascadeTried = true; refreshPlayerBar();
-        resolveCandidates(x, new Cb<List<Cand>>() {
-            public void ok(List<Cand> cands) {
-                resolving = false;
-                if (!sameSong(x)) return;
-                curCands = cands; curCand = 0;
-                if (cands.isEmpty()) { onAllSourcesFailed(); return; }
-                playCandidate();
-                addHistory(x);
-                prefetchNext();
-                if (expandedOpen) showExpanded();
-            }
-        });
+        resolveRace(x, false, true,
+            racePlayListener(x, playGen));
     }
     // Cache em disco do player (v2.30.0): repetir/continuar/seek e
     // rebuffer reaproveitam bytes ja baixados. 256 MB LRU, erro de
@@ -15583,7 +16422,9 @@ public class MainActivity extends Activity {
         if (qIndex + 1 < queue.size()) {
             qIndex++;
             android.util.Log.i("LilHub", "next idx=" + qIndex + "/" + queue.size());
-            playCurrentFresh(); ensureRelated(); return;
+            playCurrentFresh(); ensureRelated();
+            if (hub != null) hub.musicPublishImmediate();
+            return;
         }
         // Fim da fila: NUNCA volta pro inicio sozinho. A reposicao
         // infinita busca relacionadas e continua; repetir a fila
@@ -15898,6 +16739,26 @@ public class MainActivity extends Activity {
         remoteOptPos = -1; remoteOptAt = 0; remoteOptSongId = "";
         remoteOptHasPlaying = false; remoteOptPlayAt = 0;
         remoteOptInfinity = null; remoteOptInfinityAt = 0;
+    }
+    // Perdeu o dono / chegou geracao nova: sai da faixa antiga
+    // por inteiro -- crossfade local nao continua tocando a
+    // proxima aqui, progresso otimista e sleep timer da faixa
+    // velha nao andam sobre a sessao nova.
+    void onConnectOwnershipLost() {
+        cancelFade();
+        remoteOptReset();
+        sleepAtMs = 0; sleepEndOfTrack = false;
+        musicWantPlay = false;
+        try {
+            if (player != null) {
+                player.pause();
+                player.setVolume(1f);
+            }
+        } catch (Exception ignored) {}
+        hideLoading();
+        refreshSleepBtn();
+        refreshPlayerBar();
+        if (expandedOpen) refreshExpanded();
     }
     boolean remoteCmd(String type, JSONObject payload) {
         if (hub == null || hub.applyingRemote) return false;
@@ -18559,6 +19420,8 @@ public class MainActivity extends Activity {
         crossfadeDurMs = (int) Math.max(800, Math.min(sec * 1000L, left));
         crossfadeStartAt = System.currentTimeMillis();
         fadePlayer.play();
+        // Seguidor ja recebe atual+fila com a proxima certa.
+        if (hub != null) hub.musicPublishImmediate();
         startFastTick();
         android.util.Log.i("LilHub", "crossfade comecou " + crossfadeDurMs + "ms");
     }
@@ -18612,6 +19475,7 @@ public class MainActivity extends Activity {
         ensureRelated(); prefetchNext();
         enqueueClipDetect(nx, false);
         android.util.Log.i("LilHub", "crossfade terminou");
+        if (hub != null) hub.musicPublishImmediate();
         refreshPlayerBar();
         if (expandedOpen) showExpanded();
     }
@@ -23676,6 +24540,60 @@ public class MainActivity extends Activity {
     // Grade de canais (pedido dele 16/12): cards de vidro com logo
     // em cima, nome e fonte embaixo. Celular 2 por fileira, TV 4
     // (busca TV na coluna: 3). D-pad e toque.
+    // Card integrado de canal: logo e nome ja estao no card;
+    // aqui entram programa atual, barra de progresso solida
+    // #8B5CF6 e proximo -- ou carregando/fallback honesto.
+    // Infantil ja filtrado no core (titulo bloqueado nao vaza).
+    String addEpgCardLines(LinearLayout c, Item it, int width) {
+        if (hub == null) return "";
+        Bloco4Core.EpgCard card = hub.epgCardFor(it);
+        boolean known = hub.epgKnownFor(it);
+        String curText = !known ? Bloco4Core.EPG_LOADING
+            : card.hasProgramme ? card.curLabel
+            : Bloco4Core.EPG_FALLBACK;
+        TextView ep = tv(curText, 12,
+            card.cur != null ? SettingsStyleCore.ACCENT_LIGHT
+                : MUT, card.cur != null);
+        ep.setMaxLines(2);
+        ep.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        ep.setGravity(Gravity.CENTER);
+        c.addView(ep, lpM(width, -2, 0, 6, 0, 0));
+        if (card.cur != null) {
+            FrameLayout track = new FrameLayout(this);
+            track.setBackground(round(
+                SettingsStyleCore.BG, 100));
+            View fill = new View(this);
+            fill.setBackground(round(kidsActive()
+                ? Bloco4Core.KIDS_ACCENT
+                : SettingsStyleCore.ACCENT, 100));
+            track.addView(fill,
+                new FrameLayout.LayoutParams(0, -1));
+            final FrameLayout ftrack = track;
+            final View ffill = fill;
+            final int pct = Math.max(2, card.progress);
+            track.post(new Runnable() { public void run() {
+                int w = ftrack.getWidth();
+                if (w > 0) {
+                    FrameLayout.LayoutParams lp =
+                        (FrameLayout.LayoutParams)
+                            ffill.getLayoutParams();
+                    lp.width = Math.max(s(10), w * pct / 100);
+                    ffill.setLayoutParams(lp);
+                }
+            }});
+            c.addView(track, lpM(width, s(9), 0, 7, 0, 0));
+        }
+        if (!card.nextLabel.isEmpty()) {
+            TextView nx = tv(card.nextLabel, 12, MUT, false);
+            nx.setMaxLines(1);
+            nx.setEllipsize(
+                android.text.TextUtils.TruncateAt.END);
+            nx.setGravity(Gravity.CENTER);
+            c.addView(nx, lpM(width, -2, 0, 5, 0, 0));
+        }
+        return curText + (card.nextLabel.isEmpty() ? ""
+            : ". " + card.nextLabel);
+    }
     void addChannelGrid(LinearLayout body, final List<Item> chans) {
         addChannelGrid(body, chans, PHONE ? 2 : 4);
     }
@@ -23715,17 +24633,7 @@ public class MainActivity extends Activity {
                 sb.setEllipsize(android.text.TextUtils.TruncateAt.END);
                 sb.setGravity(Gravity.CENTER);
                 c.addView(sb, lpM(-1, -2, 0, 0, 0, 0));
-                String epgLabel = hub == null ? ""
-                    : hub.epgNowLabel(it);
-                if (!epgLabel.isEmpty()) {
-                    TextView ep = tv(epgLabel, 12,
-                        epgLabel.startsWith("Agora")
-                            ? GREEN : MUT, false);
-                    ep.setMaxLines(2);
-                    ep.setEllipsize(android.text.TextUtils.TruncateAt.END);
-                    ep.setGravity(Gravity.CENTER);
-                    c.addView(ep, lpM(-1, -2, 0, 6, 0, 0));
-                }
+                String epgLabel = addEpgCardLines(c, it, -1);
                 c.setOnClickListener(new View.OnClickListener() { public void onClick(View v) {
                     tvChannels = chans; tvIndex = idx; playTvChannel();
                 }});
@@ -28806,13 +29714,14 @@ public class MainActivity extends Activity {
         body.addView(loadingRow("Carregando canais…"));
         page.addView(body);
         setContent(scrollPage(page), "tv");
-        // Grade em segundo plano: rotulo agora/a seguir entra
-        // nos cards quando chegar, sem travar a lista.
-        if (hub != null && hub.epgProgrammes == null)
+        // Grade em segundo plano: lista abre do cache na hora
+        // e os cards ganham agora/proximo quando a programacao
+        // chega (ou o fallback honesto se nao vier). Sem
+        // bloquear a lista esperando EPG.
+        if (hub != null && hub.epgState == 0)
             hub.ensureEpgAsync(new Runnable() {
                 public void run() {
-                    if ("tv".equals(screen)
-                            && hub.epgProgrammes != null)
+                    if ("tv".equals(screen) && hub.epgState != 0)
                         showTv();
                 }});
         final String pid = profilePart();
@@ -28927,15 +29836,7 @@ public class MainActivity extends Activity {
             t.setGravity(Gravity.CENTER);
             c.addView(t, lpM(s(200), -2, 0, 12, 0, 2));
             c.addView(tv(it.sub, 12, MUT, false));
-            String epgRow = hub == null ? "" : hub.epgNowLabel(it);
-            if (!epgRow.isEmpty()) {
-                TextView ep = tv(epgRow, 12,
-                    epgRow.startsWith("Agora") ? GREEN : MUT, false);
-                ep.setMaxLines(2);
-                ep.setEllipsize(android.text.TextUtils.TruncateAt.END);
-                ep.setGravity(Gravity.CENTER);
-                c.addView(ep, lpM(s(200), -2, 0, 6, 0, 0));
-            }
+            String epgRow = addEpgCardLines(c, it, s(200));
             c.setLayoutParams(lpM(-2, -2, 0, 0, 18, 12));
             c.setContentDescription(it.title
                 + (epgRow.isEmpty() ? "" : ". " + epgRow));
@@ -30174,33 +31075,37 @@ public class MainActivity extends Activity {
             // Timelines da propria fonte, quando vem: viram a
             // grade deste canal (sem grade, fallback limpo).
             JSONArray tls = o.optJSONArray("timelines");
-            if (tls != null && hub != null) {
+            if (hub != null) {
+                // Timeline tolerante: start/stop ou end, ISO ou
+                // epoch, titulo no episodio; vazia tambem
+                // registra (fallback honesto, nao grade vazia).
                 List<Bloco4Core.Prog> progs = new ArrayList<>();
-                for (int j = 0; j < tls.length(); j++) {
+                if (tls != null) for (int j = 0; j < tls.length(); j++) {
                     JSONObject tl = tls.optJSONObject(j);
                     if (tl == null) continue;
-                    long start = Bloco4Core.parseIsoDate(
-                        tl.optString("start"));
-                    long stop = Bloco4Core.parseIsoDate(
-                        tl.optString("stop",
-                            tl.optString("end")));
                     String title = tl.optString("title");
                     JSONObject ep = tl.optJSONObject("episode");
                     if (title.isEmpty() && ep != null)
                         title = ep.optString("name",
                             ep.optString("title"));
-                    if (title.isEmpty() || start <= 0
-                            || stop <= start) continue;
-                    Bloco4Core.Prog pr = new Bloco4Core.Prog(
-                        id, name, title, start, stop);
-                    if (ep != null) {
-                        pr.desc = ep.optString("description");
-                        pr.category = ep.optString("genre");
-                    }
-                    progs.add(pr);
+                    String startRaw = tl.optString("start",
+                        tl.optString("startTime"));
+                    String stopRaw = tl.optString("stop",
+                        tl.optString("end",
+                            tl.optString("endTime")));
+                    Bloco4Core.Prog pr = Bloco4Core.timelineProg(
+                        id, name, title, startRaw, stopRaw,
+                        ep == null ? tl.optString("description")
+                            : ep.optString("description"),
+                        ep == null ? tl.optString("genre")
+                            : ep.optString("genre"),
+                        ep == null ? tl.optString("rating")
+                            : ep.optString("rating",
+                                ep.optString("ageRating")));
+                    if (pr != null) progs.add(pr);
                 }
-                if (!progs.isEmpty())
-                    hub.epgPluto.put(id, progs);
+                hub.epgPluto.put(id, Bloco4Core.normalizeTimeline(
+                    progs, System.currentTimeMillis()));
             }
             out.add(it); added++;
         }
@@ -37351,7 +38256,7 @@ public class MainActivity extends Activity {
             i.putExtra("subs.enable", new Uri[]{su});
             i.putExtra("subs.name", new String[]{"Português"});
             i.putExtra("subs.filename", new String[]{"legenda.srt"});
-            i.putExtra("subtitles_location", subUrl);
+            i.putExtra("subtitles_location", NetGuard.secure(subUrl));
         }
         if (headers != null && !headers.isEmpty()) {
             java.util.List<String> hs = new ArrayList<>();

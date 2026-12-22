@@ -764,9 +764,21 @@ final class ConnectCore {
                         copy.profileId, copy.activeDeviceId);
                 out.sessions.put(copy.profileId, copy);
             }
-            for (Device d : snapshot.devices.values())
-                if (now - d.lastSeen <= DEVICE_PRUNE_MS)
+            for (Device d : snapshot.devices.values()) {
+                // Ativo de sessao fresca nao some da lista por
+                // presenca velha (transferencia celular->PC
+                // apagava a TV); o resto poda no prazo de sempre.
+                boolean activeFresh = false;
+                for (Session sess : out.sessions.values())
+                    if (d.deviceId.equals(sess.activeDeviceId)
+                            && !sess.released
+                            && now - sess.updatedAt
+                                <= GATE_FRESH_MS * 3)
+                        activeFresh = true;
+                if (activeFresh
+                        || now - d.lastSeen <= DEVICE_PRUNE_MS)
                     out.devices.put(d.deviceId, d.copy());
+            }
             for (Command c : snapshot.commands.values())
                 out.commands.put(c.profileId, c.copy());
             foldLegacyCommands(out);
@@ -837,8 +849,38 @@ final class ConnectCore {
                             <= cmd.createdAt))
                 existing.command = cmd;
         }
-        if (myDevice != null && !myDevice.deviceId.isEmpty())
-            out.devices.put(myDevice.deviceId, myDevice.copy());
+        if (myDevice != null && !myDevice.deviceId.isEmpty()) {
+            Device prev = out.devices.get(myDevice.deviceId);
+            // Escrita velha em voo nao rebaixa presenca nova
+            // nem troca o perfil carimbado por um mais antigo.
+            if (prev == null || myDevice.lastSeen >= prev.lastSeen)
+                out.devices.put(myDevice.deviceId,
+                    myDevice.copy());
+        }
+        // Sessao fresca garante o ativo em devices mesmo se a
+        // presenca dele se perdeu numa escrita concorrente:
+        // a lista de aparelhos nunca fica sem quem esta tocando.
+        for (Session sess : out.sessions.values()) {
+            if (sess.released || sess.activeDeviceId.isEmpty()
+                    || now - sess.updatedAt > GATE_FRESH_MS * 3)
+                continue;
+            Device d = out.devices.get(sess.activeDeviceId);
+            if (d == null) {
+                d = new Device();
+                d.deviceId = sess.activeDeviceId;
+                d.deviceName = sess.deviceName;
+                d.platform = sess.platform;
+                d.profileId = sess.profileId;
+                d.lastSeen = sess.updatedAt;
+                d.isPlaying = sess.playing;
+                out.devices.put(d.deviceId, d);
+            } else if (sess.updatedAt > d.lastSeen) {
+                d.lastSeen = sess.updatedAt;
+                d.isPlaying = sess.playing;
+                if (d.profileId.isEmpty())
+                    d.profileId = sess.profileId;
+            }
+        }
         for (Session sess : out.sessions.values())
             pruneSessionCommand(sess, now);
         out.commands.clear();
@@ -1515,8 +1557,16 @@ final class ConnectCore {
             boolean iWasPlaying, long now) {
         if (s == null || s.activeDeviceId.isEmpty()) return APPLY_NONE;
         if (s.activeDeviceId.equals(myDeviceId)) {
-            boolean newCommand = !s.commandId.equals(myCommandId)
-                && s.sessionUpdatedAt > mySessionUpdatedAt;
+            // Retorno pra ca (PC->celular): comando diferente
+            // e eu nao era o dono (sem comando proprio) aceita
+            // mesmo com o relogio do outro atrasado/igual; eco
+            // do meu claim continua eco.
+            boolean newCommand = ConsolidacaoCore
+                .acceptReturnHandoff(true, s.commandId,
+                    myCommandId, s.sessionUpdatedAt,
+                    mySessionUpdatedAt, s.playing, s.released)
+                || (!s.commandId.equals(myCommandId)
+                    && s.sessionUpdatedAt > mySessionUpdatedAt);
             if (!newCommand) return APPLY_ECHO;
             return s.playing && !s.released
                 ? APPLY_PLAY_HERE : APPLY_ADOPT_PAUSED;

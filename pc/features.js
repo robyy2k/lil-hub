@@ -2329,7 +2329,119 @@
     return [merged].concat(kept).slice(0, 30);
   }
 
+  /* ---------- consolidação PC: avatar, Linux, pré-cache --
+     Lógica pura, sem DOM/rede/segredo. O comando Linux é
+     fixo e revisado: sem sudo, sem baixar nada da rede, só
+     extrai o tar já conferido em Downloads para pastas do
+     próprio usuário e atualiza o cache da gaveta. */
+  function profileInitials(name) {
+    const parts = String(name || '').trim().split(/\s+/)
+      .filter(Boolean);
+    if (!parts.length) return '?';
+    const first = parts[0].charAt(0).toUpperCase();
+    const second = parts.length > 1
+      ? parts[parts.length - 1].charAt(0).toUpperCase() : '';
+    return first + second;
+  }
+  function linuxDesktopEntry(home, withIcon) {
+    const h = String(home || '');
+    if (!h.startsWith('/') || /[\r\n"]/.test(h)) return '';
+    return '[Desktop Entry]\n'
+      + 'Type=Application\n'
+      + 'Name=Lil Hub\n'
+      + 'Comment=Filmes, séries, música e TV ao vivo\n'
+      + 'Exec="' + h + '/.local/opt/lil-hub/LilHub"\n'
+      + 'Icon=' + (withIcon ? 'lil-hub'
+        : 'applications-multimedia') + '\n'
+      + 'Terminal=false\n'
+      + 'Categories=AudioVideo;Player;\n'
+      + 'StartupWMClass=Lil Hub\n';
+  }
+  function linuxInstallCommand() {
+    return 'mkdir -p "$HOME/.local/opt" '
+      + '"$HOME/.local/share/applications" '
+      + '&& rm -rf "$HOME/.local/opt/lil-hub.new" '
+      + '"$HOME/.local/opt/lil-hub.old" '
+      + '&& mkdir -p "$HOME/.local/opt/lil-hub.new" '
+      + '&& tar --no-same-owner '
+      + '-xzf "$HOME/Downloads/LilHub-PC-Linux.tar.gz" '
+      + '-C "$HOME/.local/opt/lil-hub.new" '
+      + '&& test -x '
+      + '"$HOME/.local/opt/lil-hub.new/LilHub-linux-x64/LilHub" '
+      + '&& { [ ! -d "$HOME/.local/opt/lil-hub" ] '
+      + '|| mv "$HOME/.local/opt/lil-hub" '
+      + '"$HOME/.local/opt/lil-hub.old"; } '
+      + '&& mv "$HOME/.local/opt/lil-hub.new/LilHub-linux-x64" '
+      + '"$HOME/.local/opt/lil-hub" '
+      + '&& rm -rf "$HOME/.local/opt/lil-hub.new" '
+      + '"$HOME/.local/opt/lil-hub.old" '
+      + '&& printf \'%s\\n\' \'[Desktop Entry]\' '
+      + '\'Type=Application\' \'Name=Lil Hub\' '
+      + '\'Comment=Filmes, séries, música e TV ao vivo\' '
+      + '"Exec=\\"$HOME/.local/opt/lil-hub/LilHub\\"" '
+      + '\'Icon=applications-multimedia\' \'Terminal=false\' '
+      + '\'Categories=AudioVideo;Player;\' '
+      + '\'StartupWMClass=Lil Hub\' '
+      + '> "$HOME/.local/share/applications/lil-hub.desktop" '
+      + '&& chmod +x '
+      + '"$HOME/.local/share/applications/lil-hub.desktop" '
+      + '"$HOME/.local/opt/lil-hub/LilHub" '
+      + '&& { update-desktop-database '
+      + '"$HOME/.local/share/applications" 2>/dev/null || true; }';
+  }
+  /* Pré-cache silencioso: atual primeiro, depois as
+     próximas em ordem, uma de cada vez. Internet fraca
+     reduz as próximas; repetida não entra duas vezes. */
+  const PRECACHE_CAP_BYTES = 512 * 1024 * 1024;
+  const PRECACHE_FILE_MAX_BYTES = 32 * 1024 * 1024;
+  function precachePlan(opts) {
+    const o = opts || {};
+    const limit = o.weak ? 1 : 3;
+    const seen = new Set();
+    const out = [];
+    const push = id => {
+      const clean = String(id || '');
+      if (clean && !seen.has(clean)) {
+        seen.add(clean);
+        out.push(clean);
+      }
+    };
+    push(o.currentId);
+    (Array.isArray(o.upcomingIds) ? o.upcomingIds : [])
+      .slice(0, limit).forEach(push);
+    return out;
+  }
+  /* Teto de disco por perfil: despeja o menos recente que
+     não está no conjunto protegido (atual + próximas) até
+     caber o arquivo novo. Protegido nunca é despejado. */
+  function precacheEvict(entries, keepIds, capBytes,
+      incomingBytes) {
+    const cap = Math.max(0, num(capBytes)
+      || PRECACHE_CAP_BYTES);
+    const keep = new Set((keepIds || []).map(String));
+    const list = (Array.isArray(entries) ? entries : [])
+      .filter(e => e && e.id)
+      .map(e => ({ id: String(e.id),
+        size: Math.max(0, num(e.size)),
+        at: num(e.at) }));
+    let total = list.reduce((sum, e) => sum + e.size, 0)
+      + Math.max(0, num(incomingBytes));
+    const evict = [];
+    list.filter(e => !keep.has(e.id))
+      .sort((a, b) => a.at - b.at)
+      .forEach(e => {
+        if (total <= cap) return;
+        evict.push(e.id);
+        total -= e.size;
+      });
+    return { evict, fits: total <= cap, totalBytes: total,
+      capBytes: cap };
+  }
+
   const api = { sanitizeText, diagText, watchNext,
+    profileInitials, linuxDesktopEntry, linuxInstallCommand,
+    PRECACHE_CAP_BYTES, PRECACHE_FILE_MAX_BYTES,
+    precachePlan, precacheEvict,
     sourceQuality, spanishOnlySource, movieSourceRows,
     sourceLang, cleanAddonBase, cleanStreamHeaders,
     parseExtinf, commonsSources,

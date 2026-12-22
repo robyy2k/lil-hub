@@ -132,6 +132,11 @@ class HubFeatures {
     volatile int loginAttempt = 0;
     List<Bloco4Core.Prog> epgProgrammes; // cache em memoria
     Map<String, String> epgChannelNames;
+    volatile Bloco4Core.EpgIndex epgIndex;
+    // 0 desconhecido, 1 pronta, 2 indisponivel (fallback
+    // honesto em vez de grade vazia esperando pra sempre).
+    volatile int epgState = 0;
+    final List<Runnable> epgWaiters = new ArrayList<>();
     // Timelines do Pluto (quando a fonte traz), por id do canal.
     final Map<String, List<Bloco4Core.Prog>> epgPluto =
         new java.util.concurrent.ConcurrentHashMap<>();
@@ -218,7 +223,8 @@ class HubFeatures {
         e2e.cancelApproval(true);
         stopConnectState();
         lastKnownLists.clear();
-        epgProgrammes = null; epgChannelNames = null; epgPluto.clear();
+        epgProgrammes = null; epgChannelNames = null; epgIndex = null;
+        epgState = 0; epgPluto.clear();
         keyAtCache = null;
         a.ui.post(new Runnable() { public void run() {
             a.musicWantPlay = false;
@@ -531,6 +537,17 @@ class HubFeatures {
     long msMySessionUpdatedAt = 0;
     String msFollowerLabel = "";
     long msLastPresenceAt = 0;
+    // Geracao da sessao ja vista (claim/seq/updatedAt): publish
+    // velho nao reverte faixa nova e geracao nova de outro
+    // dono encerra a faixa antiga neste aparelho.
+    long msSeenSessionAt = 0, msSeenSeq = 0, msSeenUpdatedAt = 0;
+    boolean msWasOwner = false;
+    // Transferencia aguardando o alvo confirmar (aviso de
+    // falha/timeout em vez de silencio).
+    String msHandoffTargetId = "", msHandoffTargetName = "";
+    String msHandoffProfile = "";
+    long msHandoffAt = 0;
+    boolean msHandoffWasPlaying = false;
     int msBypass = 0; // play interno (transferencia/claim): sem gate
     boolean msDialogOpen = false;
     android.app.Dialog msDialog;
@@ -564,6 +581,39 @@ class HubFeatures {
     String msOptCommandId = "", msOptType = "";
     String msOptProfile = "";
     long msOptUntil = 0, msOptCreatedAt = 0;
+    // Fila otimista do arrastar (seguidor): snapshot anterior
+    // ao comando nao reverte a ordem ja mostrada.
+    String msOptQueueBaseSig = "", msOptQueueSig = "";
+    long msOptQueueAt = 0;
+    void noteOptimisticQueue(String baseSig, String optSig) {
+        msOptQueueBaseSig = baseSig == null ? "" : baseSig;
+        msOptQueueSig = optSig == null ? "" : optSig;
+        msOptQueueAt = System.currentTimeMillis();
+    }
+    String remoteUpcomingIdsSig(ConnectCore.QueueEntry entry) {
+        List<String> ids = new ArrayList<>();
+        if (entry != null)
+            for (int i = Math.max(0, entry.index);
+                    i < entry.songs.size(); i++) {
+                java.util.Map<String, Object> o =
+                    ConnectCore.asMap(entry.songs.get(i));
+                ids.add(o == null ? ""
+                    : ConnectCore.asStr(o.get("id")));
+            }
+        return ConsolidacaoCore.idsSig(ids);
+    }
+    boolean holdOptimisticQueue(ConnectCore.QueueEntry entry) {
+        if (msOptQueueSig.isEmpty() || entry == null)
+            return false;
+        int decision = ConsolidacaoCore.reconcileQueue(
+            msOptQueueSig, msOptQueueBaseSig,
+            remoteUpcomingIdsSig(entry), msOptQueueAt,
+            System.currentTimeMillis(), 9000);
+        if (decision == ConsolidacaoCore.QUEUE_HOLD_OPTIMISTIC)
+            return true;
+        msOptQueueSig = ""; msOptQueueBaseSig = "";
+        return false;
+    }
     boolean msOptPlaying = false;
     // Volume remoto: coalescedor puro (alvo absoluto, fila
     // de 1 slot com o ultimo nivel, reenvio ate confirmar).
@@ -871,8 +921,37 @@ class HubFeatures {
                         ConnectCore.QueueDoc mergedQueue = null;
                         String queueText = null;
                         if (queueEntry != null) {
-                            mergedQueue = ConnectCore.mergeQueue(
-                                msQueueSnapshot, queueEntry);
+                            // Fila velha (antes da proxima/
+                            // crossfade) nao entra por cima da
+                            // sessao nova: indice tem que apontar
+                            // pra faixa da sessao mesclada.
+                            ConnectCore.Session mergedSess = merged
+                                .sessions.get(queueEntry.profileId);
+                            List<String> qIds = new ArrayList<>();
+                            for (Object o : queueEntry.songs) {
+                                java.util.Map<String, Object> m =
+                                    ConnectCore.asMap(o);
+                                qIds.add(m == null ? ""
+                                    : ConnectCore.asStr(
+                                        m.get("id")));
+                            }
+                            String sessSongId = "";
+                            if (mergedSess != null) {
+                                java.util.Map<String, Object> sm =
+                                    ConnectCore.asMap(
+                                        mergedSess.song);
+                                if (sm != null) sessSongId =
+                                    ConnectCore.asStr(sm.get("id"));
+                            }
+                            boolean queueOk = mergedSess == null
+                                || ConsolidacaoCore
+                                    .queueMatchesSession(qIds,
+                                        queueEntry.index,
+                                        sessSongId);
+                            mergedQueue = queueOk
+                                ? ConnectCore.mergeQueue(
+                                    msQueueSnapshot, queueEntry)
+                                : msQueueSnapshot;
                             queueText = ConnectCore
                                 .serializeQueue(mergedQueue);
                         } else if (decision == E2eCore.WR_V3) {
@@ -954,6 +1033,19 @@ class HubFeatures {
                     public void run() {
                         connectPush(null, null, false, retry);
                     }}, 1200);
+            }
+            if (!ok && session != null
+                    && !msHandoffTargetId.isEmpty()
+                    && msHandoffTargetId.equals(
+                        session.activeDeviceId)) {
+                // Escrita da transferencia falhou: avisa ja,
+                // sem esperar o timeout.
+                final String hName = msHandoffTargetName;
+                msHandoffTargetId = ""; msHandoffTargetName = "";
+                a.ui.post(new Runnable() { public void run() {
+                    a.toast("Não consegui passar a música para "
+                        + hName + " agora. Tente de novo.");
+                }});
             }
             if (ok && queueSig != null)
                 msPublishedQueueSig = queueSig;
@@ -1094,6 +1186,54 @@ class HubFeatures {
             sig.equals(msPublishedQueueSig) ? null : musicQueueEntry();
         msLastPublishAt = now;
         connectPush(session, entry, false);
+    }
+    // Publica ja (proxima/crossfade/troca): seguidor nao fica
+    // na faixa antiga ate o heartbeat. So o dono publica;
+    // fila vai junto pra proxima ser a mesma nos dois lados.
+    void musicPublishImmediate() {
+        if (!connectOn() || !"music".equals(a.nowKind)
+                || a.currentSong() == null) return;
+        if (!msLeader.equals(musicDeviceId())) return;
+        msLastPublishAt = 0;
+        msPublishedQueueSig = "";
+        musicPublish(false);
+    }
+    // Confirma/falha/timeout da transferencia: alvo publicou
+    // depois da transferencia = confirmou; sessao voltou pra
+    // outro/liberou = falhou; silencio alem do prazo = timeout.
+    // Falha avisa e retoma aqui se estava tocando aqui.
+    void checkHandoff(ConnectCore.Session s, long now) {
+        if (msHandoffTargetId.isEmpty()) return;
+        if (!msHandoffProfile.equals(connectProfileId())) {
+            msHandoffTargetId = ""; return;
+        }
+        int state = ConsolidacaoCore.handoffState(
+            msHandoffTargetId, msHandoffAt,
+            s == null ? "" : s.activeDeviceId,
+            s == null ? 0 : s.sessionUpdatedAt,
+            s != null && s.released, now, 12000);
+        if (state == ConsolidacaoCore.HANDOFF_WAITING) return;
+        String name = msHandoffTargetName;
+        boolean wasPlaying = msHandoffWasPlaying;
+        msHandoffTargetId = ""; msHandoffTargetName = "";
+        msHandoffWasPlaying = false;
+        if (state == ConsolidacaoCore.HANDOFF_CONFIRMED) return;
+        a.toast(state == ConsolidacaoCore.HANDOFF_TIMEOUT
+            ? "Não consegui passar a música para " + name
+                + " agora. Tente de novo."
+            : "A música não passou para " + name
+                + ". Ela continua aqui.");
+        if (wasPlaying && "music".equals(a.nowKind)
+                && a.currentSong() != null
+                && (s == null || s.released
+                    || s.activeDeviceId.equals(musicDeviceId()))) {
+            msBypass++;
+            try {
+                a.musicWantPlay = true;
+                if (a.player != null) a.player.play();
+            } finally { msBypass--; }
+            a.refreshPlayerBar();
+        }
     }
     // Fechar o app libera a sessao sem pausar quem assumiu:
     // released=true mantem o resto; quem ja era o ativo continua
@@ -1269,6 +1409,10 @@ class HubFeatures {
         msPrevSongId = null; msPrevQueueSig = null;
         msPublishedQueueSig = ""; msAdoptSig = "";
         msSeenCommandIds.clear(); msAckedCommandId = "";
+        msSeenSessionAt = 0; msSeenSeq = 0; msSeenUpdatedAt = 0;
+        msWasOwner = false; msHandoffTargetId = "";
+        msHandoffTargetName = ""; msHandoffProfile = "";
+        msHandoffAt = 0; msHandoffWasPlaying = false;
         msCommandRetried = ""; msClaimPublishQueued = false;
         clearOptimistic();
         msVolume.reset(); msVolumeTargetDevice = "";
@@ -1320,7 +1464,10 @@ class HubFeatures {
         // ack precisa voltar: ativo tocando (recebe volume/
         // play do seguidor) ou seguidor esperando confirmacao
         // do otimista. Ocioso segue 2,5s.
+        if (!msHandoffTargetId.isEmpty())
+            checkHandoff(connectSession(), now);
         boolean fastPoll = !msOptCommandId.isEmpty()
+            || !msHandoffTargetId.isEmpty()
             || (msLeader.equals(musicDeviceId())
                 && "music".equals(a.nowKind) && a.musicWantPlay);
         if (now - msLastPollAt >= (fastPoll ? 1200 : 2500))
@@ -1503,6 +1650,24 @@ class HubFeatures {
             msFirstApply = false;
             MainActivity.Song song = songFromSession(s);
             if (song == null) return;
+            boolean genNew = ConsolidacaoCore.generationNewer(
+                s.sessionUpdatedAt, s.seq, s.updatedAt,
+                msSeenSessionAt, msSeenSeq, msSeenUpdatedAt);
+            boolean ownerIsMe = s.activeDeviceId.equals(me);
+            MainActivity.Song curBefore = a.currentSong();
+            boolean songChanged = curBefore != null
+                && !curBefore.id.equals(song.id);
+            if (!ownerIsMe && ConsolidacaoCore.exitOldTrackUi(
+                    false, msWasOwner, songChanged, genNew)
+                    && "music".equals(a.nowKind))
+                a.onConnectOwnershipLost();
+            if (genNew) {
+                msSeenSessionAt = s.sessionUpdatedAt;
+                msSeenSeq = s.seq;
+                msSeenUpdatedAt = s.updatedAt;
+            }
+            msWasOwner = ownerIsMe && !s.released;
+            checkHandoff(s, now);
             ConnectCore.QueueEntry entry = connectQueueEntry();
             boolean mine = s.activeDeviceId.equals(me);
             boolean iWasPlaying = "music".equals(a.nowKind)
@@ -1564,8 +1729,7 @@ class HubFeatures {
                 // corrida simultanea abre o dialogo de escolha.
                 int race = ConnectCore.raceResult(
                     msMySessionUpdatedAt, me, s);
-                a.musicWantPlay = false;
-                try { a.player.pause(); } catch (Exception ignored) {}
+                a.onConnectOwnershipLost();
                 msMyCommandId = "";
                 msMySessionUpdatedAt = 0;
                 connectAdopt(s, entry, song, false);
@@ -1654,7 +1818,8 @@ class HubFeatures {
                 a.refreshPlayerBar();
             }
         } else {
-            if (entry != null && !musicUpcomingSig().equals(
+            if (entry != null && !holdOptimisticQueue(entry)
+                    && !musicUpcomingSig().equals(
                     remoteQueueSig(entry))) {
                 adoptRemoteQueue(entry, song);
                 applyingRemote = true;
@@ -2038,16 +2203,43 @@ class HubFeatures {
             }});
         }
     }
+    // Ultima presenca conhecida por aparelho: escrita
+    // concorrente que perdeu um device no documento nao faz
+    // a TV sumir da lista por um ciclo.
+    final Map<String, ConnectCore.Device> msKnownDevices =
+        new HashMap<>();
     List<ConnectCore.Device> connectOnlineDevices(long now) {
         List<ConnectCore.Device> out =
             new ArrayList<ConnectCore.Device>();
         ConnectCore.NowDoc doc = msSnapshot;
-        if (doc == null) return out;
         String profile = connectProfileId();
-        for (ConnectCore.Device d : doc.devices.values()) {
+        Map<String, ConnectCore.Device> union = new HashMap<>();
+        for (ConnectCore.Device d : msKnownDevices.values())
+            union.put(d.deviceId, d);
+        if (doc != null) {
+            for (ConnectCore.Device d : doc.devices.values()) {
+                ConnectCore.Device prev = union.get(d.deviceId);
+                if (prev == null
+                        || d.lastSeen >= prev.lastSeen)
+                    union.put(d.deviceId, d);
+            }
+            msKnownDevices.clear();
+            for (ConnectCore.Device d : union.values())
+                if (now - d.lastSeen
+                        <= ConnectCore.DEVICE_PRUNE_MS)
+                    msKnownDevices.put(d.deviceId, d.copy());
+        }
+        ConnectCore.Session s = connectSession();
+        for (ConnectCore.Device d : union.values()) {
             if (d.deviceId.equals(musicDeviceId())) continue;
-            if (!profile.equals(d.profileId)) continue;
-            if (ConnectCore.isOnline(d, now)) out.add(d);
+            boolean activeFresh = s != null && !s.released
+                && d.deviceId.equals(s.activeDeviceId)
+                && now - s.updatedAt
+                    <= ConnectCore.GATE_FRESH_MS * 3;
+            if (ConsolidacaoCore.deviceVisible(d.lastSeen, now,
+                    ConnectCore.ONLINE_MS, activeFresh,
+                    profile.equals(d.profileId)))
+                out.add(d);
         }
         return out;
     }
@@ -2264,6 +2456,12 @@ class HubFeatures {
         msLeader = target.deviceId;
         msMyCommandId = "";
         msMySessionUpdatedAt = 0;
+        msHandoffTargetId = target.deviceId;
+        msHandoffTargetName = target.deviceName;
+        msHandoffProfile = connectProfileId();
+        msHandoffAt = now;
+        msHandoffWasPlaying = out.playing
+            && "music".equals(a.nowKind) && a.musicWantPlay;
         connectSetFollowerLabel(out.playing
             ? "Tocando em " + target.deviceName : "");
         // Origem pausa ja, sem esperar o proximo poll.
@@ -2482,6 +2680,8 @@ class HubFeatures {
     void clearOptimistic() {
         msOptCommandId = ""; msOptType = ""; msOptProfile = "";
         msOptUntil = 0; msOptCreatedAt = 0; msOptCount = 0;
+        msOptQueueSig = ""; msOptQueueBaseSig = "";
+        msOptQueueAt = 0;
     }
     // Segura o estado otimista que a interface ja mostrou
     // (ela espelha play/seek/fila na tela do seguidor sem
@@ -7128,10 +7328,12 @@ class HubFeatures {
         Thread t = new Thread(new Runnable() { public void run() {
             try {
                 String ip = localIp();
-                server = ip.isEmpty()
-                    ? new ServerSocket(LAN_PORT, 8)
-                    : new ServerSocket(LAN_PORT, 8,
-                        InetAddress.getByName(ip));
+                // Sem IP local conhecido, nunca escuta em
+                // todas as interfaces: loopback so (QR nao
+                // funciona, mas nada fica exposto).
+                server = new ServerSocket(LAN_PORT, 8,
+                    InetAddress.getByName(ip.isEmpty()
+                        ? "127.0.0.1" : ip));
                 while (serverOn) {
                     final Socket s = server.accept();
                     try {
@@ -8917,7 +9119,7 @@ class HubFeatures {
     // Bloco 4: grade XMLTV (padrao brasileiro, URL do usuario
     // ou x-tvg-url da propria lista M3U) + timelines do Pluto
     // quando a fonte traz. Canal sem programa casado mostra
-    // "Programacao indisponivel" e continua na lista/player.
+    // fallback honesto e continua na lista/player.
     // Infantil: so canal permitido e programa permitido.
     static final String EPG_DEFAULT =
         "https://epgshare01.online/epgshare01/epg_ripper_BR2.xml.gz";
@@ -8929,53 +9131,77 @@ class HubFeatures {
         return EPG_DEFAULT;
     }
     File epgFile() { return new File(a.getFilesDir(), "epg.xml"); }
+    // Download sincrono (thread de rede): true se a grade nova
+    // entrou no cache. O caminho antigo disparava o download
+    // assincrono e parseava na hora o arquivo que ainda nao
+    // existia -- grade vazia na primeira abertura.
+    boolean refreshEpgBlocking() {
+        File tmp = null;
+        try {
+            String url = epgUrl();
+            HttpURLConnection c = (HttpURLConnection) new URL(
+                NetGuard.secure(url)).openConnection();
+            c.setConnectTimeout(12000); c.setReadTimeout(60000);
+            c.setRequestProperty("User-Agent", "LilHub/2.15");
+            if (c.getResponseCode() >= 400)
+                throw new Exception("HTTP " + c.getResponseCode());
+            InputStream in = c.getInputStream();
+            if (url.endsWith(".gz")
+                    || "gzip".equalsIgnoreCase(
+                        c.getContentEncoding()))
+                in = new GZIPInputStream(in);
+            tmp = new File(epgFile().getAbsolutePath() + "."
+                + System.nanoTime() + ".tmp");
+            FileOutputStream out = new FileOutputStream(tmp);
+            byte[] buf = new byte[65536]; int n; long total = 0;
+            while ((n = in.read(buf)) > 0) {
+                total += n;
+                if (total > 64L * 1024 * 1024)
+                    throw new Exception("grade grande demais");
+                out.write(buf, 0, n);
+            }
+            out.close(); in.close();
+            if (total < 10000) throw new Exception("grade vazia");
+            if (epgFile().exists()) epgFile().delete();
+            if (!tmp.renameTo(epgFile()))
+                throw new Exception("cache");
+            a.prefs.edit().putLong("epg_cache_at",
+                System.currentTimeMillis()).apply();
+            epgProgrammes = null; epgChannelNames = null;
+            epgIndex = null; epgState = 0;
+            return loadEpg();
+        } catch (Exception e) {
+            if (tmp != null) try { tmp.delete(); }
+                catch (Exception ignored) {}
+            android.util.Log.i("LilHub", "epg download falhou");
+            return false;
+        }
+    }
     void refreshEpg(final boolean announce) {
         if (announce) toast("Atualizando grade de programação…");
         a.net.execute(new Runnable() { public void run() {
-            try {
-                HttpURLConnection c = (HttpURLConnection) new URL(NetGuard.secure(epgUrl())).openConnection();
-                c.setConnectTimeout(12000); c.setReadTimeout(60000);
-                c.setRequestProperty("User-Agent", "LilHub/2.15");
-                if (c.getResponseCode() >= 400) throw new Exception("HTTP " + c.getResponseCode());
-                InputStream in = c.getInputStream();
-                if (epgUrl().endsWith(".gz")) in = new GZIPInputStream(in);
-                File tmp = new File(epgFile().getAbsolutePath() + "."
-                    + System.nanoTime() + ".tmp");
-                FileOutputStream out = new FileOutputStream(tmp);
-                byte[] buf = new byte[65536]; int n; long total = 0;
-                while ((n = in.read(buf)) > 0) {
-                    total += n;
-                    if (total > 64L * 1024 * 1024)
-                        throw new Exception("grade grande demais");
-                    out.write(buf, 0, n);
-                }
-                out.close(); in.close();
-                if (total < 10000) throw new Exception("grade vazia");
-                if (epgFile().exists()) epgFile().delete();
-                tmp.renameTo(epgFile());
-                a.prefs.edit().putLong("epg_cache_at", System.currentTimeMillis()).apply();
-                epgProgrammes = null; epgChannelNames = null;
-                if (announce) toast("Grade de programação atualizada");
-            } catch (Exception e) {
-                if (announce) toast("Não consegui baixar a grade agora.");
-            }
+            boolean ok = refreshEpgBlocking();
+            if (announce) toast(ok
+                ? "Grade de programação atualizada"
+                : "Não consegui baixar a grade agora.");
+            if (ok) notifyEpgWaiters();
             refreshSettings();
         }});
     }
     String normChannel(String s) {
         return Bloco4Core.normChannelName(s);
     }
-    // Parse XMLTV pelo Bloco4Core (atributos em qualquer
-    // ordem, desc/categoria/classificacao, entidades).
+    // Parse XMLTV pelo Bloco4Core + indice por canal.
     // Chamado fora da thread da tela (showEpg/card async).
     boolean loadEpg() {
         if (epgProgrammes != null) return !epgProgrammes.isEmpty();
         File f = epgFile();
-        if (!f.exists()) return false;
+        if (!f.exists()) { epgState = 2; return false; }
         try {
             StringBuilder sb = new StringBuilder();
-            BufferedReader br = new BufferedReader(new InputStreamReader(
-                new FileInputStream(f), "UTF-8"));
+            BufferedReader br = new BufferedReader(
+                new InputStreamReader(new FileInputStream(f),
+                    "UTF-8"));
             char[] buf = new char[16384]; int n;
             while ((n = br.read(buf)) > 0) sb.append(buf, 0, n);
             br.close();
@@ -8984,41 +9210,63 @@ class HubFeatures {
                 3600000L, 48L * 3600000L);
             epgChannelNames = data.channelNames;
             epgProgrammes = data.progs;
-            return !epgProgrammes.isEmpty();
+            epgIndex = Bloco4Core.buildIndex(data.progs);
+            epgState = data.progs.isEmpty() ? 2 : 1;
+            return !data.progs.isEmpty();
         } catch (Exception e) {
             android.util.Log.i("LilHub", "epg parse falhou");
+            epgState = 2;
             return false;
         }
     }
-    // Garante a grade em segundo plano (sem travar a tela de
-    // TV): baixa se velha/ausente, carrega o cache em memoria
-    // e avisa a tela pra redesenhar os rotulos quando chegar.
+    void notifyEpgWaiters() {
+        List<Runnable> waiters;
+        synchronized (epgWaiters) {
+            waiters = new ArrayList<>(epgWaiters);
+            epgWaiters.clear();
+        }
+        for (final Runnable r : waiters) a.ui.post(r);
+    }
+    // Garante a grade em segundo plano sem bloquear a lista:
+    // cache em disco entra primeiro (callback progressivo),
+    // download so se ausente/velho, e todo callback registrado
+    // e chamado (o segundo pedido nao some mais). Sem grade
+    // no fim, epgState=2 e a tela mostra o fallback honesto.
     void ensureEpgAsync(final Runnable done) {
-        if (epgProgrammes != null) {
+        if (epgState == 1 && epgProgrammes != null) {
             if (done != null) a.ui.post(done);
             return;
         }
-        if (epgLoading) return;
-        epgLoading = true;
+        synchronized (epgWaiters) {
+            if (done != null) epgWaiters.add(done);
+            if (epgLoading) return;
+            epgLoading = true;
+        }
         final long gen = accountGeneration;
         a.net.execute(new Runnable() { public void run() {
             try {
+                boolean have = loadEpg();
+                if (have && gen == accountGeneration)
+                    notifyEpgWaiters();
                 long at = a.prefs.getLong("epg_cache_at", 0);
-                if (!epgFile().exists()
-                        || System.currentTimeMillis() - at
-                            > 12L * 3600000L)
-                    refreshEpg(false);
-                // refreshEpg e assincrono; o cache atual (se
-                // houver) ja serve pros rotulos desta abertura.
-                loadEpg();
-            } catch (Exception ignored) {}
+                boolean stale = !epgFile().exists()
+                    || System.currentTimeMillis() - at
+                        > 12L * 3600000L;
+                if (stale && gen == accountGeneration) {
+                    boolean ok = refreshEpgBlocking();
+                    if (!ok && epgProgrammes == null)
+                        epgState = 2;
+                }
+            } catch (Exception ignored) {
+                if (epgProgrammes == null) epgState = 2;
+            }
             epgLoading = false;
-            if (done != null && gen == accountGeneration)
-                a.ui.post(done);
+            if (gen == accountGeneration) notifyEpgWaiters();
+            else synchronized (epgWaiters) { epgWaiters.clear(); }
         }});
     }
     // Programas do canal: Pluto usa as timelines da propria
-    // fonte; o resto casa na grade XMLTV por tvg-id/nome.
+    // fonte; o resto casa na grade XMLTV pelo indice.
     List<Bloco4Core.Prog> epgSchedule(MainActivity.Item channel,
             int limit) {
         if (channel == null) return new ArrayList<>();
@@ -9029,171 +9277,264 @@ class HubFeatures {
                 return Bloco4Core.scheduleFor(tl, channel.id,
                     channel.title, now, limit);
         }
+        if (epgIndex != null)
+            return Bloco4Core.scheduleIndexed(epgIndex,
+                channel.id, channel.title, now, limit);
         if (epgProgrammes == null) return new ArrayList<>();
         return Bloco4Core.scheduleFor(epgProgrammes, channel.id,
             channel.title, now, limit);
     }
     Bloco4Core.Prog[] epgNowNext(MainActivity.Item channel) {
-        List<Bloco4Core.Prog> s = epgSchedule(channel, 2);
-        Bloco4Core.Prog cur = null, next = null;
-        long now = System.currentTimeMillis();
-        for (Bloco4Core.Prog p : s) {
-            if (p.isNow(now)) cur = p;
-            else if (next == null) next = p;
-        }
-        return new Bloco4Core.Prog[]{cur, next};
+        Bloco4Core.EpgCard card = epgCardFor(channel);
+        return new Bloco4Core.Prog[]{card.cur, card.next};
+    }
+    // Card integrado do canal (atual + progresso + proximo),
+    // infantil aplicado dentro do core.
+    Bloco4Core.EpgCard epgCardFor(MainActivity.Item channel) {
+        if (channel == null) return new Bloco4Core.EpgCard();
+        return Bloco4Core.epgCard(epgSchedule(channel, 4),
+            System.currentTimeMillis(), a.kidsActive(),
+            channel.title, channel.extra);
+    }
+    boolean epgKnownFor(MainActivity.Item channel) {
+        if (channel == null) return false;
+        if ("pluto-tv".equals(channel.kind2)
+                && epgPluto.containsKey(channel.id))
+            return true;
+        return epgState != 0;
     }
     // Rotulo curto p/ card/player, so com a grade ja em
-    // memoria (nunca IO na thread da tela). "" = ainda nao
-    // carregou; com grade, sem casamento = fallback limpo.
+    // memoria (nunca IO na thread da tela). Carregando diz
+    // carregando; pronta/indisponivel sem casamento diz o
+    // fallback honesto. Nunca vazio com canal valido.
     String epgNowLabel(MainActivity.Item channel) {
         if (channel == null) return "";
-        boolean pluto = "pluto-tv".equals(channel.kind2)
-            && epgPluto.containsKey(channel.id);
-        if (!pluto && epgProgrammes == null) return "";
-        Bloco4Core.Prog[] nn = epgNowNext(channel);
-        if (a.kidsActive()) {
-            if (nn[0] != null && !Bloco4Core.kidsProgrammeAllowed(
-                    channel.title, channel.extra, nn[0]))
-                nn[0] = null;
-            if (nn[1] != null && !Bloco4Core.kidsProgrammeAllowed(
-                    channel.title, channel.extra, nn[1]))
-                nn[1] = null;
-        }
-        return Bloco4Core.nowNextLabel(nn[0], nn[1], null);
+        if (!epgKnownFor(channel)) return Bloco4Core.EPG_LOADING;
+        Bloco4Core.EpgCard card = epgCardFor(channel);
+        if (!card.hasProgramme) return Bloco4Core.EPG_FALLBACK;
+        return card.curLabel
+            + (card.nextLabel.isEmpty() ? ""
+                : " · " + card.nextLabel);
     }
     String fmtHour(long ms) {
         return Bloco4Core.fmtHour(ms, null);
     }
+    // Grade progressiva: a lista abre na hora (cache de canais
+    // ou o que ja esta em memoria) com fechar explicito; a
+    // programacao entra depois, em levas, sem bloquear a tela
+    // nem esvaziar o que ja apareceu. Visual solido
+    // #111018/#1B1926/#8B5CF6, sem blur; infantil so canal e
+    // programa permitidos.
     void showEpg() {
         final long gen = accountGeneration;
         final String pid = a.profilePart();
+        LinearLayout page = a.col();
+        a.pad(page, a.PHONE ? 28 : 48, 24, a.PHONE ? 28 : 48, 32);
+        page.setBackgroundColor(a.kidsActive()
+            ? Bloco4Core.KIDS_BG : SettingsStyleCore.BG);
+        LinearLayout head = a.row();
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title = a.tv("Grade de programação", 28,
+            SettingsStyleCore.TXT, true);
+        head.addView(title, a.lpM(0, -2, 0, 0, 12, 0));
+        ((LinearLayout.LayoutParams) title.getLayoutParams())
+            .weight = 1;
+        TextView closeTop = a.tv("Fechar", 16,
+            SettingsStyleCore.TXT, true);
+        a.pad(closeTop, 26, 13, 26, 13);
+        closeTop.setBackground(a.round(
+            a.kidsActive() ? Bloco4Core.KIDS_CARD
+                : SettingsStyleCore.CARD, 40));
+        a.focusable(closeTop, SettingsStyleCore.CARD, 40);
+        closeTop.setContentDescription("Fechar grade");
+        closeTop.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { a.closeOverlay(); }
+        });
+        head.addView(closeTop);
+        page.addView(head);
+        final TextView sub = a.tv("Carregando canais…", 14,
+            SettingsStyleCore.MUT, false);
+        page.addView(sub, a.lpM(-1, -2, 0, 8, 0, 18));
+        final LinearLayout rowsBox = a.col();
+        page.addView(rowsBox);
+        TextView close = a.tv("Fechar grade", 17,
+            SettingsStyleCore.TXT, true);
+        close.setGravity(Gravity.CENTER);
+        a.pad(close, 24, 20, 24, 20);
+        close.setBackground(a.round(
+            a.kidsActive() ? Bloco4Core.KIDS_CARD
+                : SettingsStyleCore.CARD, 16));
+        a.focusable(close, SettingsStyleCore.CARD, 16);
+        close.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { a.closeOverlay(); }
+        });
+        page.addView(close, a.lpM(-1, -2, 0, 10, 0, 0));
+        ScrollView sv = new ScrollView(a);
+        sv.setBackgroundColor(a.kidsActive()
+            ? Bloco4Core.KIDS_BG : SettingsStyleCore.BG);
+        sv.addView(page);
+        a.overlayKind = "epg";
+        a.showOverlay(sv);
+        // Canais do cache/memoria primeiro; rede completa depois
+        // pelo loadTvChannels (que ja entrega cache na hora).
         a.loadTvChannels(new MainActivity.Cb<List<MainActivity.Item>>() {
             public void ok(final List<MainActivity.Item> chansIn) {
                 if (gen != accountGeneration
-                        || !pid.equals(a.profilePart())) return;
-                // Infantil: so canais permitidos na grade.
+                        || !pid.equals(a.profilePart())
+                        || !"epg".equals(a.overlayKind)) return;
                 final List<MainActivity.Item> chans =
                     a.kidsTvFilter(chansIn);
-                a.net.execute(new Runnable() { public void run() {
-                    long at = a.prefs.getLong("epg_cache_at", 0);
-                    if (!epgFile().exists()
-                            || System.currentTimeMillis() - at
-                                > 12L * 3600000L)
-                        refreshEpg(false);
-                    loadEpg();
-                    final List<Object[]> rows = new ArrayList<>();
-                    for (MainActivity.Item ch : chans) {
-                        List<Bloco4Core.Prog> sched =
-                            epgSchedule(ch, 4);
-                        if (a.kidsActive()) {
-                            List<Bloco4Core.Prog> kept =
-                                new ArrayList<>();
-                            for (Bloco4Core.Prog p : sched)
-                                if (Bloco4Core
-                                        .kidsProgrammeAllowed(
-                                            ch.title, ch.extra, p))
-                                    kept.add(p);
-                            sched = kept;
-                        }
-                        rows.add(new Object[]{ch, sched});
-                        if (rows.size() >= 120) break;
-                    }
-                    a.ui.post(new Runnable() { public void run() {
-                        if (gen != accountGeneration
-                                || !pid.equals(a.profilePart()))
-                            return;
-                        LinearLayout page = a.col();
-                        a.pad(page, 36, 24, 36, 24);
-                        page.addView(a.tv("Grade de programação", 30,
-                            MainActivity.TXT, true));
-                        page.addView(a.tv(rows.isEmpty()
-                            ? (a.kidsActive()
-                                ? "Nenhum canal infantil agora."
-                                : "Nenhum canal agora.")
-                            : "Agora e a seguir · OK assiste · segurar cria lembrete do próximo",
-                            14, MainActivity.MUT, false), a.lpM(-1, -2, 0, 8, 0, 20));
-                        long now = System.currentTimeMillis();
-                        for (Object[] rowObj : rows) {
-                            final MainActivity.Item ch = (MainActivity.Item) rowObj[0];
-                            @SuppressWarnings("unchecked")
-                            final List<Bloco4Core.Prog> sched =
-                                (List<Bloco4Core.Prog>) rowObj[1];
-                            Bloco4Core.Prog cur = null, next = null;
-                            for (Bloco4Core.Prog p : sched) {
-                                if (p.isNow(now)) cur = p;
-                                else if (next == null) next = p;
-                            }
-                            final Bloco4Core.Prog fNext = next;
-                            LinearLayout r = a.col();
-                            a.pad(r, 22, 18, 22, 18);
-                            a.focusable(r, MainActivity.CARD, 14);
-                            r.addView(a.tv(ch.title, 19, MainActivity.TXT, true));
-                            if (sched.isEmpty()) {
-                                r.addView(a.tv(Bloco4Core.EPG_FALLBACK,
-                                    15, MainActivity.MUT, false),
-                                    a.lpM(-1, -2, 0, 6, 0, 0));
-                            } else {
-                                for (Bloco4Core.Prog p : sched) {
-                                    boolean isCur = p.isNow(now);
-                                    String label = (isCur ? "Agora · "
-                                        : "A seguir · ")
-                                        + Bloco4Core.progLabel(p, null)
-                                        + (isCur ? " · "
-                                            + Bloco4Core.progressPercent(p, now)
-                                            + "%" : "");
-                                    r.addView(a.tv(label, 15,
-                                        isCur ? MainActivity.GREEN
-                                            : MainActivity.MUT, false),
-                                        a.lpM(-1, -2, 0, 6, 0, 0));
-                                    if (!p.desc.isEmpty() && isCur) {
-                                        TextView d = a.tv(p.desc, 13,
-                                            MainActivity.MUT, false);
-                                        d.setMaxLines(2);
-                                        d.setEllipsize(android.text.TextUtils.TruncateAt.END);
-                                        r.addView(d, a.lpM(-1, -2, 0, 4, 0, 0));
-                                    }
-                                }
-                            }
-                            r.setLayoutParams(a.lpM(-1, -2, 0, 0, 0, 12));
-                            r.setContentDescription(ch.title + ". "
-                                + Bloco4Core.nowNextLabel(cur, next, null));
-                            r.setOnClickListener(new View.OnClickListener() {
-                                public void onClick(View v) {
-                                    if (!pid.equals(a.profilePart()))
-                                        return;
-                                    a.closeOverlay();
-                                    a.tvChannels = chans;
-                                    a.tvIndex = chans.indexOf(ch);
-                                    a.playTvChannel();
-                                }
-                            });
-                            r.setOnLongClickListener(new View.OnLongClickListener() {
-                                public boolean onLongClick(View v) {
-                                    if (fNext != null) addReminder(ch.title, fNext);
-                                    else toast("Sem próximo programa na grade.");
-                                    return true;
-                                }
-                            });
-                            page.addView(r);
-                        }
-                        TextView close = a.tv("Fechar grade", 17, MainActivity.TXT, true);
-                        close.setGravity(Gravity.CENTER);
-                        a.pad(close, 24, 20, 24, 20);
-                        a.focusable(close, MainActivity.CARD, 16);
-                        close.setOnClickListener(new View.OnClickListener() {
-                            public void onClick(View v) { a.closeOverlay(); }
-                        });
-                        page.addView(close, a.lpM(-1, -2, 0, 10, 0, 0));
-                        ScrollView sv = new ScrollView(a);
-                        sv.setBackgroundColor(MainActivity.BG);
-                        sv.addView(page);
-                        a.overlayKind = "epg";
-                        a.showOverlay(sv);
-                    }});
+                renderEpgRows(rowsBox, sub, chans, gen, pid);
+                ensureEpgAsync(new Runnable() { public void run() {
+                    if (gen != accountGeneration
+                            || !pid.equals(a.profilePart())
+                            || !"epg".equals(a.overlayKind))
+                        return;
+                    renderEpgRows(rowsBox, sub, chans, gen, pid);
                 }});
             }
         });
+    }
+    void renderEpgRows(final LinearLayout rowsBox,
+            final TextView sub,
+            final List<MainActivity.Item> chans,
+            final long gen, final String pid) {
+        rowsBox.removeAllViews();
+        if (chans == null || chans.isEmpty()) {
+            sub.setText(a.kidsActive()
+                ? "Nenhum canal infantil agora."
+                : "Nenhum canal agora.");
+            rowsBox.addView(a.tv(Bloco4Core.EPG_FALLBACK, 15,
+                SettingsStyleCore.MUT, false));
+            return;
+        }
+        sub.setText(epgState == 0
+            ? "Canais carregados · buscando a programação…"
+            : "Agora e a seguir · toque assiste · segurar cria "
+                + "lembrete do próximo");
+        final int total = Math.min(chans.size(), 160);
+        final int[] shown = {0};
+        final Runnable[] leva = new Runnable[1];
+        leva[0] = new Runnable() { public void run() {
+            if (gen != accountGeneration
+                    || !pid.equals(a.profilePart())
+                    || !"epg".equals(a.overlayKind)) return;
+            int from = shown[0];
+            int to = Math.min(total, from + 24);
+            for (int i = from; i < to; i++)
+                rowsBox.addView(epgRowView(chans.get(i), chans,
+                    pid));
+            shown[0] = to;
+            if (shown[0] < total)
+                a.ui.postDelayed(leva[0], 16);
+        }};
+        leva[0].run();
+    }
+    View epgRowView(final MainActivity.Item ch,
+            final List<MainActivity.Item> chans, final String pid) {
+        final Bloco4Core.EpgCard card = epgCardFor(ch);
+        boolean known = epgKnownFor(ch);
+        LinearLayout r = a.row();
+        r.setGravity(Gravity.CENTER_VERTICAL);
+        a.pad(r, 20, 16, 20, 16);
+        r.setBackground(a.round(a.kidsActive()
+            ? Bloco4Core.KIDS_CARD : SettingsStyleCore.CARD, 16));
+        a.focusable(r, SettingsStyleCore.CARD, 16);
+        android.widget.ImageView logo =
+            new android.widget.ImageView(a);
+        logo.setScaleType(
+            android.widget.ImageView.ScaleType.FIT_CENTER);
+        logo.setBackground(a.round(
+            a.kidsActive() ? Bloco4Core.KIDS_CARD2
+                : SettingsStyleCore.CARD2, 10));
+        r.addView(logo, a.lp(a.s(150), a.s(84)));
+        a.loadImg(logo, ch.image, a.s(180));
+        LinearLayout texts = a.col();
+        TextView name = a.tv(ch.title, 18,
+            SettingsStyleCore.TXT, true);
+        name.setMaxLines(1);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        texts.addView(name);
+        String curText = !known ? Bloco4Core.EPG_LOADING
+            : card.hasProgramme ? card.curLabel
+            : Bloco4Core.EPG_FALLBACK;
+        TextView cur = a.tv(curText, 14,
+            card.cur != null ? SettingsStyleCore.ACCENT_LIGHT
+                : SettingsStyleCore.MUT, card.cur != null);
+        cur.setMaxLines(2);
+        cur.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        texts.addView(cur, a.lpM(-1, -2, 0, 5, 0, 0));
+        if (card.cur != null) {
+            // Progresso solido: trilho #1B1926, preenchimento
+            // #8B5CF6 (infantil usa o acento kids).
+            android.widget.FrameLayout track = new android.widget.FrameLayout(a);
+            track.setBackground(a.round(
+                SettingsStyleCore.BG, 100));
+            View fill = new View(a);
+            fill.setBackground(a.round(a.kidsActive()
+                ? Bloco4Core.KIDS_ACCENT
+                : SettingsStyleCore.ACCENT, 100));
+            android.widget.FrameLayout.LayoutParams flp =
+                new android.widget.FrameLayout.LayoutParams(0, -1);
+            track.addView(fill, flp);
+            final android.widget.FrameLayout ftrack = track;
+            final View ffill = fill;
+            final int pct = Math.max(2, card.progress);
+            track.post(new Runnable() { public void run() {
+                int w = ftrack.getWidth();
+                if (w > 0) {
+                    android.widget.FrameLayout.LayoutParams lp =
+                        (android.widget.FrameLayout.LayoutParams)
+                            ffill.getLayoutParams();
+                    lp.width = Math.max(a.s(10), w * pct / 100);
+                    ffill.setLayoutParams(lp);
+                }
+            }});
+            texts.addView(track, a.lpM(-1, a.s(10), 0, 8, 0, 0));
+            if (!card.cur.desc.isEmpty()) {
+                TextView d = a.tv(card.cur.desc, 13,
+                    SettingsStyleCore.MUT, false);
+                d.setMaxLines(2);
+                d.setEllipsize(
+                    android.text.TextUtils.TruncateAt.END);
+                texts.addView(d, a.lpM(-1, -2, 0, 6, 0, 0));
+            }
+        }
+        if (!card.nextLabel.isEmpty()) {
+            TextView next = a.tv(card.nextLabel, 13,
+                SettingsStyleCore.MUT, false);
+            next.setMaxLines(1);
+            next.setEllipsize(
+                android.text.TextUtils.TruncateAt.END);
+            texts.addView(next, a.lpM(-1, -2, 0, 6, 0, 0));
+        }
+        r.addView(texts, a.lpM(0, -2, 18, 0, 0, 0));
+        ((LinearLayout.LayoutParams) texts.getLayoutParams())
+            .weight = 1;
+        r.setLayoutParams(a.lpM(-1, -2, 0, 0, 0, 12));
+        r.setContentDescription(ch.title + ". " + curText
+            + (card.nextLabel.isEmpty() ? ""
+                : ". " + card.nextLabel));
+        r.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                if (!pid.equals(a.profilePart())) return;
+                if (a.kidsActive() && !Bloco2Core.tvKidsAllowed(
+                        ch.title, ch.extra)) return;
+                a.closeOverlay();
+                a.tvChannels = chans;
+                a.tvIndex = chans.indexOf(ch);
+                a.playTvChannel();
+            }
+        });
+        r.setOnLongClickListener(new View.OnLongClickListener() {
+            public boolean onLongClick(View v) {
+                if (card.next != null)
+                    addReminder(ch.title, card.next);
+                else toast("Sem próximo programa na grade.");
+                return true;
+            }
+        });
+        return r;
     }
     void addReminder(String channel, Bloco4Core.Prog prog) {
         try {

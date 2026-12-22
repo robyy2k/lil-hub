@@ -3525,5 +3525,447 @@ assert.deepStrictEqual(restored.map(s => s.id),
         'sem blur novo');
     }
 
+
+  /* ---------- corrida de fontes + qualidade progressiva ---
+     Harness sem rede: vencedor util primeiro, upgrade atras,
+     timeout cancela perdedor, troca preserva posicao/estado
+     e falha da troca nao para quem tocava. */
+  {
+    const SR = require('./stream-race');
+    const cand = (label, itag, kbps) => ({
+      url: 'https://fonte/' + label, label, itag,
+      bitrateKbps: kbps });
+    const vision251 = cand('local/VISIONOS/251', 251, 160);
+    const vision140 = cand('local/VISIONOS/140', 140, 128);
+    const inv251 = cand('invidious-proxy/251', 251, 160);
+    const inv140 = cand('invidious-proxy/140', 140, 128);
+    const ios140 = cand('local/IOS/140', 140, 128);
+    assert.strictEqual(SR.sourceOf(vision251), 'VISIONOS');
+    assert.strictEqual(SR.classify(inv140, false), 'good');
+    assert.strictEqual(SR.classify(
+      cand('local/VISIONOS/139', 139, 48), false), 'usable');
+    assert.strictEqual(SR.classify(ios140, false),
+      'emergency');
+    /* Upgrade: proxy -> VISIONOS sim; VISIONOS -> proxy nao
+       (confianca pior); mesma fonte so com ganho real e
+       fora da internet fraca; emergencia -> estavel sim. */
+    assert.strictEqual(SR.betterCandidate(inv140,
+      [inv251, vision251], {}), vision251);
+    assert.strictEqual(SR.betterCandidate(vision140,
+      [inv251], {}), null);
+    assert.strictEqual(SR.betterCandidate(vision140,
+      [vision251], {}), vision251);
+    assert.strictEqual(SR.betterCandidate(vision140,
+      [vision251], { weak: true }), null);
+    assert.strictEqual(SR.betterCandidate(ios140,
+      [cand('local/VISIONOS/139', 139, 48)],
+      { weak: true }).label, 'local/VISIONOS/139');
+    assert.strictEqual(SR.betterCandidate(inv140,
+      [cand('local/VISIONOS/139', 139, 48)], {}), null,
+      'estavel leve nao derruba proxy bom');
+    assert.strictEqual(SR.netClass({ weak: true }), 'weak');
+    assert.strictEqual(SR.netClass(
+      { effectiveType: '3g' }), 'slow');
+    assert.strictEqual(SR.netClass({ downlink: 20 }), 'fast');
+
+    /* Saude adaptativa com decaimento: falha recente pesa,
+       depois de varias meias-vidas volta pro neutro. */
+    let clock = 1000000;
+    const health = SR.createHealth(
+      { halfLifeMs: 60000, now: () => clock });
+    health.record('VISIONOS|normal',
+      { ok: true, ms: 400 });
+    const goodScore = health.score('VISIONOS|normal');
+    health.record('VISIONOS|normal',
+      { ok: false, ms: 7000, kind: 'timeout' });
+    const badScore = health.score('VISIONOS|normal');
+    assert.ok(badScore > goodScore + 1,
+      'falha recente piora a saude');
+    clock += 60000 * 6;
+    assert.ok(health.score('VISIONOS|normal')
+      < badScore - 1, 'saude decai com o tempo');
+    const snap = health.snapshot();
+    assert.ok(snap['VISIONOS|normal'].samples === 2);
+    assert.ok(!JSON.stringify(snap).includes('http'),
+      'snapshot sem URL/dado pessoal');
+    const metrics = SR.createMetrics();
+    metrics.push({ type: 'winner', source: 'VISIONOS',
+      net: 'normal', ms: 500, qualityKbps: 160,
+      url: 'https://segredo', title: 'Faixa' });
+    metrics.push({ type: 'failure', source: 'IOS',
+      net: 'normal', ms: 7000, ok: false, kind: 'timeout' });
+    const msum = metrics.summary();
+    assert.strictEqual(msum.byType.winner.p50, 500);
+    assert.strictEqual(msum.failures.timeout, 1);
+    assert.ok(!JSON.stringify(msum).includes('segredo'));
+
+    /* Corrida: proxy vence util apos a vantagem de largada,
+       VISIONOS lento chega atras pro upgrade, emergencia
+       nao fura a fila. */
+    const delay = ms => new Promise(r => setTimeout(r, ms));
+    const raced = SR.race([
+      { key: 'VISIONOS', bestTier: 1, releaseMs: 0,
+        start: async () => { await delay(90);
+          return [vision251, vision140]; } },
+      { key: 'INVIDIOUS', bestTier: 2, releaseMs: 25,
+        start: async () => [inv140, inv251] },
+      { key: 'IOS', bestTier: 3, releaseMs: 400,
+        start: async () => [ios140] },
+    ], { softDeadlineMs: 400, hardDeadlineMs: 2000,
+      upgradeWindowMs: 1000,
+      canBeat: (pending, winner) =>
+        SR.tierOf(winner) > 1
+        && pending.includes('VISIONOS') });
+    const early = await raced.early;
+    assert.strictEqual(SR.sourceOf(early.winner),
+      'INVIDIOUS', 'vencedor util nao espera o lento');
+    assert.ok(early.winnerMs < 90,
+      'early antes do VISIONOS: ' + early.winnerMs);
+    assert.strictEqual(early.pending, true);
+    const full = await raced.full;
+    assert.strictEqual(full.audio[0], vision251,
+      'full ordena qualidade/confianca');
+    assert.strictEqual(SR.betterCandidate(early.winner,
+      full.audio, {}), vision251, 'upgrade disponivel');
+
+    /* Estavel leve nao vence proxy bom esperando largada. */
+    const lightRace = SR.race([
+      { key: 'VISIONOS', bestTier: 1, releaseMs: 0,
+        start: async () => [cand('local/VISIONOS/139',
+          139, 48)] },
+      { key: 'INVIDIOUS', bestTier: 2, releaseMs: 25,
+        start: async () => [inv251] },
+    ], { softDeadlineMs: 400, hardDeadlineMs: 1000,
+      upgradeWindowMs: 500 });
+    assert.strictEqual(
+      (await lightRace.early).winner, inv251);
+    await lightRace.full;
+
+    /* Timeout: entrada travada e cancelada no prazo duro;
+       emergencia vence no prazo suave sem nada estavel. */
+    let aborted = false;
+    const timed = SR.race([
+      { key: 'VISIONOS', bestTier: 1, releaseMs: 0,
+        start: signal => new Promise((resolve, reject) => {
+          signal.addEventListener('abort', () => {
+            aborted = true;
+            const e = new Error('cancelled');
+            e.kind = 'cancelled';
+            reject(e);
+          });
+        }) },
+      { key: 'IOS', bestTier: 3, releaseMs: 40,
+        start: async () => [ios140] },
+    ], { softDeadlineMs: 40, hardDeadlineMs: 160,
+      upgradeWindowMs: 500,
+      canBeat: pending => pending.includes('VISIONOS') });
+    const timedEarly = await timed.early;
+    assert.strictEqual(SR.sourceOf(timedEarly.winner),
+      'IOS', 'emergencia apos prazo suave');
+    const timedFull = await timed.full;
+    assert.ok(aborted, 'perdedor travado cancelado');
+    assert.ok(timedFull.totalMs < 400,
+      'full respeita prazo duro: ' + timedFull.totalMs);
+
+    /* Todas falham: early/full vazios com kinds, sem travar. */
+    const failed = SR.race([
+      { key: 'VISIONOS', bestTier: 1, releaseMs: 0,
+        start: async () => {
+          const e = new Error('http-403');
+          e.kind = 'http-403';
+          throw e;
+        } },
+      { key: 'INVIDIOUS', bestTier: 2, releaseMs: 10,
+        start: async () => [] },
+    ], { softDeadlineMs: 50, hardDeadlineMs: 500 });
+    const failedFull = await failed.full;
+    assert.strictEqual(failedFull.audio.length, 0);
+    assert.ok(failedFull.failures.some(
+      f => f.kind === 'http-403'));
+    assert.strictEqual((await failed.early).audio.length, 0);
+
+    /* Troca: posicao e estado preservados; perto do fim,
+       crossfade e seguidor nao trocam. */
+    const plan = SR.swapPlan({ pos: 42.5, duration: 200,
+      paused: true, current: inv140, candidate: vision251 });
+    assert.deepStrictEqual(
+      { swap: plan.swap, seekTo: plan.seekTo,
+        resume: plan.resume },
+      { swap: true, seekTo: 42.5, resume: false });
+    assert.strictEqual(SR.swapPlan({ pos: 195,
+      duration: 200, paused: false, current: inv140,
+      candidate: vision251 }).swap, false);
+    assert.strictEqual(SR.swapPlan({ pos: 42,
+      duration: 200, paused: false, crossfading: true,
+      current: inv140, candidate: vision251 }).swap, false);
+    assert.strictEqual(SR.swapPlan({ pos: 42,
+      duration: 200, paused: false, follower: true,
+      current: inv140, candidate: vision251 }).swap, false);
+
+    /* Executor com elementos falsos: prepara no ocioso na
+       posicao, vira a chave tocando; falha nao para a origem. */
+    const fakeEl = (pos, paused) => ({
+      currentTime: pos, duration: 200, paused,
+      readyState: 0, src: '', volume: 0.9, dataset: {},
+      load() {
+        this.readyState = 4;
+        if (this.onloadedmetadata) this.onloadedmetadata();
+        if (this.oncanplay) this.oncanplay();
+      },
+      async play() { this.paused = false; },
+      pause() { this.paused = true; },
+    });
+    const fromEl = fakeEl(42.5, false);
+    const toEl = fakeEl(0, true);
+    let finishedWith = null;
+    const swapped = await SR.executeSwap({
+      from: fromEl, to: toEl, url: vision251.url,
+      state: { current: inv140, candidate: vision251 },
+      prepare: () => {}, teardown: () => {},
+      setGain: () => {},
+      finish: el => { finishedWith = el; },
+    });
+    assert.strictEqual(swapped.swapped, true);
+    assert.strictEqual(finishedWith, toEl);
+    assert.ok(Math.abs(toEl.currentTime - 42.5) < 0.01,
+      'posicao preservada na troca');
+    assert.strictEqual(toEl.paused, false,
+      'estado tocando preservado');
+    const fromPaused = fakeEl(10, true);
+    const toPaused = fakeEl(0, true);
+    const swappedPaused = await SR.executeSwap({
+      from: fromPaused, to: toPaused, url: vision251.url,
+      state: { current: inv140, candidate: vision251 },
+      prepare: () => {}, teardown: () => {},
+      setGain: () => {}, finish: () => {},
+    });
+    assert.strictEqual(swappedPaused.resume, false);
+    assert.strictEqual(toPaused.paused, true,
+      'pausado continua pausado');
+    const fromFail = fakeEl(30, false);
+    const toFail = fakeEl(0, true);
+    toFail.load = function () {
+      if (this.onerror) this.onerror();
+    };
+    let tornDown = false;
+    const swapFailed = await SR.executeSwap({
+      from: fromFail, to: toFail, url: vision251.url,
+      timeoutMs: 300,
+      state: { current: inv140, candidate: vision251 },
+      prepare: () => {},
+      teardown: () => { tornDown = true; },
+      setGain: () => {},
+      finish: () => { throw new Error('nao devia virar'); },
+    });
+    assert.strictEqual(swapFailed.swapped, false);
+    assert.ok(tornDown, 'ocioso desfeito na falha');
+    assert.strictEqual(fromFail.paused, false,
+      'origem segue tocando na falha da troca');
+    assert.strictEqual(fromFail.currentTime, 30);
+
+    /* Ytm integrado (fetch falso): early no proxy, full com
+       VISIONOS 251, ANDROID travado cancelado, metrica e
+       saude sem id da faixa; prewarm com trava. */
+    const calls = [];
+    const raceFetch = async (url, opts) => {
+      calls.push(url);
+      const reply = obj => ({ ok: true,
+        json: async () => obj });
+      if (String(url).includes('generate_204')
+          || String(url).includes('favicon'))
+        return { ok: true, body: { cancel: async () => {} } };
+      const cid = opts.headers['X-YouTube-Client-Name'];
+      const sd = itags => ({ streamingData: {
+        adaptiveFormats: itags.map(itag => ({ itag,
+          url: 'https://fonte/' + cid + '/' + itag,
+          mimeType: itag === 251 ? 'audio/webm'
+            : 'audio/mp4',
+          averageBitrate: (itag === 251 ? 160 : 128)
+            * 1000 })),
+        formats: [] } });
+      if (cid === '5')
+        return reply({ ...sd([140]),
+          responseContext: { visitorData: 'vd-teste' } });
+      if (cid === '101') {
+        await delay(90);
+        return reply(sd([140, 251]));
+      }
+      return new Promise((resolve, reject) => {
+        opts.signal.addEventListener('abort', () => {
+          const e = new Error('abort');
+          e.name = 'AbortError';
+          reject(e);
+        });
+      });
+    };
+    const ytmRace = new Ytm(raceFetch);
+    const job = ytmRace.resolveRace('abcdefghijk',
+      { net: 'normal', headStartMs: 25,
+        softDeadlineMs: 400, hardDeadlineMs: 2000,
+        upgradeWindowMs: 1000 });
+    const yEarly = await job.early;
+    assert.strictEqual(yEarly.meta.winnerSource,
+      'INVIDIOUS');
+    assert.ok(yEarly.meta.winnerMs < 90);
+    const yFull = await job.full;
+    assert.strictEqual(yFull.audio[0].label,
+      'local/VISIONOS/251');
+    assert.strictEqual(yFull.audio[0].bitrateKbps, 160);
+    assert.ok(yFull.meta.health['VISIONOS|normal'],
+      'saude por client/rede registrada');
+    assert.ok(!JSON.stringify(yFull.meta)
+      .includes('abcdefghijk'), 'meta sem id da faixa');
+    assert.ok(ytmRace.metrics.summary()
+      .byType.winner.n >= 1, 'latencia do vencedor medida');
+    assert.strictEqual(ytmRace.recordOutcome(
+      { source: 'INVIDIOUS', net: 'normal', ok: false,
+        ms: 3000, kind: 'watchdog' }), true);
+    assert.ok(ytmRace.health.score('INVIDIOUS|normal')
+      > 1.2, 'falha real do proxy entra na saude');
+    const callsBefore = calls.length;
+    const warmed = await ytmRace.prewarm({ net: 'normal' });
+    assert.strictEqual(warmed.warmed, true);
+    assert.ok(calls.length > callsBefore,
+      'prewarm aquece conexoes');
+    const throttled = await ytmRace.prewarm(
+      { net: 'normal' });
+    assert.strictEqual(throttled.throttled, true);
+    ytmRace.resetSession();
+    assert.strictEqual(ytmRace.visitorData, '');
+    assert.strictEqual(ytmRace.lastVideoId, '',
+      'troca de conta limpa sessao do resolver');
+
+    /* Fiacao renderer/main/preload/index + log sem faixa. */
+    const fsSR = require('fs');
+    const appSR = fsSR.readFileSync(
+      __dirname + '/app.js', 'utf8');
+    const mainSR = fsSR.readFileSync(
+      __dirname + '/main.js', 'utf8');
+    const preSR = fsSR.readFileSync(
+      __dirname + '/preload.js', 'utf8');
+    const idxSR = fsSR.readFileSync(
+      __dirname + '/index.html', 'utf8');
+    ['resolveSongEarly', 'prewarmMusicResolver',
+      'reportStreamOutcome', 'executeSwap',
+      'qualityUpgrading', '[lilhub-stream] winner=',
+      'streamNetClass'].forEach(needle =>
+      assert.ok(appSR.includes(needle),
+        'app liga ' + needle));
+    ['ytm-resolve-early', 'ytm-prewarm', 'ytm-report']
+      .forEach(needle => {
+        assert.ok(mainSR.includes(needle),
+          'main liga ' + needle);
+        assert.ok(preSR.includes(needle.replace('ytm-',
+          'ytm').replace(/-([a-z])/g,
+          (m, c) => c.toUpperCase()))
+          || preSR.includes(needle),
+          'preload liga ' + needle);
+      });
+    assert.ok(idxSR.includes('stream-race.js'),
+      'index carrega stream-race');
+    assert.ok(fsSR.readFileSync(
+      __dirname + '/package.json', 'utf8')
+      .includes('"stream-race.js"'),
+      'build empacota stream-race');
+    const streamLogs = appSR.split('\n')
+      .filter(l => l.includes('[lilhub-stream]'));
+    assert.ok(streamLogs.length >= 3);
+    assert.ok(!streamLogs.some(l =>
+      /title|song\.id|s\.id|cand\.url|better\.url/.test(l)),
+      'log de stream sem titulo/id/URL');
+  }
+
+  /* Consolidação PC: fila drag/generation, handoff com
+     presença fixada local, timeout de comando, pré-cache
+     com teto por perfil, avatar/iniciais e comando Linux
+     único sem sudo/rede. Schema music_now intacto. */
+  {
+    const CN2 = require('./connect');
+    const qDrag = ['a', 'b', 'c', 'd', 'e', 'f']
+      .map(id => ({ id }));
+    const moved = CN2.applyQueueCommand(qDrag, 1,
+      { type: 'queueMove', payload: { fromIndex: 5,
+        toIndex: 2, songId: 'f' } });
+    assert.deepStrictEqual(moved.queue.map(x => x.id),
+      ['a', 'b', 'f', 'c', 'd', 'e']);
+    assert.strictEqual(moved.index, 1);
+    assert.ok(!CN2.generationCurrent(1,
+      CN2.nextGeneration(1)));
+    const nowC = 2000000;
+    const pin = { device: { deviceId: 'tv1',
+        deviceName: 'TV', platform: 'androidtv',
+        profileId: 'perfil1', lastSeen: nowC - 60000,
+        isPlaying: true },
+      profileId: 'perfil1',
+      until: nowC + CN2.PRESENCE_PIN_MS };
+    const emptyDoc = CN2.parseDoc(
+      { v: 2, updatedAt: nowC, sessions: {}, devices: {} },
+      { v: 2, byProfile: {} });
+    assert.deepStrictEqual(
+      CN2.presenceWithPin(emptyDoc.now, 'perfil1', pin, nowC)
+        .map(d => d.deviceId), ['tv1'],
+      'presenca da TV nao some no handoff');
+    assert.strictEqual(
+      CN2.presenceWithPin(emptyDoc.now, 'perfil2', pin, nowC)
+        .length, 0, 'pino nao atravessa perfil');
+    const pendingH = { targetDeviceId: 'tv1',
+      targetName: 'TV', profileId: 'perfil1', at: nowC,
+      sessionUpdatedAt: nowC };
+    assert.strictEqual(CN2.handoffDecision({
+      pending: pendingH, session: null,
+      nowMs: nowC + CN2.HANDOFF_TIMEOUT_MS }).state,
+      'timeout');
+    assert.strictEqual(CN2.handoffDecision({
+      pending: pendingH,
+      session: { profileId: 'perfil1',
+        activeDeviceId: 'tv1', sessionUpdatedAt: nowC,
+        updatedAt: nowC + 1000 },
+      nowMs: nowC + 2000 }).state, 'confirmed');
+    assert.deepStrictEqual(F.precachePlan({
+      currentId: 'b', upcomingIds: ['f', 'c', 'd', 'e'],
+      weak: false }), ['b', 'f', 'c', 'd']);
+    const MB2 = 1024 * 1024;
+    const evictPlan = F.precacheEvict([
+      { id: 'velha', size: 200 * MB2, at: 1 },
+      { id: 'b', size: 100 * MB2, at: 2 },
+      { id: 'f', size: 100 * MB2, at: 3 },
+      { id: 'media', size: 100 * MB2, at: 4 },
+    ], ['b', 'f', 'nova'], F.PRECACHE_CAP_BYTES,
+      100 * MB2);
+    assert.deepStrictEqual(evictPlan.evict, ['velha']);
+    assert.ok(evictPlan.fits);
+    assert.strictEqual(F.profileInitials('Ana Maria'), 'AM');
+    const linuxCmd = F.linuxInstallCommand();
+    assert.ok(!/\bsudo\b|\bcurl\b|\bwget\b/.test(linuxCmd));
+    assert.ok(linuxCmd.includes(
+      '$HOME/.local/share/applications/lil-hub.desktop'));
+    assert.ok(linuxCmd.includes('update-desktop-database'));
+    assert.ok(F.linuxDesktopEntry('/home/teste', true)
+      .includes('Exec="/home/teste/.local/opt/lil-hub/LilHub"'));
+    const fsC = require('fs');
+    const appC = fsC.readFileSync(__dirname + '/app.js',
+      'utf8');
+    const idxC = fsC.readFileSync(__dirname + '/index.html',
+      'utf8');
+    const mainC = fsC.readFileSync(__dirname + '/main.js',
+      'utf8');
+    assert.ok(!idxC.includes('account-chip'),
+      'rodape sem e-mail/conta');
+    assert.ok(idxC.includes('id="top-avatar"'));
+    assert.ok(!appC.includes('esc(account.email)'),
+      'e-mail fora da interface');
+    ['Segurança da nuvem', 'Atualização', 'Addons e fontes',
+     'Backup e downloads', 'Ver detalhes', 'Copiar comando',
+     'ondragstart', 'refreshQueueDrawer',
+     'cnCheckHandoffAndCommandTimeout', 'precachePut']
+      .forEach(needle => assert.ok(appC.includes(needle),
+        'app liga ' + needle));
+    ['precache-put', 'installLinuxUpdate',
+     'update-desktop-database',
+     '.local/share/applications'].forEach(needle =>
+      assert.ok(mainC.includes(needle),
+        'main liga ' + needle));
+  }
+
   console.log('test-pc: tudo certo');
 })().catch(e => { console.error(e); process.exit(1); });

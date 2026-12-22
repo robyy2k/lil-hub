@@ -1096,8 +1096,77 @@
     };
   }
 
+  /* ---------- consolidação: geração, handoff, timeout ----
+     Sem mudar o schema music_now: geração é só local (fila/
+     próxima/crossfade), presença fixada é só na tela deste
+     aparelho e nunca é republicada como se o outro tivesse
+     dado sinal de vida. */
+  const HANDOFF_TIMEOUT_MS = 20000;
+  const PRESENCE_PIN_MS = 45000;
+  const nextGeneration = prev => num(prev) + 1;
+  const generationCurrent = (gen, current) =>
+    num(gen) === num(current);
+  /* Lista de aparelhos com presença fixada local: durante a
+     transferência a TV/celular não some da lista se um
+     snapshot atrasado ainda não traz o heartbeat dela. O
+     pino expira, é do mesmo perfil e não entra no documento. */
+  function presenceWithPin(nowDoc, profileId, pin, nowMs) {
+    const online = onlineDevices(nowDoc, profileId, nowMs);
+    if (!pin || !pin.device || !pin.device.deviceId
+        || pin.profileId !== profileId
+        || num(pin.until) <= num(nowMs)) return online;
+    if (online.some(d => d.deviceId === pin.device.deviceId))
+      return online;
+    const pinned = normDevice(pin.device,
+      pin.device.deviceId);
+    if (!pinned || pinned.profileId !== profileId)
+      return online;
+    return online.concat([pinned])
+      .sort((a, b) => num(b.lastSeen) - num(a.lastSeen));
+  }
+  /* Handoff: confirmado quando a sessão do perfil já está
+     no destino com carimbo da transferência ou mais novo;
+     timeout quando o destino não confirma na janela. */
+  function handoffDecision(opts) {
+    const o = opts || {};
+    const pending = o.pending;
+    if (!pending || !pending.targetDeviceId)
+      return { state: 'none' };
+    const session = o.session;
+    if (session
+        && session.profileId === pending.profileId
+        && session.activeDeviceId === pending.targetDeviceId
+        && num(session.sessionUpdatedAt)
+          >= num(pending.sessionUpdatedAt)
+        && num(session.updatedAt) > num(pending.at))
+      return { state: 'confirmed' };
+    if (num(o.nowMs) - num(pending.at)
+        >= (num(o.timeoutMs) || HANDOFF_TIMEOUT_MS))
+      return { state: 'timeout' };
+    return { state: 'waiting' };
+  }
+  /* Comando de retorno (seguidor comandando o ativo, ex.:
+     celular comandando o PC ou PC comandando o celular):
+     ack limpa, expiração vira timeout de UI uma vez só. */
+  function commandTimeoutDecision(opts) {
+    const o = opts || {};
+    const optimistic = o.optimistic;
+    if (!optimistic || !optimistic.command)
+      return { state: 'none' };
+    const session = o.session;
+    if (session && session.lastCommandId
+        === optimistic.command.commandId)
+      return { state: 'acked' };
+    if (commandExpired(optimistic.command, num(o.nowMs)))
+      return { state: 'timeout' };
+    return { state: 'waiting' };
+  }
+
   const api = {
     ONLINE_MS, GATE_FRESH_MS, DEVICE_PRUNE_MS, RACE_MS,
+    HANDOFF_TIMEOUT_MS, PRESENCE_PIN_MS,
+    nextGeneration, generationCurrent, presenceWithPin,
+    handoffDecision, commandTimeoutDecision,
     SNAPSHOT_STALE_MS, HEARTBEAT_MS, SESSION_PUBLISH_MS,
     ADVANCE_LOCK_MS, COMMAND_TTL_MS, COMMAND_TYPES,
     parseNow, parseQueue, parseDoc, pruneDevices, isOnline,

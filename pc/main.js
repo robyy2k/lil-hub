@@ -11,7 +11,9 @@ const { app, BrowserWindow, Menu, shell, ipcMain, protocol,
   safeStorage, Notification, dialog, session } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const os = require('os');
 const crypto = require('crypto');
+const { execFile } = require('child_process');
 const { parseHttpUrl, GITHUB_HOSTS, cmpVer, isNewerPc } =
   require('./security');
 const { Firebase } = require('./firebase');
@@ -447,6 +449,160 @@ function cancelDownload(id, scope) {
 }
 
 
+/* ---------- pré-cache silencioso de música ----------
+   Atual + próximas em disco, um arquivo de cada vez, sem
+   progresso, sem notificação e sem tocar nada: quem toca é
+   o player, quando a faixa chega (ou o stream, se o cache
+   falhar). Isolamento igual aos downloads, mais o perfil:
+   precache/<hash da conta>/<hash do perfil>/. Teto por
+   perfil com despejo do menos recente fora do conjunto
+   protegido (atual + próximas). Índice sem título, sem
+   URL de fonte e sem identidade legível. */
+const precacheHash = value => crypto.createHash('sha256')
+  .update(String(value || '')).digest('hex').slice(0, 24);
+const precacheScopeDir = scope => path.join(
+  app.getPath('userData'), 'precache',
+  precacheHash(scope || 'anon'));
+const precacheDir = (scope, profileId) => {
+  const d = path.join(precacheScopeDir(scope),
+    precacheHash(profileId || 'perfil1'));
+  fs.mkdirSync(d, { recursive: true });
+  return d;
+};
+const precacheIdOk = id =>
+  /^[A-Za-z0-9_-]{1,64}$/.test(String(id || ''));
+function precacheIndexRead(dir) {
+  try {
+    const raw = JSON.parse(fs.readFileSync(
+      path.join(dir, 'index.json'), 'utf8'));
+    const entries = {};
+    Object.keys(raw && raw.entries || {}).forEach(id => {
+      const e = raw.entries[id];
+      if (precacheIdOk(id) && e
+          && path.basename(String(e.file || '')) === e.file
+          && Number(e.size) >= 100000)
+        entries[id] = { file: e.file,
+          size: Number(e.size), at: Number(e.at) || 0 };
+    });
+    return entries;
+  } catch (e) { return {}; }
+}
+function precacheIndexWrite(dir, entries) {
+  const tmp = path.join(dir, 'index.json.tmp');
+  fs.writeFileSync(tmp, JSON.stringify({ v: 1, entries }));
+  fs.renameSync(tmp, path.join(dir, 'index.json'));
+}
+function precacheLookup(id, scope, profileId, touch) {
+  if (!precacheIdOk(id)) return null;
+  const dir = precacheDir(scope, profileId);
+  const entries = precacheIndexRead(dir);
+  const entry = entries[id];
+  if (!entry) return null;
+  const dest = path.join(dir, entry.file);
+  let size = 0;
+  try { size = fs.statSync(dest).size; } catch (e) {}
+  if (size < 100000) {
+    delete entries[id];
+    fs.rmSync(dest, { force: true });
+    precacheIndexWrite(dir, entries);
+    return null;
+  }
+  if (touch && Date.now() - entry.at > 3600000) {
+    entry.at = Date.now();
+    entry.size = size;
+    precacheIndexWrite(dir, entries);
+  }
+  return { ok: true, id, size,
+    url: 'file://' + dest.replace(/\\/g, '/') };
+}
+function precacheDrop(id, scope, profileId) {
+  if (!precacheIdOk(id)) return false;
+  try {
+    const dir = precacheDir(scope, profileId);
+    const entries = precacheIndexRead(dir);
+    if (entries[id])
+      fs.rmSync(path.join(dir, entries[id].file),
+        { force: true });
+    delete entries[id];
+    precacheIndexWrite(dir, entries);
+    return true;
+  } catch (e) { return false; }
+}
+const activePrecache = new Map();
+async function precachePut(job) {
+  if (!job || typeof job !== 'object'
+      || !precacheIdOk(job.id) || !Array.isArray(job.urls))
+    return { ok: false, error: 'pedido invalido' };
+  const id = String(job.id);
+  const scope = typeof job.scope === 'string'
+    ? job.scope.slice(0, 200) : '';
+  const profileId = typeof job.profileId === 'string'
+    ? job.profileId.slice(0, 200) : '';
+  if (!scope || !profileId)
+    return { ok: false, error: 'sem escopo' };
+  const keepIds = (Array.isArray(job.keepIds)
+    ? job.keepIds : []).filter(precacheIdOk).slice(0, 8);
+  if (!keepIds.includes(id)) keepIds.push(id);
+  const urls = job.urls.slice(0, 6)
+    .filter(cand => cand && strArg(cand.url, 8192)
+      && parseHttpUrl(cand.url)
+      && !String(cand.url).startsWith('file:'))
+    .map(cand => ({ url: cand.url,
+      headers: LilFeatures.cleanStreamHeaders(cand.headers) }));
+  if (!urls.length) return { ok: false, error: 'sem fonte' };
+  const key = precacheHash(scope) + '|'
+    + precacheHash(profileId) + '|' + id;
+  if (activePrecache.has(key)) return activePrecache.get(key);
+  const run = (async () => {
+    const hit = precacheLookup(id, scope, profileId, true);
+    if (hit) return Object.assign({ cached: true }, hit);
+    const dir = precacheDir(scope, profileId);
+    const file = precacheHash(id) + '.m4a';
+    const dest = path.join(dir, file);
+    let size = 0;
+    let lastErr = null;
+    for (const cand of urls) {
+      try {
+        size = await downloadOne(cand.url, dest, 100000,
+          () => {}, { headers: cand.headers,
+            maxBytes: LilFeatures.PRECACHE_FILE_MAX_BYTES });
+        break;
+      } catch (e) { lastErr = e; }
+    }
+    if (!size) {
+      fs.rmSync(dest, { force: true });
+      return { ok: false,
+        error: String(lastErr && lastErr.message || '') };
+    }
+    const entries = precacheIndexRead(dir);
+    entries[id] = { file, size, at: Date.now() };
+    const plan = LilFeatures.precacheEvict(
+      Object.keys(entries).map(k => ({
+        id: k, size: entries[k].size, at: entries[k].at })),
+      keepIds, LilFeatures.PRECACHE_CAP_BYTES, 0);
+    plan.evict.forEach(evictId => {
+      if (entries[evictId])
+        fs.rmSync(path.join(dir, entries[evictId].file),
+          { force: true });
+      delete entries[evictId];
+    });
+    if (!plan.fits) {
+      /* Protegidos sozinhos estouram o teto: o novo sai e
+         a faixa segue pelo stream, sem apagar a atual. */
+      fs.rmSync(dest, { force: true });
+      delete entries[id];
+      precacheIndexWrite(dir, entries);
+      return { ok: false, error: 'sem espaco no pre-cache' };
+    }
+    precacheIndexWrite(dir, entries);
+    return { ok: true, id, size, cached: false,
+      totalBytes: plan.totalBytes,
+      url: 'file://' + dest.replace(/\\/g, '/') };
+  })().finally(() => activePrecache.delete(key));
+  activePrecache.set(key, run);
+  return run;
+}
+
 /* ---------- atualizacao do PC ----------
    Botao visivel em Ajustes > Atualizacao. Consulta a release
    publica mais recente, escolhe o instalador certo do sistema
@@ -494,6 +650,97 @@ function pickInstaller(assets) {
     .filter(a => a.name.toLowerCase() === exact);
   return list.length === 1 ? list[0] : null;
 }
+/* Instalador Linux: extrai o tar já conferido (tamanho e
+   sha256) sem shell, valida os caminhos, troca a pasta em
+   ~/.local/opt/lil-hub e cria/atualiza o atalho da gaveta
+   em ~/.local/share/applications/lil-hub.desktop, com
+   cache da gaveta e do ícone atualizados. Sem sudo e sem
+   tocar em pasta de outra pessoa: tudo dentro do HOME. */
+function execFileQuiet(file, args, timeoutMs) {
+  return new Promise(resolve => {
+    execFile(file, args,
+      { timeout: timeoutMs || 30000,
+        maxBuffer: 8 * 1024 * 1024 },
+      (err, stdout) => resolve(
+        { ok: !err, stdout: String(stdout || '') }));
+  });
+}
+async function installLinuxUpdate(dest) {
+  const home = os.homedir();
+  const optDir = path.join(home, '.local', 'opt');
+  const appsDir = path.join(home, '.local', 'share',
+    'applications');
+  const iconDir = path.join(home, '.local', 'share',
+    'icons', 'hicolor', '512x512', 'apps');
+  const stamp = process.pid + '-' + Date.now();
+  const staging = path.join(optDir, 'lil-hub.new-' + stamp);
+  const previous = path.join(optDir, 'lil-hub.old-' + stamp);
+  const target = path.join(optDir, 'lil-hub');
+  const list = await execFileQuiet('tar', ['-tzf', dest],
+    60000);
+  if (!list.ok) throw new Error('tar list');
+  const entries = list.stdout.split('\n').filter(Boolean);
+  if (!entries.length || entries.length > 5000
+      || entries.some(name => name.startsWith('/')
+        || name.split('/').includes('..')
+        || !(name === 'LilHub-linux-x64'
+          || name.startsWith('LilHub-linux-x64/'))))
+    throw new Error('tar entries');
+  const verbose = await execFileQuiet('tar',
+    ['-tvzf', dest], 60000);
+  if (!verbose.ok || verbose.stdout.split('\n')
+      .some(line => /^[lh]/.test(line)))
+    throw new Error('tar links');
+  fs.mkdirSync(staging, { recursive: true });
+  fs.mkdirSync(appsDir, { recursive: true });
+  try {
+    const extracted = await execFileQuiet('tar',
+      ['--no-same-owner', '-xzf', dest, '-C', staging],
+      180000);
+    if (!extracted.ok) throw new Error('tar extract');
+    const unpacked = path.join(staging, 'LilHub-linux-x64');
+    const exe = path.join(unpacked, 'LilHub');
+    if (!fs.statSync(exe).isFile())
+      throw new Error('sem executavel');
+    fs.chmodSync(exe, 0o755);
+    let movedOld = false;
+    try {
+      if (fs.existsSync(target)) {
+        fs.renameSync(target, previous);
+        movedOld = true;
+      }
+      fs.renameSync(unpacked, target);
+    } catch (e) {
+      if (movedOld && !fs.existsSync(target)) {
+        try { fs.renameSync(previous, target); } catch (err) {}
+      }
+      throw e;
+    }
+    fs.rmSync(previous, { recursive: true, force: true });
+    let withIcon = false;
+    try {
+      fs.mkdirSync(iconDir, { recursive: true });
+      fs.writeFileSync(path.join(iconDir, 'lil-hub.png'),
+        fs.readFileSync(path.join(__dirname, 'icon.png')));
+      withIcon = true;
+    } catch (e) {}
+    const desktop = LilFeatures.linuxDesktopEntry(
+      home, withIcon);
+    if (!desktop) throw new Error('desktop');
+    const desktopFile = path.join(appsDir, 'lil-hub.desktop');
+    fs.writeFileSync(desktopFile, desktop);
+    fs.chmodSync(desktopFile, 0o755);
+    await execFileQuiet('update-desktop-database',
+      [appsDir], 15000);
+    await execFileQuiet('gtk-update-icon-cache',
+      ['-f', '-t', path.join(home, '.local', 'share',
+        'icons', 'hicolor')], 15000);
+    return { installed: true,
+      desktop: '~/.local/share/applications/lil-hub.desktop' };
+  } finally {
+    fs.rmSync(staging, { recursive: true, force: true });
+  }
+}
 let updateCache = null;
 async function checkUpdate() {
   const current = app.getVersion();
@@ -530,6 +777,7 @@ async function checkUpdate() {
       newer: updateCache.newer,
       unknown: !pcVersion,
       installer: asset ? asset.name : '',
+      platform: process.platform,
       arch: isArchLinux() };
   } catch (e) {
     return { ok: false, current,
@@ -560,23 +808,47 @@ async function downloadUpdate() {
         expectedSize: asset.size,
         expectedDigest: asset.digest });
     send('update-progress', { pct: 100 });
+    const linux = process.platform === 'linux';
     const choice = await dialog.showMessageBox(win, {
       type: 'question',
-      buttons: ['Abrir instalador', 'Agora não'],
+      buttons: [linux ? 'Instalar agora' : 'Abrir instalador',
+        'Agora não'],
       defaultId: 1, cancelId: 1,
       title: 'Atualização do Lil Hub',
-      message: 'Abrir o instalador da versão '
+      message: (linux ? 'Instalar a versão '
+        : 'Abrir o instalador da versão ')
         + updateCache.pcVersion + '?',
       detail: asset.name + ' foi baixado e conferido'
         + (asset.digest ? ' (tamanho e sha256).' : ' (tamanho).')
-        + ' Ele fica em ' + dest,
+        + (linux
+          ? ' A instalação fica em ~/.local/opt/lil-hub, '
+            + 'sem sudo, e o atalho da gaveta é criado ou '
+            + 'atualizado em '
+            + '~/.local/share/applications/lil-hub.desktop. '
+            + 'Feche e abra o Lil Hub pra usar a versão nova.'
+          : ' Ele fica em ' + dest),
     });
     if (choice.response !== 0)
       return { ok: true, file: dest, opened: false,
-        cancelled: true, arch: isArchLinux() };
+        cancelled: true, platform: process.platform,
+        arch: isArchLinux() };
+    if (linux) {
+      try {
+        const installed = await installLinuxUpdate(dest);
+        return Object.assign({ ok: true, file: dest,
+          platform: process.platform,
+          arch: isArchLinux() }, installed);
+      } catch (e) {
+        return { ok: false, file: dest, manual: true,
+          platform: process.platform,
+          error: 'Baixei e conferi a atualização, mas não '
+            + 'consegui instalar sozinho. Use o comando '
+            + 'manual em Ajustes, Atualização.' };
+      }
+    }
     const err = await shell.openPath(dest);
     return { ok: true, file: dest, opened: !err,
-      arch: isArchLinux() };
+      platform: process.platform, arch: isArchLinux() };
   } catch (e) {
     return { ok: false,
       error: 'Download não concluído ou não conferiu. '
@@ -636,6 +908,7 @@ function registerIpc() {
       return { ok: false, error: 'Preencha e-mail e senha.' };
     try {
       const state = await firebase.emailAuth(email, pass, !!register);
+      ytm.resetSession();
       e2eUid();
       return { ok: true, state };
     }
@@ -677,6 +950,7 @@ function registerIpc() {
           } catch (e) { return false; }
         },
       });
+      ytm.resetSession();
       e2eUid();
       return { ok: true, state };
     } catch (e) {
@@ -689,6 +963,7 @@ function registerIpc() {
   });
   handle('account-logout', () => {
     firebase.logout();
+    ytm.resetSession();
     /* Troca de conta: aprovacao pendente morre e a DEK da
        conta anterior sai da memoria (cofre dela fica). */
     e2eKeys.setActiveUid('');
@@ -838,7 +1113,30 @@ function registerIpc() {
     ytm.collectionPage(ytmArg(id, 200)));
   handle('ytm-discography', (id, params) =>
     ytm.discography(ytmArg(id, 200), ytmArg(params, 4096)));
-  handle('ytm-resolve', id => ytm.resolve(ytmArg(id, 200)));
+  /* Corrida de fontes: classe de rede em lista fechada,
+     sem id de faixa/titulo/URL em metrica ou saude. */
+  const ytmNet = net => ['weak', 'slow', 'normal', 'fast']
+    .includes(net) ? net : 'normal';
+  handle('ytm-resolve', (id, net, weak) =>
+    ytm.resolve(ytmArg(id, 200),
+      { net: ytmNet(net), weak: !!weak }));
+  handle('ytm-resolve-early', (id, net, weak) =>
+    ytm.resolveEarly(ytmArg(id, 200),
+      { net: ytmNet(net), weak: !!weak }));
+  handle('ytm-prewarm', net =>
+    ytm.prewarm({ net: ytmNet(net) }));
+  handle('ytm-report', ev => {
+    if (!ev || typeof ev !== 'object'
+        || jsonSize(ev) > 1024) return false;
+    return ytm.recordOutcome({
+      source: ytmArg(ev.source, 32), net: ytmNet(ev.net),
+      ok: !!ev.ok, swap: !!ev.swap,
+      ms: Math.max(0, Math.min(60000, Number(ev.ms) || 0)),
+      kind: ytmArg(ev.kind, 32),
+      qualityKbps: Math.max(0,
+        Math.min(999, Number(ev.qualityKbps) || 0)),
+    });
+  });
   handle('download-start', job =>
     jsonSize(job) > 256 * 1024
       ? { ok: false, error: 'pedido grande demais' }
@@ -868,11 +1166,25 @@ function registerIpc() {
   handle('download-cancel', (id, scope) =>
     cancelDownload(strArg(id, 300) || '',
       strArg(scope, 200) || ''));
+  handle('precache-get', (id, scope, profileId) =>
+    precacheLookup(strArg(id, 64) || '',
+      strArg(scope, 200) || '',
+      strArg(profileId, 200) || '', true));
+  handle('precache-put', job =>
+    jsonSize(job) > 64 * 1024
+      ? { ok: false, error: 'pedido grande demais' }
+      : precachePut(job));
+  handle('precache-drop', (id, scope, profileId) =>
+    precacheDrop(strArg(id, 64) || '',
+      strArg(scope, 200) || '',
+      strArg(profileId, 200) || ''));
   handle('download-clear', scope => {
     try {
       const clean = strArg(scope, 200) || '';
       if (clean) {
         fs.rmSync(downloadsDir(clean),
+          { recursive: true, force: true });
+        fs.rmSync(precacheScopeDir(clean),
           { recursive: true, force: true });
         /* Clear da conta tambem tira arquivo legado da raiz,
            sem tocar nos diretorios de outras identidades. */

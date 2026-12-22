@@ -37,6 +37,7 @@ window.toast = function (msg) {
 };
 const toast = window.toast;
 const F = window.LilFeatures;
+const SR = window.LilStreamRace;
 
 /* ---------- Bloco 1: diagnostico, infantil, legenda ----------
    Logica pura em features.js; aqui so a ligacao com a tela.
@@ -7039,6 +7040,18 @@ async function renderTv(el) {
 const INV = 'https://yt.chocolatemoo53.com';
 let queue = [], queueAt = -1, queueMode = 'radio';
 let nextGen = 0;
+/* Geração da fila/próxima: toda mexida na ordem ou no
+   índice invalida pré-carga/crossfade/publicação velhos.
+   A assinatura do music_now continua a mesma (schema
+   intacto); a geração é só local. */
+let queueGen = 0;
+function queueChangedLocal() {
+  queueGen = window.LilConnect.nextGeneration(queueGen);
+  if (typeof shuffleNextAt !== 'undefined')
+    shuffleNextAt = -1;
+  if (typeof schedulePreload === 'function')
+    schedulePreload();
+}
 let shuffleOn = false, repeatMode = 0;
 let clipMode = false, clipPref = false, onlyClips = false, clipUrl = '';
 let sleepAtMs = 0, sleepEndOfTrack = false, sleepTimerUi = 0;
@@ -8125,7 +8138,29 @@ function bindImportedPlaylists(root) {
   });
 }
 
+/* Classe de rede pra saude adaptativa dos resolvers: so
+   weak/slow/normal/fast, sem dado pessoal. */
+function streamNetClass() {
+  const conn = navigator.connection || {};
+  return SR.netClass({ weak: weakNetOn(),
+    effectiveType: conn.effectiveType,
+    downlink: conn.downlink });
+}
+let musicPrewarmAt = 0;
+/* Abrir Musica pre-aquece conexoes/visitorData no processo
+   principal, fora do caminho do primeiro play. */
+function prewarmMusicResolver() {
+  const now = Date.now();
+  if (now - musicPrewarmAt < 45000) return;
+  musicPrewarmAt = now;
+  try {
+    if (window.lilhub.ytmPrewarm)
+      window.lilhub.ytmPrewarm(streamNetClass())
+        .catch(() => {});
+  } catch (e) {}
+}
 async function renderMusic(el) {
+  prewarmMusicResolver();
   const token = ++feedToken;
   const seqAtStart = musicViewSeq;
   musicFeedSongs = []; musicFeedSeen = new Set();
@@ -9003,6 +9038,7 @@ function songMenu(s) {
                   payload: { song: entry, position } });
               queue = out.queue;
               queueAt = out.index;
+              queueChangedLocal();
             })) {
           toast(m === 'next' ? 'Vai tocar a seguir.'
             : 'Adicionada à fila.');
@@ -9010,6 +9046,7 @@ function songMenu(s) {
         }
         if (m === 'next') queue.splice(queueAt + 1, 0, entry);
         else queue.push(entry);
+        queueChangedLocal();
         saveQueueState();
         if (cnIsActiveMe()) cnPublishSession({ force: true });
         toast(m === 'next' ? 'Vai tocar a seguir.'
@@ -9118,7 +9155,8 @@ async function fillQueue() {
           added++;
         });
       });
-      if (added) { saveQueueState(); drawSidePanel(); }
+      if (added) { queueChangedLocal(); saveQueueState();
+        drawSidePanel(); refreshQueueDrawer(); }
       return;
     }
     const taste = activeTaste();
@@ -9209,7 +9247,8 @@ async function fillQueue() {
             || ('Parecida com ' + seed.title) }));
       added++;
     });
-    if (added) { saveQueueState(); drawSidePanel(); }
+    if (added) { queueChangedLocal(); saveQueueState();
+        drawSidePanel(); refreshQueueDrawer(); }
   } finally { queueBusy = false; }
 }
 function saveQueueState() {
@@ -9294,6 +9333,10 @@ let cnLastRemoteQueueSig = '', cnAdoptedKey = '';
 let cnPendingPlay = null, cnGateSeq = 0, cnProfileSeen = '';
 let cnE2eLocked = false; /* music_now v3 sem chave: Connect so local */
 let cnOptimistic = null, cnLastAckedCommandId = '';
+/* Handoff: presenca do destino fixada so nesta tela (nunca
+   republicada) + confirmacao/timeout visiveis. */
+let cnPresencePin = null, cnPendingHandoff = null;
+let cnCommandTimeoutNotified = '';
 let cnPollToken = 0, cnSeekTimer = 0, cnVolumeTimer = 0;
 let cnVolumePending = null; /* {level, at} ainda nao enviado */
 const cnSeenCommands = new Set();
@@ -9346,7 +9389,64 @@ function cnFollowerPlaying() {
   }).action === 'dialog';
 }
 function musicFollowerFresh() { return cnFollowerPlaying(); }
+function cnOnlineDevices(profileId) {
+  return CN.presenceWithPin(cnDoc.now, profileId,
+    cnPresencePin, Date.now());
+}
+function cnCheckHandoffAndCommandTimeout() {
+  const now = Date.now();
+  if (cnPendingHandoff
+      && cnPendingHandoff.profileId === cnProfileId()) {
+    const decision = CN.handoffDecision({
+      pending: cnPendingHandoff, session: cnSession(),
+      nowMs: now });
+    if (decision.state === 'confirmed') {
+      const name = cnPendingHandoff.targetName
+        || 'outro aparelho';
+      cnPendingHandoff = null;
+      toast('Tocando em ' + name);
+      updateMusicUi();
+      drawSidePanel();
+      if (!$('#nowplaying').classList.contains('hidden'))
+        drawNowPlaying();
+    } else if (decision.state === 'timeout') {
+      const name = cnPendingHandoff.targetName
+        || 'O outro aparelho';
+      cnPendingHandoff = null;
+      toast(name + ' não confirmou a transferência. '
+        + 'Confira se o Lil Hub está aberto lá, no mesmo '
+        + 'perfil, e tente de novo.');
+      msPoll();
+      updateMusicUi();
+      drawSidePanel();
+      refreshQueueDrawer();
+    }
+  }
+  if (cnOptimistic && cnOptimistic.command) {
+    const decision = CN.commandTimeoutDecision({
+      optimistic: cnOptimistic, session: cnSession(),
+      nowMs: now });
+    if (decision.state === 'timeout'
+        && cnCommandTimeoutNotified
+          !== cnOptimistic.command.commandId) {
+      cnCommandTimeoutNotified
+        = cnOptimistic.command.commandId;
+      cnOptimistic = null;
+      toast('O outro aparelho não confirmou o comando. '
+        + 'A tela voltou ao que ele está tocando.');
+      msPoll();
+      updateMusicUi();
+      drawSidePanel();
+      refreshQueueDrawer();
+    }
+  }
+}
 function cnRemoteLabel() {
+  if (cnPendingHandoff
+      && cnPendingHandoff.profileId === cnProfileId())
+    return 'Transferindo para '
+      + (cnPendingHandoff.targetName || 'outro aparelho')
+      + '…';
   const s = cnRemoteSession();
   if (!s) return '';
   const dev = cnDoc.now.devices[s.activeDeviceId];
@@ -9356,8 +9456,12 @@ function cnRemoteLabel() {
   return (playing ? 'Tocando em ' : 'Pausado em ') + name;
 }
 function msQueueSig() {
+  const cur = queue[queueAt];
+  const next = queue[queueAt + 1]
+    || (repeatMode === 1 ? queue[0] : null);
   return queueAt + '|' + shuffleOn + '|' + repeatMode + '|'
-    + queue.map(x => x.id).join('|');
+    + (cur ? cur.id : '') + '>' + (next ? next.id : '')
+    + '|' + queue.map(x => x.id).join('|');
 }
 function cnDeviceEntry(offline, profileId) {
   return {
@@ -9440,18 +9544,23 @@ function cnWrite(factory, opts) {
     if (cnE2eLocked) return false;
     if (CN.snapshotStale(cnSnapshotAt, Date.now())) {
       await msPoll();
-      /* Heartbeat/presenca sobre snapshot velho apagaria um
-         comando recem-escrito que ainda nao chegou no poll:
-         pula e tenta no proximo tick. Escrita essencial
-         (comando/ack/claim) segue. */
-      if (CN.snapshotStale(cnSnapshotAt, Date.now())
-          && (opts.presenceOnly || opts.heartbeat))
+      /* Snapshot ainda velho: nenhuma escrita sai daqui,
+         nem presenca/heartbeat nem comando/claim/
+         transferencia (vale tambem pra
+         opts.presenceOnly || opts.heartbeat).
+         Escrever sobre snapshot velho apagaria a presenca
+         da TV/celular e a sessao/comando recem-escritos que
+         ainda nao chegaram no poll. Quem chamou tenta de
+         novo no proximo tick/poll, com a tela avisando no
+         handoff e no comando. */
+      if (CN.snapshotStale(cnSnapshotAt, Date.now()))
         return false;
     }
     if (opts.localState && cnProfileId() !== profileId)
       return false;
     const patch = factory(profileId);
     if (!patch) return false;
+    const writeQueueGen = queueGen;
     const merged = CN.mergeWrite(cnDoc, patch, Date.now());
     const sendQueue = (patch.queueEntry
         && !merged.skippedSession)
@@ -9474,6 +9583,10 @@ function cnWrite(factory, opts) {
       if (sendQueue) cnQueueNeedsUpgrade = false;
       const s = cnSession();
       msLeader = s ? s.activeDeviceId : '';
+      if (opts.localState && writeQueueGen !== queueGen
+          && cnProfileId() === profileId && cnIsActiveMe())
+        setTimeout(() => cnPublishSession({ force: true }),
+          300);
     }
     return ok;
   };
@@ -9585,6 +9698,7 @@ function msPoll() {
     cnSnapshotAt = Date.now();
     cnPolled = true;
     cnApply();
+    cnCheckHandoffAndCommandTimeout();
     return true;
   })();
   return cnPollPromise;
@@ -9622,7 +9736,7 @@ function msAdoptQueue(entry, song) {
   P.setQuiet('queue_song_id', song.id);
   P.setQuiet('queue_shuffle', shuffleOn);
   P.setQuiet('queue_repeat', repeatMode);
-  if (typeof schedulePreload === 'function') schedulePreload();
+  queueChangedLocal();
 }
 function cnRemoteQueueSig(entry) {
   if (!entry) return '';
@@ -9949,6 +10063,12 @@ function cnTransferTo(target) {
     toast('Toque uma música primeiro pra transferir.');
     return;
   }
+  if (!usePending && session && !session.released
+      && session.activeDeviceId === target.deviceId) {
+    toast('Já está tocando em '
+      + (target.deviceName || 'outro aparelho'));
+    return;
+  }
   const next = CN.transferSession(session, target, {
     profileId: cnProfileId(), nowMs: now,
     fromDeviceId: msDeviceId(), seq: ++msSeq,
@@ -9974,6 +10094,22 @@ function cnTransferTo(target) {
   } : (cnIsActiveMe() || !session ? cnQueueEntry() : null);
   cnPendingPlay = null;
   cnClaimPending = false;
+  const targetEntry = cnDoc.now.devices[target.deviceId]
+    || target;
+  cnPresencePin = {
+    device: Object.assign({}, targetEntry,
+      { profileId: cnProfileId() }),
+    profileId: cnProfileId(),
+    until: now + CN.PRESENCE_PIN_MS,
+  };
+  cnPendingHandoff = {
+    targetDeviceId: target.deviceId,
+    targetName: target.deviceName || 'outro aparelho',
+    profileId: cnProfileId(), at: now,
+    sessionUpdatedAt: now,
+  };
+  toast('Transferindo para '
+    + cnPendingHandoff.targetName + '…');
   const wasPlaying = cnLocalPlaying();
   musicWantPlay = false;
   playback.pauseAll();
@@ -9986,15 +10122,24 @@ function cnTransferTo(target) {
     queueEntry: entry,
   }), { localState: true }).then(ok => {
     if (cnProfileId() !== transferPid) { msPoll(); return; }
-    if (ok) toast('Tocando em ' + (target.deviceName
-      || 'outro aparelho'));
-    else if (wasPlaying && audio().src) {
+    if (ok) {
+      [700, 1600, 3200, 6000, 10000, 15000].forEach(ms =>
+        setTimeout(() => msPoll(), ms));
+      cnCheckHandoffAndCommandTimeout();
+    } else if (wasPlaying && audio().src) {
+      cnPendingHandoff = null;
+      toast('Não consegui transferir agora. '
+        + 'A música continua aqui.');
       musicWantPlay = true;
       bindAudioHandlers(audio());
       audio().play().catch(() => {});
       cnBeginClaim();
       cnPublishSession({ force: true });
       cnClaimPending = false;
+    } else {
+      cnPendingHandoff = null;
+      toast('Não consegui transferir agora. '
+        + 'Confira a internet e tente de novo.');
     }
     msPoll();
   });
@@ -10108,10 +10253,9 @@ function cnClearOptimisticIfAcked(session) {
     cnOptimistic = null;
     return;
   }
-  if (CN.commandExpired(cnOptimistic.command, Date.now())
-      || (session
-        && session.lastCommandId
-          === cnOptimistic.command.commandId))
+  if (session
+      && session.lastCommandId
+        === cnOptimistic.command.commandId)
     cnOptimistic = null;
 }
 /* Bloco 4 controle: mesma decisao pura pra mandar e pra
@@ -10358,7 +10502,8 @@ async function cnApplyCommand(cmd) {
         true);
     } else if (cmd.type === 'shuffle') {
       shuffleOn = p.shuffle != null ? !!p.shuffle : !shuffleOn;
-      shuffleNextAt = -1;
+      if (shuffleOn) shuffleUpcomingQueue();
+      else queueChangedLocal();
       saveQueueState();
       ack();
     } else if (cmd.type === 'repeat') {
@@ -10388,11 +10533,15 @@ async function cnApplyCommand(cmd) {
       if (out.changed) {
         queue = out.queue;
         queueAt = out.index;
+        queueChangedLocal();
         if (out.shuffle != null) shuffleOn = !!out.shuffle;
         if (out.repeat != null)
           repeatMode = Math.max(0,
             Math.min(2, Number(out.repeat) || 0));
-        if (cmd.type === 'queueShuffle') shuffleOn = true;
+        if (cmd.type === 'queueShuffle') {
+          shuffleOn = true;
+          shuffleUpcomingQueue();
+        }
         if (cmd.type === 'select'
             || cmd.type === 'playSong') {
           playSong({ fresh: true, bypassGate: true,
@@ -10444,7 +10593,7 @@ function openDevicesModal(mode) {
   const session = cnSession();
   const profileId = cnProfileId();
   const online = cnEnabled()
-    ? CN.onlineDevices(cnDoc.now, profileId, Date.now())
+    ? cnOnlineDevices(profileId)
       .filter(d => d.deviceId !== msDeviceId())
     : [];
   const activeId = session ? session.activeDeviceId : '';
@@ -10476,9 +10625,13 @@ function openDevicesModal(mode) {
   }
   online.forEach(d => {
     const isActive = d.deviceId === activeId;
-    const state = isActive && session && session.playing
-      ? 'Tocando agora'
-      : isActive ? 'Ativo, pausado' : 'Online';
+    const transferring = cnPendingHandoff
+      && cnPendingHandoff.targetDeviceId === d.deviceId
+      && cnPendingHandoff.profileId === profileId;
+    const state = transferring ? 'Transferindo…'
+      : isActive && session && session.playing
+        ? 'Tocando agora'
+        : isActive ? 'Ativo, pausado' : 'Online';
     rows.push('<button class="choice' + (isActive ? ' on' : '')
       + '" data-dev="' + esc(d.deviceId) + '">'
       + icon('devices') + '<span>'
@@ -10556,6 +10709,11 @@ function cnOnProfileSwitch(prev, next) {
     closeModal();
   cnPendingPlay = null;
   cnOptimistic = null;
+  cnPresencePin = null;
+  cnPendingHandoff = null;
+  cnCommandTimeoutNotified = '';
+  precacheUrls.clear();
+  precacheGen++;
   cnSeenCommands.clear();
   cnLastAckedCommandId = '';
   cnPolled = false;
@@ -10626,11 +10784,7 @@ function msTick() {
     ? 1500 : 2500;
   if (now - msLastPollAt >= pollEvery) msPoll();
   cnHeartbeat();
-  if (cnOptimistic
-      && CN.commandExpired(cnOptimistic.command, now)) {
-    cnOptimistic = null;
-    msPoll();
-  }
+  cnCheckHandoffAndCommandTimeout();
   if (cnIsFollower()) {
     cnUpdateFollowerUi();
     updateMusicUi();
@@ -10706,6 +10860,9 @@ function cnResetConnect() {
   msPrevQueueSig = null;
   msPrevWant = false;
   if (typeof cnOptimistic !== 'undefined') cnOptimistic = null;
+  cnPresencePin = null;
+  cnPendingHandoff = null;
+  cnCommandTimeoutNotified = '';
   if (typeof cnSeenCommands !== 'undefined')
     cnSeenCommands.clear();
   if (typeof cnLastAckedCommandId !== 'undefined')
@@ -10735,6 +10892,7 @@ function playQueue(songs, at, mode) {
     }, { playing: true, posMs: 0 }, () => {
       queue = slice.slice();
       queueAt = idx - from;
+      queueChangedLocal();
       musicWantPlay = false;
       playback.pauseAll();
       loadedSongId = '';
@@ -10759,6 +10917,7 @@ function playQueue(songs, at, mode) {
     queueAt = 0;
   }
   if (queueMode !== 'artist') artistRadio = null;
+  queueChangedLocal();
   npSideWanted = true;
   // Clicou numa musica: do comeco, sem minuto guardado.
   playSong({ fresh: true });
@@ -10767,7 +10926,51 @@ const proxyUrl = cand => 'lhmedia://s/?u='
   + encodeURIComponent(cand.url)
   + (cand.ua ? '&ua=' + encodeURIComponent(cand.ua) : '');
 let resolveCache = {};
+/* Pré-cache silencioso em disco (main): atual + próximas,
+   um de cada vez, teto por perfil. Aqui só o mapa da
+   sessão conta+perfil+faixa -> arquivo; sem tocar nada. */
+const precacheUrls = new Map();
+let precacheGen = 0;
+const precacheKey = (scope, profileId, id) =>
+  scope + '|' + profileId + '|' + id;
+function precacheUrlFor(song) {
+  if (!song || !song.id) return '';
+  if (kidsActive() && !F.kidsMusicAllowed(song,
+      activeProfileSafe())) return '';
+  return precacheUrls.get(precacheKey(
+    window.Account.scope(), activeProfileId(), song.id))
+    || '';
+}
+function precacheCandidate(song) {
+  const url = precacheUrlFor(song);
+  return url ? { url, label: 'pre-cache', direct: true,
+    precache: true } : null;
+}
+function precacheDropLocal(song) {
+  if (!song || !song.id) return;
+  const scope = window.Account.scope();
+  const profileId = activeProfileId();
+  precacheUrls.delete(precacheKey(scope, profileId, song.id));
+  if (window.lilhub.precacheDrop)
+    window.lilhub.precacheDrop(song.id, scope, profileId)
+      .catch(() => {});
+}
 const resolveJobs = new Map(), resolveTimers = new Map();
+let qualityUpgrading = false;
+/* Resultado real da fonte (primeiro audio/falha/troca)
+   alimenta a saude no processo principal. So fonte, classe
+   de rede, tempo e tipo — nunca faixa, titulo ou URL. */
+function reportStreamOutcome(cand, ok, ms, kind, swap) {
+  try {
+    if (!window.lilhub.ytmReport || !cand) return;
+    window.lilhub.ytmReport({
+      source: SR.sourceOf(cand), net: streamNetClass(),
+      ok: !!ok, swap: !!swap,
+      ms: Math.round(ms || 0), kind: kind || '',
+      qualityKbps: SR.qualityOf(cand),
+    }).catch(() => {});
+  } catch (e) {}
+}
 function resolveSong(s, fresh) {
   if (!s || !s.id)
     return Promise.resolve({ audio: [], video: [] });
@@ -10782,13 +10985,17 @@ function resolveSong(s, fresh) {
   const gen = window.Account.generation();
   const job = (async () => {
     const dl = downloadedEntry('music', s.id);
-    let res = await window.lilhub.ytmResolve(s.id)
-      .catch(() => null);
+    let res = await window.lilhub.ytmResolve(s.id,
+      streamNetClass(), weakNetOn()).catch(() => null);
     if (!res || !Array.isArray(res.audio))
       res = { audio: [], video: [] };
     if (!Array.isArray(res.video)) res.video = [];
     if (dl) res.audio.unshift({ url: dl.url, label: 'offline',
       direct: true });
+    else {
+      const cached = precacheCandidate(s);
+      if (cached) res.audio.unshift(cached);
+    }
     if (res.audio.length
         && gen === window.Account.generation()) {
       resolveCache[s.id] = res;
@@ -10805,6 +11012,43 @@ function resolveSong(s, fresh) {
   resolveJobs.set(s.id, job);
   return job;
 }
+/* Corrida no play: early = primeiro stream util (toca ja),
+   full = lista completa em segundo plano (cache/pre-carga/
+   clipe como antes + candidato de upgrade). Cache e offline
+   vencem na hora, sem esperar resolver nenhum. O resultado
+   parcial nunca entra no cache: so o full cacheia, com a
+   mesma trava de geracao de conta do resolveSong. */
+function resolveSongEarly(s) {
+  const full = resolveSong(s);
+  if (!s || !s.id)
+    return { early: Promise.resolve(
+      { audio: [], video: [] }), full };
+  if (resolveCache[s.id])
+    return { early: Promise.resolve(resolveCache[s.id]),
+      full };
+  const dl = downloadedEntry('music', s.id);
+  const cached = dl ? null : precacheCandidate(s);
+  if (dl || cached)
+    return { early: Promise.resolve({
+      audio: [dl ? { url: dl.url, label: 'offline',
+        direct: true } : cached], video: [],
+      meta: { winnerSource: dl ? 'OFFLINE' : 'PRE-CACHE',
+        winnerMs: 0, pending: true } }), full };
+  const early = (async () => {
+    let res = null;
+    try {
+      res = window.lilhub.ytmResolveEarly
+        ? await window.lilhub.ytmResolveEarly(s.id,
+            streamNetClass(), weakNetOn())
+        : await full;
+    } catch (e) { res = null; }
+    if (!res || !Array.isArray(res.audio))
+      res = { audio: [], video: [] };
+    if (!Array.isArray(res.video)) res.video = [];
+    return res;
+  })();
+  return { early, full };
+}
 /* Pre-carregamento das proximas (igual Android): enquanto
    uma toca, as 3 seguintes ja resolvem a fonte em segundo
    plano, uma de cada vez pra nao comer rede, e a proxima
@@ -10813,18 +11057,19 @@ function resolveSong(s, fresh) {
    assinatura das proximas muda, o trabalho velho para e o
    audio pre-carregado errado e descartado. */
 let shuffleNextAt = -1;
+function shuffleUpcomingQueue() {
+  for (let i = queue.length - 1; i > queueAt + 1; i--) {
+    const j = queueAt + 1
+      + Math.floor(Math.random() * (i - queueAt));
+    const tmp = queue[i];
+    queue[i] = queue[j];
+    queue[j] = tmp;
+  }
+  queueChangedLocal();
+}
 function upcomingIndexes() {
   if (!queue.length || queueAt < 0 || repeatMode === 2)
     return [];
-  if (shuffleOn && queue.length > 2) {
-    if (shuffleNextAt < 0 || shuffleNextAt >= queue.length
-        || shuffleNextAt === queueAt) {
-      do {
-        shuffleNextAt = Math.floor(Math.random() * queue.length);
-      } while (shuffleNextAt === queueAt);
-    }
-    return [shuffleNextAt];
-  }
   shuffleNextAt = -1;
   const out = [];
   for (let i = 1; i <= 3; i++) {
@@ -10854,33 +11099,92 @@ async function runPreload() {
   const sig = preloadSig();
   if (!sig || sig === preloadDoneSig || sig === preloadRunSig)
     return;
+  const cur = currentSong();
+  if (!cur || cnIsFollower()) return;
   const idxs = upcomingIndexes();
-  if (!idxs.length) { preloadDoneSig = sig; return; }
+  const planIds = F.precachePlan({
+    currentId: cur.id,
+    upcomingIds: idxs.map(i => queue[i] && queue[i].id),
+    weak: weakNetOn(),
+  });
+  const byId = new Map(queue.map(x => [x.id, x]));
+  const plan = planIds.map(id => byId.get(id)).filter(Boolean);
+  if (!plan.length) { preloadDoneSig = sig; return; }
   preloadRunSig = sig;
+  const gen = queueGen;
+  const accountGen = window.Account.generation();
+  const scope = window.Account.scope();
+  const profileId = activeProfileId();
+  const stale = () => preloadSig() !== sig
+    || !CN.generationCurrent(gen, queueGen)
+    || accountGen !== window.Account.generation()
+    || profileId !== activeProfileId();
   try {
-    const preloadCount = Math.min(idxs.length,
-      weakNet().preloadSongs);
-    for (let n = 0; n < preloadCount; n++) {
-      if (preloadSig() !== sig) return; // fila mudou: cancela
-      const song = queue[idxs[n]];
-      if (!song) continue;
+    /* Espera a atual e depois cada próxima, em sequência:
+       nada toca, nada avisa, um download por vez pra não
+       disputar rede com o que está tocando. */
+    for (const song of plan) {
+      if (stale()) return;
+      if (kidsActive() && !F.kidsMusicAllowed(song,
+          activeProfileSafe())) continue;
+      let cachedUrl = precacheUrlFor(song);
+      if (!cachedUrl && !downloadedEntry('music', song.id)
+          && window.lilhub.precacheGet) {
+        const hit = await window.lilhub.precacheGet(
+          song.id, scope, profileId).catch(() => null);
+        if (stale()) return;
+        if (hit && hit.ok && hit.url) {
+          cachedUrl = hit.url;
+          precacheUrls.set(
+            precacheKey(scope, profileId, song.id), hit.url);
+        }
+      }
       const res = await resolveSong(song).catch(() => null);
-      if (preloadSig() !== sig) return;
-      if (n === 0 && res && res.audio && res.audio[0]
-          && !crossfading && musicWantPlay)
-        preloadAudioStart(song, weakNetOn()
-          ? F.weakAudioOrder(res.audio)[0] : res.audio[0]);
+      if (stale()) return;
+      if (!cachedUrl && !downloadedEntry('music', song.id)
+          && res && Array.isArray(res.audio)
+          && window.lilhub.precachePut) {
+        const streamUrls = res.audio.filter(c => c
+          && !c.precache && c.label !== 'offline'
+          && c.url && !String(c.url).startsWith('file:'));
+        if (streamUrls.length) {
+          const put = await window.lilhub.precachePut({
+            id: song.id, scope, profileId,
+            urls: streamUrls, keepIds: planIds,
+          }).catch(() => null);
+          if (stale()) return;
+          if (put && put.ok && put.url) {
+            cachedUrl = put.url;
+            precacheUrls.set(
+              precacheKey(scope, profileId, song.id),
+              put.url);
+          }
+        }
+      }
+      /* Próxima imediata já carregada no elemento ocioso,
+         pausada: a troca de faixa começa na hora. */
+      const nextIdx = idxs[0];
+      if (nextIdx != null && queue[nextIdx]
+          && queue[nextIdx].id === song.id
+          && !crossfading && musicWantPlay) {
+        const cand = cachedUrl
+          ? { url: cachedUrl, direct: true, precache: true }
+          : res && res.audio && res.audio[0];
+        if (cand) preloadAudioStart(song, weakNetOn()
+          && !cand.precache
+          ? F.weakAudioOrder(res.audio)[0] : cand);
+      }
     }
-    if (preloadSig() === sig) preloadDoneSig = sig;
+    if (!stale()) preloadDoneSig = sig;
   } finally {
     if (preloadRunSig === sig) preloadRunSig = '';
-    /* Se a fila mudou no meio, agenda pras novas proximas. */
     if (preloadSig() !== preloadDoneSig) schedulePreload();
   }
 }
 function preloadAudioStart(song, cand) {
   const b = otherAudio();
-  if (crossfading) return;
+  /* Ocioso ocupado preparando upgrade de qualidade. */
+  if (crossfading || qualityUpgrading) return;
   if (!b.paused) { playback.stopOther(); return; }
   if (b.dataset.preloadedFor === song.id && b.src) return;
   b.onerror = null;
@@ -10892,7 +11196,7 @@ function preloadAudioStart(song, cand) {
   b.load();
 }
 function cancelStalePreload() {
-  if (crossfading) return;
+  if (crossfading || qualityUpgrading) return;
   const b = otherAudio();
   /* Ocioso tocando fora do crossfade e duplicacao: teardown. */
   if (!b.paused) { playback.stopOther(); return; }
@@ -10940,7 +11244,9 @@ async function playSong(opts) {
   setGain(0, 1); setGain(1, 1);
   const begun = playback.begin(!!opts.intoOther || preloaded);
   const gen = begun.seq;
-  const a = begun.el;
+  /* let: a troca progressiva vira a chave pro elemento
+     ocioso sem mudar token/fila/Connect. */
+  let a = begun.el;
   delete a.dataset.preloadedFor;
   a.dataset.songId = s.id;
   bindAudioHandlers(a);
@@ -10963,16 +11269,157 @@ async function playSong(opts) {
   sessionPlayed.length = Math.min(sessionPlayed.length, 60);
   ensureLyrics(s);
   detectClip(s);
-  let res = await resolveSong(s);
+  /* Corrida: toca no primeiro stream util (early) sem
+     esperar o resolver lento; o full chega atras e pode
+     virar troca de qualidade/confianca sem reiniciar. */
+  const streamRace = resolveSongEarly(s);
+  let fullMerged = false;
+  let res = await streamRace.early;
   if (weakNetOn() && res && res.audio)
     res = Object.assign({}, res,
       { audio: F.weakAudioOrder(res.audio) });
   if (playback.stale(gen)) return;
+  if (res.meta) console.log('[lilhub-stream] winner='
+    + (res.meta.winnerSource || 'none') + ' ms='
+    + (res.meta.winnerMs || 0) + ' q='
+    + (res.meta.qualityKbps || 0) + ' pending='
+    + !!res.meta.pending + ' net=' + streamNetClass());
   let tried = 0, freshTried = false, candSeq = 0;
+  let currentCand = null, candStarted = false;
+  let upgradeDone = false;
+  const failedLabels = new Set();
+  /* Cortou no meio (fonte morreu): proxima candidata na
+     posicao atual, sem recomecar e sem voltar pra que
+     acabou de falhar. */
+  function midTrackFail() {
+    if (!playback.isCurrent(gen) || a.currentTime < 3)
+      return;
+    if (currentCand) {
+      failedLabels.add(currentCand.label);
+      if (currentCand.precache) precacheDropLocal(s);
+      reportStreamOutcome(currentCand, false, 0, 'error');
+    }
+    setMusicResume(a.currentTime, s.id);
+    candStarted = false;
+    const rest = res.audio.filter(c =>
+      !failedLabels.has(c.label));
+    res = Object.assign({}, res, { audio: weakNetOn()
+      ? F.weakAudioOrder(rest)
+      : SR.orderCandidates(rest, { weak: false }) });
+    tried = 0;
+    tryCand();
+  }
+  /* Full atrasado: funde candidatas novas (indices antigos
+     estaveis pro fallback) e, se houver ganho real, troca
+     no elemento ocioso preservando posicao/estado/fila. */
+  const onFullRes = async fullRes => {
+    fullMerged = true;
+    if (!fullRes || !Array.isArray(fullRes.audio)) return;
+    if (playback.stale(gen) || currentSong() !== s) return;
+    const known = new Set(res.audio.map(c =>
+      c.label + '|' + c.url));
+    fullRes.audio.forEach(c => {
+      if (!known.has(c.label + '|' + c.url))
+        res.audio.push(c);
+    });
+    if (fullRes.video && fullRes.video.length)
+      res.video = fullRes.video;
+    if (upgradeDone || qualityUpgrading || !currentCand
+        || currentCand.precache
+        || currentCand.label === 'offline')
+      return;
+    const pool = res.audio.filter(c =>
+      !c.precache && c.label !== 'offline'
+      && !failedLabels.has(c.label));
+    const better = SR.betterCandidate(currentCand, pool,
+      { weak: weakNetOn() });
+    if (!better) return;
+    if (!candStarted) {
+      /* Ainda nao comecou: pula direto pra melhor, sem
+         troca de elemento. */
+      const idx = res.audio.indexOf(better);
+      if (idx < 0) return;
+      tried = idx;
+      candSeq++;
+      tryCand();
+      return;
+    }
+    const from = a, to = otherAudio();
+    qualityUpgrading = true;
+    let out;
+    try {
+      out = await SR.executeSwap({
+        from, to,
+        url: better.direct ? better.url : proxyUrl(better),
+        timeoutMs: weakNetOn() ? 8000 : 5000,
+        state: { current: currentCand, candidate: better,
+          weak: weakNetOn(), crossfading,
+          follower: cnFollowerPlaying(), clip: clipMode },
+        isCurrent: () => playback.isCurrent(gen)
+          && currentSong() === s && !crossfading
+          && !cnFollowerPlaying(),
+        prepare: el => {
+          CN.teardownElement(el, null);
+          bindAudioHandlers(el);
+          el.dataset.songId = s.id;
+          el.dataset.playSeq = String(gen);
+          el.volume = volumeLevel;
+        },
+        setGain: (el, v) =>
+          setGain(audios().indexOf(el), v),
+        teardown: el => {
+          if (el !== audio()) CN.teardownElement(el, null);
+        },
+        finish: el => {
+          playback.finishCrossfade(audios().indexOf(el));
+          a = el;
+          bindAudioHandlers(el);
+          el.dataset.songId = s.id;
+          el.dataset.playSeq = String(gen);
+          loadedSongId = s.id;
+        },
+      });
+    } finally {
+      qualityUpgrading = false;
+    }
+    if (playback.stale(gen) || currentSong() !== s) return;
+    if (out && out.swapped) {
+      upgradeDone = true;
+      currentCand = better;
+      candSeq++;
+      a.onerror = midTrackFail;
+      reportStreamOutcome(better, true, out.ms, '', true);
+      console.log('[lilhub-stream] swap='
+        + SR.sourceOf(better) + ' q=' + SR.qualityOf(better)
+        + ' pos=' + Math.round(out.pos) + ' resume='
+        + out.resume + ' ms=' + out.ms);
+      updateMusicUi();
+    } else if (out && out.kind === 'swap') {
+      failedLabels.add(better.label);
+      reportStreamOutcome(better, false, 0, 'swap', true);
+      console.log('[lilhub-stream] swap-failed source='
+        + SR.sourceOf(better));
+    }
+    schedulePreload();
+  };
+  streamRace.full.then(onFullRes).catch(() => {});
   const tryCand = async () => {
     if (playback.stale(gen)) return;
     const cand = res.audio[tried++];
     if (!cand) {
+      if (!fullMerged) {
+        await streamRace.full.catch(() => null);
+        if (playback.stale(gen)) return;
+        const stream = res.audio.filter(c => c
+          && !c.precache && c.label !== 'offline'
+          && !failedLabels.has(c.label));
+        if (stream.length) {
+          res = Object.assign({}, res, { audio: stream });
+          tried = 0;
+          tryCand();
+          return;
+        }
+      }
       // Todas falharam: re-resolve do zero uma vez (URL vencida/
       // fonte intermitente) antes de pular a musica.
       if (!freshTried) {
@@ -10996,12 +11443,21 @@ async function playSong(opts) {
     }
     const mySeq = ++candSeq;
     let advanced = false;
-    const fail = () => {
+    const candT0 = performance.now();
+    currentCand = cand;
+    candStarted = false;
+    const fail = kind => {
       // onerror + play() rejeitado disparam juntos: avancar uma
       // vez so (antes pulava o candidato bom seguinte).
       if (advanced || mySeq !== candSeq) return;
       if (playback.stale(gen)) return;
       advanced = true;
+      failedLabels.add(cand.label);
+      if (cand.precache) precacheDropLocal(s);
+      reportStreamOutcome(cand, false,
+        performance.now() - candT0, kind || 'error');
+      if (a.currentTime > 0.7)
+        setMusicResume(a.currentTime, s.id);
       dropMeta();
       tryCand();
     };
@@ -11030,14 +11486,17 @@ async function playSong(opts) {
       if (a.onloadedmetadata === onMeta)
         a.onloadedmetadata = null;
     };
-    // Watchdog: fonte que nao comeca cai pra proxima
-    // (internet fraca espera mais antes de desistir).
+    // Watchdog curto: fonte que nao comeca cai pra proxima
+    // sem esperar validacao nenhuma (internet fraca espera
+    // mais). play() pendente ja marca paused=false, entao
+    // quem manda e candStarted/readyState, nao paused.
     setTimeout(() => {
       if (playback.isCurrent(gen) && mySeq === candSeq
-          && !advanced && a.paused && a.currentTime < 0.5
-          && a.readyState < 3) fail();
-    }, weakNet().audioWatchdogMs);
-    a.onerror = fail;
+          && !advanced && !candStarted && musicWantPlay
+          && a.readyState < 3) fail('watchdog');
+    }, Math.min(weakNet().audioWatchdogMs,
+      weakNetOn() ? 20000 : 7000));
+    a.onerror = () => fail('error');
     a.play().then(() => {
       dropMeta();
       if (playback.stale(gen)) {
@@ -11047,23 +11506,21 @@ async function playSong(opts) {
       }
       if (mySeq === candSeq) {
         advanced = true; // tocando: erro tardio nao troca a fonte
-        a.onerror = () => {
-          // Cortou no meio (fonte morreu): tenta a proxima
-          // retomando na posicao, sem recomecar a musica.
-          if (!playback.isCurrent(gen) || a.currentTime < 3)
-            return;
-          setMusicResume(a.currentTime, s.id);
-          advanced = false;
-          fail();
-        };
+        candStarted = true;
+        reportStreamOutcome(cand, true,
+          performance.now() - candT0, '');
+        console.log('[lilhub-stream] first-audio source='
+          + SR.sourceOf(cand) + ' q=' + SR.qualityOf(cand)
+          + ' ms=' + Math.round(performance.now() - candT0));
+        a.onerror = midTrackFail;
         prefetchNextSong();
       }
-    }).catch(fail);
+    }).catch(() => fail('error'));
   };
   tryCand();
   saveQueueState();
   fillQueue();
-  if (cnClaimPending || opts.remote) {
+  if (cnClaimPending || opts.remote || cnIsActiveMe()) {
     cnPublishSession({ force: true });
     cnClaimPending = false;
   }
@@ -11730,7 +12187,11 @@ async function maybeCrossfade() {
   fadeNextAt = at;
   ensureEq();
   queueAt = at;
+  queueChangedLocal();
+  const crossfadeQueueGen = queueGen;
   const next = currentSong();
+  saveQueueState();
+  if (cnIsActiveMe()) cnPublishSession({ force: true });
   showMusicBar(next);
   addHistory(next);
   ensureLyrics(next);
@@ -11740,6 +12201,8 @@ async function maybeCrossfade() {
     res = Object.assign({}, res,
       { audio: F.weakAudioOrder(res.audio) });
   if (playback.stale(cfSeq) || !crossfading) return;
+  if (!CN.generationCurrent(crossfadeQueueGen, queueGen)
+      && currentSong() !== next) return;
   const b = audios()[begun.to];
   const abortFade = () => {
     /* Sem fonte pro destino: volta pra faixa da origem, que
@@ -11766,6 +12229,7 @@ async function maybeCrossfade() {
       if (advanced || mySeq !== candSeq) return;
       if (playback.stale(cfSeq)) return;
       advanced = true;
+      if (cand.precache) precacheDropLocal(next);
       startNext();
     };
     bindAudioHandlers(b);
@@ -12638,6 +13102,49 @@ function drawProfileChip() {
     + (p.kids ? ' <span class="kids-chip-badge">Infantil</span>'
       : '') + '</span><br>'
     + '<span class="ps">Trocar de perfil</span></span>';
+  /* Avatar circular do topo direito: foto do perfil ou
+     iniciais, sem nome/e-mail na barra. Abre Conta/perfil. */
+  const top = $('#top-avatar');
+  if (top) {
+    const src = avatarSrc(p);
+    top.innerHTML = src
+      ? '<img decoding="async" src="' + esc(src) + '" alt="">'
+      : esc(F.profileInitials(p.name));
+    top.style.background = src ? '#1B1926'
+      : window.Profiles.COLORS[
+          p.color % window.Profiles.COLORS.length];
+    top.title = 'Conta e perfil: ' + p.name;
+    top.setAttribute('aria-label',
+      'Conta e perfil: ' + p.name);
+  }
+}
+/* Conta/perfil pelo avatar do topo: duas portas, mesmas
+   travas de PIN infantil dos caminhos existentes. */
+function accountProfileModal() {
+  const p = activeProfileSafe();
+  const account = window.Account.state();
+  openModal('<div class="set-scope">'
+    + '<div class="set-eyebrow">Lil Hub</div>'
+    + '<h1 class="set-modal-title">Conta e perfil</h1>'
+    + '<p class="sub set-modal-sub">Perfil '
+    + esc(p ? p.name : 'atual')
+    + (p && p.kids ? ' (infantil)' : '')
+    + (account.logged && !guestActive()
+      ? ' · conta conectada neste PC.'
+      : guestActive()
+        ? ' · convidado neste PC.'
+        : ' · entre pra sincronizar.')
+    + '</p><div class="choice-list">'
+    + '<button class="choice" id="ap-account">'
+    + icon('heart') + '<span>Minha conta<small>'
+    + 'Sincronização, música entre aparelhos e sair'
+    + '</small></span></button>'
+    + '<button class="choice" id="ap-profiles">'
+    + icon('devices') + '<span>Trocar de perfil<small>'
+    + 'Quem está usando, foto e perfil infantil'
+    + '</small></span></button></div></div>');
+  $('#ap-account').onclick = accountModal;
+  $('#ap-profiles').onclick = profilesModal;
 }
 /* Aviso do cofre da sessao (sem safeStorage a sessao fica so
    em memoria; legado em texto puro foi apagado): toast uma
@@ -12656,30 +13163,30 @@ function sessionWarningHtml(account) {
     ? '<p class="sub" style="text-align:left">'
       + esc(account.sessionWarning) + '</p>' : '';
 }
+/* Rodapé esquerdo só versão/plataforma: nada de e-mail.
+   Estado da conta fica no topo, ao lado do avatar, sem
+   identificar a conta. */
 function drawAccountChip(account, phase) {
   maybeSessionWarningToast(account);
-  const chip = $('#account-chip'), st = $('#sync-state');
+  const st = $('#sync-state');
+  if (!st) return;
   if (!account || !account.configured) {
-    chip.innerHTML = '<span class="dot"></span>Conta indisponível '
-      + 'nesta cópia';
+    st.className = '';
     st.textContent = '';
     return;
   }
   if (typeof guestActive === 'function' && guestActive()) {
-    chip.innerHTML = '<span class="dot on"></span>'
-      + 'Convidado neste PC';
-    st.textContent = 'Entre pra sincronizar';
+    st.className = '';
+    st.textContent = 'Convidado neste PC';
     return;
   }
   if (account.logged) {
-    chip.innerHTML = '<span class="dot on"></span>' + esc(account.email);
     st.className = phase === 'ok' ? 'ok' : '';
     st.textContent = phase === 'syncing' ? 'Atualizando…'
       : phase === 'error' ? 'Não atualizou agora' : '';
   } else {
-    chip.innerHTML = '<span class="dot"></span>Entrar na sua conta';
     st.className = '';
-    st.textContent = 'Entre pra sincronizar com celular e projetor';
+    st.textContent = 'Entre pra sincronizar';
   }
 }
 function onSyncUi(account, phase) {
@@ -12772,6 +13279,8 @@ function resetIdentityMemory() {
   clearTimeout(preloadTimer);
   preloadDoneSig = '';
   preloadRunSig = '';
+  precacheUrls.clear();
+  precacheGen++;
   sleepAtMs = 0;
   sleepEndOfTrack = false;
   queueDrawerOpen = false;
@@ -13220,7 +13729,7 @@ function accountModal() {
   if (account.logged && !guestActive()) {
     const auto = P.get('fb_sync_auto', true);
     openModal('<h1>Sua conta</h1>'
-      + '<p class="sub">' + esc(account.email) + '<br>'
+      + '<p class="sub">Conta conectada neste PC.<br>'
       + 'Perfis, curtidas, playlists, continuar assistindo e fila '
       + 'iguais no PC, celular e projetor.</p>'
       + sessionWarningHtml(account)
@@ -13556,17 +14065,30 @@ function drawNowPlaying() {
      estrutural, so atualiza icone/letra no lugar. Playing,
      posicao e contagem do Dormir ficam fora da assinatura
      (tick/updateMusicUi/sleepTick cuidam no lugar). */
+  /* Fila/próxima/aleatório/repetir fora da assinatura:
+     mudam no lugar (gaveta, linha A seguir e botões), sem
+     redesenhar a tela, piscar a capa ou fechar a gaveta. */
   const sig = [s.id, s.title, s.artist, s.album || '',
     clipMode, clipPref, hasClipNow, clipQH, isLiked(s),
-    onlyClips, !!dl, karaoke, remoteLabel, shuffleOn,
-    repeatMode, queueDrawerOpen,
+    onlyClips, !!dl, karaoke, remoteLabel, queueDrawerOpen,
     sleepEndOfTrack ? 'end' : sleepAtMs ? 'on' : 'off',
-    next ? next.id : '', lyricVersion, lyricState,
-    queueDrawerOpen
-      ? queueAt + ':' + queue.map(x => x.id).join(',')
-      : ''].join('|');
+    lyricVersion, lyricState].join('|');
   if (sig === npDrawnSig && $('#np-ui')) {
     setPlayIcon($('#np-play'), cnEffectivePlaying());
+    const nextLine = $('#np-nextline');
+    if (nextLine && next)
+      nextLine.innerHTML = 'A seguir: <b>' + esc(next.title)
+        + '</b> · ' + esc(next.artist);
+    const shuffleBtn = $('#np-shuffle');
+    if (shuffleBtn)
+      shuffleBtn.classList.toggle('on', !!shuffleOn);
+    const repeatBtn = $('#np-repeat');
+    if (repeatBtn) {
+      repeatBtn.classList.toggle('on', !!repeatMode);
+      repeatBtn.innerHTML = icon('repeat')
+        + (repeatMode === 2 ? '<small>1</small>' : '');
+    }
+    if (queueDrawerOpen) refreshQueueDrawer();
     updateLyricsUi(false);
     if (clipMode) mountClip();
     return;
@@ -13719,12 +14241,19 @@ function setShuffleTo(next) {
   if (cnFollowerCommand('shuffle', { shuffle: next },
       { shuffle: next }, () => {
         shuffleOn = next;
-        shuffleNextAt = -1;
-      })) { publishMpris(false); return; }
+        if (next) shuffleUpcomingQueue();
+        else queueChangedLocal();
+      })) {
+    refreshQueueDrawer();
+    publishMpris(false);
+    return;
+  }
   shuffleOn = next;
-  shuffleNextAt = -1;
+  if (next) shuffleUpcomingQueue();
+  else queueChangedLocal();
   saveQueueState();
   if (cnIsActiveMe()) cnPublishSession({ force: true });
+  refreshQueueDrawer();
   if (!$('#nowplaying').classList.contains('hidden'))
     drawNowPlaying();
   publishMpris(false);
@@ -13750,20 +14279,37 @@ function setRepeatTo(next, quiet) {
   publishMpris(false);
 }
 function cycleRepeat() { setRepeatTo((repeatMode + 1) % 3); }
+/* Fila: arrastar e soltar as próximas (subir/descer
+   continua), gaveta permanece aberta e a atualização é
+   otimista no lugar: só a gaveta troca, com a rolagem
+   preservada, sem esvaziar nem piscar a tela toda.
+   Seguidor manda queueMove pro ativo e já mostra a ordem
+   nova; snapshot antigo não reverte (guarda otimista do
+   Connect) e timeout avisa na tela. */
+let queueDragAt = -1;
 function queueDrawerHtml() {
   const items = queue.slice(Math.max(0, queueAt - 2), queueAt + 30);
   const base = Math.max(0, queueAt - 2);
   return '<div id="queue-drawer"><h2>Fila</h2>'
+    + '<p class="muted" style="margin:-6px 0 12px">'
+    + 'Arraste as próximas pra mudar a ordem.</p>'
     + '<button class="btn" id="qd-clear" style="margin-bottom:14px">'
     + 'Limpar próximas</button>'
     + items.map((s, i) => {
       const at = base + i;
+      const upcoming = at > queueAt;
       return '<div class="song' + (at === queueAt ? ' playing' : '')
-        + '" data-at="' + at + '"><img loading="lazy" decoding="async" src="' + esc(songImage(s))
-        + '" alt=""><div><div class="st">' + esc(s.title)
+        + '" data-at="' + at + '"'
+        + (upcoming ? ' draggable="true"' : '')
+        + '><img loading="lazy" decoding="async" src="'
+        + esc(songImage(s))
+        + '" alt="" draggable="false"><div><div class="st">'
+        + esc(s.title)
         + '</div><div class="sa">' + esc(s.artist) + '</div></div>'
-        + (at > queueAt
-          ? '<div class="acts" style="display:flex">'
+        + (upcoming
+          ? '<span class="q-grip" title="Arrastar pra mudar '
+            + 'a ordem">' + icon('dotsV') + '</span>'
+            + '<div class="acts" style="display:flex">'
             + '<button data-up="' + at
             + '" title="Subir na fila">' + icon('back')
             + '</button>'
@@ -13775,19 +14321,110 @@ function queueDrawerHtml() {
         + '</div>';
     }).join('') + '</div>';
 }
+function refreshQueueDrawer() {
+  if (!queueDrawerOpen) return;
+  const drawer = $('#queue-drawer');
+  if (!drawer) return;
+  const scroll = drawer.scrollTop;
+  const tpl = document.createElement('template');
+  tpl.innerHTML = queueDrawerHtml().trim();
+  const fresh = tpl.content.firstElementChild;
+  if (!fresh) return;
+  drawer.replaceWith(fresh);
+  fresh.scrollTop = scroll;
+  bindQueueDrawer();
+}
+function applyQueueCmdOptimistic(cmd) {
+  const applyLocal = () => {
+    const out = CN.applyQueueCommand(queue, queueAt, cmd);
+    queue = out.queue;
+    queueAt = out.index;
+    queueChangedLocal();
+  };
+  if (cnFollowerCommand(cmd.type, cmd.payload, {},
+      applyLocal)) {
+    refreshQueueDrawer();
+    return;
+  }
+  applyLocal();
+  saveQueueState();
+  if (cnIsActiveMe()) cnPublishSession({ force: true });
+  refreshQueueDrawer();
+  drawSidePanel();
+}
 function bindQueueDrawer() {
   const clear = $('#qd-clear');
   if (!clear) return;
   clear.onclick = () => {
     if (cnFollowerCommand('queueClearUpcoming', {}, {},
-        () => { queue = queue.slice(0, queueAt + 1); }))
+        () => {
+          queue = queue.slice(0, queueAt + 1);
+          queueChangedLocal();
+        })) {
+      refreshQueueDrawer();
       return;
+    }
     queue = queue.slice(0, queueAt + 1);
+    queueChangedLocal();
     saveQueueState();
     if (cnIsActiveMe()) cnPublishSession({ force: true });
-    drawNowPlaying();
+    refreshQueueDrawer();
+    drawSidePanel();
   };
   document.querySelectorAll('#queue-drawer .song').forEach(row => {
+    row.ondragstart = e => {
+      const at = Number(row.dataset.at);
+      if (at <= queueAt) { e.preventDefault(); return; }
+      queueDragAt = at;
+      row.classList.add('q-dragging');
+      try {
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData('text/plain', String(at));
+      } catch (err) {}
+    };
+    row.ondragend = () => {
+      queueDragAt = -1;
+      document.querySelectorAll(
+        '#queue-drawer .q-dragging, '
+        + '#queue-drawer .q-drop-before, '
+        + '#queue-drawer .q-drop-after').forEach(x =>
+          x.classList.remove('q-dragging', 'q-drop-before',
+            'q-drop-after'));
+    };
+    row.ondragover = e => {
+      const at = Number(row.dataset.at);
+      if (queueDragAt < 0 || at <= queueAt
+          || at === queueDragAt) return;
+      e.preventDefault();
+      try { e.dataTransfer.dropEffect = 'move'; } catch (err) {}
+      const rect = row.getBoundingClientRect();
+      const after = e.clientY > rect.top + rect.height / 2;
+      row.classList.toggle('q-drop-after', after);
+      row.classList.toggle('q-drop-before', !after);
+    };
+    row.ondragleave = () => row.classList.remove(
+      'q-drop-before', 'q-drop-after');
+    row.ondrop = e => {
+      e.preventDefault();
+      const from = queueDragAt;
+      const at = Number(row.dataset.at);
+      const rect = row.getBoundingClientRect();
+      const after = e.clientY > rect.top + rect.height / 2;
+      queueDragAt = -1;
+      if (from < 0 || at <= queueAt || from === at) return;
+      let to = after ? at + 1 : at;
+      if (from < to) to -= 1;
+      to = Math.max(queueAt + 1,
+        Math.min(queue.length - 1, to));
+      /* Soltar depois da ultima visivel vai pro fim. */
+      if (after && at === queue.length - 1)
+        to = queue.length - 1;
+      if (to === from) return;
+      const song = queue[from];
+      applyQueueCmdOptimistic({ type: 'queueMove',
+        payload: { fromIndex: from, toIndex: to,
+          songId: song && song.id } });
+    };
     row.onclick = e => {
       const at = Number(row.dataset.at);
       const song = queue[at];
@@ -13803,19 +14440,11 @@ function bindQueueDrawer() {
               payload: { fromIndex: at,
                 toIndex: up ? at - 1 : at + 1,
                 songId: song && song.id } };
-        if (cnFollowerCommand(cmd.type, cmd.payload, {},
-            () => {
-              const out = CN.applyQueueCommand(
-                queue, queueAt, cmd);
-              queue = out.queue;
-              queueAt = out.index;
-            })) return;
-        const out = CN.applyQueueCommand(queue, queueAt, cmd);
-        queue = out.queue;
-        queueAt = out.index;
-        saveQueueState();
-        if (cnIsActiveMe()) cnPublishSession({ force: true });
-        drawNowPlaying();
+        if (cmd.type === 'queueMove'
+            && (cmd.payload.toIndex <= queueAt
+              || cmd.payload.toIndex >= queue.length))
+          return;
+        applyQueueCmdOptimistic(cmd);
         return;
       }
       if (cnFollowerCommand('select',
@@ -14282,8 +14911,7 @@ function remoteStatusHtml() {
       + '</span>');
   } else {
     const session = cnSession();
-    const online = CN.onlineDevices(cnDoc.now,
-      cnProfileId(), Date.now())
+    const online = cnOnlineDevices(cnProfileId())
       .filter(d => d.deviceId !== msDeviceId());
     if (cnIsFollower()) {
       lines.push('<span>Agora quem toca é <b>'
@@ -14311,6 +14939,35 @@ function remoteStatusHtml() {
       + 'ou troca pra música fora do infantil é '
       + 'bloqueado; pausar e volume continuam.</span>');
   return lines.join('');
+}
+/* Ajustes por categorias/abas: grade de cards dentro de
+   cada aba, funções existentes preservadas, nenhum toggle
+   novo. Aba fica só na memória da sessão. */
+let settingsTab = 'conta';
+const SETTINGS_TABS = [
+  ['conta', 'Conta'],
+  ['neste-pc', 'Neste PC'],
+  ['seguranca', 'Segurança da nuvem'],
+  ['atualizacao', 'Atualização'],
+  ['addons', 'Addons e fontes'],
+  ['backup', 'Backup e downloads'],
+  ['sobre', 'Sobre'],
+];
+const setDetails = body =>
+  '<details class="set-details"><summary>Ver detalhes'
+  + '</summary>' + body + '</details>';
+function applySettingsTab(el, tab) {
+  if (!SETTINGS_TABS.some(t => t[0] === tab)) tab = 'conta';
+  settingsTab = tab;
+  el.querySelectorAll('[data-set-tab-btn]').forEach(b => {
+    const on = b.dataset.setTabBtn === tab;
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-selected', String(on));
+  });
+  el.querySelectorAll('[data-set-tab]').forEach(sec => {
+    sec.classList.toggle('set-tab-hidden',
+      sec.dataset.setTab !== tab);
+  });
 }
 function renderSettings(el) {
   const activeProf = activeProfileSafe();
@@ -14359,32 +15016,38 @@ function renderSettings(el) {
     + '<p class="muted set-page-sub">Conta, aparência, música, '
     + 'vídeo e fontes num lugar só.</p></div>'
     + searchBtn('settings', 'Buscar') + '</div>'
+    + '<div class="set-tabs" role="tablist" '
+    + 'aria-label="Categorias de ajustes">'
+    + SETTINGS_TABS.map(t =>
+        '<button class="set-tab" role="tab" '
+        + 'aria-selected="false" data-set-tab-btn="'
+        + t[0] + '">' + esc(t[1]) + '</button>').join('')
+    + '</div>'
     + '<div class="settings-grid">'
-    + '<section class="set-row set-wide">'
+    + '<section class="set-row set-wide" data-set-tab="conta">'
     + setHead('heart', 'Sua conta',
       'Sincroniza celular, projetor e PC') + '<p>'
     + (account.logged
-      ? 'Você está dentro como ' + esc(account.email)
-        + '. Perfis, curtidas, playlists, continuar assistindo e '
-        + 'fila sincronizam com celular e projetor.'
+      ? 'Você está dentro da sua conta neste PC.'
       : guestActive()
-        ? 'Você está como convidado neste PC. Suas coisas de '
-          + 'convidado ficam só aqui, separadas de qualquer '
-          + 'conta: entre com sua conta pra sincronizar.'
-        : 'Entre com a mesma conta do celular e do projetor pra '
-          + 'ter perfis, curtidas, playlists e continuar assistindo '
-          + 'iguais em tudo.')
-    + '</p><button class="btn green" id="set-account">'
+        ? 'Você está como convidado neste PC.'
+        : 'Entre com a mesma conta do celular e do projetor.')
+    + '</p>'
+    + setDetails('<p>Perfis, curtidas, playlists, continuar '
+      + 'assistindo e fila sincronizam com celular e '
+      + 'projetor. Coisas de convidado ficam só neste PC, '
+      + 'separadas de qualquer conta.</p>')
+    + '<button class="btn green" id="set-account">'
     + (account.logged ? 'Ver conta'
       : guestActive() ? 'Entrar com minha conta' : 'Entrar')
     + '</button></section>'
-    + '<section class="set-row set-wide set-e2e">'
+    + '<section class="set-row set-wide set-e2e" data-set-tab="seguranca">'
     + setHead('shield', 'Segurança da nuvem',
       'Chave da conta e leitura cifrada')
     + '<div id="e2e-lines"><p>Conferindo a chave…</p></div>'
     + '<div id="e2e-actions" class="e2e-actions"></div>'
     + '</section>'
-    + '<section class="set-row set-wide set-update">'
+    + '<section class="set-row set-wide set-update" data-set-tab="atualizacao">'
     + setHead('download', 'Atualização',
       'Versão nova sem sair do app')
     + '<p id="set-update-status">Lil Hub PC v'
@@ -14394,8 +15057,38 @@ function renderSettings(el) {
     + '<button class="btn green" id="set-update">'
     + 'Verificar atualização</button>'
     + '<div class="update-bar" id="set-update-bar"><i></i></div>'
+    + (window.lilhub.platform === 'linux'
+      ? '<ol class="set-linux-steps">'
+        + '<li><b>Verifique</b> se tem versão nova no botão '
+        + 'acima.</li>'
+        + '<li><b>Baixe e instale</b> pelo mesmo botão: o '
+        + 'arquivo é conferido (tamanho e sha256) e a '
+        + 'instalação fica em <b>~/.local/opt/lil-hub</b>, '
+        + 'sem sudo.</li>'
+        + '<li>O atalho da gaveta de aplicativos é criado '
+        + 'ou atualizado em '
+        + '<b>~/.local/share/applications/lil-hub.desktop</b> '
+        + 'e o cache da gaveta é atualizado.</li>'
+        + '<li><b>Feche e abra</b> o Lil Hub pra usar a '
+        + 'versão nova.</li></ol>'
+        + setDetails('<p>Manual, se o instalador não '
+          + 'concluir: baixe o LilHub-PC-Linux.tar.gz pra '
+          + 'pasta Downloads e rode o comando único abaixo '
+          + 'no terminal. Ele só mexe nas suas pastas '
+          + '~/.local/opt e ~/.local/share/applications, '
+          + 'sem sudo e sem baixar nada da rede. Se preferir '
+          + 'na mão: extraia o tar, abra o LilHub de dentro '
+          + 'e crie o arquivo lil-hub.desktop em '
+          + '~/.local/share/applications apontando pra ele.'
+          + '</p>'
+          + '<code class="set-command" id="set-linux-cmd">'
+          + esc(F.linuxInstallCommand()) + '</code>'
+          + '<div class="set-command-row">'
+          + '<button class="btn" id="set-linux-copy">'
+          + 'Copiar comando</button></div>')
+      : '')
     + '</section>'
-    + '<section class="set-row">'
+    + '<section class="set-row" data-set-tab="neste-pc">'
     + setHead('note', 'Música', 'Letra, som e sleep timer')
     + switchRow('set_karaoke', true, 'Letra karaokê',
       'Mostra a letra acompanhando a música no player em tela cheia.')
@@ -14412,18 +15105,18 @@ function renderSettings(el) {
     + '<div class="set-line"><div class="grow"><b>Sleep timer</b>'
     + '<p>' + esc(sleepLabel()) + '.</p></div>'
     + '<button class="btn" id="set-sleep">Abrir</button></div></section>'
-    + '<section class="set-row">'
+    + '<section class="set-row" data-set-tab="neste-pc">'
     + setHead('sliders', 'Aparência e temas',
       'Neste perfil, neste PC')
-    + '<p>Tema, cor, densidade e tamanho do texto ficam '
-    + 'guardados só neste perfil e neste PC. Outro perfil '
-    + 'não muda. '
-    + (themePc.kids
-      ? 'Com o perfil infantil ativo, o tema infantil manda '
-        + 'por cima; a escolha abaixo fica guardada.'
-      : 'No perfil infantil, o tema infantil manda por cima '
-        + 'sem apagar esta escolha.')
-    + '</p>'
+    + setDetails('<p>Tema, cor, densidade e tamanho do '
+      + 'texto ficam guardados só neste perfil e neste PC. '
+      + 'Outro perfil não muda. '
+      + (themePc.kids
+        ? 'Com o perfil infantil ativo, o tema infantil '
+          + 'manda por cima; a escolha abaixo fica guardada.'
+        : 'No perfil infantil, o tema infantil manda por '
+          + 'cima sem apagar esta escolha.')
+      + '</p>')
     + '<div class="theme-group"><b>Tema</b>'
     + themeChoices('skin',
         SKIN_NAMES_PC.map((n, i) => [i, n]), themePc.skin)
@@ -14443,14 +15136,14 @@ function renderSettings(el) {
         [['normal', 'Normal'], ['large', 'Grande']],
         themePc.text)
     + '</div></section>'
-    + '<section class="set-row">'
+    + '<section class="set-row" data-set-tab="conta">'
     + setHead('devices', 'Controle pelo celular',
       'Mesma conta, mesmo perfil, um aparelho tocando')
     + '<div class="remote-status" id="remote-status">'
     + remoteStatusHtml() + '</div>'
     + '<button class="btn" id="set-devices">Aparelhos'
     + '</button></section>'
-    + '<section class="set-row">'
+    + '<section class="set-row" data-set-tab="conta">'
     + setHead('home', 'Início, histórico e busca',
       'Neste perfil, neste PC')
     + '<div class="set-line"><div class="grow">'
@@ -14471,23 +15164,26 @@ function renderSettings(el) {
     + 'numa busca só, agrupados.</p></div>'
     + '<button class="btn" id="set-universal">Buscar'
     + '</button></div></section>'
-    + '<section class="set-row">'
+    + '<section class="set-row" data-set-tab="neste-pc">'
     + setHead('sliders', 'Internet fraca',
       'Pra conexão lenta ou limitada')
     + '<div class="set-line"><div class="grow">'
     + '<b>Modo internet fraca</b>'
-    + '<p>Neste perfil e neste PC: prefere fonte leve '
-    + 'quando ela existe (vídeo até 720p, áudio leve, '
-    + 'clipe até 360p), reduz pré-busca e imagens em '
-    + 'paralelo e espera mais antes de trocar de fonte. '
-    + 'Fonte sem opção leve continua tocando na que tem. '
-    + 'Um selo discreto mostra quando está ativo.</p></div>'
+    + '<p>Neste perfil e neste PC, pra conexão lenta ou '
+    + 'limitada.</p>'
+    + setDetails('<p>Prefere fonte leve quando ela existe '
+      + '(vídeo até 720p, áudio leve, clipe até 360p), '
+      + 'reduz pré-busca e imagens em paralelo e espera '
+      + 'mais antes de trocar de fonte. Fonte sem opção '
+      + 'leve continua tocando na que tem. Um selo discreto '
+      + 'mostra quando está ativo.</p>')
+    + '</div>'
     + setPill(weakNetOn())
     + '<button class="switch' + (weakNetOn() ? ' on' : '')
     + '" id="set-weak-net" role="switch" aria-checked="'
     + weakNetOn() + '" aria-label="Modo internet fraca">'
     + '</button></div></section>'
-    + '<section class="set-row">'
+    + '<section class="set-row" data-set-tab="neste-pc">'
     + setHead('film', 'Player de vídeo',
       'Abertura e próximo episódio')
     + switchRow('set_skip_intro', true, 'Pular abertura/resumo',
@@ -14502,24 +15198,25 @@ function renderSettings(el) {
     + 'ajusta faixa, tamanho, cor, fundo e posição por '
     + 'perfil, com prévia ao vivo.</p></div></div>'
     + '</section>'
-    + '<section class="set-row set-wide">'
+    + '<section class="set-row set-wide" data-set-tab="sobre">'
     + setHead('info', 'Diagnóstico',
       'Rede, conta, Connect, broker, MPRIS, cache e erros')
-    + '<p>Resumo sanitizado: sem e-mail, sem código da conta, '
-    + 'sem token e sem link de fonte. Dá pra copiar ou '
-    + 'exportar pra pedir ajuda.</p>'
+    + setDetails('<p>Resumo sanitizado: sem e-mail, sem '
+      + 'código da conta, sem token e sem link de fonte. '
+      + 'Dá pra copiar ou exportar pra pedir ajuda.</p>')
     + '<div id="diag-lines"><p class="muted">Carregando…</p></div>'
     + '<button class="btn" id="diag-copy">Copiar resumo</button> '
     + '<button class="btn" id="diag-export">Exportar resumo</button> '
     + '<button class="btn" id="diag-clear">'
     + 'Limpar caches temporários</button></section>'
-    + '<section class="set-row set-wide">'
+    + '<section class="set-row set-wide" data-set-tab="addons">'
     + setHead('layers', 'Addons e fontes',
-      'Dublado PT-BR primeiro, espanhol recusado') + '<p>As fontes '
-    + 'que já vêm no app entram sozinhas, com dublado PT-BR '
-    + 'primeiro, e não aparecem aqui. Espanhol é recusado sempre. '
-    + 'Seu link pessoal, quando você está logado, fica guardado '
-    + 'só na sua conta, igual no Android.</p>'
+      'Dublado PT-BR primeiro, espanhol recusado')
+    + setDetails('<p>As fontes que já vêm no app entram '
+      + 'sozinhas, com dublado PT-BR primeiro, e não '
+      + 'aparecem aqui. Espanhol é recusado sempre. Seu '
+      + 'link pessoal, quando você está logado, fica '
+      + 'guardado só na sua conta, igual no Android.</p>')
     + '<button class="btn" id="set-addon-add">+ Instalar addon'
     + '</button>'
     + switchRow('set_commons', true,
@@ -14577,15 +15274,18 @@ function renderSettings(el) {
     + '<button class="btn" id="set-rd-show">Mostrar</button> '
     + '<button class="btn green" id="set-sources">Salvar fontes'
     + '</button></section>'
-    + '<section class="set-row">'
+    + '<section class="set-row" data-set-tab="backup">'
     + setHead('download', 'Backup e downloads',
       'O que fica só neste PC') + '<p>'
     + dlSongs + ' música(s) e ' + dlMovies
-    + ' filme(s)/episódio(s) baixados neste PC. Downloads ficam '
-    + 'só neste aparelho e não vão pra conta. O backup sai '
-    + 'cifrado com uma senha sua e não leva senhas, tokens '
-    + 'nem addons de link pessoal; backup antigo legível '
-    + 'continua importando.</p>'
+    + ' filme(s)/episódio(s) baixados neste PC.</p>'
+    + setDetails('<p>Downloads ficam só neste aparelho e '
+      + 'não vão pra conta. O backup sai cifrado com uma '
+      + 'senha sua e não leva senhas, tokens nem addons de '
+      + 'link pessoal; backup antigo legível continua '
+      + 'importando. O pré-cache silencioso da música '
+      + 'também fica só neste PC, neste perfil, com teto '
+      + 'de 512 MB.</p>')
     + '<button class="btn" id="set-export">Exportar backup</button> '
     + '<button class="btn" id="set-import">Importar backup</button>'
     + '<input type="file" id="set-file" accept=".json,application/json" '
@@ -14593,15 +15293,20 @@ function renderSettings(el) {
     + '<div style="height:12px"></div>'
     + '<button class="btn" id="set-clear">Limpar dados deste PC'
     + '</button></section>'
-    + '<section class="set-row">'
+    + '<section class="set-row" data-set-tab="sobre">'
     + setHead('panel', 'Sobre', 'Versão e limites honestos')
     + '<p>Lil Hub PC v'
-    + '<span id="set-ver">…</span> · Windows e Linux.<br>'
-    + 'Mesma conta do Android. Limitação honesta: fonte só em '
-    + 'HEVC/MKV pode não tocar no navegador do app; nesse caso '
-    + 'troque a fonte na lista do player ou baixe o título.</p>'
+    + '<span id="set-ver">…</span> · Windows e Linux.</p>'
+    + setDetails('<p>Mesma conta do Android. Limitação '
+      + 'honesta: fonte só em HEVC/MKV pode não tocar no '
+      + 'navegador do app; nesse caso troque a fonte na '
+      + 'lista do player ou baixe o título.</p>')
     + '</section></div></div>';
   bindSwitches(el);
+  el.querySelectorAll('[data-set-tab-btn]').forEach(b => {
+    b.onclick = () => applySettingsTab(el, b.dataset.setTabBtn);
+  });
+  applySettingsTab(el, settingsTab);
   const weakBtn = $('#set-weak-net');
   if (weakBtn) weakBtn.onclick = () => {
     setWeakNet(!weakNetOn());
@@ -14703,8 +15408,24 @@ function renderSettings(el) {
     rerenderPreservingScroll(el, () => renderSettings(el));
   };
 
-  /* Atualizacao visivel: verificar, baixar com progresso e
-     abrir o instalador certo (Arch no CachyOS). */
+  const linuxCopy = $('#set-linux-copy');
+  if (linuxCopy) linuxCopy.onclick = async () => {
+    const command = F.linuxInstallCommand();
+    try {
+      await navigator.clipboard.writeText(command);
+    } catch (e) {
+      const ta = document.createElement('textarea');
+      ta.value = command;
+      document.body.appendChild(ta);
+      ta.select();
+      try { document.execCommand('copy'); } catch (err) {}
+      ta.remove();
+    }
+    toast('Comando copiado. Cole no terminal e aperte Enter.');
+  };
+  /* Atualização visível: verificar, baixar com progresso e
+     instalar. No Linux instala em ~/.local/opt e atualiza
+     o atalho da gaveta; o comando manual fica recolhido. */
   const updBtn = $('#set-update');
   if (updBtn) {
     let updReady = false;
@@ -14728,17 +15449,21 @@ function renderSettings(el) {
         if (r && r.ok && r.cancelled) {
           updBtn.textContent = 'Baixar e instalar de novo';
           updReady = true;
-          if (st) st.textContent = 'Instalador baixado e '
-            + 'conferido, mas não aberto. Ele ficou em '
-            + r.file + '.';
+          if (st) st.textContent = 'Atualização baixada e '
+            + 'conferida, mas não instalada. Aperte o botão '
+            + 'de novo quando quiser instalar.';
+        } else if (r && r.ok && r.installed) {
+          updBtn.textContent = 'Instalado';
+          updReady = false;
+          if (st) st.textContent = 'Versão nova instalada '
+            + 'em ~/.local/opt/lil-hub, com atalho da gaveta '
+            + 'atualizado em '
+            + '~/.local/share/applications/lil-hub.desktop. '
+            + 'Feche e abra o Lil Hub pra usar.';
         } else if (r && r.ok) {
           updBtn.textContent = 'Instalador aberto';
-          if (st) st.textContent = r.arch
-            ? 'Instalador baixado e aberto. Se abrir só o '
-              + 'gerenciador de arquivos, instale com: '
-              + 'sudo pacman -U ' + r.file
-            : 'Instalador baixado e aberto. É só seguir '
-              + 'a instalação.';
+          if (st) st.textContent = 'Instalador baixado e '
+            + 'aberto. É só seguir a instalação.';
         } else {
           updBtn.textContent = 'Tentar de novo';
           if (st) st.textContent = (r && r.error)
@@ -15223,7 +15948,8 @@ function bindEvents() {
     uniTop.onclick = () => renderUniversalSearch('');
   }
   applyWeakNetUi();
-  $('#account-chip').onclick = accountModal;
+  const topAvatar = $('#top-avatar');
+  if (topAvatar) topAvatar.onclick = accountProfileModal;
   $('#sync-state').onclick = accountModal;
   $('#sync-state').style.cursor = 'pointer';
   $('#detail').onclick = e => {

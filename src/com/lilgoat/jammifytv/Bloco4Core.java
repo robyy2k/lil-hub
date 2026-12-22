@@ -47,7 +47,11 @@ import java.util.regex.Pattern;
 final class Bloco4Core {
     private Bloco4Core() {}
 
-    static final String EPG_FALLBACK = "Programação indisponível";
+    // Fallback honesto unico (card, grade e player): sem
+    // programa casado a tela diz isto, nunca inventa titulo.
+    static final String EPG_FALLBACK =
+        "Sem programação disponível no momento";
+    static final String EPG_LOADING = "Carregando programação…";
 
     // ---------- EPG: programa ----------
 
@@ -77,10 +81,15 @@ final class Bloco4Core {
     }
 
     private static String attrOf(String attrs, String key) {
+        if (attrs == null) return "";
+        // Aspas duplas ou simples (feeds reais misturam).
         Matcher m = Pattern.compile(
             "(?:^|\\s)" + Pattern.quote(key)
-                + "\\s*=\\s*\"([^\"]*)\"").matcher(attrs);
-        return m.find() ? m.group(1) : "";
+                + "\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')")
+            .matcher(attrs);
+        if (!m.find()) return "";
+        String v = m.group(1) != null ? m.group(1) : m.group(2);
+        return v == null ? "" : v;
     }
 
     /** Entidades XML/HTML comuns + numericas, CDATA fora. */
@@ -133,75 +142,117 @@ final class Bloco4Core {
         return m.find() ? xmlText(m.group(1)) : "";
     }
 
-    /** Data XMLTV: yyyyMMddHHmmss [+-HHMM]. Sem fuso, vale
-     *  America/Sao_Paulo (grade brasileira). 0 se invalida. */
+    /** Data XMLTV: yyyyMMddHHmm[ss] [+-HHMM|+HH:MM|Z]. Sem
+     *  fuso, vale America/Sao_Paulo (grade brasileira). Feeds
+     *  reais tambem mandam sem segundos e com dois-pontos no
+     *  fuso; recusar isso era a grade vazia. 0 se invalida. */
     static long parseXmltvDate(String raw) {
         if (raw == null) return 0;
-        String d = raw.trim();
-        if (d.length() < 14) return 0;
+        String d = raw.trim().replaceAll("\\s+", " ");
+        Matcher m = Pattern.compile(
+            "^(\\d{12})(\\d{2})?\\s*([+-]\\d{2}:?\\d{2}|Z|UTC)?$")
+            .matcher(d);
+        if (!m.matches()) return 0;
+        String base = m.group(1)
+            + (m.group(2) == null ? "00" : m.group(2));
+        String zone = m.group(3);
         try {
-            String base = d.substring(0, 14);
-            String rest = d.substring(14).trim();
+            if (zone == null || zone.isEmpty()) {
+                SimpleDateFormat f = new SimpleDateFormat(
+                    "yyyyMMddHHmmss", Locale.US);
+                f.setLenient(false);
+                f.setTimeZone(TimeZone.getTimeZone(
+                    "America/Sao_Paulo"));
+                return f.parse(base).getTime();
+            }
+            String z = zone.equals("Z") || zone.equals("UTC")
+                ? "+0000" : zone.replace(":", "");
             SimpleDateFormat f = new SimpleDateFormat(
                 "yyyyMMddHHmmss Z", Locale.US);
             f.setLenient(false);
-            if (rest.matches("[+-][0-9]{4}"))
-                return f.parse(base + " " + rest).getTime();
-            SimpleDateFormat f2 = new SimpleDateFormat(
-                "yyyyMMddHHmmss", Locale.US);
-            f2.setLenient(false);
-            f2.setTimeZone(TimeZone.getTimeZone(
-                "America/Sao_Paulo"));
-            return f2.parse(base).getTime();
+            return f.parse(base + " " + z).getTime();
         } catch (Exception e) { return 0; }
     }
 
-    /** ISO 8601 das timelines do Pluto. 0 se invalida. */
+    /** ISO 8601 / epoch das timelines (Pluto e afins):
+     *  fracao de qualquer tamanho, fuso com/sem dois-pontos,
+     *  Z, espaco no lugar do T e epoch em s ou ms. */
     static long parseIsoDate(String raw) {
         if (raw == null) return 0;
         String d = raw.trim();
         if (d.isEmpty()) return 0;
+        if (d.matches("-?\\d{10,13}")) {
+            try {
+                long v = Long.parseLong(d);
+                return d.replace("-", "").length() <= 10
+                    ? v * 1000L : v;
+            } catch (Exception ignored) { return 0; }
+        }
+        // Normaliza pra um formato so: fracao cortada em ms,
+        // fuso +HHMM vira +HH:MM, Z vira +00:00.
+        String n = d.replace(' ', 'T');
+        Matcher fm = Pattern.compile(
+            "^(.*T\\d{2}:\\d{2}(?::\\d{2})?)"
+                + "(?:\\.(\\d+))?(.*)$").matcher(n);
+        if (fm.matches()) {
+            String frac = fm.group(2) == null ? ""
+                : (fm.group(2) + "000").substring(0, 3);
+            String tail = fm.group(3) == null ? "" : fm.group(3);
+            String head = fm.group(1);
+            if (head.length() == 16) head += ":00";
+            n = head + (frac.isEmpty() ? "" : "." + frac) + tail;
+        }
+        if (n.endsWith("Z") || n.endsWith("z"))
+            n = n.substring(0, n.length() - 1) + "+00:00";
+        n = n.replaceAll("([+-]\\d{2})(\\d{2})$", "$1:$2");
         String[] pats = {
             "yyyy-MM-dd'T'HH:mm:ss.SSSXXX",
             "yyyy-MM-dd'T'HH:mm:ssXXX",
-            "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
-            "yyyy-MM-dd'T'HH:mm:ss'Z'",
-            "yyyy-MM-dd HH:mm:ss"};
+            "yyyy-MM-dd'T'HH:mm:ss.SSS",
+            "yyyy-MM-dd'T'HH:mm:ss"};
         for (String pat : pats) {
             try {
                 SimpleDateFormat f = new SimpleDateFormat(pat,
                     Locale.US);
                 f.setLenient(false);
-                if (pat.endsWith("'Z'"))
-                    f.setTimeZone(TimeZone.getTimeZone("UTC"));
-                else if (!pat.contains("XXX"))
+                if (!pat.contains("XXX"))
                     f.setTimeZone(TimeZone.getTimeZone(
                         "America/Sao_Paulo"));
-                return f.parse(d).getTime();
+                java.text.ParsePosition pos =
+                    new java.text.ParsePosition(0);
+                java.util.Date parsed = f.parse(n, pos);
+                if (parsed != null && pos.getIndex() == n.length())
+                    return parsed.getTime();
             } catch (Exception ignored) {}
         }
         return 0;
     }
 
     /**
-     * Parse XMLTV tolerante: atributos em qualquer ordem,
+     * Parse XMLTV tolerante em duas passadas: canal pode vir
+     * depois dos programas (nome ainda casa), channel
+     * auto-fechado, atributos em qualquer ordem/aspas,
      * title/desc/category/rating opcionais, entidades e
-     * CDATA. So entra programa na janela [now-past, now+future]
-     * com stop>start e titulo nao vazio. Ordenado por start.
+     * CDATA. Programa sem stop ganha o start do proximo do
+     * mesmo canal (ou +1h no ultimo). So entra programa na
+     * janela [now-past, now+future] com titulo nao vazio.
      */
     static EpgData parseXmltv(String xml, long now,
             long pastMs, long futureMs) {
         EpgData data = new EpgData();
         if (xml == null || xml.isEmpty()) return data;
         Matcher cm = Pattern.compile(
-            "<channel\\s+([^>]*)>(.*?)</channel>",
+            "<channel\\s+([^>]*?)(?:/>|>(.*?)</channel>)",
             Pattern.DOTALL).matcher(xml);
         while (cm.find()) {
             String id = attrOf(cm.group(1), "id").trim();
-            String name = innerTag(cm.group(2), "display-name");
-            if (!id.isEmpty() && !name.isEmpty())
+            String name = cm.group(2) == null ? ""
+                : innerTag(cm.group(2), "display-name");
+            if (!id.isEmpty() && !name.isEmpty()
+                    && !data.channelNames.containsKey(id))
                 data.channelNames.put(id, name);
         }
+        List<Prog> raw = new ArrayList<>();
         Matcher pm = Pattern.compile(
             "<programme\\s+([^>]*)>(.*?)</programme>",
             Pattern.DOTALL).matcher(xml);
@@ -209,20 +260,44 @@ final class Bloco4Core {
             String attrs = pm.group(1), body = pm.group(2);
             long start = parseXmltvDate(attrOf(attrs, "start"));
             long stop = parseXmltvDate(attrOf(attrs, "stop"));
+            if (stop <= 0)
+                stop = parseXmltvDate(attrOf(attrs, "end"));
             String cid = attrOf(attrs, "channel").trim();
             String title = innerTag(body, "title");
-            if (cid.isEmpty() || title.isEmpty()
-                    || start <= 0 || stop <= start) continue;
-            if (stop < now - pastMs
-                    || start > now + futureMs) continue;
-            Prog p = new Prog(cid,
-                data.channelNames.get(cid), title, start, stop);
+            if (cid.isEmpty() || title.isEmpty() || start <= 0)
+                continue;
+            if (start > now + futureMs) continue;
+            if (stop > start && stop < now - pastMs) continue;
+            Prog p = new Prog(cid, "", title, start, stop);
             p.desc = innerTag(body, "desc");
             p.category = innerTag(body, "category");
             String rating = innerTag(body, "value");
             if (rating.isEmpty())
                 rating = innerTag(body, "rating");
             p.ageRating = rating;
+            raw.add(p);
+        }
+        // Nome do canal entra depois (ordem do feed nao manda)
+        // e stop ausente fecha no proximo programa do canal.
+        Collections.sort(raw, new Comparator<Prog>() {
+            public int compare(Prog a, Prog b) {
+                int c = a.channelId.compareTo(b.channelId);
+                return c != 0 ? c
+                    : Long.compare(a.start, b.start);
+            }});
+        for (int i = 0; i < raw.size(); i++) {
+            Prog p = raw.get(i);
+            String name = data.channelNames.get(p.channelId);
+            p.channelName = name == null ? "" : name;
+            if (p.stop <= p.start) {
+                long nextStart = i + 1 < raw.size()
+                        && raw.get(i + 1).channelId
+                            .equals(p.channelId)
+                    ? raw.get(i + 1).start : 0;
+                p.stop = nextStart > p.start ? nextStart
+                    : p.start + 3600000L;
+            }
+            if (p.stop < now - pastMs) continue;
             data.progs.add(p);
         }
         Collections.sort(data.progs, new Comparator<Prog>() {
@@ -232,6 +307,53 @@ final class Bloco4Core {
                     : Long.compare(a.stop, b.stop);
             }});
         return data;
+    }
+
+    /** Programa de timeline generica (Pluto): start/stop em
+     *  ISO ou epoch, titulo ja resolvido por quem le o JSON.
+     *  null se invalido; stop ausente fecha na normalizacao. */
+    static Prog timelineProg(String channelId, String channelName,
+            String title, String startRaw, String stopRaw,
+            String desc, String category, String ageRating) {
+        long start = parseIsoDate(startRaw);
+        long stop = parseIsoDate(stopRaw);
+        if (title == null || title.trim().isEmpty() || start <= 0)
+            return null;
+        Prog p = new Prog(channelId, channelName, title.trim(),
+            start, stop);
+        p.desc = desc == null ? "" : desc;
+        p.category = category == null ? "" : category;
+        p.ageRating = ageRating == null ? "" : ageRating;
+        return p;
+    }
+
+    /** Timeline limpa: ordena, dedupe mesmo horario+titulo,
+     *  fecha stop ausente no proximo e corta o que ja acabou
+     *  ha mais de 1h. Lista vazia = sem grade (fallback). */
+    static List<Prog> normalizeTimeline(List<Prog> in, long now) {
+        List<Prog> out = new ArrayList<>();
+        if (in == null) return out;
+        List<Prog> sorted = new ArrayList<>(in);
+        Collections.sort(sorted, new Comparator<Prog>() {
+            public int compare(Prog a, Prog b) {
+                return Long.compare(a.start, b.start);
+            }});
+        Set<String> seen = new HashSet<>();
+        for (int i = 0; i < sorted.size(); i++) {
+            Prog p = sorted.get(i);
+            if (p == null || p.title.isEmpty() || p.start <= 0)
+                continue;
+            if (!seen.add(p.start + "|" + p.title)) continue;
+            if (p.stop <= p.start) {
+                long nextStart = i + 1 < sorted.size()
+                    ? sorted.get(i + 1).start : 0;
+                p.stop = nextStart > p.start ? nextStart
+                    : p.start + 3600000L;
+            }
+            if (p.stop < now - 3600000L) continue;
+            out.add(p);
+        }
+        return out;
     }
 
     /** Nome de canal normalizado p/ casar lista x grade
@@ -340,6 +462,109 @@ final class Bloco4Core {
             return "A seguir · " + fmtHour(next.start, tz)
                 + " · " + next.title;
         return EPG_FALLBACK;
+    }
+
+    // ---------- indice + card integrado ----------
+
+    /** Indice da grade por id e por nome normalizado: card
+     *  nao varre dezenas de milhares de programas por canal
+     *  (era a lista travando/grade demorando no celular). */
+    static final class EpgIndex {
+        final Map<String, List<Prog>> byKey = new HashMap<>();
+        int size = 0;
+    }
+
+    static EpgIndex buildIndex(List<Prog> progs) {
+        EpgIndex idx = new EpgIndex();
+        if (progs == null) return idx;
+        for (Prog p : progs) {
+            if (p == null) continue;
+            idx.size++;
+            addToIndex(idx, "id:" + p.channelId.trim(), p);
+            String name = normChannelName(p.channelName);
+            if (!name.isEmpty()) addToIndex(idx, "nm:" + name, p);
+            String cidNorm = normChannelName(
+                p.channelId.replace('.', ' ').replace('_', ' '));
+            if (!cidNorm.isEmpty())
+                addToIndex(idx, "nm:" + cidNorm, p);
+        }
+        return idx;
+    }
+
+    private static void addToIndex(EpgIndex idx, String key,
+            Prog p) {
+        List<Prog> list = idx.byKey.get(key);
+        if (list == null) {
+            list = new ArrayList<>();
+            idx.byKey.put(key, list);
+        }
+        if (!list.contains(p)) list.add(p);
+    }
+
+    /** Agora + proximos pelo indice (id exato primeiro, nome
+     *  normalizado depois), sem duplicar. */
+    static List<Prog> scheduleIndexed(EpgIndex idx,
+            String channelId, String channelTitle, long now,
+            int limit) {
+        List<Prog> pool = new ArrayList<>();
+        if (idx != null) {
+            List<Prog> byId = idx.byKey.get("id:"
+                + (channelId == null ? "" : channelId.trim()));
+            if (byId != null) pool.addAll(byId);
+            String name = normChannelName(channelTitle);
+            if (!name.isEmpty()) {
+                List<Prog> byName = idx.byKey.get("nm:" + name);
+                if (byName != null)
+                    for (Prog p : byName)
+                        if (!pool.contains(p)) pool.add(p);
+            }
+        }
+        // scheduleFor reaplica o casamento/dedupe sobre o
+        // conjunto pequeno do canal.
+        return scheduleFor(pool, channelId, channelTitle, now,
+            limit);
+    }
+
+    /** Modelo do card integrado: programa atual + progresso
+     *  + proximo, ou fallback honesto. Infantil: programa
+     *  bloqueado some por inteiro (titulo nao vaza). */
+    static final class EpgCard {
+        Prog cur, next;
+        int progress = 0;
+        boolean hasProgramme = false;
+        String curLabel = EPG_FALLBACK;
+        String nextLabel = "";
+    }
+
+    static EpgCard epgCard(List<Prog> schedule, long now,
+            boolean kids, String channelTitle,
+            String channelCategory) {
+        EpgCard card = new EpgCard();
+        if (schedule != null) {
+            for (Prog p : schedule) {
+                if (p == null) continue;
+                if (kids && !kidsProgrammeAllowed(channelTitle,
+                        channelCategory, p))
+                    continue;
+                if (p.isNow(now) && card.cur == null) card.cur = p;
+                else if (p.start > now && card.next == null)
+                    card.next = p;
+            }
+        }
+        card.hasProgramme = card.cur != null || card.next != null;
+        if (card.cur != null) {
+            card.progress = progressPercent(card.cur, now);
+            card.curLabel = "Agora · " + progLabel(card.cur, null);
+        } else if (card.next != null) {
+            card.curLabel = "A seguir · "
+                + fmtHour(card.next.start, null)
+                + " · " + card.next.title;
+        }
+        if (card.cur != null && card.next != null)
+            card.nextLabel = "A seguir · "
+                + fmtHour(card.next.start, null)
+                + " · " + card.next.title;
+        return card;
     }
 
     /**

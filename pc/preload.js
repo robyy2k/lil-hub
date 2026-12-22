@@ -3,6 +3,7 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('lilhub', {
+  platform: process.platform,
   accountState: () => ipcRenderer.invoke('account-state'),
   login: (email, pass, register) =>
     ipcRenderer.invoke('account-login', email, pass, register),
@@ -47,7 +48,12 @@ contextBridge.exposeInMainWorld('lilhub', {
   ytmCollection: id => ipcRenderer.invoke('ytm-collection', id),
   ytmDiscography: (id, params) =>
     ipcRenderer.invoke('ytm-discography', id, params),
-  ytmResolve: id => ipcRenderer.invoke('ytm-resolve', id),
+  ytmResolve: (id, net, weak) =>
+    ipcRenderer.invoke('ytm-resolve', id, net, weak),
+  ytmResolveEarly: (id, net, weak) =>
+    ipcRenderer.invoke('ytm-resolve-early', id, net, weak),
+  ytmPrewarm: net => ipcRenderer.invoke('ytm-prewarm', net),
+  ytmReport: ev => ipcRenderer.invoke('ytm-report', ev),
   downloadStart: job => ipcRenderer.invoke('download-start', job),
   downloadDelete: (file, scope) =>
     ipcRenderer.invoke('download-delete', file, scope),
@@ -59,6 +65,11 @@ contextBridge.exposeInMainWorld('lilhub', {
     ipcRenderer.invoke('download-resume', id, scope),
   downloadCancel: (id, scope) =>
     ipcRenderer.invoke('download-cancel', id, scope),
+  precacheGet: (id, scope, profileId) =>
+    ipcRenderer.invoke('precache-get', id, scope, profileId),
+  precachePut: job => ipcRenderer.invoke('precache-put', job),
+  precacheDrop: (id, scope, profileId) =>
+    ipcRenderer.invoke('precache-drop', id, scope, profileId),
   openExternal: url => ipcRenderer.invoke('open-external', url),
   playlistImportFetch: (provider, kind, id) =>
     ipcRenderer.invoke('playlist-import-fetch',

@@ -125,6 +125,9 @@ public class PoToken {
                     webView.getSettings().setJavaScriptEnabled(true);
                     webView.getSettings().setUserAgentString(UA);
                     webView.getSettings().setBlockNetworkLoads(true);
+                    webView.getSettings().setMixedContentMode(
+                        android.webkit.WebSettings
+                            .MIXED_CONTENT_NEVER_ALLOW);
                     // So o HTML embutido roda: sem arquivo local,
                     // sem content provider, sem acesso universal
                     // de file URL, sem DOM storage/banco.

@@ -359,6 +359,40 @@ final class CineSourceCore {
             new String[]{"pt br", "ptbr"}));
     }
 
+
+    /** Edicao Segura: http publico sobe pra https dentro da
+     *  sonda tambem (nao so no chamador); rede local fica. */
+    static String secureProbeUrl(String url, boolean secureOnly) {
+        if (!secureOnly || url == null) return url;
+        String u = url.trim();
+        if (!u.regionMatches(true, 0, "http://", 0, 7)) return url;
+        String host;
+        try { host = new URL(u).getHost(); }
+        catch (Exception e) { return url; }
+        if (host == null || host.isEmpty()) return url;
+        String h = host.toLowerCase(Locale.ROOT);
+        if (h.equals("localhost") || h.endsWith(".local")
+                || h.endsWith(".lan") || h.endsWith(".home")
+                || h.endsWith(".internal") || h.endsWith(".ts.net")
+                || h.indexOf('.') < 0) return url;
+        String[] parts = h.split("\\.", -1);
+        if (parts.length == 4) {
+            try {
+                int a = Integer.parseInt(parts[0]);
+                int b = Integer.parseInt(parts[1]);
+                if (a == 10 || a == 127
+                        || (a == 172 && b >= 16 && b <= 31)
+                        || (a == 192 && b == 168)
+                        || (a == 100 && b >= 64 && b <= 127)
+                        || (a == 169 && b == 254)) return url;
+            } catch (Exception ignored) {}
+        }
+        if (h.startsWith("::1") || h.startsWith("fe80:")
+                || h.startsWith("fc") || h.startsWith("fd"))
+            return url;
+        return "https://" + u.substring(7);
+    }
+
     private static boolean probeHeaderOk(String name) {
         if (name == null) return false;
         String n = name.trim().toLowerCase(Locale.ROOT);
@@ -382,7 +416,8 @@ final class CineSourceCore {
                       boolean secureOnly) {
         long t0 = System.currentTimeMillis();
         long budget = (long) connectMs + readMs;
-        String current = url == null ? "" : url.trim();
+        String current = secureProbeUrl(
+            url == null ? "" : url.trim(), secureOnly);
         for (int hop = 0; hop <= 5; hop++) {
             long elapsed = System.currentTimeMillis() - t0;
             long left = budget - elapsed;
@@ -419,7 +454,9 @@ final class CineSourceCore {
                     c.disconnect();
                     if (loc == null || loc.trim().isEmpty())
                         return -1;
-                    String next = new URL(u, loc.trim()).toString();
+                    String next = secureProbeUrl(
+                        new URL(u, loc.trim()).toString(),
+                        secureOnly);
                     String nextScheme = new URL(next).getProtocol()
                         .toLowerCase(Locale.ROOT);
                     if (!nextScheme.equals("http")
