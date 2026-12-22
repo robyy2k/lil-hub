@@ -127,6 +127,15 @@ class UpdateChecker {
         present(modal, "update-migration");
     }
 
+    private long installedCode() {
+        try {
+            PackageInfo info = a.getPackageManager()
+                .getPackageInfo(a.getPackageName(), 0);
+            return Build.VERSION.SDK_INT >= 28
+                ? info.getLongVersionCode() : info.versionCode;
+        } catch (Throwable e) { return 0; }
+    }
+
     // ---------- entrada ----------
     /** Checagem automatica ao abrir: discreta e silenciosa. */
     void checkOnOpen() {
@@ -211,7 +220,19 @@ class UpdateChecker {
                     .putLong("upd_last_check_at", System.currentTimeMillis())
                     .apply();
                 String current = a.appVersionName();
-                if (UpdateCore.compareVersions(found.version, current) <= 0) {
+                boolean alreadyInstalled =
+                    !found.digest.isEmpty()
+                    && found.digest.equals(a.prefs.getString(
+                        "upd_last_verified_digest", ""))
+                    && installedCode() >= a.prefs.getLong(
+                        "upd_last_verified_code", Long.MAX_VALUE);
+                // Numeracao unificada desde a v2.37.58 (celular,
+                // TV e Segura com o mesmo numero da tag): a
+                // comparacao com a tag vale para toda edicao e
+                // nao reoferece a build ja instalada.
+                if (alreadyInstalled
+                        || UpdateCore.compareVersions(
+                            found.version, current) <= 0) {
                     a.prefs.edit().remove("upd_available_version")
                         .remove("upd_available_url")
                         .remove("upd_available_migration").apply();
@@ -328,8 +349,19 @@ class UpdateChecker {
         }
         String path = a.prefs.getString("upd_downloaded_path", "");
         String version = a.prefs.getString("upd_downloaded_version", "");
+        long code = a.prefs.getLong("upd_downloaded_code", 0);
+        // Tag da release usa numeracao da TV (v2.37.57) e o
+        // celular outra (v2.37.50): quem decide e o codigo.
+        if (code > 0 && code <= installedCode()) {
+            a.prefs.edit().remove("upd_downloaded_path")
+                .remove("upd_downloaded_version")
+                .remove("upd_downloaded_code")
+                .remove("upd_downloaded_migration").apply();
+            return null;
+        }
         if (path == null || path.isEmpty() || version == null
-                || UpdateCore.compareVersions(version, a.appVersionName()) <= 0)
+                || (code <= 0 && UpdateCore.compareVersions(
+                    version, a.appVersionName()) <= 0))
             return null;
         File f = new File(path);
         return f.isFile() && f.length() > 0 ? f : null;
@@ -362,6 +394,8 @@ class UpdateChecker {
         a.net.execute(new Runnable() { public void run() {
             Throwable failure = null;
             boolean cancelled = false;
+            final UpdateCore.VerifyResult[] verified =
+                new UpdateCore.VerifyResult[1];
             try {
                 UpdateCore.download(rel.downloadUrl, dest, rel.size,
                     new UpdateCore.Progress() {
@@ -394,6 +428,7 @@ class UpdateChecker {
                         "conferencia: digest");
                 }
                 UpdateCore.VerifyResult vr = verifyApk(dest);
+                verified[0] = vr;
                 if (!vr.ok) {
                     dest.delete();
                     failure = new IllegalStateException(
@@ -423,9 +458,8 @@ class UpdateChecker {
                             ? "A atualização não passou na conferência"
                             : "Não consegui baixar a atualização",
                         conference
-                            ? "O arquivo baixado não é a atualização certa "
-                              + "deste app, então nada foi instalado. "
-                              + "Tente de novo."
+                            ? conferenceMessage(fail)
+                              + " Nada foi instalado. Tente de novo."
                             : "Confira sua internet e tente de novo. "
                               + "Nada foi instalado.",
                         new Runnable() { public void run() {
@@ -435,7 +469,16 @@ class UpdateChecker {
                 }
                 a.prefs.edit()
                     .putString("upd_downloaded_path", dest.getAbsolutePath())
-                    .putString("upd_downloaded_version", rel.version)
+                    .putString("upd_downloaded_version",
+                        verified[0] != null
+                            && !verified[0].archiveVersion.isEmpty()
+                            ? verified[0].archiveVersion : rel.version)
+                    .putLong("upd_downloaded_code",
+                        verified[0] == null ? 0 : verified[0].archiveCode)
+                    .putString("upd_last_verified_digest",
+                        rel.digest == null ? "" : rel.digest)
+                    .putLong("upd_last_verified_code",
+                        verified[0] == null ? 0 : verified[0].archiveCode)
                     .putBoolean("upd_downloaded_migration",
                         rel.signatureMigration)
                     .apply();
@@ -461,13 +504,34 @@ class UpdateChecker {
             progressText.setText("Cancelando…");
     }
 
+    private String conferenceMessage(Throwable fail) {
+        String msg = fail == null ? "" : String.valueOf(fail.getMessage());
+        return conferenceMessage(msg.startsWith("conferencia: ")
+            ? msg.substring(13) : msg);
+    }
+    private String conferenceMessage(String reason) {
+        if ("package".equals(reason))
+            return "O arquivo baixado é de outra edição do Lil Hub.";
+        if ("code".equals(reason))
+            return "O arquivo baixado não é mais novo que o app instalado.";
+        if ("signature".equals(reason))
+            return "A assinatura do arquivo baixado não confere com a deste app.";
+        if ("digest".equals(reason))
+            return "O arquivo baixado veio diferente do publicado.";
+        return "Não consegui conferir o arquivo baixado.";
+    }
+
     // ---------- conferencia do APK baixado ----------
     private UpdateCore.VerifyResult verifyApk(File file) {
         try {
             PackageManager pm = a.getPackageManager();
-            int flags = Build.VERSION.SDK_INT >= 28
-                ? PackageManager.GET_SIGNING_CERTIFICATES
-                : PackageManager.GET_SIGNATURES;
+            // Arquivo ainda nao instalado: pedir as duas
+            // fontes. Em alguns Android, archive com so
+            // GET_SIGNING_CERTIFICATES volta sem signingInfo e
+            // a conferencia acusava assinatura sem ler nada.
+            int flags = PackageManager.GET_SIGNATURES;
+            if (Build.VERSION.SDK_INT >= 28)
+                flags |= PackageManager.GET_SIGNING_CERTIFICATES;
             PackageInfo archive = pm.getPackageArchiveInfo(
                 file.getAbsolutePath(), flags);
             PackageInfo installed = pm.getPackageInfo(a.getPackageName(), flags);
@@ -477,9 +541,14 @@ class UpdateChecker {
                 ? archive.getLongVersionCode() : archive.versionCode;
             long installedCode = Build.VERSION.SDK_INT >= 28
                 ? installed.getLongVersionCode() : installed.versionCode;
-            return UpdateCore.verify(a.getPackageName(), installedCode,
+            UpdateCore.VerifyResult vr = UpdateCore.verify(
+                a.getPackageName(), installedCode,
                 archive.packageName, archiveCode,
                 certDigests(installed), certDigests(archive));
+            vr.archiveCode = archiveCode;
+            vr.archiveVersion = archive.versionName == null
+                ? "" : archive.versionName;
+            return vr;
         } catch (Throwable e) {
             return new UpdateCore.VerifyResult(false, "unreadable");
         }
@@ -489,9 +558,14 @@ class UpdateChecker {
         Set<String> out = new HashSet<String>();
         try {
             Signature[] sigs = null;
-            if (Build.VERSION.SDK_INT >= 28 && info.signingInfo != null)
+            if (Build.VERSION.SDK_INT >= 28 && info.signingInfo != null) {
                 sigs = info.signingInfo.getApkContentsSigners();
-            if (sigs == null) sigs = info.signatures;
+                if (sigs == null || sigs.length == 0)
+                    sigs = info.signingInfo
+                        .getSigningCertificateHistory();
+            }
+            if (sigs == null || sigs.length == 0)
+                sigs = info.signatures;
             if (sigs == null) return out;
             MessageDigest md = MessageDigest.getInstance("SHA-256");
             for (Signature sig : sigs) {
@@ -552,8 +626,8 @@ class UpdateChecker {
                         .remove("upd_downloaded_version")
                         .remove("upd_downloaded_migration").apply();
                     showError("A atualização não passou na conferência",
-                        "O arquivo baixado não é a atualização certa "
-                        + "deste app, então nada foi instalado. "
+                        conferenceMessage(vr.reason)
+                        + " Nada foi instalado. "
                         + "Procure a atualização de novo.",
                         new Runnable() { public void run() {
                             checkManual();
@@ -846,9 +920,11 @@ class UpdateChecker {
         rel.version = m.version;
         rel.notes = m.notes;
         rel.signatureMigration = m.signatureMigration;
-        boolean phone = a.getPackageName().endsWith(".phone") || a.PHONE;
-        UpdateCore.Asset asset = UpdateCore.pickAsset(
-            m, Edition.SECURE_ONLY, phone);
+        // Edicao pelo pacote instalado, nunca pela largura
+        // da tela: celular baixa so LilHub-celular.apk, TV so
+        // LilHub-TV.apk e Segura so LilHub-AndroidTV-Segura.apk.
+        UpdateCore.Asset asset = UpdateCore.pickAssetForPackage(
+            m, a.getPackageName());
         if (asset != null
                 && UpdateCore.allowedUpdateUrl(asset.url)) {
             rel.downloadUrl = asset.url;

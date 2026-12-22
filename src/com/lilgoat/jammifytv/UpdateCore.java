@@ -169,6 +169,8 @@ final class UpdateCore {
         final boolean ok;
         /** ok | unreadable | package | code | signature */
         final String reason;
+        long archiveCode = 0;
+        String archiveVersion = "";
         VerifyResult(boolean ok, String reason) {
             this.ok = ok; this.reason = reason;
         }
@@ -219,42 +221,52 @@ final class UpdateCore {
     }
 
     // ---------- arquivo certo da edicao ----------
-    /** Nome esperado do APK desta edicao na versao publicada. */
+    /** Pacote exato de cada edicao. A largura da tela nunca
+     *  decide a edicao: tablet, fold e TV box podem enganar. */
+    static String expectedAssetNameForPackage(String pkg) {
+        if ("com.lilgoat.jammifytv.phone".equals(pkg))
+            return "lilhub-celular.apk";
+        if ("com.lilgoat.jammifytv.androidtv".equals(pkg))
+            return "lilhub-androidtv-segura.apk";
+        if ("com.lilgoat.jammifytv".equals(pkg))
+            return "lilhub-tv.apk";
+        return "";
+    }
     static String expectedAssetName(boolean secureOnly, boolean phone) {
-        if (secureOnly) return "lilhub-androidtv-segura.apk";
-        return phone ? "lilhub-celular.apk" : "lilhub-tv.apk";
+        return expectedAssetNameForPackage(secureOnly
+            ? "com.lilgoat.jammifytv.androidtv"
+            : phone ? "com.lilgoat.jammifytv.phone"
+            : "com.lilgoat.jammifytv");
     }
 
     /**
-     * Escolhe o APK desta edicao. Edicao errada nunca entra:
-     * Segura so aceita o arquivo dela; TV/celular nunca pegam o
-     * da Segura (pacote diferente, nao instala por cima). Sem
-     * arquivo certo devolve null (o app avisa e oferece tentar
-     * de novo; nunca abre navegador).
+     * Escolhe somente o asset exato da edicao instalada.
+     * Release v2.37.57 tem TV, Segura e celular com o mesmo
+     * tamanho; semelhanca de nome ou "unico APK" nao serve.
+     * Sem exatamente um asset com esse nome, devolve null e
+     * nada baixa. A conferencia de pacote/versao/assinatura
+     * do arquivo baixado continua obrigatoria.
      */
-    static Asset pickAsset(Manifest m, boolean secureOnly, boolean phone) {
+    static Asset pickAssetForPackage(Manifest m, String pkg) {
         if (m == null) return null;
-        String exact = expectedAssetName(secureOnly, phone);
-        String word = secureOnly ? "androidtv" : phone ? "celular" : "tv";
-        Asset byWord = null, onlyApk = null;
-        int apkCount = 0;
+        String exact = expectedAssetNameForPackage(pkg);
+        if (exact.isEmpty()) return null;
+        Asset found = null;
         for (Asset asset : m.assets) {
-            String name = asset.name.toLowerCase(Locale.ROOT);
-            if (!name.endsWith(".apk") || asset.url.isEmpty()) continue;
-            boolean seguraFile = name.contains("androidtv")
-                || name.contains("segura");
-            if (secureOnly != seguraFile) continue;
-            apkCount++;
-            onlyApk = asset;
-            if (name.equals(exact)) return asset;
-            if (name.contains(word)
-                    && (phone || !name.contains("celular"))
-                    && (!phone || !name.contains("tv")))
-                byWord = asset;
+            if (asset == null || asset.url == null
+                    || asset.url.isEmpty()) continue;
+            if (!exact.equals(asset.name.toLowerCase(Locale.ROOT)))
+                continue;
+            if (found != null) return null; // duplicado: ambiguo
+            found = asset;
         }
-        if (byWord != null) return byWord;
-        if (apkCount == 1) return onlyApk;
-        return null;
+        return found;
+    }
+    static Asset pickAsset(Manifest m, boolean secureOnly, boolean phone) {
+        return pickAssetForPackage(m, secureOnly
+            ? "com.lilgoat.jammifytv.androidtv"
+            : phone ? "com.lilgoat.jammifytv.phone"
+            : "com.lilgoat.jammifytv");
     }
 
     // ---------- manifesto (JSON da versao publicada) ----------

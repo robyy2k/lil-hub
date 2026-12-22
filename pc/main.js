@@ -450,8 +450,9 @@ function cancelDownload(id, scope) {
 /* ---------- atualizacao do PC ----------
    Botao visivel em Ajustes > Atualizacao. Consulta a release
    publica mais recente, escolhe o instalador certo do sistema
-   (Windows Setup, Arch .pkg.tar.zst no CachyOS/Arch, AppImage
-   nos outros Linux), baixa com progresso, confere tamanho e
+   (LilHub-PC-Windows.zip no Windows, LilHub-PC-Linux.tar.gz
+   no Linux, nome exato e sem fallback), baixa com progresso,
+   confere tamanho e
    sha256 da API do GitHub e so abre o instalador depois de
    confirmacao nativa. O manifesto lil-hub-pc-update.json diz
    a versao do PC: sem ele nao da pra provar que e mais nova
@@ -484,15 +485,14 @@ function validAsset(a) {
     digest: digest ? digest[1].toLowerCase() : '' };
 }
 function pickInstaller(assets) {
-  const list = (assets || []).map(validAsset).filter(Boolean);
-  const by = re => list.find(a => re.test(a.name));
-  if (process.platform === 'win32')
-    return by(/Setup\.exe$/i) || by(/Windows.*\.zip$/i);
-  if (isArchLinux())
-    return by(/\.pkg\.tar\.zst$/i) || by(/\.AppImage$/i)
-      || by(/Linux.*\.tar\.gz$/i);
-  return by(/\.AppImage$/i) || by(/\.deb$/i)
-    || by(/Linux.*\.tar\.gz$/i);
+  /* Asset exato do sistema, sem fallback por semelhanca:
+     sem exatamente um arquivo com esse nome, nada baixa
+     (mesma regra do atualizador Android). */
+  const exact = process.platform === 'win32'
+    ? 'lilhub-pc-windows.zip' : 'lilhub-pc-linux.tar.gz';
+  const list = (assets || []).map(validAsset).filter(Boolean)
+    .filter(a => a.name.toLowerCase() === exact);
+  return list.length === 1 ? list[0] : null;
 }
 let updateCache = null;
 async function checkUpdate() {
