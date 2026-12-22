@@ -9,6 +9,11 @@
 //   wrangler secret put GOOGLE_CLIENT_SECRET   (o NOVO, rotacionado)
 //   wrangler secret put BROKER_KEY             (32+ caracteres aleatorios;
 //                                               menos que isso = 503)
+//   wrangler secret put GOOGLE_DESKTOP_CLIENT_SECRET
+//     (segredo do cliente Desktop "Lil Hub PC", capturado do
+//      console direto pro prompt do wrangler; so o endpoint
+//      POST /desktop/exchange usa. O Client ID Desktop e
+//      publico e fica em [vars] no wrangler.toml.)
 //
 // O app chama /device/start, mostra o codigo pra pessoa autorizar
 // em google.com/device e pergunta /device/poll ate receber o
@@ -17,12 +22,15 @@
 // "session", junto com a validade (exp) — sessao vencida ou adulterada
 // e recusada sem chamar o Google. So este servidor consegue abrir.
 //
-// Rate limit por IP: contador em memoria do isolate (sem KV) como
-// primeira barreira — ele zera quando o isolate recicla e nao e
-// compartilhado entre datacenters, entao NAO substitui a regra de
-// rate limiting do painel da Cloudflare (passo a passo exato no
-// README.md). Se os bindings START_LIMITER/POLL_LIMITER existirem
-// (ver wrangler.toml), eles sao consultados tambem.
+// Rate limit por IP em duas camadas com os mesmos limites
+// (start 10/min, poll 90/min, desktop 10/min): os bindings
+// oficiais START_LIMITER/POLL_LIMITER/DESKTOP_LIMITER da
+// Cloudflare (configurados no wrangler.toml; so valem em
+// producao depois de um `wrangler deploy` aprovado) e, como
+// reserva, o contador em memoria do isolate — ele zera quando
+// o isolate recicla e nao e compartilhado entre datacenters,
+// mas segura o abuso se o binding faltar ou falhar. O limite
+// oficial e aproximado e por localidade da Cloudflare.
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 const MAX_BODY = 4096;
@@ -81,23 +89,134 @@ async function open(env, sealed) {
     throw new Error('expired');
   return payload.d;
 }
-function json(obj, status) {
+function json(obj, status, extraHeaders) {
   return new Response(JSON.stringify(obj), {
     status: status || 200,
     headers: { 'Content-Type': 'application/json',
       'Cache-Control': 'no-store',
-      'X-Content-Type-Options': 'nosniff' },
+      'X-Content-Type-Options': 'nosniff',
+      ...(extraHeaders || {}) },
   });
 }
 async function form(url, fields) {
-  const r = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams(fields).toString(),
+  // Timeout curto: login nao pode pendurar esperando o Google.
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 10000);
+  try {
+    const r = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams(fields).toString(),
+      signal: ctrl.signal,
+    });
+    let body = {};
+    try { body = await r.json(); } catch (e) {}
+    return { status: r.status, body };
+  } catch (e) {
+    return { status: 0, body: {} };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// --- POST /desktop/exchange (login Google no PC) ---
+// O PC faz loopback + PKCE e manda {code, codeVerifier,
+// redirectUri, clientId}; a troca exige o segredo do cliente
+// Desktop, que so vive aqui como secret do Worker. Devolve
+// so {idToken}. Codigo, verifier, token e segredo nunca vao
+// pra log nem pra resposta de erro.
+function desktopClientId(env) {
+  return String(env.GOOGLE_DESKTOP_CLIENT_ID || '').trim();
+}
+function loopbackRedirect(value) {
+  if (typeof value !== 'string' || value.length > 512) return '';
+  let u;
+  try { u = new URL(value); } catch (e) { return ''; }
+  const host = u.hostname.replace(/^\[|\]$/g, '');
+  if (u.protocol !== 'http:'
+      || (host !== '127.0.0.1' && host !== 'localhost'
+        && host !== '::1')
+      || u.pathname !== '/oauth2callback'
+      || u.username || u.password || u.search || u.hash)
+    return '';
+  const port = Number(u.port);
+  if (!port || port < 1 || port > 65535) return '';
+  return u.toString();
+}
+// CORS restrito: o cliente legitimo e o processo principal do
+// Electron (sem Origin) ou origem loopback. Site qualquer no
+// navegador nao usa este endpoint como oraculo de troca.
+function desktopCors(req) {
+  const origin = req.headers.get('origin');
+  if (!origin) return { ok: true, headers: {} };
+  let allowed = origin === 'null';
+  if (!allowed) {
+    try {
+      const u = new URL(origin);
+      const host = u.hostname.replace(/^\[|\]$/g, '');
+      allowed = (u.protocol === 'http:' || u.protocol === 'https:')
+        && (host === '127.0.0.1' || host === 'localhost'
+          || host === '::1');
+    } catch (e) { allowed = false; }
+  }
+  if (!allowed) return { ok: false, headers: {} };
+  return { ok: true, headers: {
+    'Access-Control-Allow-Origin': origin,
+    'Vary': 'Origin',
+  } };
+}
+function jwtPayload(token) {
+  try {
+    const part = String(token).split('.')[1] || '';
+    return JSON.parse(dec.decode(unb64url(part)));
+  } catch (e) { return null; }
+}
+async function desktopExchange(req, env, ip) {
+  const cors = desktopCors(req);
+  if (!cors.ok) return json({ error: 'origin' }, 403);
+  const head = cors.headers;
+  if (!desktopClientId(env) || !env.GOOGLE_DESKTOP_CLIENT_SECRET)
+    return json({ error: 'not_configured' }, 503, head);
+  // Trocar codigo e raro (1 por login): 10/min por IP sobra.
+  if (await overLimit(env, 'DESKTOP_LIMITER', 'desktop', ip, 10))
+    return json({ error: 'rate_limited' }, 429, head);
+  const input = await readJson(req);
+  if (input === null)
+    return json({ error: 'bad_request' }, 400, head);
+  const code = typeof input.code === 'string' ? input.code : '';
+  const verifier = typeof input.codeVerifier === 'string'
+    ? input.codeVerifier : '';
+  const redirectUri = loopbackRedirect(input.redirectUri);
+  // So o cliente Desktop cadastrado; outro clientId nao troca
+  // codigo usando o segredo deste servidor.
+  if (!code || code.length > 1024 || /\s/.test(code)
+      || !/^[A-Za-z0-9\-._~]{43,128}$/.test(verifier)
+      || !redirectUri
+      || input.clientId !== desktopClientId(env)) {
+    console.log('desktop exchange recusado');
+    return json({ error: 'bad_request' }, 400, head);
+  }
+  const r = await form('https://oauth2.googleapis.com/token', {
+    client_id: desktopClientId(env),
+    client_secret: env.GOOGLE_DESKTOP_CLIENT_SECRET,
+    code,
+    code_verifier: verifier,
+    redirect_uri: redirectUri,
+    grant_type: 'authorization_code',
   });
-  let body = {};
-  try { body = await r.json(); } catch (e) {}
-  return { status: r.status, body };
+  const idToken = typeof r.body.id_token === 'string'
+    ? r.body.id_token : '';
+  const payload = idToken ? jwtPayload(idToken) : null;
+  if (r.status !== 200 || !idToken || !payload
+      || payload.aud !== desktopClientId(env)
+      || (payload.iss !== 'accounts.google.com'
+        && payload.iss !== 'https://accounts.google.com')
+      || !payload.exp || payload.exp * 1000 < Date.now() - 60000) {
+    console.log('desktop exchange google recusou');
+    return json({ error: 'google' }, 502, head);
+  }
+  console.log('desktop exchange ok');
+  return json({ idToken }, 200, head);
 }
 
 // --- rate limit por IP (memoria do isolate, janela fixa de 1 min) ---
@@ -118,14 +237,19 @@ function rateLimited(bucket, ip, maxPerMinute) {
   return entry.count > maxPerMinute;
 }
 async function overLimit(env, bindingName, bucket, ip, maxPerMinute) {
-  // Binding oficial da Cloudflare, se configurado no wrangler.toml.
+  // Binding oficial da Cloudflare, se presente no ambiente
+  // (wrangler.toml ja configura os tres; producao so depois
+  // do deploy aprovado). A chave leva o nome da rota: mesmo
+  // se um namespace_id for reusado por engano, start/poll/
+  // desktop nao dividem o mesmo contador.
   const limiter = env[bindingName];
   if (limiter && typeof limiter.limit === 'function') {
     try {
-      const r = await limiter.limit({ key: ip });
+      const r = await limiter.limit({ key: bucket + ':' + ip });
       if (r && r.success === false) return true;
     } catch (e) { /* binding falhou: vale o contador em memoria */ }
   }
+  // Reserva (e segunda barreira): contador em memoria.
   return rateLimited(bucket, ip, maxPerMinute);
 }
 
@@ -149,11 +273,27 @@ async function readJson(req) {
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
+    const ip = req.headers.get('cf-connecting-ip') || 'unknown';
+    if (url.pathname === '/desktop/exchange') {
+      if (req.method === 'OPTIONS') {
+        const cors = desktopCors(req);
+        if (!cors.ok) return json({ error: 'origin' }, 403);
+        return new Response(null, { status: 204, headers: {
+          ...cors.headers,
+          'Access-Control-Allow-Methods': 'POST',
+          'Access-Control-Allow-Headers': 'Content-Type',
+          'Access-Control-Max-Age': '600',
+          'Cache-Control': 'no-store',
+        } });
+      }
+      if (req.method !== 'POST')
+        return json({ error: 'method' }, 405);
+      return desktopExchange(req, env, ip);
+    }
     if (req.method !== 'POST') return json({ error: 'method' }, 405);
     if (!env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET
         || !env.BROKER_KEY || String(env.BROKER_KEY).length < 32)
       return json({ error: 'not_configured' }, 503);
-    const ip = req.headers.get('cf-connecting-ip') || 'unknown';
 
     if (url.pathname === '/device/start') {
       // Comecar login e raro: 10/min por IP ja e folga pra casa toda.

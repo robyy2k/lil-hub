@@ -11,8 +11,11 @@ const { Ytm, parseSearchRow, parseRadioRow, parseClock,
   parseAlbumSearch, parseAlbumSearchRow,
   parseArtistPage, parseCollectionPage, parseDiscography } =
   require('./ytm');
+const { createSessionStore } = require('./session-store');
+const LilBackup = require('./backup');
 const SS = require('./skip');
 const R = require('./reco');
+const F = require('./features');
 
 const S = v => ({ t: 's', v: typeof v === 'string' ? v : JSON.stringify(v) });
 const L = v => ({ t: 'l', v });
@@ -172,7 +175,7 @@ assert.deepStrictEqual(JSON.parse(m.lilhub_key_at.v),
 // URLs do main: privado/loopback literal fora, https-only e
 // hosts do atualizador; anti-downgrade do PC
 assert.ok(isPrivateHost('127.0.0.1') && isPrivateHost('10.0.0.5')
-  && isPrivateHost('192.168.1.14') && isPrivateHost('172.16.0.1')
+  && isPrivateHost('192.168.1.50') && isPrivateHost('172.16.0.1')
   && isPrivateHost('169.254.1.1') && isPrivateHost('localhost')
   && isPrivateHost('::1') && isPrivateHost('fe80::1')
   && isPrivateHost('fd00::1') && isPrivateHost('::ffff:127.0.0.1'));
@@ -613,5 +616,1961 @@ assert.deepStrictEqual(restored.map(s => s.id),
         updatedAt: 100 }]) }, true);
   assert.strictEqual(
     JSON.parse(mAvatar.taste_profiles_v2.v)[0].avatar, 'preset:goat');
+  // rolagem do Lil Cine (20/12): nunca voltar pro inicio sozinho
+  // e categorias/fileiras sem pilula pra arrastar embaixo
+  {
+    const fs = require('fs');
+    const appJs = fs.readFileSync(__dirname + '/app.js', 'utf8');
+    const css = fs.readFileSync(__dirname + '/style.css', 'utf8');
+    const extract = name => {
+      const m = appJs.match(new RegExp(
+        'function ' + name + '\\([\\s\\S]*?\\n}\\n'));
+      assert.ok(m, 'funcao ' + name + ' existe');
+      return eval('(' + m[0] + ')');
+    };
+    const involuntary = extract('scrollJumpIsInvoluntary');
+    // salto brusco pro topo sem a pessoa rolar: involuntario
+    assert.strictEqual(
+      involuntary(3000, 0, 100000, 0, false), true);
+    // pessoa rolando pra cima agora: nunca barrar
+    assert.strictEqual(
+      involuntary(3000, 0, 100000, 99500, false), false);
+    // troca de tela pedida: topo e o certo
+    assert.strictEqual(
+      involuntary(3000, 0, 100000, 0, true), false);
+    // posicao rasa ou destino que nao e o topo: nao e salto
+    assert.strictEqual(involuntary(300, 0, 100000, 0, false), false);
+    assert.strictEqual(
+      involuntary(3000, 1200, 100000, 0, false), false);
+    const can = extract('hscrollCan');
+    assert.deepStrictEqual(can(0, 918, 557),
+      { left: false, right: true });
+    assert.deepStrictEqual(can(361, 918, 557),
+      { left: true, right: false });
+    assert.deepStrictEqual(can(0, 500, 557),
+      { left: false, right: false });
+    // destaque de altura fixa, sem min-height inline variavel
+    assert.ok(/\.hero \{[^}]*height: 352px/.test(css));
+    assert.ok(!appJs.includes('style="min-height:300px"'));
+    // destaque nao redesenha fora da vista nem com foco dentro
+    assert.ok(appJs.includes('box.offsetTop + box.offsetHeight'));
+    assert.ok(appJs.includes('box.contains(document.activeElement)'));
+    // refresh interno preserva; menu novo vai pro topo
+    assert.ok(appJs.includes("setView(view, { preserve: true })"));
+    assert.ok(appJs.includes('rerenderPreservingScroll'));
+    assert.ok(appJs.includes('bindViewScrollGuard'));
+    // sem pilula: barra lateral some, setas/roda/arrastar/teclado
+    assert.ok(css.includes('.hscroll::-webkit-scrollbar'));
+    assert.ok(/\.hscroll::-webkit-scrollbar \{ display: none/.test(css));
+    assert.ok(!css.includes('.row-arrows'));
+    assert.ok(appJs.includes('hscrollArrowsHtml'));
+    // rodinha NAO rola fileira pro lado (21/12): wheel so no
+    // guarda de rolagem vertical da pagina
+    const bindH = appJs.slice(
+      appJs.indexOf('function bindHScroll'),
+      appJs.indexOf('function bindViewScrollGuard'));
+    assert.ok(!bindH.includes("'wheel'"),
+      'bindHScroll sem wheel lateral');
+    assert.ok(bindH.includes('ArrowLeft'));
+    assert.ok(appJs.includes("addEventListener('wheel'"),
+      'guarda vertical mantem wheel passivo');
+    assert.ok(appJs.includes("addEventListener('pointermove'"));
+    assert.ok(appJs.includes("'ArrowLeft'"));
+    // categorias intactas, lupa no canto fora da fileira
+    ['4K', 'Dorama', 'Anime', 'Terror', 'Comédia', 'Ação',
+     'Romance', 'Suspense', 'Drama', 'Animação'].forEach(c =>
+      assert.ok(appJs.includes("'" + c + "'"), 'categoria ' + c));
+    assert.ok(appJs.includes('chips cine-cats hscroll'));
+  }
+
+  // Connect v2: v1 vira sessao/fila do perfil, gate, corrida,
+  // merge preservando outro perfil, heartbeat nao volta claim
+  const CN = require('./connect');
+  const CT = 1000000;
+  const csong = { id: 'x1', title: 'X', artist: 'A' };
+  const cdoc = CN.parseDoc(
+    { v: 1, device: 'cel-1', kind: 'android', song: csong,
+      posMs: 30000, durMs: 200000, playing: true,
+      profile: 'perfil1', updatedAt: CT, seq: 3 },
+    { songs: [csong], index: 0, at: CT, device: 'cel-1' });
+  assert.strictEqual(
+    cdoc.now.sessions.perfil1.activeDeviceId, 'cel-1');
+  assert.strictEqual(cdoc.queue.byProfile.perfil1.songs.length, 1);
+  assert.strictEqual(CN.gateDecision({ nowDoc: cdoc.now,
+    profileId: 'perfil1', myDeviceId: 'pc-1',
+    nowMs: CT + 5000 }).action, 'dialog');
+  assert.strictEqual(CN.gateDecision({ nowDoc: cdoc.now,
+    profileId: 'perfil2', myDeviceId: 'pc-1',
+    nowMs: CT + 5000 }).action, 'play');
+  assert.strictEqual(CN.gateDecision({ nowDoc: cdoc.now,
+    profileId: 'perfil1', myDeviceId: 'pc-1',
+    nowMs: CT + 21000 }).action, 'play');
+  const cclaim = CN.claimSession(cdoc.now.sessions.perfil1, {
+    profileId: 'perfil1', deviceId: 'pc-1', deviceName: 'PC',
+    platform: 'pc', nowMs: CT + 5000, seq: 1 });
+  assert.strictEqual(cclaim.posMs, 35000);
+  const cmerged = CN.mergeWrite(cdoc, {
+    device: { deviceId: 'pc-1', deviceName: 'PC',
+      platform: 'pc', profileId: 'perfil1',
+      lastSeen: CT + 5000, isPlaying: true },
+    session: cclaim,
+  }, CT + 5000);
+  const chb = CN.mergeWrite(cmerged, {
+    session: Object.assign({}, cdoc.now.sessions.perfil1,
+      { updatedAt: CT + 6000 }),
+    heartbeat: true,
+  }, CT + 6000);
+  assert.strictEqual(chb.skippedSession, true);
+  assert.strictEqual(
+    chb.now.sessions.perfil1.activeDeviceId, 'pc-1');
+  // fonte unica: next pre-carregado faz teardown do anterior
+  const mkEl = () => ({ paused: true, src: '', dataset: {},
+    pause() { this.paused = true; },
+    removeAttribute() { this.src = ''; }, load() {} });
+  const els = [mkEl(), mkEl()];
+  const pb = CN.createPlayback({ elements: els, log: () => {} });
+  let begun = pb.begin(false);
+  begun.el.src = 'a'; begun.el.paused = false;
+  els[1].dataset.preloadedFor = 's2'; els[1].src = 'b';
+  begun = pb.begin(true);
+  assert.strictEqual(els[0].paused, true);
+  assert.strictEqual(els[0].src, '');
+  assert.strictEqual(begun.el, els[1]);
+  assert.strictEqual(
+    pb.tryAdvance('manual', null, 1000), true);
+  assert.strictEqual(
+    pb.tryAdvance('ended', begun.seq, 1200), false);
+
+
+  // Continuar: 1 card por obra, updatedAt mais recente vence,
+  // titulo romaji x pt-BR da mesma obra nao duplica
+  const MG = require('./merge');
+  const canon = t => /kusuriya/i.test(t || '')
+    ? 'Diários de uma Apotecária' : t;
+  const cont = MG.dedupeContinue([
+    { id: 'ttK', title: 'Kusuriya no Hitorigoto',
+      season: 1, episode: 1, pos: 960, dur: 1440,
+      profile: 'perfil1', updatedAt: 1000 },
+    { id: 'ttK', title: 'Diários de uma Apotecária',
+      season: 1, episode: 1, pos: 1020, dur: 1440,
+      profile: 'perfil1', updatedAt: 2000 },
+    { id: 'ttK', title: 'Diários de uma Apotecária',
+      season: 1, episode: 1, pos: 500, dur: 1440,
+      profile: 'perfil2', updatedAt: 3000 },
+  ], canon);
+  assert.strictEqual(cont.length, 2, 'obra+perfil unicos');
+  assert.strictEqual(cont[0].profile, 'perfil2');
+  assert.strictEqual(cont[1].pos, 1020, 'mais recente vence');
+  const contMerged = MG.mergeData(
+    { cine_continue: S([{ id: 'a1', title: 'Kusuriya',
+        season: 1, episode: 1, pos: 960, updatedAt: 1000 }]) },
+    { cine_continue: S([{ id: 'a1',
+        title: 'Diários de uma Apotecária', season: 1,
+        episode: 1, pos: 1020, updatedAt: 2000 }]) }, true);
+  assert.strictEqual(
+    JSON.parse(contMerged.cine_continue.v).length, 1);
+
+  // Connect comandos: schema, dedupe, expiracao, volume, fila,
+  // heartbeat do ativo nao apaga comando pendente
+  const cmd = CN.buildCommand({
+    originDeviceId: 'pc-1', targetDeviceId: 'cel-1',
+    profileId: 'perfil1', type: 'seek',
+    payload: { posMs: 45000 }, nowMs: CT });
+  assert.ok(cmd.commandId && cmd.expiresAt > cmd.createdAt);
+  const vOpts = { profileId: 'perfil1',
+    myDeviceId: 'cel-1', nowMs: CT + 1000,
+    seen: new Set(), lastCommandId: '' };
+  assert.strictEqual(
+    CN.validateCommand(cmd, vOpts).ok, true);
+  assert.strictEqual(CN.validateCommand(cmd,
+    Object.assign({}, vOpts,
+      { seen: new Set([cmd.commandId]) })).reason,
+    'duplicate');
+  assert.strictEqual(CN.validateCommand(cmd,
+    Object.assign({}, vOpts,
+      { lastCommandId: cmd.commandId })).reason,
+    'duplicate');
+  assert.strictEqual(CN.validateCommand(cmd,
+    Object.assign({}, vOpts, { profileId: 'perfil2' }))
+    .reason, 'profile');
+  assert.strictEqual(CN.validateCommand(cmd,
+    Object.assign({}, vOpts, { myDeviceId: 'outro' }))
+    .reason, 'target');
+  assert.strictEqual(CN.validateCommand(cmd,
+    Object.assign({}, vOpts,
+      { nowMs: CT + CN.COMMAND_TTL_MS + 1 })).reason,
+    'expired');
+  assert.strictEqual(CN.volumeAfter(40, { delta: 15 }), 55);
+  assert.strictEqual(CN.volumeAfter(40, { level: 130 }), 100);
+  assert.strictEqual(CN.volumeAfter(40, { delta: -90 }), 0);
+  const qCmd = CN.applyQueueCommand(
+    [{ id: 'a' }, { id: 'b' }, { id: 'c' }], 0,
+    CN.buildCommand({ originDeviceId: 'pc-1',
+      targetDeviceId: 'cel-1', profileId: 'perfil1',
+      type: 'queueAdd',
+      payload: { song: { id: 'd' }, position: 'next' },
+      nowMs: CT }));
+  assert.deepStrictEqual(qCmd.queue.map(x => x.id),
+    ['a', 'd', 'b', 'c']);
+  const qRm = CN.applyQueueCommand(qCmd.queue, qCmd.index,
+    CN.buildCommand({ originDeviceId: 'pc-1',
+      targetDeviceId: 'cel-1', profileId: 'perfil1',
+      type: 'queueRemove',
+      payload: { index: 0, songId: 'a' }, nowMs: CT }));
+  assert.strictEqual(qRm.changed, false,
+    'nao remove a faixa atual');
+  // patch de comando sobre snapshot novo + heartbeat preserva
+  const cmdPc = CN.buildCommand({
+    originDeviceId: 'cel-1', targetDeviceId: 'pc-1',
+    profileId: 'perfil1', type: 'pause', payload: {},
+    nowMs: CT + 7000 });
+  const docCmd = CN.mergeWrite(cmerged,
+    { command: cmdPc }, CT + 7000);
+  assert.strictEqual(
+    docCmd.now.sessions.perfil1.command.commandId,
+    cmdPc.commandId);
+  assert.strictEqual(
+    docCmd.now.sessions.perfil1.activeDeviceId, 'pc-1',
+    'comando nao troca o ativo');
+  const docHb = CN.mergeWrite(docCmd, {
+    session: Object.assign({},
+      docCmd.now.sessions.perfil1,
+      { command: null, updatedAt: CT + 8000 }),
+    heartbeat: true,
+  }, CT + 8000);
+  assert.strictEqual(
+    docHb.now.sessions.perfil1.command.commandId,
+    cmdPc.commandId, 'heartbeat nao apaga comando pendente');
+  const docAck = CN.mergeWrite(docCmd, {
+    session: Object.assign({},
+      docCmd.now.sessions.perfil1,
+      { command: null, lastCommandId: cmdPc.commandId,
+        updatedAt: CT + 9000 }),
+    heartbeat: true,
+  }, CT + 9000);
+  assert.strictEqual(
+    docAck.now.sessions.perfil1.command, null,
+    'ack limpa o comando');
+  // Connect canonico unico + leitura legada das duas
+  // frentes: comando so em sessions[pid].command, volume
+  // 0..100, aliases/payloads antigos normalizados, dedupe
+  // dual-location, heartbeat preserva, ack limpa, expirado
+  // poda, escrita nunca volta pro commands[pid] legado.
+  const CT2 = CT + 100000;
+  const sessAndroid = {
+    profileId: 'perfil1', activeDeviceId: 'cel-1',
+    deviceName: 'Celular', platform: 'phone',
+    song: csong, posMs: 1000, durMs: 200000, playing: true,
+    released: false, updatedAt: CT2,
+    sessionUpdatedAt: CT2, seq: 1, commandId: 'claim-1',
+    volume: 0.65, lastCommandId: '', commandAckAt: 0,
+    command: null,
+  };
+  // sessao legada Android volume 0..1 vira 65; canonico 1%
+  // com volumeScale nao vira 100%
+  let docLeg = CN.parseDoc(
+    { v: 2, updatedAt: CT2,
+      sessions: { perfil1: sessAndroid }, devices: {} },
+    null);
+  assert.strictEqual(docLeg.now.sessions.perfil1.volume, 65);
+  assert.strictEqual(
+    docLeg.now.sessions.perfil1.volumeScale, 100);
+  docLeg = CN.parseDoc(
+    { v: 2, updatedAt: CT2, sessions: { perfil1:
+      Object.assign({}, sessAndroid,
+        { volume: 1, volumeScale: 100 }) }, devices: {} },
+    null);
+  assert.strictEqual(docLeg.now.sessions.perfil1.volume, 1);
+  // comando legado em now.commands[pid]: queuePlayNext +
+  // volume fracionario dobram pro canonico na sessao
+  const legacyCmd = {
+    commandId: 'leg-1', targetDeviceId: 'cel-1',
+    originDeviceId: 'pc-1', profileId: 'perfil1',
+    type: 'queuePlayNext',
+    payload: { song: { id: 'd', title: 'D' } },
+    createdAt: CT2 + 1000,
+  };
+  docLeg = CN.parseDoc(
+    { v: 2, updatedAt: CT2,
+      sessions: { perfil1: sessAndroid }, devices: {},
+      commands: { perfil1: legacyCmd } }, null);
+  assert.strictEqual(
+    docLeg.now.sessions.perfil1.command.type, 'queueAdd');
+  assert.strictEqual(
+    docLeg.now.sessions.perfil1.command.payload.position,
+    'next');
+  assert.strictEqual(
+    docLeg.now.sessions.perfil1.command.expiresAt,
+    CT2 + 1000 + CN.COMMAND_TTL_MS);
+  assert.ok(!docLeg.now.commands);
+  // dual-location mesmo commandId = um so; ackado some
+  const canonSame = CN.buildCommand({
+    commandId: 'leg-1', originDeviceId: 'pc-1',
+    targetDeviceId: 'cel-1', profileId: 'perfil1',
+    type: 'queueAdd',
+    payload: { song: { id: 'd' }, position: 'next' },
+    nowMs: CT2 + 1000 });
+  docLeg = CN.parseDoc(
+    { v: 2, updatedAt: CT2, sessions: { perfil1:
+        Object.assign({}, sessAndroid,
+          { command: canonSame }) },
+      devices: {}, commands: { perfil1: legacyCmd } },
+    null);
+  assert.strictEqual(
+    docLeg.now.sessions.perfil1.command.commandId, 'leg-1');
+  docLeg = CN.parseDoc(
+    { v: 2, updatedAt: CT2, sessions: { perfil1:
+        Object.assign({}, sessAndroid,
+          { command: canonSame, lastCommandId: 'leg-1',
+            commandAckAt: CT2 + 2000 }) },
+      devices: {}, commands: { perfil1: legacyCmd } },
+    null);
+  assert.strictEqual(docLeg.now.sessions.perfil1.command,
+    null, 'ackado nao ressuscita do legado');
+  // aliases/payloads Android -> canonico
+  const aliasCases = [
+    ['toggle', {}, 'toggle'],
+    ['infinity', { infinity: false }, 'infinity'],
+    ['queueClear', {}, 'queueClearUpcoming'],
+    ['queueShuffle', {}, 'queueShuffle'],
+    ['queue', { queue: { songs: [{ id: 'a' }], index: 0,
+      shuffle: true, repeat: 1 } }, 'queue'],
+    ['select', { songs: [{ id: 'a' }, { id: 'b' }],
+      index: 1 }, 'select'],
+    ['seek', { positionMs: 42000 }, 'seek'],
+    ['volume', { level: 0.65 }, 'volume'],
+    ['volume', { delta: 0.1 }, 'volume'],
+    ['previous', {}, 'prev'],
+  ];
+  aliasCases.forEach(([type, payload, want], i) => {
+    const c = CN.buildCommand({
+      originDeviceId: 'cel-1', targetDeviceId: 'pc-1',
+      profileId: 'perfil1', type, payload,
+      nowMs: CT2 + 3000 + i });
+    assert.ok(c, 'build ' + type);
+    assert.strictEqual(c.type, want, type);
+    assert.ok(c.expiresAt > c.createdAt);
+  });
+  assert.strictEqual(CN.buildCommand({
+    originDeviceId: 'cel-1', targetDeviceId: 'pc-1',
+    profileId: 'perfil1', type: 'infinity',
+    payload: { infinity: false }, nowMs: CT2,
+  }).payload.enabled, false);
+  assert.strictEqual(CN.buildCommand({
+    originDeviceId: 'cel-1', targetDeviceId: 'pc-1',
+    profileId: 'perfil1', type: 'seek',
+    payload: { positionMs: 42000 }, nowMs: CT2,
+  }).payload.posMs, 42000);
+  assert.strictEqual(CN.volumeAfter(40, { level: 0.65 }), 65);
+  assert.strictEqual(CN.volumeAfter(40, { level: 65 }), 65);
+  assert.strictEqual(CN.volumeAfter(40,
+    { level: 1, levelScale: 100 }), 1);
+  assert.strictEqual(CN.volumeAfter(40, { delta: 0.1 }), 50);
+  assert.strictEqual(CN.volumeAfter(40, { delta: 10 }), 50);
+  // fila: queue inteiro, select songs, playSong, shuffle,
+  // clearUpcoming e move index/to legado
+  const qWhole = CN.applyQueueCommand(
+    [{ id: 'a' }, { id: 'b' }], 0,
+    CN.buildCommand({ originDeviceId: 'cel-1',
+      targetDeviceId: 'pc-1', profileId: 'perfil1',
+      type: 'queue',
+      payload: { queue: { songs: [{ id: 'a' }, { id: 'c' },
+        { id: 'd' }], index: 0, shuffle: true,
+        repeat: 2 } }, nowMs: CT2 }));
+  assert.deepStrictEqual(qWhole.queue.map(x => x.id),
+    ['a', 'c', 'd']);
+  assert.strictEqual(qWhole.shuffle, true);
+  assert.strictEqual(qWhole.repeat, 2);
+  const qSelect = CN.applyQueueCommand(
+    [{ id: 'a' }], 0,
+    CN.buildCommand({ originDeviceId: 'cel-1',
+      targetDeviceId: 'pc-1', profileId: 'perfil1',
+      type: 'select',
+      payload: { songs: [{ id: 'x' }, { id: 'y' }],
+        index: 1, songId: 'y' }, nowMs: CT2 }));
+  assert.deepStrictEqual(qSelect.queue.map(x => x.id),
+    ['x', 'y']);
+  assert.strictEqual(qSelect.index, 1);
+  const qMoveLeg = CN.applyQueueCommand(
+    [{ id: 'a' }, { id: 'b' }, { id: 'c' }], 0,
+    { type: 'queueMove',
+      payload: { index: 2, to: 1, songId: 'c' } });
+  assert.deepStrictEqual(qMoveLeg.queue.map(x => x.id),
+    ['a', 'c', 'b']);
+  const qShuf = CN.applyQueueCommand(
+    [{ id: 'a' }, { id: 'm', manualQueue: true },
+     { id: 'b' }, { id: 'c' }], 0,
+    CN.buildCommand({ originDeviceId: 'cel-1',
+      targetDeviceId: 'pc-1', profileId: 'perfil1',
+      type: 'queueShuffle', payload: {}, nowMs: CT2 }));
+  assert.strictEqual(qShuf.queue[0].id, 'a');
+  assert.strictEqual(qShuf.queue[1].id, 'm');
+  assert.deepStrictEqual(
+    qShuf.queue.map(x => x.id).sort(), ['a', 'b', 'c', 'm']);
+  // heartbeat de outro perfil nao apaga pendente/ack/volume;
+  // ack limpa; expirado poda; escrita sem commands legado
+  const pendCmd = CN.buildCommand({
+    originDeviceId: 'pc-1', targetDeviceId: 'cel-1',
+    profileId: 'perfil1', type: 'volume',
+    payload: { level: 65 }, nowMs: CT2 + 5000 });
+  let docPend = CN.parseDoc(
+    { v: 2, updatedAt: CT2, sessions: {
+        perfil1: Object.assign({}, sessAndroid,
+          { volume: 65, volumeScale: 100,
+            command: pendCmd }),
+        perfil2: Object.assign({}, sessAndroid,
+          { profileId: 'perfil2', activeDeviceId: 'pc-9',
+            volume: 30, volumeScale: 100 }) },
+      devices: {}, commands: { perfil1: legacyCmd } },
+    null);
+  // legado mais velho nao sobrescreve canonico mais novo
+  assert.strictEqual(
+    docPend.now.sessions.perfil1.command.commandId,
+    pendCmd.commandId);
+  let mergedPend = CN.mergeWrite(docPend, {
+    device: { deviceId: 'pc-9', deviceName: 'PC',
+      platform: 'pc', profileId: 'perfil2',
+      lastSeen: CT2 + 6000, isPlaying: false },
+    session: Object.assign({},
+      docPend.now.sessions.perfil2,
+      { updatedAt: CT2 + 6000 }),
+    heartbeat: true,
+  }, CT2 + 6000);
+  assert.strictEqual(
+    mergedPend.now.sessions.perfil1.command.commandId,
+    pendCmd.commandId, 'heartbeat outro perfil preserva');
+  assert.strictEqual(mergedPend.now.sessions.perfil1.volume,
+    65);
+  assert.ok(!mergedPend.now.commands,
+    'escrita so canonica');
+  // heartbeat do ativo sem ack preserva pendente
+  mergedPend = CN.mergeWrite(mergedPend, {
+    session: Object.assign({},
+      mergedPend.now.sessions.perfil1,
+      { command: null, updatedAt: CT2 + 7000 }),
+    heartbeat: true,
+  }, CT2 + 7000);
+  assert.strictEqual(
+    mergedPend.now.sessions.perfil1.command.commandId,
+    pendCmd.commandId);
+  // ack limpa e fica
+  mergedPend = CN.mergeWrite(mergedPend, {
+    session: Object.assign({},
+      mergedPend.now.sessions.perfil1,
+      { command: null, lastCommandId: pendCmd.commandId,
+        commandAckAt: CT2 + 8000, updatedAt: CT2 + 8000 }),
+    heartbeat: true,
+  }, CT2 + 8000);
+  assert.strictEqual(mergedPend.now.sessions.perfil1.command,
+    null);
+  assert.strictEqual(
+    mergedPend.now.sessions.perfil1.lastCommandId,
+    pendCmd.commandId);
+  // expirado poda no merge
+  const expCmd = CN.buildCommand({
+    originDeviceId: 'pc-1', targetDeviceId: 'cel-1',
+    profileId: 'perfil1', type: 'pause', payload: {},
+    nowMs: CT2 + 9000 });
+  const docExp = CN.parseDoc(
+    { v: 2, updatedAt: CT2, sessions: { perfil1:
+        Object.assign({}, sessAndroid, { command: expCmd }) },
+      devices: {} }, null);
+  const mergedExp = CN.mergeWrite(docExp, {
+    device: { deviceId: 'pc-1', deviceName: 'PC',
+      platform: 'pc', profileId: 'perfil1',
+      lastSeen: CT2 + 9000 + CN.COMMAND_TTL_MS + 1,
+      isPlaying: false },
+  }, CT2 + 9000 + CN.COMMAND_TTL_MS + 1);
+  assert.strictEqual(mergedExp.now.sessions.perfil1.command,
+    null, 'expirado podado');
+
+  // invalidate troca de identidade mata os dois elementos
+  begun.el.src = 'z'; begun.el.paused = false;
+  pb.invalidate();
+  assert.strictEqual(begun.el.paused, true);
+  assert.strictEqual(begun.el.src, '');
+
+  // Foco de teclado: anel consistente, respiro nos containers
+  // com overflow, botoes de hover aparecem no foco
+  {
+    const fs2 = require('fs');
+    const css2 = fs2.readFileSync(
+      __dirname + '/style.css', 'utf8');
+    assert.ok(css2.includes('button:focus-visible'));
+    assert.ok(css2.includes('outline-offset: 2px'));
+    assert.ok(/\.chips\.cine-cats \{ padding: 6px/.test(css2));
+    assert.ok(css2.includes('.card-play:focus-visible'));
+    assert.ok(css2.includes('.mplay:focus-visible'));
+    assert.ok(css2.includes('.devices-btn.on'));
+  }
+
+  // Tela cheia minimalista + botoes vivos, seguidor, volume,
+  // saudacao e fluidez (frente PC): checagem estatica do
+  // renderer + logica pura extraida.
+  {
+    const fs3 = require('fs');
+    const app3 = fs3.readFileSync(
+      __dirname + '/app.js', 'utf8');
+    const css3 = fs3.readFileSync(
+      __dirname + '/style.css', 'utf8');
+    const html3 = fs3.readFileSync(
+      __dirname + '/index.html', 'utf8');
+    // modal acima da tela cheia (antes: mesmo z, atras no DOM)
+    assert.ok(/#modal \{ z-index: 80; \}/.test(css3));
+    assert.ok(html3.indexOf('id="modal"')
+      < html3.indexOf('id="nowplaying"'));
+    // fundo sem blur de tela cheia; camadas sem clique
+    assert.ok(!/#np-bg \{[^}]*blur/.test(css3));
+    assert.ok(/#np-shade \{[^}]*pointer-events: none/.test(css3));
+    assert.ok(/#np-bg \{[^}]*pointer-events: none/.test(css3));
+    // todos os controles da tela cheia religados
+    ['np-close', 'np-like', 'np-queue', 'np-playlist',
+     'np-onlyclips', 'np-dl', 'np-lyric', 'np-sound',
+     'np-sleep', 'np-shuffle', 'np-repeat', 'np-prev',
+     'np-next', 'np-play', 'np-devices'].forEach(id => {
+      assert.ok(app3.includes("$('#" + id + "').onclick"),
+        id + ' sem onclick');
+    });
+    assert.ok(app3.includes("$('#np-seek').oninput"));
+    assert.ok(app3.includes("mm.onclick")
+      && app3.includes("mc.onclick"), 'modo musica/clipe');
+    // duas colunas: esquerda capa/titulo/curtir, secundarias,
+    // seek, controles; letra protagonista a direita no DOM
+    // (ordem visual do seek/controles/tools via CSS order)
+    const npAll = app3.slice(app3.indexOf(
+      'function drawNowPlaying()'),
+      app3.indexOf('function setShuffleTo('));
+    const npFn = npAll.slice(npAll.indexOf('np.innerHTML'));
+    const order = ['np-left', 'np-cover', 'np-title', 'np-like',
+      'np-tools', 'np-devices', 'np-seekwrap', 'np-controls',
+      'np-lyrics']
+      .map(x => npFn.indexOf(x));
+    assert.ok(order.every((v, i) => v >= 0
+      && (i === 0 || v > order[i - 1])), 'ordem NP');
+    assert.ok(npAll.includes('npDrawnSig'),
+      'guarda anti-rebuild NP');
+    // seguidor: playing remoto + otimista nas 3 superficies
+    assert.ok(app3.includes("setPlayIcon($('#mb-play')"));
+    assert.ok(app3.includes("setPlayIcon($('#np-play')"));
+    assert.ok(app3.includes("setPlayIcon($('#side-play')"));
+    assert.ok(app3.includes("$('#side-play').onclick"));
+    assert.ok(app3.includes("'Pausado em '"));
+    const eff = app3.slice(app3.indexOf(
+      'function cnEffectivePlaying()'),
+      app3.indexOf('function cnFollowerPosMs()'));
+    assert.ok(eff.includes('cnOptimistic.playing')
+      && eff.includes('session.playing'));
+    // volume: coalescencia/envio/aplicado + heartbeat seguro
+    assert.ok(app3.includes('volume coalescido'));
+    assert.ok(app3.includes('volume enviado'));
+    assert.ok(app3.includes('volume aplicado'));
+    assert.ok(app3.includes('comando descartado'));
+    assert.ok(app3.includes('presenceOnly: !active, '
+      + 'heartbeat: true,'));
+    assert.ok(app3.includes('opts.presenceOnly '
+      + '|| opts.heartbeat'));
+    const volCmd = app3.slice(app3.indexOf(
+      "cmd.type === 'volume'"),
+      app3.indexOf("cmd.type === 'select'"));
+    assert.ok(!volCmd.includes('publish: true'),
+      'volume sem publish duplo');
+    // saudacao: faixas, isolamento e onde aparece
+    const greetFn = app3.slice(app3.indexOf(
+      'function greetingAt(hour)'),
+      app3.indexOf('function greeting()'));
+    const greetingAt = eval('(' + greetFn.replace(
+      'function greetingAt', 'function') + ')');
+    assert.strictEqual(greetingAt(4), 'Boa noite');
+    assert.strictEqual(greetingAt(5), 'Bom dia');
+    assert.strictEqual(greetingAt(11), 'Bom dia');
+    assert.strictEqual(greetingAt(12), 'Boa tarde');
+    assert.strictEqual(greetingAt(17), 'Boa tarde');
+    assert.strictEqual(greetingAt(18), 'Boa noite');
+    assert.strictEqual(greetingAt(23), 'Boa noite');
+    assert.ok(app3.includes("id.kind !== 'uid'"),
+      'convidado sem nome na saudacao');
+    assert.ok(app3.includes(
+      "homeGreetingHtml('O que vamos assistir hoje?')"));
+    assert.ok(app3.includes('O que vamos ouvir hoje?'));
+    // fluidez: throttle, tick sem reescrita, imgs
+    assert.ok(app3.includes('hscrollRaf'));
+    assert.ok(app3.includes('setTextIfChanged'));
+    assert.ok(app3.includes('setSeekIfChanged'));
+    assert.ok((app3.match(/decoding="async"/g) || []).length
+      >= 18, 'decoding async nas imgs');
+    assert.ok(css3.includes('.ep, .dl-row '
+      + '{ content-visibility: auto;'));
+  }
+
+
+  // Frentes 1-5 PC: Google loopback/pendencia, letra LRC,
+  // MPRIS payload e isolamento estrito de perfil.
+  {
+    const { Firebase } = require('./firebase');
+    const store = { v: null, get() { return this.v; },
+      set(x) { this.v = x; return true; } };
+    // Sem cliente Desktop/broker: pendente honesto.
+    let fb = new Firebase(
+      { apiKey: 'k', projectId: 'p' }, store);
+    assert.strictEqual(fb.googleReady(), false);
+    assert.strictEqual(fb.googlePendingReason(),
+      'desktop-client');
+    // Desktop + broker so de device: loopback NAO pronto,
+    // device flow continua pronto (nao quebra ao plugar ID).
+    fb = new Firebase({ apiKey: 'k', projectId: 'p',
+      googleDesktopClientId: 'd.apps.googleusercontent.com',
+      googleAuthBrokerUrl: 'https://login.exemplo.com' },
+      store);
+    assert.strictEqual(fb.googleLoopbackReady(), false);
+    assert.strictEqual(fb.googleReady(), true);
+    // Desktop + exchange publicado: loopback pronto.
+    fb = new Firebase({ apiKey: 'k', projectId: 'p',
+      googleDesktopClientId: 'd.apps.googleusercontent.com',
+      googleAuthBrokerUrl: 'https://login.exemplo.com',
+      googleDesktopExchange: true }, store);
+    assert.strictEqual(fb.googleLoopbackReady(), true);
+    // Letra: parser LRC extraido do renderer.
+    const fs4 = require('fs');
+    const app4 = fs4.readFileSync(
+      __dirname + '/app.js', 'utf8');
+    const parseFn = app4.slice(
+      app4.indexOf('function parseLrc('),
+      app4.indexOf('async function fetchLyrics('));
+    const parseLrc = eval('(' + parseFn.replace(
+      'function parseLrc', 'function') + ')');
+    const lrc = parseLrc('[offset:+500]\n'
+      + '[00:10.00][00:20.50]Refrão <00:10.20>um\n'
+      + '[00:05.25]Primeira\n[00:10.00]Refrão um\n'
+      + '[ti:Titulo]\n[00:30]   \n');
+    assert.deepStrictEqual(lrc.times, [4.75, 9.5, 20, 29.5]);
+    assert.deepStrictEqual(lrc.lines,
+      ['Primeira', 'Refrão um', 'Refrão um', '']);
+    assert.ok(app4.includes("'plain' : 'none'"));
+    assert.ok(app4.includes('Letra sem sincronia'));
+    assert.ok(app4.includes('data-lyr-t'));
+    assert.ok(app4.includes('effectivePosSec()'));
+    // MPRIS: payload puro + roundtrip D-Bus.
+    const MP = require('./mpris');
+    const md = MP.buildMetadata({ songId: 'abc',
+      title: 'T', artist: 'A', album: 'AL',
+      artUrl: 'https://i.ytimg.com/vi/abc/hq.jpg',
+      durationMs: 200000 });
+    assert.strictEqual(md['xesam:title'].value, 'T');
+    assert.deepStrictEqual(md['xesam:artist'].value, ['A']);
+    assert.strictEqual(md['xesam:album'].value, 'AL');
+    assert.strictEqual(md['mpris:length'].value, 200000000);
+    assert.ok(md['mpris:artUrl'].value.startsWith('https://'));
+    assert.strictEqual(MP.playbackStatus(
+      { songId: 'x', playing: true }), 'Playing');
+    assert.strictEqual(MP.playbackStatus(null), 'Stopped');
+    const props = MP.playerProperties({ songId: 'x',
+      title: 'T', artist: 'A', playing: false,
+      volume: 0.5 }, 61000000);
+    assert.strictEqual(props.Position.value, 61000000);
+    assert.strictEqual(props.CanPlay.value, true);
+    const wire = MP.encodeMessage(1, 7,
+      { path: MP.OBJECT_PATH,
+        interface: 'org.mpris.MediaPlayer2.Player',
+        member: 'Seek', destination: MP.BUS_NAME },
+      'x', [5000000]);
+    const back = MP.decodeMessage(wire);
+    assert.strictEqual(back.values[0], 5000000);
+    assert.strictEqual(back.fields.member, 'Seek');
+    const rt = MP.unmarshal('sa{sv}as', MP.marshal(
+      'sa{sv}as', ['org.mpris.MediaPlayer2.Player',
+        { PlaybackStatus: { sig: 's', value: 'Paused' },
+          Metadata: { sig: 'a{sv}', value: md } }, []]));
+    assert.strictEqual(rt[1].PlaybackStatus.value, 'Paused');
+    assert.strictEqual(
+      rt[1].Metadata.value['xesam:title'].value, 'T');
+    // Isolamento: sessao/comando/fila de B sob chave A nao
+    // viram B; gate ignora presenca de outro perfil.
+    const iso = CN.parseDoc({ v: 2, updatedAt: CT2,
+      sessions: { perfilA: Object.assign({}, sessAndroid,
+        { profileId: 'perfilB',
+          command: CN.buildCommand({
+            originDeviceId: 'pc-1', targetDeviceId: 'cel-1',
+            profileId: 'perfilB', type: 'pause',
+            payload: {}, nowMs: CT2 }) }) },
+      devices: { 'cel-1': { deviceId: 'cel-1',
+        deviceName: 'Celular', platform: 'phone',
+        profileId: 'perfilB', lastSeen: CT2,
+        isPlaying: true } } },
+      { v: 2, byProfile: { perfilA: {
+        songs: [{ id: 'a' }], index: 0,
+        profileId: 'perfilB', at: CT2 } } });
+    assert.strictEqual(
+      iso.now.sessions.perfilA.profileId, 'perfilA');
+    assert.strictEqual(iso.now.sessions.perfilA.command, null,
+      'comando de B nao entra na sessao A');
+    assert.strictEqual(iso.queue.byProfile.perfilA.profileId,
+      'perfilA');
+    assert.strictEqual(CN.gateDecision({ nowDoc: iso.now,
+      profileId: 'perfilA', myDeviceId: 'pc-1',
+      nowMs: CT2 }).action, 'play',
+      'presenca do perfil B nao bloqueia o A');
+    assert.ok(app4.includes('cnOnProfileSwitch'));
+    assert.ok(app4.includes('localState: true'));
+    assert.ok(app4.includes('cnReleaseProfile(prev)'));
+    assert.ok(app4.includes('cnOptimisticHere()'));
+  }
+
+  /* Bloco 1: diagnostico sanitizado, Watch Next, infantil/
+     PIN e legenda (logica pura de features.js). */
+  {
+    const dirty = 'falhou https://fonte.exemplo/x?token=abc '
+      + 'mail pessoa@exemplo.com Bearer segredo123 '
+      + 'token=outro /home/pessoa/arquivo';
+    const clean = F.sanitizeText(dirty);
+    assert.ok(!clean.includes('fonte.exemplo')
+      && !clean.includes('pessoa@')
+      && !clean.includes('segredo123')
+      && !clean.includes('outro')
+      && !clean.includes('/home/'), 'diagnostico mascara tudo');
+    const summary = F.diagText([{ title: 'Rede',
+      lines: ['Online: sim', dirty] }]);
+    assert.ok(summary.includes('Online: sim')
+      && !summary.includes('segredo123'));
+    const eps = { s1: [{ season: 1, episode: 1 },
+      { season: 1, episode: 2 }, { season: 2, episode: 1 }] };
+    const wn = (entry, extra) => F.watchNext([entry],
+      Object.assign({ profileId: 'p1', firstProfileId: 'p1',
+        episodesById: eps }, extra || {}))[0];
+    assert.strictEqual(wn({ id: 's1', type: 'series',
+      season: 1, episode: 1, pos: 960000, dur: 1000000,
+      profile: 'p1' }).episode, 2, 'concluido sugere proximo');
+    assert.strictEqual(wn({ id: 's1', type: 'series',
+      season: 1, episode: 2, pos: 940000, dur: 1000000,
+      profile: 'p1' }).season, 2, 'perto do fim sugere proximo');
+    assert.strictEqual(wn({ id: 's1', type: 'series',
+      season: 1, episode: 1, pos: 300000, dur: 1000000,
+      profile: 'p1' }).action, 'resume');
+    assert.strictEqual(wn({ id: 'm1', type: 'movie',
+      pos: 300000, dur: 1000000, profile: 'p1' }).action,
+      'resume', 'filme retoma');
+    assert.strictEqual(F.watchNext([{ id: 'm1', type: 'movie',
+      pos: 990000, dur: 1000000, profile: 'p1' }],
+      { profileId: 'p1', firstProfileId: 'p1' }).length, 0,
+      'filme concluido sai');
+    assert.strictEqual(F.watchNext([{ id: 's1', type: 'series',
+      season: 2, episode: 1, pos: 990000, dur: 1000000,
+      profile: 'p1' }], { profileId: 'p1',
+      firstProfileId: 'p1', episodesById: eps }).length, 0,
+      'serie sem proximo sai sem inventar');
+    assert.strictEqual(wn({ id: 'sX', type: 'series',
+      season: 1, episode: 1, pos: 990000, dur: 1000000,
+      profile: 'p1' }).reason, 'next-unknown',
+      'sem lista conhecida nao inventa proximo');
+    assert.strictEqual(F.watchNext([{ id: 's1', type: 'series',
+      season: 1, episode: 1, pos: 300000, dur: 1000000,
+      profile: 'outro' }], { profileId: 'p1',
+      firstProfileId: 'p1', episodesById: eps }).length, 0,
+      'outro perfil nao mistura');
+    assert.strictEqual(F.parseAgeRating('12 anos'), 12);
+    assert.strictEqual(F.parseAgeRating('Livre'), 0);
+    assert.strictEqual(F.parseAgeRating({ rated: 'TV-14' }), 14);
+    assert.ok(F.kidsAllowed({ genres: ['Animation', 'Family'] }, 12));
+    assert.ok(!F.kidsAllowed({ genres: ['Animation'] }, 12),
+      'animacao sozinha nao basta');
+    assert.ok(!F.kidsAllowed({ genres: ['Family', 'Horror'] }, 12));
+    assert.ok(!F.kidsAllowed({ ageRating: '16',
+      genres: ['Family'] }, 12), 'classificacao manda');
+    assert.ok(F.kidsAllowed({ ageRating: '10',
+      genres: ['Drama'] }, 12));
+    assert.ok(!F.kidsAllowed({ genres: [] }, 12),
+      'sem genero conhecido fica fora');
+    assert.strictEqual(F.kidsFilter(
+      [{ genres: ['Family'] }, { genres: ['Horror'] }],
+      { kids: true, kidsMaxAge: 12 }).length, 1);
+    assert.strictEqual(F.kidsFilter(
+      [{ genres: ['Horror'] }], { kids: false }).length, 1,
+      'adulto nao filtra');
+    assert.ok(F.validPin('1234') && F.validPin('123456'));
+    assert.ok(!F.validPin('123') && !F.validPin('12a4')
+      && !F.validPin('1234567'));
+    let pinState = { fails: 0, lockedUntil: 0 };
+    for (let i = 0; i < F.PIN_MAX_FAILS; i++)
+      pinState = F.pinAttempt(pinState, false, 1000);
+    assert.ok(pinState.locked
+      && pinState.lockedUntil === 1000 + F.PIN_LOCK_MS,
+      'PIN trava apos tentativas');
+    assert.ok(F.pinAttempt(pinState, true, 2000).locked,
+      'travado nao aceita nem PIN certo');
+    assert.deepStrictEqual(
+      F.pinAttempt({ fails: 3, lockedUntil: 0 }, true, 5000),
+      { fails: 0, lockedUntil: 0, locked: false,
+        remainingMs: 0 });
+    assert.deepStrictEqual(F.subStyle(null), F.SUB_DEFAULT);
+    assert.deepStrictEqual(F.subStyle(
+      { size: 999, color: 'red', bg: -5, line: 10 }),
+      { size: 170, color: '#ffffff', bg: 0, line: 55 },
+      'legenda fora da faixa cai no seguro');
+    /* fontes clicaveis so no detalhe de filme: serie nao
+       lista, espanhol nunca vira dublagem, URL nao aparece */
+    const srcs = [
+      { url: 'https://x.invalid/a?token=segredo', origin: 'King Cine',
+        label: 'Filme 1080p Dublado https://x.invalid/a?token=segredo',
+        dubbed: true, subbed: false },
+      { url: 'https://x.invalid/b', origin: 'LatinoFlix',
+        label: 'Pelicula Espanol Latino 720p',
+        dubbed: true, subbed: false },
+      { url: 'https://x.invalid/c', origin: 'Reserva',
+        label: 'Movie 2160p HDR Legendado',
+        dubbed: false, subbed: true },
+    ];
+    const rows = F.movieSourceRows('movie', srcs);
+    assert.deepStrictEqual(rows.map(r => r.index), [0, 2],
+      'espanhol fora da lista do filme');
+    assert.strictEqual(rows[0].lang, 'Dublado PT-BR');
+    assert.strictEqual(rows[0].quality, '1080p');
+    assert.strictEqual(rows[1].quality, '4K HDR');
+    assert.ok(!JSON.stringify(rows).includes('x.invalid')
+      && !JSON.stringify(rows).includes('segredo'),
+      'linha de fonte sem URL crua');
+    assert.deepStrictEqual(F.movieSourceRows('series', srcs), [],
+      'serie nao mostra fontes no detalhe');
+    assert.deepStrictEqual(F.movieSourceRows('movie', []), []);
+    /* tolerancia de seek: erro/stall pos-seek recupera na
+       mesma fonte; fora do seek ou esgotado, troca */
+    assert.strictEqual(F.seekErrorDecision(
+      { seekActive: false, msSinceSeek: 0, recoveries: 0 })
+      .action, 'failover');
+    assert.strictEqual(F.seekErrorDecision(
+      { seekActive: true, msSinceSeek: 1000, recoveries: 0 })
+      .action, 'recover');
+    assert.strictEqual(F.seekErrorDecision(
+      { seekActive: true, msSinceSeek: 1000,
+        recoveries: F.SEEK_MAX_RECOVERIES }).action, 'failover');
+    assert.strictEqual(F.seekErrorDecision(
+      { seekActive: true,
+        msSinceSeek: F.SEEK_TOLERANCE_MS + 1, recoveries: 0 })
+      .action, 'failover');
+    assert.strictEqual(F.seekStallDecision(
+      { seekActive: true, msSinceSeek: 1000 }).action, 'wait');
+    assert.strictEqual(F.seekStallDecision(
+      { seekActive: true,
+        msSinceSeek: F.SEEK_TOLERANCE_MS }).action, 'failover');
+    assert.strictEqual(F.seekStallDecision(
+      { seekActive: true, msSinceSeek: 99999, paused: true })
+      .action, 'clear');
+    assert.strictEqual(F.seekStallDecision(
+      { seekActive: false, msSinceSeek: 99999 }).action,
+      'watchdog');
+  }
+
+  /* Bloco 2: home por perfil, historico unificado, busca
+     universal e internet fraca (logica pura). */
+  {
+    const avail = ['hero', 'continue', 'shortcuts',
+      'personal', 'row:terror', 'mylist', 'discover'];
+    const def = F.resolveHomeLayout(null, avail, {});
+    assert.deepStrictEqual(def.order, avail,
+      'home padrao segue a ordem atual');
+    assert.deepStrictEqual(def.pinned,
+      ['music', 'tv', 'history', 'search']);
+    const custom = F.resolveHomeLayout(
+      { order: ['mylist', 'hero', 'row:terror', 'sumiu'],
+        hidden: ['personal', 'sumiu'],
+        pinned: ['tv', 'tv', 'settings', 'invalido'] },
+      avail, {});
+    assert.deepStrictEqual(custom.order.slice(0, 3),
+      ['mylist', 'hero', 'row:terror'],
+      'ordem guardada manda, desconhecido sai');
+    assert.ok(custom.order.includes('discover'),
+      'secao nova entra visivel no fim');
+    assert.deepStrictEqual(custom.hidden, ['personal']);
+    assert.ok(!custom.visible.includes('personal'));
+    assert.deepStrictEqual(custom.pinned, ['tv', 'settings']);
+    assert.deepStrictEqual(
+      F.moveHomeItem(['a', 'b', 'c'], 'b', -1),
+      ['b', 'a', 'c'], 'subir troca com o anterior');
+    assert.deepStrictEqual(
+      F.moveHomeItem(['a', 'b'], 'a', -1), ['a', 'b'],
+      'primeiro nao sobe alem do topo');
+    assert.deepStrictEqual(
+      F.toggleHomeHidden(['x'], 'x'), []);
+    assert.deepStrictEqual(
+      F.toggleHomePinned(['music'], 'tv', false),
+      ['music', 'tv']);
+    assert.deepStrictEqual(
+      F.toggleHomePinned([], 'settings', true), [],
+      'atalho de adulto nao fixa no infantil');
+    const kidsLayout = F.resolveHomeLayout(
+      { order: avail, hidden: [], pinned: ['settings', 'tv'] },
+      ['hero', 'continue', 'shortcuts',
+        'row:animacao', 'mylist'], { kids: true });
+    assert.deepStrictEqual(kidsLayout.pinned, ['tv'],
+      'infantil so atalho permitido');
+    assert.ok(!kidsLayout.order.includes('row:terror'),
+      'infantil so secao permitida');
+    /* Editar no infantil nao apaga o guardado do adulto. */
+    const merged = F.mergeHomeLayout(
+      { order: ['row:terror', 'hero'], hidden: ['row:terror'],
+        pinned: ['tv'] },
+      { order: ['hero', 'mylist'], hidden: [],
+        pinned: ['music'] },
+      ['hero', 'mylist']);
+    assert.ok(merged.order.includes('row:terror'));
+    assert.ok(merged.hidden.includes('row:terror'),
+      'oculto do outro modo preservado');
+    /* Restaurar padrao = sem layout guardado. */
+    assert.deepStrictEqual(
+      F.resolveHomeLayout(null, avail, {}).hidden, []);
+
+    const hist = F.unifiedHistory({
+      video: [
+        { id: 'm1', type: 'movie', title: 'Filme Um',
+          profile: 'p1', updatedAt: 300,
+          extra: 'Family' },
+        { id: 's1', type: 'series', title: 'Serie Um',
+          profile: 'p2', updatedAt: 400, season: 1,
+          episode: 2, extra: 'Drama' },
+        { id: 'm2', type: 'movie', title: 'Legado',
+          updatedAt: 100, extra: 'Comedy, Family' },
+      ],
+      music: [
+        { id: 'a1', title: 'Musica Um', artist: 'Artista',
+          profile: 'p1', at: 500 },
+        { id: 'a2', title: 'Musica Alheia', profile: 'p2',
+          at: 600 },
+        { id: 'a3', title: 'Musica Legada', at: 50 },
+      ],
+      tv: [
+        { name: 'Canal Kids', group: 'Infantil',
+          source: 'Fonte', at: 200 },
+        { name: 'Canal Filme', group: 'Filmes',
+          source: 'Fonte', at: 700 },
+      ],
+    }, { profile: { id: 'p1' }, profileId: 'p1',
+      firstProfileId: 'p1' });
+    assert.deepStrictEqual(hist.map(e => e.title),
+      ['Canal Filme', 'Musica Um', 'Filme Um', 'Canal Kids',
+        'Legado', 'Musica Legada'],
+      'historico junta e ordena, outro perfil fora');
+    assert.deepStrictEqual(
+      F.unifiedHistory({ video: [], music: hist
+        .filter(e => e.kind === 'music')
+        .map(e => e.ref), tv: [] },
+        { profileId: 'p2', firstProfileId: 'p1' })
+        .map(e => e.title), [],
+      'musica do p1 nao vaza pro p2');
+    assert.strictEqual(F.unifiedHistory({
+      video: [{ id: 'm1', type: 'movie', title: 'F',
+        profile: 'p1', extra: 'Family' }],
+      music: [{ id: 'a1', title: 'M', profile: 'p1' },
+        { id: 'a9', title: 'Legada' }],
+      tv: [{ name: 'K', group: 'Infantil', source: 'F' },
+        { name: 'A', group: 'Filmes', source: 'F' }],
+    }, { profile: { id: 'p1', kids: true, kidsMaxAge: 12 },
+      profileId: 'p1', firstProfileId: 'p1' }).length, 2,
+      'infantil: filme familia + TV kids, musica fora');
+    assert.deepStrictEqual(hist
+      .filter(e => e.kind === 'tv').length, 2);
+    const filtered = F.unifiedHistory({
+      video: [{ id: 'm1', type: 'movie',
+        title: 'Ação Total', profile: 'p1', extra: '' }],
+      music: [], tv: [],
+    }, { profileId: 'p1', firstProfileId: 'p1',
+      filter: 'movie', query: 'acao' });
+    assert.strictEqual(filtered.length, 1,
+      'filtro + busca rapida sem acento');
+    assert.strictEqual(F.unifiedHistory({
+      video: [{ id: 'm1', type: 'movie', title: 'F',
+        profile: 'p1' }], music: [], tv: [],
+    }, { profileId: 'p1', firstProfileId: 'p1',
+      filter: 'tv' }).length, 0, 'filtro de categoria');
+    const tvHist = F.recordTvHistory(
+      [{ name: 'Canal', group: 'Filmes', source: 'F',
+        at: 1 }],
+      { name: 'Canal', group: 'Filmes', source: 'F',
+        logo: 'https://img.exemplo/c.png',
+        url: 'https://fonte.exemplo/x?token=segredo' },
+      999);
+    assert.strictEqual(tvHist.length, 1,
+      'TV deduplica canal+fonte');
+    assert.ok(!JSON.stringify(tvHist).includes('segredo')
+      && !JSON.stringify(tvHist).includes('fonte.exemplo'),
+      'historico de TV sem URL de canal');
+
+    const grouped = F.groupUniversalResults({
+      movie: [
+        { id: 'tt1', type: 'movie', title: 'Um',
+          genres: ['Family'] },
+        { id: 'x1', imdbId: 'tt1', type: 'movie',
+          title: 'Um de novo', genres: ['Family'] },
+        { id: 'tt2', type: 'movie', title: 'Terror',
+          genres: ['Horror'] },
+      ],
+      series: [{ id: 'tt3', type: 'series', title: 'S',
+        genres: ['Animation', 'Family'] }],
+      music: [{ id: 'a1', title: 'M' }],
+      albums: [{ title: 'Album' }],
+      tv: [{ name: 'Kids', group: 'Infantil' },
+        { name: 'Filmes', group: 'Filmes' }],
+    }, { profile: { kids: true, kidsMaxAge: 12 } });
+    assert.deepStrictEqual(grouped.movie.map(x => x.id),
+      ['tt1'], 'busca dedupe + infantil no filme');
+    assert.strictEqual(grouped.series.length, 1);
+    assert.deepStrictEqual(grouped.music, [],
+      'musica sem classificacao fora no infantil');
+    assert.deepStrictEqual(grouped.albums, []);
+    assert.deepStrictEqual(grouped.tv.map(x => x.name),
+      ['Kids'], 'TV infantil so grupo permitido');
+    assert.ok(grouped.musicBlockedKids);
+    assert.ok(F.universalHasAny(grouped));
+    assert.ok(!F.universalHasAny(
+      F.groupUniversalResults({}, {})),
+      'busca vazia limpa');
+    const adultGrouped = F.groupUniversalResults({
+      music: [{ id: 'a1', title: 'M' }],
+      tv: [{ name: 'Filmes', group: 'Filmes' }],
+    }, { profile: { kids: false } });
+    assert.strictEqual(adultGrouped.music.length, 1);
+    assert.strictEqual(adultGrouped.tv.length, 1);
+
+    const weak = F.weakNetProfile(true);
+    const normal = F.weakNetProfile(false);
+    assert.ok(weak.concurrency < normal.concurrency);
+    assert.strictEqual(weak.preloadCategories, false);
+    assert.strictEqual(weak.prefetchNext, false);
+    assert.ok(weak.seekToleranceMs > normal.seekToleranceMs);
+    assert.ok(weak.stallMidMs > normal.stallMidMs);
+    assert.strictEqual(F.seekErrorDecision({
+      seekActive: true, msSinceSeek: 20000, recoveries: 0,
+      toleranceMs: weak.seekToleranceMs,
+      maxRecoveries: weak.seekRecoveries }).action,
+      'recover', 'fraca tolera mais no seek');
+    assert.strictEqual(F.seekErrorDecision({
+      seekActive: true, msSinceSeek: 20000, recoveries: 0 })
+      .action, 'failover', 'normal mantem a guarda antiga');
+    const ordered = F.weakSourceOrder([
+      { label: 'Filme 2160p Dublado', dubbed: true,
+        score: 130 },
+      { label: 'Filme 720p Dublado', dubbed: true,
+        score: 108 },
+      { label: 'Filme Dublado', dubbed: true, score: 100 },
+      { label: 'Filme 480p Legendado', dubbed: false,
+        score: 50 },
+    ]);
+    assert.deepStrictEqual(ordered.map(x => x.label), [
+      'Filme 720p Dublado', 'Filme Dublado',
+      'Filme 2160p Dublado', 'Filme 480p Legendado'],
+      'fraca: leve dublada primeiro, sem fingir rotulo');
+    assert.strictEqual(F.sourceHeight(
+      { label: 'x 1080p' }), 1080);
+    assert.strictEqual(F.sourceHeight({ label: 'x' }), 0);
+    const audio = F.weakAudioOrder([
+      { label: 'local/VISIONOS/251', itag: 251 },
+      { label: 'invidious-proxy/140' },
+      { label: 'local/VISIONOS/249', itag: 249 },
+      { label: 'local/IOS/139', itag: 139 },
+      { label: 'offline', direct: true },
+    ]);
+    assert.deepStrictEqual(audio.map(x => x.label), [
+      'offline', 'local/VISIONOS/249',
+      'local/VISIONOS/251', 'invidious-proxy/140',
+      'local/IOS/139'],
+      'audio leve dentro da mesma confianca');
+    assert.strictEqual(F.hlsCapLevel(
+      [{ height: 360 }, { height: 720 }, { height: 1080 }],
+      720), 1, 'teto HLS no nivel leve');
+    assert.strictEqual(F.hlsCapLevel(
+      [{ height: 1080 }, { height: 2160 }], 720), 0,
+      'sem nivel leve, o menor que existe');
+    assert.strictEqual(F.hlsCapLevel([], 720), -1);
+    /* Ligacao na tela (sem DOM): chaves isoladas e entradas
+       existem no app, sem blur novo no CSS. */
+    const fsB2 = require('fs');
+    const appB2 = fsB2.readFileSync(
+      __dirname + '/app.js', 'utf8');
+    const cssB2 = fsB2.readFileSync(
+      __dirname + '/style.css', 'utf8');
+    ['pc_home_layout_', 'pc_tv_history_', 'pc_weak_net_',
+      'renderUniversalSearch', 'renderHistory',
+      'homeEditorModal', 'weakSourceOrder',
+      'weakAudioOrder', 'recordTvHistory',
+      'Restaurar padrão'].forEach(needle =>
+        assert.ok(appB2.includes(needle),
+          'app liga ' + needle));
+    assert.ok(!cssB2.includes('backdrop-filter'),
+      'sem backdrop-filter pesado');
+  }
+
+    /* ---------- Bloco 3 + paridade infantil (PC) ---------- */
+    const kidsProf = { id: 'pk', kids: true, kidsMaxAge: 12 };
+    const adultProf = { id: 'pa', kids: false };
+    /* Selo/tema: adulto sem selo, infantil com selo. */
+    assert.strictEqual(F.profileChrome(adultProf).badge, '');
+    assert.strictEqual(F.profileChrome(adultProf).theme, '');
+    assert.strictEqual(F.profileChrome(kidsProf).badge,
+      'Infantil');
+    assert.strictEqual(F.profileChrome(kidsProf).theme,
+      'kids');
+    assert.strictEqual(F.profileChrome(null).kids, false);
+    /* Placeholder universal sem token literal. */
+    Object.values(F.SEARCH_PLACEHOLDERS).forEach(ph =>
+      assert.ok(!ph.includes('{') && !ph.includes('}'),
+        'placeholder limpo: ' + ph));
+    assert.ok(F.searchPlaceholder('universal')
+      .includes('música'));
+    /* Densidade infantil: pagina esparsa + fallback Familia
+       enche a fileira; adulto (Duna) e terror nao entram. */
+    const dune = { id: 'tt15239678', type: 'movie',
+      title: 'Duna: Parte Dois',
+      genres: ['Science Fiction', 'Adventure'],
+      ageRating: 'PG-13' };
+    const sparse = [dune,
+      { id: 'f1', type: 'movie', title: 'Familia 1',
+        genres: ['Animation', 'Family'] },
+      { id: 'h1', type: 'movie', title: 'Terror Familia',
+        genres: ['Family', 'Horror'] }];
+    const familyPage = Array.from({ length: 16 }, (_, i) => ({
+      id: 'fam' + i, type: 'movie', title: 'Familia ' + i,
+      genres: ['Family', 'Comedy'] }));
+    const dense = F.denseKidsItems(
+      [sparse, familyPage, familyPage], kidsProf, 18);
+    assert.ok(dense.length >= 12,
+      'fileira infantil densa: ' + dense.length);
+    assert.ok(!dense.some(x => x.id === dune.id),
+      'Duna fora do infantil');
+    assert.ok(!dense.some(x => x.id === 'h1'),
+      'denylist de genero continua');
+    assert.strictEqual(new Set(dense.map(x => x.id)).size,
+      dense.length, 'sem duplicar na agregacao');
+    const plan = F.kidsCatalogPlan('movie',
+      'genre=Animation', 0);
+    assert.ok(plan.some(x => x.spec === 'genre=Family'),
+      'plano cai pra Familia');
+    assert.ok(plan.filter(x =>
+      x.spec === 'genre=Animation').length >= 3,
+      'plano pagina a fileira');
+    /* Estatisticas: isolamento e infantil sem musica. */
+    let stats = F.statsRecord(null, { kind: 'movie',
+      seconds: 600, play: true, categories: ['Família'],
+      at: 1000 });
+    stats = F.statsRecord(stats, { kind: 'music',
+      seconds: 300, play: true, categories: ['Artista X'],
+      at: 2000 });
+    stats = F.statsRecord(stats, { kind: 'music',
+      seconds: 99999, kids: true, at: 3000 });
+    const sumAdult = F.statsSummary(stats, adultProf);
+    const sumKids = F.statsSummary(stats, kidsProf);
+    assert.strictEqual(sumAdult.totalSec, 900);
+    assert.strictEqual(sumKids.totalSec, 600,
+      'infantil nao ve tempo de musica');
+    assert.ok(!sumKids.categories.some(c =>
+      c.name === 'Artista X'));
+    assert.strictEqual(sumKids.categories[0].name, 'Família');
+    assert.strictEqual(F.statsRecord(null,
+      { kind: 'movie', seconds: 999999 }).byKind.movie.sec,
+      3600, 'teto por evento');
+    /* Compartilhar sanitizado: sem URL/token/e-mail/addon. */
+    const share1 = F.shareText({ kind: 'movie',
+      title: 'Filme https://fonte.exemplo/x?token=abc123',
+      year: '2024', genres: ['Drama'],
+      imdbId: 'tt1234567' });
+    assert.ok(!share1.includes('fonte.exemplo'));
+    assert.ok(!/token/i.test(share1));
+    assert.ok(share1.includes(
+      'https://www.imdb.com/title/tt1234567/'));
+    const share2 = F.shareText({ kind: 'music',
+      title: 'Musica', artist: 'a@b.com Artista',
+      album: 'Album' });
+    assert.ok(!share2.includes('@'));
+    assert.ok(!share2.includes('http'));
+    const share3 = F.shareText({ kind: 'collection',
+      name: 'Minha', items: [{ title: 'Um' },
+        { title: 'Dois https://x.y/z' }] });
+    assert.ok(share3.includes('Um') && !share3.includes('x.y'));
+    assert.strictEqual(F.shareText({ kind: 'movie',
+      title: 'X', imdbId: 'https://evil' }).includes('evil'),
+      false);
+    /* Colecoes CRUD + filtro infantil. */
+    let cols = F.collectionCreate([], 'Favoritos',
+      { profile: adultProf, id: 'c1', now: 10 });
+    assert.ok(cols.ok);
+    assert.strictEqual(F.collectionCreate(cols.list,
+      'favoritos', { profile: adultProf }).ok, false,
+      'nome duplicado fora');
+    cols = F.collectionAddItem(cols.list, 'c1',
+      { kind: 'movie', id: 'f1', title: 'Familia 1',
+        genres: ['Family'], image: 'https://img.exemplo/a.jpg',
+        url: 'https://fonte.exemplo/segredo' },
+      { profile: adultProf, now: 20 });
+    assert.ok(cols.ok);
+    assert.ok(!JSON.stringify(cols.list)
+      .includes('segredo'), 'colecao nao guarda URL de fonte');
+    assert.strictEqual(F.collectionAddItem(cols.list, 'c1',
+      { kind: 'movie', id: 'f1', title: 'Familia 1',
+        genres: ['Family'] },
+      { profile: adultProf }).error, 'duplicate');
+    cols = F.collectionAddItem(cols.list, 'c1',
+      { kind: 'music', id: 'm1', title: 'Musica 1',
+        artist: 'Artista' }, { profile: adultProf, now: 30 });
+    cols = F.collectionAddItem(cols.list, 'c1',
+      { kind: 'movie', id: dune.id, title: dune.title,
+        genres: dune.genres, ageRating: dune.ageRating },
+      { profile: adultProf, now: 40 });
+    const colsKids = F.cleanCollections(cols.list, kidsProf);
+    assert.deepStrictEqual(
+      colsKids[0].items.map(x => x.id), ['f1'],
+      'infantil so ve o permitido na colecao');
+    assert.strictEqual(F.collectionAddItem(cols.list, 'c1',
+      { kind: 'music', id: 'm2', title: 'Outra' },
+      { profile: kidsProf }).ok, false,
+      'musica nao entra em colecao no infantil');
+    const renamed = F.collectionRename(cols.list, 'c1',
+      'Pra rever', { profile: adultProf, now: 50 });
+    assert.ok(renamed.ok
+      && renamed.list[0].name === 'Pra rever');
+    const removed = F.collectionRemoveItem(renamed.list,
+      'c1', 'music', 'm1');
+    assert.ok(removed.ok && !removed.list[0].items
+      .some(x => x.id === 'm1'));
+    assert.strictEqual(F.collectionDelete(removed.list, 'c1',
+      { profile: adultProf }).list.length, 0);
+    /* Downloads por perfil + infantil + retomada. */
+    const dlMusic = [{ id: 'm1', title: 'M', state: 'done',
+        size: 100, profile: 'pa' },
+      { id: 'm2', title: 'Legada', state: 'done', size: 50 }];
+    const dlMovie = [{ id: 'f1', title: 'Familia',
+        type: 'movie', state: 'done', size: 200,
+        profile: 'pk', item: { extra: 'Family, Comedy' } },
+      { id: 'd1', title: 'Duna: Parte Dois', type: 'movie',
+        state: 'done', size: 900, profile: 'pa',
+        ageRating: 'PG-13',
+        item: { extra: 'Science Fiction, Adventure' } },
+      { id: 's1', title: 'Serie Familia', type: 'series',
+        state: 'paused', size: 0, profile: 'pk',
+        item: { extra: 'Family' } }];
+    assert.strictEqual(F.downloadVisible(dlMusic[0],
+      'music', kidsProf, 'pa'), false,
+      'musica de adulto nao vaza pro infantil');
+    assert.strictEqual(F.downloadVisible(dlMusic[1],
+      'music', adultProf, 'pa'), true,
+      'legado vale no primeiro perfil');
+    assert.strictEqual(F.downloadVisible(dlMusic[1],
+      'music', kidsProf, 'pa'), false);
+    assert.strictEqual(F.downloadVisible(dlMovie[1],
+      'movie', kidsProf, 'pa'), false,
+      'filme adulto baixado nao vaza pro infantil');
+    assert.strictEqual(F.downloadVisible(dlMovie[0],
+      'movie', kidsProf, 'pa'), true);
+    assert.strictEqual(F.downloadVisible(dlMovie[0],
+      'movie', adultProf, 'pa'), false,
+      'download do infantil nao aparece no adulto');
+    const dlSumKids = F.downloadsSummary(
+      { music: dlMusic, movie: dlMovie }, kidsProf, 'pa');
+    assert.strictEqual(dlSumKids.total, 2);
+    assert.strictEqual(dlSumKids.totalBytes, 200);
+    assert.strictEqual(dlSumKids.states.paused, 1);
+    const dlSumAdult = F.downloadsSummary(
+      { music: dlMusic, movie: dlMovie }, adultProf, 'pa');
+    assert.strictEqual(dlSumAdult.totalBytes, 1050);
+    assert.strictEqual(F.downloadResumePlan(500, 1000, 206),
+      'append');
+    assert.strictEqual(F.downloadResumePlan(500, 1000, 200),
+      'restart');
+    assert.strictEqual(F.downloadResumePlan(1000, 1000, 416),
+      'done');
+    /* Ligacao na tela/processo (sem DOM/Electron). */
+    const fsB3 = require('fs');
+    const readB3 = f => fsB3.readFileSync(
+      __dirname + '/' + f, 'utf8');
+    const appB3 = readB3('app.js');
+    const mainB3 = readB3('main.js');
+    const preB3 = readB3('preload.js');
+    const htmlB3 = readB3('index.html');
+    const cssB3 = readB3('style.css');
+    ['applyProfileChrome', 'clearStaleProfileUi',
+      'catalogDense', 'kidsCatalogPlan', 'pc_stats_',
+      'pc_collections_', 'statsTick', 'sharePayload',
+      'addToCollectionDialog', 'downloadPause',
+      'downloadResume', 'downloadCancel',
+      'downloadsSummary', 'searchPlaceholder']
+      .forEach(needle => assert.ok(appB3.includes(needle),
+        'app liga ' + needle));
+    ['pauseDownload', 'resumeDownload', 'cancelDownload',
+      'download-pause', 'Range'].forEach(needle =>
+        assert.ok(mainB3.includes(needle),
+          'main liga ' + needle));
+    ['downloadPause', 'downloadResume', 'downloadCancel']
+      .forEach(needle => assert.ok(preB3.includes(needle),
+        'preload liga ' + needle));
+    assert.ok(htmlB3.includes('id="kids-badge"'));
+    assert.ok(cssB3.includes('html[data-kids="1"]'));
+    assert.ok(!cssB3.includes('backdrop-filter'),
+      'sem backdrop-filter pesado');
+    [appB3, htmlB3, readB3('features.js')].forEach(text =>
+      assert.ok(!text.includes('{search}'),
+        'sem token literal de busca'));
+    const emojiRe = /[\u{1F000}-\u{1FAFF}]/u;
+    [appB3, mainB3, preB3, htmlB3, cssB3,
+      readB3('features.js')].forEach(text =>
+        assert.ok(!emojiRe.test(text), 'sem emoji novo'));
+
+
+    /* ---------- Bloco 4 (PC): EPG, temas, controle,
+       importacao de playlist ---------- */
+    const nowB4 = Date.parse('2026-12-21T20:00:00Z');
+    const chanKids = { name: 'Canal Kids', group: 'Infantil',
+      source: 'Teste', tvgId: 'kids.br' };
+    const chanAdult = { name: 'Canal Filmes',
+      group: 'Filmes', source: 'Teste', tvgId: 'filmes.br' };
+    const progsB4 = [
+      { title: 'Desenho da Tarde', start: nowB4 - 1800000,
+        stop: nowB4 + 1800000, rating: 'L',
+        genres: ['Infantil'] },
+      { title: 'Jornalzinho', start: nowB4 + 1800000,
+        stop: nowB4 + 3600000, rating: '10' },
+      { title: 'Filme de Terror', start: nowB4 + 3600000,
+        stop: nowB4 + 7200000, rating: '18',
+        genres: ['Terror'] },
+    ];
+    const epgNowB4 = F.epgForChannel(chanKids, progsB4,
+      nowB4, kidsProf);
+    assert.strictEqual(epgNowB4.state, 'now');
+    assert.strictEqual(epgNowB4.now.title, 'Desenho da Tarde');
+    assert.strictEqual(epgNowB4.next.title, 'Jornalzinho');
+    assert.ok(Math.abs(epgNowB4.progress - 0.5) < 0.01);
+    assert.ok(!JSON.stringify(epgNowB4)
+      .includes('Filme de Terror'),
+      'programa 18 nao aparece no infantil');
+    assert.strictEqual(F.epgForChannel(chanAdult, progsB4,
+      nowB4, kidsProf).state, 'blocked',
+      'canal fora de Infantil/Familia bloqueado');
+    assert.strictEqual(F.epgForChannel(chanAdult, [],
+      nowB4, adultProf).label, 'Sem programação desta fonte',
+      'fallback limpo sem EPG');
+    assert.strictEqual(F.epgForChannel(chanAdult,
+      [{ title: 'Depois', start: nowB4 + 3600000,
+         stop: nowB4 + 7200000 }], nowB4, adultProf).state,
+      'upcoming');
+    /* XMLTV com fuso, categoria e rating; canal nao pedido
+       fica fora e programa velho nao entra. */
+    const xmltvB4 = '<tv>'
+      + '<programme start="20261221193000 -0300" '
+      + 'stop="20261221210000 -0300" channel="kids.br">'
+      + '<title>Desenho &amp; Cia</title>'
+      + '<category>Infantil</category>'
+      + '<rating><value>L</value></rating></programme>'
+      + '<programme start="20261220080000 -0300" '
+      + 'stop="20261220090000 -0300" channel="kids.br">'
+      + '<title>Velho</title></programme>'
+      + '<programme start="20261221193000 -0300" '
+      + 'stop="20261221210000 -0300" channel="outro.br">'
+      + '<title>Outro</title></programme></tv>';
+    const guideB4 = F.parseXmltv(xmltvB4,
+      { channelIds: ['kids.br'],
+        nowMs: Date.parse('2026-12-21T23:00:00Z') });
+    assert.deepStrictEqual(Object.keys(guideB4), ['kids.br']);
+    assert.strictEqual(guideB4['kids.br'].length, 1);
+    assert.strictEqual(guideB4['kids.br'][0].title,
+      'Desenho & Cia');
+    assert.strictEqual(guideB4['kids.br'][0].start,
+      Date.parse('2026-12-21T22:30:00Z'));
+    /* Timeline estilo Pluto (episode aninhado). */
+    const plutoB4 = F.cleanPrograms([{
+      start: new Date(nowB4 - 600000).toISOString(),
+      stop: new Date(nowB4 + 1200000).toISOString(),
+      title: 'Serie X',
+      episode: { name: 'Ep 1', rating: 'TV-PG',
+        genre: 'Comedy' } }], nowB4);
+    assert.strictEqual(plutoB4[0].title, 'Serie X');
+    assert.strictEqual(plutoB4[0].rating, 'TV-PG');
+
+    /* Temas: escolha do perfil, legado semeia, infantil
+       manda por cima sem apagar a escolha. */
+    const themeAdult = F.resolveTheme(
+      { skin: 3, accent: 2, density: 'compact',
+        text: 'normal' }, { skin: 1, accent: 1 }, adultProf);
+    assert.strictEqual(themeAdult.effectiveSkin, '3');
+    assert.strictEqual(themeAdult.effectiveAccent, 2);
+    assert.strictEqual(themeAdult.effectiveDensity, 'compact');
+    const themeKids = F.resolveTheme(
+      { skin: 3, accent: 2, density: 'compact',
+        text: 'normal' }, null, kidsProf);
+    assert.strictEqual(themeKids.effectiveSkin, 'kids');
+    assert.strictEqual(themeKids.effectiveAccent, 'kids');
+    assert.strictEqual(themeKids.effectiveDensity,
+      'comfortable');
+    assert.strictEqual(themeKids.effectiveText, 'large');
+    assert.strictEqual(themeKids.skin, 3,
+      'escolha guardada nao e apagada pelo infantil');
+    assert.strictEqual(F.cleanTheme({ skin: 99, accent: -2,
+      density: 'x', text: 'y' }, { skin: 1, accent: 4 }).skin,
+      3, 'valor fora da faixa cai no teto');
+    assert.strictEqual(F.resolveTheme(null,
+      { skin: 2, accent: 5 }, adultProf).skin, 2,
+      'sem escolha do perfil, legado semeia');
+
+    /* Controle: isolamento de perfil e trava infantil. */
+    const safeSong = { id: 's1', title: 'Cantiga',
+      artist: 'Turma', genres: ['Infantil'],
+      explicit: false };
+    const adultSong = { id: 's2', title: 'Hit',
+      artist: 'Alguem', explicit: true };
+    const unknownSong = { id: 's3', title: 'Sem Sinal',
+      artist: 'Alguem' };
+    assert.strictEqual(F.kidsMusicAllowed(safeSong, kidsProf),
+      true);
+    assert.strictEqual(F.kidsMusicAllowed(adultSong, kidsProf),
+      false, 'explicita fora');
+    assert.strictEqual(
+      F.kidsMusicAllowed(unknownSong, kidsProf), false,
+      'sem sinal seguro fica fora');
+    assert.strictEqual(
+      F.kidsMusicAllowed(unknownSong, adultProf), true);
+    const ctxKids = { profile: kidsProf, profileId: 'pk',
+      current: safeSong, queue: [safeSong, adultSong],
+      index: 0 };
+    assert.strictEqual(F.remoteCommandDecision(
+      { type: 'pause', profileId: 'pk', payload: {} },
+      ctxKids).ok, true, 'pausar sempre pode');
+    assert.strictEqual(F.remoteCommandDecision(
+      { type: 'volume', profileId: 'pk',
+        payload: { level: 40 } }, ctxKids).ok, true);
+    assert.strictEqual(F.remoteCommandDecision(
+      { type: 'next', profileId: 'pk', payload: {} },
+      ctxKids).ok, false,
+      'pular pra faixa adulta bloqueado');
+    assert.strictEqual(F.remoteCommandDecision(
+      { type: 'playSong', profileId: 'pk',
+        payload: { song: safeSong, queue: [safeSong] } },
+      ctxKids).ok, true);
+    assert.strictEqual(F.remoteCommandDecision(
+      { type: 'queueAdd', profileId: 'pk',
+        payload: { song: unknownSong } }, ctxKids).ok, false);
+    assert.strictEqual(F.remoteCommandDecision(
+      { type: 'infinity', profileId: 'pk',
+        payload: { enabled: true } }, ctxKids).ok, false,
+      'radio infinita fora do infantil');
+    assert.strictEqual(F.remoteCommandDecision(
+      { type: 'pause', profileId: 'outro', payload: {} },
+      ctxKids).reason, 'profile',
+      'comando de outro perfil nao entra');
+    assert.strictEqual(F.remoteCommandDecision(
+      { type: 'apagarTudo', profileId: 'pk', payload: {} },
+      ctxKids).ok, false, 'tipo desconhecido nao aplica');
+    assert.strictEqual(F.remoteCommandDecision(
+      { type: 'next', profileId: 'pa', payload: {} },
+      { profile: adultProf, profileId: 'pa',
+        current: adultSong, queue: [adultSong], index: 0 })
+      .ok, true, 'adulto sem trava nova');
+
+    /* Link de playlist: so https publico dos dois
+       provedores; local/privado/credencial fora. */
+    const spId = '37i9dQZF1DXcBWIGoYBM5M';
+    assert.strictEqual(F.parsePlaylistLink(
+      'https://open.spotify.com/intl-pt/playlist/' + spId
+      + '?si=abc').ok, true);
+    assert.strictEqual(F.parsePlaylistLink(
+      'https://open.spotify.com/album/' + spId).kind,
+      'album');
+    assert.strictEqual(F.parsePlaylistLink(
+      'https://music.youtube.com/playlist?list=PLabcDEF123456')
+      .provider, 'youtube');
+    assert.strictEqual(F.parsePlaylistLink(
+      'https://www.youtube.com/watch?v=abcdefghijk'
+      + '&list=PLabcDEF123456').ok, true);
+    ['http://open.spotify.com/playlist/' + spId,
+     'https://open.spotify.com/track/' + spId,
+     'https://user:pass@open.spotify.com/playlist/' + spId,
+     'https://127.0.0.1/playlist/' + spId,
+     'https://192.168.0.10/playlist?list=PLabcDEF123456',
+     'https://localhost/playlist?list=PLabcDEF123456',
+     'https://www.youtube.com/playlist?list=WL',
+     'https://www.youtube.com/watch?v=abcdefghijk',
+     'spotify:playlist:' + spId,
+     'https://exemplo.com/playlist/' + spId,
+     'nao e link', '',
+    ].forEach(bad => assert.strictEqual(
+      F.parsePlaylistLink(bad).ok, false,
+      'link recusado: ' + bad.slice(0, 48)));
+    const planB4 = F.playlistFetchPlan(F.parsePlaylistLink(
+      'https://open.spotify.com/playlist/' + spId));
+    assert.strictEqual(planB4.url,
+      'https://open.spotify.com/embed/playlist/' + spId,
+      'busca so no endereco publico fixo');
+
+    /* Parsers publicos e manuais. */
+    const embedB4 = '<script id="__NEXT_DATA__">'
+      + JSON.stringify({ props: { pageProps: { state:
+        { data: { entity: { name: 'Minha Lista',
+          type: 'playlist', trackList: [
+            { title: 'Um', subtitle: 'Artista A',
+              duration: 201000, isExplicit: false },
+            { title: 'Dois', subtitle: 'Artista B',
+              duration: 180000, isExplicit: true },
+          ] } } } } } }) + '</script>';
+    const spotB4 = F.parseSpotifyEmbed(embedB4);
+    assert.strictEqual(spotB4.name, 'Minha Lista');
+    assert.strictEqual(spotB4.tracks.length, 2);
+    assert.strictEqual(spotB4.tracks[0].durationSec, 201);
+    assert.strictEqual(spotB4.tracks[1].explicit, true);
+    const feedB4 = F.parseYoutubeFeed('<feed>'
+      + '<title>Lista YT</title><entry>'
+      + '<yt:videoId>abcdefghijk</yt:videoId>'
+      + '<title>Um</title><author><name>Artista A - Topic'
+      + '</name></author></entry></feed>');
+    assert.strictEqual(feedB4.tracks[0].videoId,
+      'abcdefghijk');
+    assert.strictEqual(feedB4.tracks[0].artist, 'Artista A');
+    const csvB4 = F.parseManualTracks(
+      'artista;titulo;album\nA;Um;Disco\nA;Um;Disco\nB;Dois;');
+    assert.strictEqual(csvB4.format, 'csv');
+    assert.strictEqual(csvB4.tracks.length, 2);
+    assert.strictEqual(csvB4.duplicates, 1,
+      'dedupe artista+titulo');
+    const jsonB4 = F.parseManualTracks(JSON.stringify({
+      name: 'Do JSON', tracks: [
+        { track: { name: 'Tres',
+            artists: [{ name: 'C' }],
+            album: { name: 'Album C' }, explicit: false,
+            duration_ms: 190000 } }] }));
+    assert.strictEqual(jsonB4.name, 'Do JSON');
+    assert.strictEqual(jsonB4.tracks[0].artist, 'C');
+    assert.strictEqual(jsonB4.tracks[0].durationSec, 190);
+    const m3uB4 = F.parseManualTracks('#EXTM3U\n'
+      + '#EXTINF:200,A - Um\n'
+      + 'https://www.youtube.com/watch?v=abcdefghijk\n'
+      + '#EXTINF:-1,B - Dois\nhttps://exemplo.com/x.mp3\n');
+    assert.strictEqual(m3uB4.format, 'm3u');
+    assert.strictEqual(m3uB4.tracks[0].videoId,
+      'abcdefghijk');
+    assert.ok(!JSON.stringify(m3uB4).includes('exemplo.com'),
+      'URL da lista nao e guardada');
+    const linesB4 = F.parseManualTracks('A - Um\nB - Dois');
+    assert.strictEqual(linesB4.tracks.length, 2);
+    assert.strictEqual(F.parseManualTracks('{quebrado')
+      .format, 'json-invalid');
+
+    /* Casamento: exato entra, parecido demais nao. */
+    const candB4 = [
+      { id: 'v1', title: 'Um (Official Video)',
+        artist: 'A', duration: 202 },
+      { id: 'v2', title: 'Outra Coisa', artist: 'Z',
+        duration: 100 },
+    ];
+    assert.strictEqual(F.matchImportTrack(
+      { title: 'Um', artist: 'A', durationSec: 201 },
+      candB4).song.id, 'v1');
+    assert.strictEqual(F.matchImportTrack(
+      { title: 'Nao Existe', artist: 'Q' }, candB4), null,
+      'sem casamento seguro vira pendente');
+
+    /* Playlist importada: resumo, infantil sem titulo
+       bloqueado, reimportar atualiza sem duplicar. */
+    const builtB4 = F.buildImportedPlaylist({
+      name: 'Teste', profile: kidsProf, nowMs: nowB4,
+      source: { provider: 'spotify', kind: 'playlist',
+        id: spId },
+      entries: [
+        { track: { title: 'Cantiga', artist: 'Turma',
+            genres: ['Infantil'], explicit: false },
+          song: Object.assign({}, safeSong,
+            { image: 'https://i.ytimg.com/vi/s1/hq.jpg' }) },
+        { track: { title: 'Hit Adulto', artist: 'X',
+            explicit: true },
+          song: adultSong },
+        { track: { title: 'Cantiga Perdida',
+            artist: 'Turma', genres: ['Infantil'] },
+          song: null },
+      ] });
+    assert.deepStrictEqual(builtB4.summary,
+      { total: 3, imported: 1, pending: 1, blocked: 1,
+        duplicates: 0 });
+    assert.ok(!JSON.stringify(builtB4.playlist)
+      .includes('Hit Adulto'),
+      'bloqueada nao guarda nem o titulo no infantil');
+    const mergedB4 = F.mergeImportedPlaylist(
+      [builtB4.playlist],
+      Object.assign({}, builtB4.playlist,
+        { id: 'imp-nova', updatedAt: nowB4 + 1000 }));
+    assert.strictEqual(mergedB4.length, 1,
+      'mesmo link atualiza, nao duplica');
+    assert.strictEqual(mergedB4[0].id, builtB4.playlist.id);
+    const cleanImpKids = F.cleanImportedPlaylists(
+      [{ id: 'x', name: 'X', songs: [adultSong, safeSong],
+         pending: [{ title: 'Hit', artist: 'X',
+           explicit: true }] }], kidsProf);
+    assert.strictEqual(cleanImpKids[0].songs.length, 1);
+    assert.strictEqual(cleanImpKids[0].pending.length, 0,
+      'leitura no infantil filtra de novo');
+
+    /* Ligacao na tela/processo (sem DOM/Electron). */
+    const fsB4 = require('fs');
+    const readB4 = f => fsB4.readFileSync(
+      __dirname + '/' + f, 'utf8');
+    const appB4 = readB4('app.js');
+    const mainB4 = readB4('main.js');
+    const preB4 = readB4('preload.js');
+    const cssB4 = readB4('style.css');
+    ['pc_theme_', 'applyThemePc', 'saveThemePc',
+      'data-theme-kind', 'loadTvEpg', 'epgForChannelPc',
+      'tv-mode-grade', 'cnCommandAllowed',
+      'remoteCommandDecision', 'remoteStatusHtml',
+      'pc_imported_playlists_', 'importPlaylistModal',
+      'runPlaylistImport', 'parsePlaylistLink',
+      'kidsMusicAllowed'].forEach(needle =>
+        assert.ok(appB4.includes(needle),
+          'app liga ' + needle));
+    ['playlist-import-fetch', 'epg-guide-fetch',
+      'fetchPublicText', 'playlistFetchPlan'].forEach(
+        needle => assert.ok(mainB4.includes(needle),
+          'main liga ' + needle));
+    ['playlistImportFetch', 'epgGuideFetch'].forEach(
+      needle => assert.ok(preB4.includes(needle),
+        'preload liga ' + needle));
+    assert.ok(cssB4.includes('html[data-density="compact"]'));
+    assert.ok(cssB4.includes('html[data-textsize="large"]'));
+    assert.ok(!cssB4.includes('backdrop-filter'),
+      'sem blur pesado novo');
+    const emojiReB4 = /[\u{1F000}-\u{1FAFF}]/u;
+    [appB4, mainB4, preB4, cssB4,
+      readB4('features.js')].forEach(text =>
+        assert.ok(!emojiReB4.test(text), 'sem emoji novo'));
+
+
+    /* Seguranca etapa 1: sessao sem cofre nunca vai pro
+       disco em texto puro; legado em claro e apagado e
+       recusado; com cofre, so o cifrado fica no arquivo. */
+    {
+      const fsS = require('fs');
+      const osS = require('os');
+      const pathS = require('path');
+      const dirS = fsS.mkdtempSync(
+        pathS.join(osS.tmpdir(), 'lilhub-session-'));
+      const fileS = pathS.join(dirS, 'session.bin');
+      const secretS = { uid: 'u1', email: 'a@b.c',
+        refreshToken: 'refresh-secreto', idToken: 'id1' };
+      const noVault = { isEncryptionAvailable: () => false };
+      const storeMem = createSessionStore(
+        { file: fileS, safeStorage: noVault });
+      assert.strictEqual(storeMem.set(secretS), true);
+      assert.strictEqual(storeMem.get().refreshToken,
+        'refresh-secreto', 'sessao vive em memoria');
+      assert.ok(!fsS.existsSync(fileS),
+        'sem cofre, nada sensivel no disco');
+      assert.strictEqual(storeMem.status().storage,
+        'memory-only');
+      assert.ok(storeMem.status().warning
+        .includes('só enquanto o app estiver aberto'));
+      /* Reabrir sem cofre: sem sessao, entra de novo. */
+      const reopened = createSessionStore(
+        { file: fileS, safeStorage: noVault });
+      assert.strictEqual(reopened.get(), null);
+      /* Legado em texto puro: apagado, recusado, avisado. */
+      fsS.writeFileSync(fileS, JSON.stringify(secretS));
+      const legacy = createSessionStore(
+        { file: fileS, safeStorage: noVault });
+      assert.strictEqual(legacy.get(), null,
+        'legado em claro nunca e aceito');
+      assert.ok(!fsS.existsSync(fileS),
+        'legado em claro e apagado');
+      assert.strictEqual(legacy.status().warningCode,
+        'session-legacy-removed');
+      assert.ok(!legacy.status().warning
+        .includes('refresh-secreto'), 'aviso sem segredo');
+      /* Com cofre: arquivo so com cifrado, leitura volta. */
+      const vault = {
+        isEncryptionAvailable: () => true,
+        getSelectedStorageBackend: () => 'gnome_libsecret',
+        encryptString: t => Buffer.from(
+          'cifrado:' + Buffer.from(t).toString('base64')),
+        decryptString: raw => {
+          const text = raw.toString('utf8');
+          if (!text.startsWith('cifrado:'))
+            throw new Error('nao abre');
+          return Buffer.from(text.slice(8), 'base64')
+            .toString('utf8');
+        },
+      };
+      const storeVault = createSessionStore(
+        { file: fileS, safeStorage: vault });
+      storeVault.set(secretS);
+      const onDisk = fsS.readFileSync(fileS, 'utf8');
+      assert.ok(!onDisk.includes('refresh-secreto')
+        && !onDisk.includes('a@b.c'),
+        'disco so com sessao cifrada');
+      assert.strictEqual(storeVault.status().storage,
+        'encrypted');
+      const vaultReopen = createSessionStore(
+        { file: fileS, safeStorage: vault });
+      assert.strictEqual(vaultReopen.get().uid, 'u1');
+      /* Cofre fora do ar com arquivo cifrado: recusa sem
+         apagar (sessao volta quando o cofre voltar). */
+      const vaultDown = createSessionStore(
+        { file: fileS, safeStorage: noVault });
+      assert.strictEqual(vaultDown.get(), null);
+      assert.ok(fsS.existsSync(fileS),
+        'cifrado preservado com cofre fora do ar');
+      /* basic_text no Linux nao e cofre de verdade. */
+      const basicText = createSessionStore({ file: fileS,
+        platform: 'linux',
+        safeStorage: { isEncryptionAvailable: () => true,
+          getSelectedStorageBackend: () => 'basic_text',
+          encryptString: t => Buffer.from(t),
+          decryptString: raw => raw.toString('utf8') } });
+      assert.strictEqual(basicText.encryptionAvailable(),
+        false);
+      /* Windows nao consulta a funcao so-do-Linux. */
+      const windowsVault = createSessionStore({ file: fileS,
+        platform: 'win32',
+        safeStorage: { isEncryptionAvailable: () => true,
+          getSelectedStorageBackend: () => {
+            throw new Error('so linux');
+          },
+          encryptString: t => Buffer.from(t),
+          decryptString: raw => raw.toString('utf8') } });
+      assert.strictEqual(windowsVault.encryptionAvailable(),
+        true);
+      fsS.rmSync(dirS, { recursive: true, force: true });
+    }
+
+    /* Seguranca etapa 2: backup cifrado interoperavel com o
+       Android (envelope + AAD + bundle v2 exatos), senha
+       errada/corrupcao/AAD adulterado recusam sem aplicar,
+       fallback sem AAD so pro PC pre-lancamento e legado
+       legivel segue no caminho antigo. */
+    {
+      const nodeCrypto = require('crypto');
+      /* Canonico igual UpdateCore.canonicalJson, incl.
+         escapes e Double.toString do Java. */
+      assert.strictEqual(LilBackup.canonicalJson(
+        { b: 1, a: 'x\n"ç\u0001', c: [0.0001, 12345678.5,
+          1e16, -0, 1.5, true, null] }),
+        '{"a":"x\\n\\"ç\\u0001","b":1,"c":[1.0E-4,'
+        + '1.23456785E7,1.0E16,0,1.5,true,null]}');
+      const bundleData = {
+        liked: S([{ id: 'a', title: 'A' }]),
+        taste_profiles_v2: S([{ id: 'p1' }, { id: 'p2' }]),
+        playlists: S({ uma: [], outra: [] }),
+        jam_continue: S([{ id: 'm1' }]),
+        volume: { t: 'f', v: 0.0001 },
+        queue_updated_at: { t: 'l', v: 1234567890123 },
+      };
+      const plain = await LilBackup.buildBundle(bundleData, {
+        appVersion: '2.0.36', edition: 'pc',
+        exportedAt: 1766000000000,
+        downloadsNotIncludedMovies: 3,
+        downloadsNotIncludedSongs: 4 });
+      assert.deepStrictEqual(Object.keys(plain),
+        ['app', 'version', 'exportedAt', 'appVersion',
+          'edition', 'includesSecrets', 'counts', 'sha256',
+          'data']);
+      assert.strictEqual(plain.app, 'lilhub');
+      assert.strictEqual(plain.version, 2);
+      assert.strictEqual(plain.includesSecrets, false);
+      assert.deepStrictEqual(plain.counts, {
+        keys: 6, profiles: 2, liked: 1, playlists: 2,
+        continue: 1, addons: 0,
+        downloadsNotIncludedMovies: 3,
+        downloadsNotIncludedSongs: 4 });
+      assert.strictEqual(plain.sha256, nodeCrypto
+        .createHash('sha256').update(
+          LilBackup.canonicalJson(bundleData), 'utf8')
+        .digest('hex'));
+      const plainInfo = await LilBackup.parseBundle(plain);
+      assert.ok(plainInfo.valid && plainInfo.checksumOk
+        && !plainInfo.includesSecrets);
+      const env1 = await LilBackup.encryptBackup(
+        plain, 'senha-do-backup');
+      assert.deepStrictEqual(Object.keys(env1),
+        ['format', 'version', 'kdf', 'iterations', 'salt',
+          'iv', 'cipher', 'data']);
+      assert.strictEqual(env1.format,
+        'lilhub-backup-encrypted');
+      assert.strictEqual(env1.version, 1);
+      assert.strictEqual(env1.kdf, 'PBKDF2-HMAC-SHA256');
+      assert.strictEqual(env1.cipher, 'AES-256-GCM');
+      assert.strictEqual(env1.iterations, 600000);
+      assert.strictEqual(
+        Buffer.from(env1.salt, 'base64').length, 16);
+      assert.strictEqual(
+        Buffer.from(env1.iv, 'base64').length, 12);
+      assert.ok(!JSON.stringify(env1).includes('senha-do')
+        && !JSON.stringify(env1).includes('liked'),
+        'envelope nao vaza senha nem conteudo');
+      const env2 = await LilBackup.encryptBackup(
+        plain, 'senha-do-backup');
+      assert.notStrictEqual(env1.salt, env2.salt,
+        'sal novo a cada exportacao');
+      assert.notStrictEqual(env1.iv, env2.iv,
+        'IV novo a cada exportacao');
+      const opened = JSON.parse(await LilBackup
+        .decryptBackup(env1, 'senha-do-backup'));
+      assert.deepStrictEqual(opened, plain);
+      await assert.rejects(
+        () => LilBackup.decryptBackup(env1, 'senha-errada'),
+        e => e.message === LilBackup.GENERIC_ERROR);
+      const corrupt = Object.assign({}, env1, {
+        data: (env1.data[0] === 'A' ? 'B' : 'A')
+          + env1.data.slice(1) });
+      await assert.rejects(
+        () => LilBackup.decryptBackup(
+          corrupt, 'senha-do-backup'),
+        e => e.message === LilBackup.GENERIC_ERROR);
+      const weakKdf = Object.assign({}, env1,
+        { iterations: 1000 });
+      await assert.rejects(
+        () => LilBackup.decryptBackup(
+          weakKdf, 'senha-do-backup'),
+        e => e.message === LilBackup.GENERIC_ERROR);
+      assert.ok(LilBackup.isEncryptedBackup(env1));
+      assert.ok(!LilBackup.isEncryptedBackup(plain),
+        'legado legivel nao e envelope');
+
+      /* Vetor cruzado estilo Android, montado com Node cru
+         (PBKDF2 senha UTF-8 + AES-256-GCM + AAD exato do
+         BackupCryptoCore): abre no PC e o bundle interno
+         passa na regra do parseBackup. */
+      const rawEncrypt = (inner, password, iterations,
+          aadIterations) => {
+        const salt = Buffer.from(
+          '0123456789abcdef', 'utf8');
+        const iv = Buffer.from('0123456789ab', 'utf8');
+        const key = nodeCrypto.pbkdf2Sync(
+          Buffer.from(password, 'utf8'), salt, iterations,
+          32, 'sha256');
+        const cipher = nodeCrypto.createCipheriv(
+          'aes-256-gcm', key, iv);
+        if (aadIterations !== null)
+          cipher.setAAD(Buffer.from(
+            'lilhub-backup-encrypted|1|PBKDF2-HMAC-SHA256|'
+            + aadIterations + '|'
+            + salt.toString('base64') + '|'
+            + iv.toString('base64') + '|AES-256-GCM',
+            'utf8'));
+        const data = Buffer.concat([
+          cipher.update(JSON.stringify(inner), 'utf8'),
+          cipher.final(), cipher.getAuthTag()]);
+        return { format: 'lilhub-backup-encrypted',
+          version: 1, kdf: 'PBKDF2-HMAC-SHA256',
+          iterations, salt: salt.toString('base64'),
+          iv: iv.toString('base64'), cipher: 'AES-256-GCM',
+          data: data.toString('base64') };
+      };
+      const androidData = {
+        liked: S([{ id: 'b', title: 'B' }]),
+        rd_token: S('nao-pode-entrar'),
+      };
+      const androidBundle = {
+        app: 'lilhub', version: 2,
+        exportedAt: 1766000000000, appVersion: '2.37.55',
+        edition: 'tv', includesSecrets: true,
+        counts: { keys: 2, profiles: 1, liked: 1,
+          playlists: 0, continue: 0, addons: 1,
+          downloadsNotIncludedMovies: 0,
+          downloadsNotIncludedSongs: 0 },
+        sha256: nodeCrypto.createHash('sha256').update(
+          LilBackup.canonicalJson(androidData), 'utf8')
+          .digest('hex'),
+        data: androidData,
+      };
+      const androidEnv = rawEncrypt(androidBundle,
+        'senha-çã-do-backup', 600000, 600000);
+      const androidOpened = JSON.parse(await LilBackup
+        .decryptBackup(androidEnv, 'senha-çã-do-backup'));
+      assert.deepStrictEqual(androidOpened, androidBundle);
+      const androidInfo = await LilBackup
+        .parseBundle(androidOpened);
+      assert.ok(androidInfo.valid && androidInfo.checksumOk
+        && androidInfo.includesSecrets
+        && androidInfo.edition === 'tv');
+      /* Barreira intacta: segredo do bundle Android nao
+         entra na importacao do PC. */
+      assert.deepStrictEqual(Object.keys(sanitizeEntries(
+        androidInfo.data, { dropSecrets: true })), ['liked']);
+      await assert.rejects(
+        () => LilBackup.decryptBackup(
+          androidEnv, 'senha-errada'),
+        e => e.message === LilBackup.GENERIC_ERROR);
+      /* AAD adulterado (cifrado com AAD de outra iteracao):
+         nao abre com AAD nem no fallback sem AAD. */
+      const aadTampered = rawEncrypt(androidBundle,
+        'senha-çã-do-backup', 600000, 600001);
+      await assert.rejects(
+        () => LilBackup.decryptBackup(
+          aadTampered, 'senha-çã-do-backup'),
+        e => e.message === LilBackup.GENERIC_ERROR);
+      /* Metadado mexido no envelope Android (IV): recusa. */
+      const ivTampered = Object.assign({}, androidEnv, {
+        iv: Buffer.from('0123456789ac', 'utf8')
+          .toString('base64') });
+      await assert.rejects(
+        () => LilBackup.decryptBackup(
+          ivTampered, 'senha-çã-do-backup'),
+        e => e.message === LilBackup.GENERIC_ERROR);
+      /* sha256 interno errado: parseBundle recusa igual ao
+         parseBackup Android. */
+      const badSha = await LilBackup.parseBundle(
+        Object.assign({}, androidBundle,
+          { sha256: '0'.repeat(64) }));
+      assert.ok(!badSha.valid
+        && badSha.error === 'checksum');
+
+      /* Export PC abre com Node cru usando o AAD Android e
+         o inner e bundle v2 parseavel pela regra Android. */
+      {
+        const salt = Buffer.from(env1.salt, 'base64');
+        const iv = Buffer.from(env1.iv, 'base64');
+        const raw = Buffer.from(env1.data, 'base64');
+        const key = nodeCrypto.pbkdf2Sync(
+          Buffer.from('senha-do-backup', 'utf8'), salt,
+          env1.iterations, 32, 'sha256');
+        const decipher = nodeCrypto.createDecipheriv(
+          'aes-256-gcm', key, iv);
+        decipher.setAAD(Buffer.from(
+          'lilhub-backup-encrypted|1|PBKDF2-HMAC-SHA256|'
+          + env1.iterations + '|' + env1.salt + '|'
+          + env1.iv + '|AES-256-GCM', 'utf8'));
+        decipher.setAuthTag(raw.subarray(raw.length - 16));
+        const inner = JSON.parse(Buffer.concat([
+          decipher.update(raw.subarray(0, raw.length - 16)),
+          decipher.final()]).toString('utf8'));
+        assert.deepStrictEqual(inner, plain);
+        const info = await LilBackup.parseBundle(inner);
+        assert.ok(info.valid && info.checksumOk
+          && info.includesSecrets === false
+          && info.edition === 'pc');
+      }
+
+      /* Fallback documentado: envelope PC pre-lancamento sem
+         AAD, com inner antigo {app, version:2, data}, ainda
+         abre (tag valida sem AAD) e parseia sem checksum. */
+      const legacyInner = { app: 'lilhub', version: 2,
+        data: { liked: S([{ id: 'c', title: 'C' }]) } };
+      const legacyEnv = rawEncrypt(legacyInner,
+        'senha-do-backup', 100000, null);
+      const legacyOpened = JSON.parse(await LilBackup
+        .decryptBackup(legacyEnv, 'senha-do-backup'));
+      assert.deepStrictEqual(legacyOpened, legacyInner);
+      const legacyInfo = await LilBackup
+        .parseBundle(legacyOpened);
+      assert.ok(legacyInfo.valid
+        && !legacyInfo.checksumPresent);
+      await assert.rejects(
+        () => LilBackup.decryptBackup(
+          legacyEnv, 'senha-errada'),
+        e => e.message === LilBackup.GENERIC_ERROR);
+      /* Ligacao na tela: modais de senha, barreira igual. */
+      const fsBk = require('fs');
+      const appBk = fsBk.readFileSync(
+        __dirname + '/app.js', 'utf8');
+      ['backupExportModal', 'backupImportModal',
+        'lilhub-backup-cifrado.json', 'isEncryptedBackup',
+        'buildBundle', 'parseBundle',
+        'dropSecrets: true', 'sessionWarningHtml',
+        'maybeSessionWarningToast'].forEach(needle =>
+          assert.ok(appBk.includes(needle),
+            'app liga ' + needle));
+      const mainBk = fsBk.readFileSync(
+        __dirname + '/main.js', 'utf8');
+      assert.ok(mainBk.includes('createSessionStore'));
+      assert.ok(!mainBk.includes('Buffer.from(text)'),
+        'sem reserva em texto puro no main');
+    }
+
   console.log('test-pc: tudo certo');
 })().catch(e => { console.error(e); process.exit(1); });

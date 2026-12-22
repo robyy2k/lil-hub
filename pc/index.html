@@ -28,6 +28,13 @@
   </aside>
   <main id="main">
     <header id="top">
+      <span id="kids-badge" class="kids-badge hidden"
+        title="Perfil infantil ativo"></span>
+      <span id="weak-net-badge" class="weak-badge hidden"
+        title="Modo internet fraca ativo neste perfil">Internet fraca</span>
+      <button id="universal-open" class="universal-open"
+        title="Busca universal: filmes, séries, músicas e TV ao vivo"
+        aria-label="Busca universal"></button>
       <div id="sync-state" title="Sincronização da conta"></div>
     </header>
     <div id="search-pop" class="hidden">
@@ -50,9 +57,12 @@
   <div id="player-top">
     <button id="player-close" class="pbtn" title="Voltar"></button>
     <div id="player-title"></div>
+    <span id="player-weak" class="weak-badge hidden"
+      title="Modo internet fraca ativo neste perfil">Internet fraca</span>
     <select id="player-src" title="Fonte"></select>
   </div>
   <div id="player-msg"></div>
+  <div id="player-buffering" class="hidden" role="status"><span class="spin"></span>Carregando…</div>
   <button id="skip-intro" class="hidden">Pular abertura</button>
   <div id="next-ep" class="hidden"></div>
   <div id="player-bottom">
@@ -68,8 +78,8 @@
 <div id="nowplaying" class="overlay hidden"></div>
 
 <footer id="musicbar" class="hidden">
-  <img id="mb-cover" alt="">
-  <div id="mb-meta"><div id="mb-title"></div><div id="mb-artist"></div></div>
+  <img id="mb-cover" decoding="async" alt="">
+  <div id="mb-meta"><div id="mb-title"></div><div id="mb-artist"></div><div id="mb-remote" class="hidden"></div></div>
   <button id="mb-like" class="mbtn" title="Curtir"></button>
   <button id="mb-prev" class="mbtn" title="Anterior"></button>
   <button id="mb-play" class="mbtn big" title="Tocar/pausar"></button>
@@ -77,6 +87,7 @@
   <span id="mb-cur">0:00</span>
   <input id="mb-seek" type="range" min="0" max="1000" value="0">
   <span id="mb-dur">0:00</span>
+  <button id="mb-devices" class="mbtn devices-btn" title="Aparelhos" aria-label="Aparelhos"></button>
   <button id="mb-queue" class="mbtn" title="Fila"></button>
   <button id="mb-side" class="mbtn" title="Tocando agora"></button>
   <button id="mb-expand" class="mbtn" title="Tela cheia"></button>
@@ -91,7 +102,10 @@
 <script src="data.js"></script>
 <script src="skip.js"></script>
 <script src="merge.js"></script>
+<script src="backup.js"></script>
+<script src="features.js"></script>
 <script src="sync.js"></script>
+<script src="connect.js"></script>
 <script src="reco.js"></script>
 <script src="app.js"></script>
 </body>

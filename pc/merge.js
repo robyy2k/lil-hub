@@ -275,28 +275,81 @@
   function mergeKeyAt(local, remote) {
     return mergeFlatStamps(local, remote, 'lilhub_key_at');
   }
+  /* Continuar: UMA entrada por obra e perfil, a mais recente.
+     A chave antiga incluia titulo+temporada+episodio: a mesma
+     obra salva como "Kusuriya no Hitorigoto" num aparelho e
+     "Diarios de uma Apotecaria" noutro (mesmo id, T1:E1) virava
+     dois cards, e perfil vazio (legado) duplicava o perfil1.
+     Identidade da obra: id canonico OU titulo/origTitle
+     normalizado cruzado (canonTitle opcional mapeia alias
+     conhecido pra o nome oficial antes de comparar). */
+  const normTitleKey = t => String(t || '').toLowerCase()
+    .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9 ]/g, ' ').replace(/ +/g, ' ').trim();
+  function continueIdKey(id) {
+    let s = String(id || '').trim().toLowerCase();
+    s = s.replace(/^imdb:/, '');
+    return s;
+  }
+  const continueProfileKey = o =>
+    String((o && o.profile) || 'perfil1');
+  const continueTypeKey = o => {
+    const t = String((o && (o.type || o.kind2)) || '');
+    if (t === 'series' || t === 'movie') return t;
+    return (Number(o && o.episode) || 0) > 0 ? 'series' : 'movie';
+  };
+  function continueTitleKeys(o, canonTitle) {
+    const out = new Set();
+    [o && o.title, o && o.origTitle].forEach(t => {
+      if (!t) return;
+      const c = canonTitle ? canonTitle(t) : '';
+      const k = normTitleKey(c || t);
+      if (k) out.add(k);
+      const raw = normTitleKey(t);
+      if (raw) out.add(raw);
+    });
+    return out;
+  }
+  function sameContinueWork(a, b, canonTitle) {
+    if (!a || !b) return false;
+    if (continueProfileKey(a) !== continueProfileKey(b))
+      return false;
+    if (continueTypeKey(a) !== continueTypeKey(b)) return false;
+    const ia = continueIdKey(a.id), ib = continueIdKey(b.id);
+    if (ia && ib && ia === ib) return true;
+    const ta = continueTitleKeys(a, canonTitle);
+    const tb = continueTitleKeys(b, canonTitle);
+    for (const k of ta) if (tb.has(k)) return true;
+    return false;
+  }
+  function dedupeContinue(list, canonTitle, cap) {
+    const groups = [];
+    (Array.isArray(list) ? list : []).forEach(o => {
+      if (!o || typeof o !== 'object' || !o.id) return;
+      const g = groups.find(x =>
+        sameContinueWork(x.best, o, canonTitle)
+        || x.members.some(m =>
+          sameContinueWork(m, o, canonTitle)));
+      if (!g) { groups.push({ best: o, members: [o] }); return; }
+      g.members.push(o);
+      const cur = g.best;
+      if ((Number(o.updatedAt) || 0)
+            > (Number(cur.updatedAt) || 0)
+          || ((Number(o.updatedAt) || 0)
+              === (Number(cur.updatedAt) || 0)
+            && (Number(o.pos) || 0) > (Number(cur.pos) || 0)))
+        g.best = o;
+    });
+    return groups.map(g => g.best)
+      .sort((a, b) => (Number(b.updatedAt) || 0)
+        - (Number(a.updatedAt) || 0))
+      .slice(0, cap || 20);
+  }
   function mergeContinue(local, remote) {
     const la = entryJson(local, 'jam_continue', null);
     const ra = entryJson(remote, 'jam_continue', null);
     if (!Array.isArray(la) && !Array.isArray(ra)) return null;
-    const byKey = new Map();
-    [la, ra].forEach(arr => {
-      (arr || []).forEach(o => {
-        if (!o) return;
-        const k = [o.profile || '', o.id || '', o.title || '',
-          o.season || 0, o.episode || 0].join('|');
-        const old = byKey.get(k);
-        if (!old || (Number(o.updatedAt) || 0)
-              > (Number(old.updatedAt) || 0)
-            || ((Number(o.updatedAt) || 0)
-              === (Number(old.updatedAt) || 0)
-              && (Number(o.pos) || 0) > (Number(old.pos) || 0)))
-          byKey.set(k, o);
-      });
-    });
-    return [...byKey.values()]
-      .sort((a, b) => (Number(b.updatedAt) || 0)
-        - (Number(a.updatedAt) || 0)).slice(0, 20);
+    return dedupeContinue([].concat(la || [], ra || []));
   }
   /* FNV-1a 32-bit, mesma conta do Android (HubFeatures.fnv1a)
      e do hashStr do app.js: desempate igual nos aparelhos. */
@@ -515,7 +568,9 @@
   }
   const api = { UNION_KEYS, SECRET_KEYS, NEVER_ACCOUNT_KEYS,
     deviceKey, mergeData, exportData, itemKey, entryJson,
-    addonKey, mergeHeroSeen, fnv1a, sanitizeEntries };
+    addonKey, mergeHeroSeen, fnv1a, sanitizeEntries,
+    dedupeContinue, sameContinueWork, continueIdKey,
+    normTitleKey };
   if (typeof module !== 'undefined' && module.exports)
     module.exports = api;
   root.LilMerge = api;

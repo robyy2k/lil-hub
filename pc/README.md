@@ -6,6 +6,27 @@ embutido no código: a configuração da conta vem de
 `firebase-config.json` ao lado do app (fora do Git, igual ao
 Android) e cada usuário entra com a própria conta.
 
+## Velocidade e ícones (v2.0.10)
+
+- **Fontes sem esperar o addon mais lento**: busca com prazo
+  global de 8s (antes até 25s), saída antecipada quando já tem
+  fonte dublada de addon confiável, cache de 20 minutos,
+  pré-busca ao abrir o detalhe e do próximo episódio já aos
+  60s do fim. O AnimesFHD não roda mais duplicado e o título
+  em português é buscado em paralelo, fora do caminho crítico
+  (com fila de no máximo 4 por vez nos cards).
+- **Música**: resolver a mesma faixa não duplica (play, clipe
+  e pré-busca compartilham), a próxima é pré-carregada no
+  player ocioso perto do fim da atual e o crossfade já nasce
+  preparado; o resolver retorna assim que a rota principal
+  responde, sem esperar a de emergência.
+- **Player de vídeo**: fonte que não começa em 12s ou congela
+  por 10s cai pra próxima sozinha; HLS com buffer maior,
+  pré-busca de fragmento e retomada direto na posição.
+- **Sem glyph solto na interface**: estrela da nota, play do
+  Assistir e nota da letra são ícones SVG desenhados; toast e
+  notificação ficaram só com texto.
+
 ## Música do começo (v2.0.9)
 
 - Escolher uma música começa do começo: a posição guardada só
@@ -25,7 +46,7 @@ Android) e cada usuário entra com a própria conta.
   aparelho vale em todos; abrir o PC com música tocando no
   celular entra junto, e parou num, continua do mesmo
   minuto no outro. Precisa da mesma conta logada; desliga
-  em Sua conta → "Música sincronizada entre aparelhos".
+  em Sua conta, em "Música sincronizada entre aparelhos".
 
 ## O que tem (v2.0.3)
 
@@ -110,8 +131,12 @@ Android) e cada usuário entra com a própria conta.
   Brasil e Pluto TV Brasil), categorias, busca, favoritos.
 - **Biblioteca**: curtidas, playlists, recentes e minha
   lista. **Ajustes** em painéis: conta, música, player de
-  vídeo, addons e fontes, backup (exportar/importar JSON
-  compatível, sem senhas nem tokens) e downloads, sobre.
+  vídeo, addons e fontes, backup (exportar cifrado com senha
+  sua, importar cifrado ou antigo legível; sem senhas,
+  tokens nem addons de link pessoal) e downloads, sobre.
+  Sessão da conta cifrada com o cofre do sistema; sem cofre
+  disponível ela fica só em memória enquanto o app estiver
+  aberto (nunca em texto puro no disco) e o app avisa.
 
 ## Limitações honestas
 
@@ -222,3 +247,89 @@ abertura da v2.
 - **Busca própria do Lil Cine**: a lupa abre um menu de busca
   só de filme/série/dorama, com buscas recentes, categorias pra
   explorar e resultados em grade uniforme.
+
+## Isolamento de identidade, Connect remoto e Google (21/12/2026)
+
+- **Namespace local por identidade**: as preferências locais vivem
+  em `lilhub_prefs_v2:uid:<uid>`, `lilhub_prefs_v2:guest:<id>` ou
+  `lilhub_prefs_v2:anon`, com ponteiro `lilhub_identity_v1`.
+  Logout entra como convidado novo e zerado (sem perfil, addons,
+  histórico, Continuar, nuvem ou Connect da conta anterior);
+  outra conta só enxerga os dados dela. Trocar de identidade
+  para timers/polls/heartbeat, invalida respostas assíncronas
+  atrasadas por geração + uid esperado e limpa a memória, sem
+  apagar a nuvem nem o namespace local da conta anterior.
+  Downloads ficam em subdiretório por hash do escopo.
+- **Connect remoto**: o seguidor comanda o aparelho ativo pelo
+  campo `command` dentro de `now.sessions[profileId]`, no mesmo
+  documento `users/{uid}/state/music_now` (sem caminho nem regra
+  nova). Schema exato do comando (o mesmo que o Android usa):
+
+  ```json
+  { "commandId": "origem:ms:rand", "targetDeviceId": "...",
+    "originDeviceId": "...", "profileId": "...",
+    "type": "play|pause|toggle|next|prev|seek|shuffle|repeat|select|playSong|queueAdd|queueMove|queueRemove|queueClearUpcoming|volume",
+    "payload": {}, "createdAt": 0, "expiresAt": 0 }
+  ```
+
+  Payloads: play/pause/toggle/next/prev/queueClearUpcoming `{}`;
+  seek `{posMs}`; shuffle `{shuffle}`; repeat `{repeat:0|1|2}`;
+  select `{index,songId}`; playSong
+  `{song,queue:[song],index,shuffle,repeat}`; queueAdd
+  `{song,position:'next'|'end'}`; queueMove
+  `{fromIndex,toIndex,songId}`; queueRemove `{index,songId}`;
+  volume `{level:0..100}` ou `{delta:-100..100}`. O ativo
+  confirma publicando a sessão com `command:null`,
+  `lastCommandId` igual ao comando e o `volume` atual. Comando
+  expira em 15 s, duplicado não reaplica e o heartbeat do ativo
+  não apaga comando pendente.
+- **Login Google no PC**: código pronto (navegador padrão +
+  loopback `http://127.0.0.1:<porta-efêmera>/oauth2callback`,
+  PKCE S256, `state`/`nonce` conferidos, timeout/cancelamento
+  sem estado parcial, sessão cifrada). Cadastro no console
+  **feito em 21/12/2026**: cliente OAuth Desktop **Lil Hub PC**
+  criado no projeto `lil-hub`, Client ID público já em
+  `googleDesktopClientId` na config e já adicionado aos
+  **Allowed client IDs** do provedor Google no Firebase
+  Authentication (consentimento em produção). O que falta é
+  só a via de troca: o endpoint de token do Google exige
+  `client_secret` de cliente Desktop mesmo com PKCE, então o
+  `POST /desktop/exchange` já está implementado no
+  `auth-broker/` (segredo só como secret do Worker), mas o
+  **deploy na Cloudflare feito e testado em 21/12/2026**:
+  Worker `lil-hub-login` em
+  `https://lil-hub-login.robinhoraymond09.workers.dev`,
+  com `googleAuthBrokerUrl` preenchido e
+  `googleDesktopExchange: true` nas configs locais do PC
+  e do Android. Falta atualizar o segredo
+  `LILHUB_FIREBASE_CONFIG_JSON` do GitHub com o mesmo JSON
+  público, recompilar com aprovação e confirmar login real
+  no PC e no projetor; só depois apagar segredos antigos
+  ou intermediários no Google Cloud Console. Não ligar
+  `googleDesktopPkceOnly` sem prova real.
+- **Isolamento estrito por perfil (Connect)**: leitura,
+  adoção, publicação, heartbeat, ack, comando e
+  `followerPlaying` são escopados por `(uid, profileId)`;
+  escrita enfileirada do perfil A nunca publica como B,
+  comando/ack/release de A só tocam a sessão A, otimista é
+  etiquetado por perfil e a troca de perfil libera a sessão
+  anterior, limpa otimista/ack/adoção e passa pelo gate do
+  perfil novo sem pausar a reprodução local à toa.
+- **Tela cheia + letra**: duas colunas (capa grande,
+  metadados/Curtir, seek, controles e secundárias discretas
+  à esquerda; letra protagonista à direita), fundo em
+  gradientes radiais da paleta da capa com transição, sem
+  blur/backdrop (leve pra Intel HD 4600). Letra sincronizada
+  inteira e clicável (seek local ou remoto no seguidor),
+  ativa branca com fração cantada e vizinhas suaves, scroll
+  acompanha a posição efetiva; letra sem sincronia é
+  estática e rotulada.
+- **MPRIS no Linux**: serviço próprio
+  `org.mpris.MediaPlayer2.lil_hub` no processo principal
+  (`mpris.js`, D-Bus puro, sem dependência), com
+  title/artist/album/artUrl/length, PlaybackStatus,
+  Position/Seeked e Play/Pause/PlayPause/Next/Previous/
+  Seek/SetPosition/Volume/Loop/Shuffle — inclusive seguidor
+  (comanda o remoto, sem áudio local). O MediaSession do
+  Chromium é desligado no Linux pra não duplicar o player
+  no widget; no Windows vale `navigator.mediaSession`.

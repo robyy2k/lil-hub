@@ -135,7 +135,34 @@ final class UpdateCore {
         String notes = "";     // resumo curto, ja limpo
         boolean draft = false;
         boolean prerelease = false;
+        // Tempo A: release com troca de assinatura traz o
+        // marcador explicito no corpo (antes do corte das
+        // notas). Sem preparo do convidado, o atualizador nao
+        // oferece/baixa/instala essa versao.
+        boolean signatureMigration = false;
         final List<Asset> assets = new ArrayList<Asset>();
+    }
+
+    static final String SIGNATURE_MIGRATION_MARKER =
+        "LILHUB_SIGNATURE_MIGRATION=1";
+
+    /** Marcador explicito de migracao de assinatura no corpo
+     *  da release. Linha propria, valor 1; qualquer outra
+     *  coisa nao liga a trava. */
+    static boolean hasSignatureMigrationMarker(String body) {
+        if (body == null) return false;
+        for (String raw : body.split("\n")) {
+            if (raw.trim().equals(SIGNATURE_MIGRATION_MARKER))
+                return true;
+        }
+        return false;
+    }
+
+    /** Trava do Tempo A: versao migrada so entra com preparo
+     *  confirmado (conta sincronizada ou backup exportado). */
+    static boolean signatureMigrationBlocked(boolean migrated,
+            boolean guestMigrationReady) {
+        return migrated && !guestMigrationReady;
     }
 
     static class VerifyResult {
@@ -239,7 +266,12 @@ final class UpdateCore {
         m.version = cleanVersion(str(o.get("tag_name")));
         m.draft = Boolean.TRUE.equals(o.get("draft"));
         m.prerelease = Boolean.TRUE.equals(o.get("prerelease"));
-        m.notes = cleanNotes(str(o.get("body")));
+        // Marcador lido do corpo inteiro, ANTES de cleanNotes
+        // cortar o resumo: marcador no fim das notas tambem
+        // vale, e nao aparece no texto mostrado.
+        String body = str(o.get("body"));
+        m.signatureMigration = hasSignatureMigrationMarker(body);
+        m.notes = cleanNotes(body);
         Object assets = o.get("assets");
         if (assets instanceof List) {
             for (Object item : (List<?>) assets) {
@@ -268,6 +300,8 @@ final class UpdateCore {
         if (body == null) return "";
         StringBuilder out = new StringBuilder();
         for (String raw : body.split("\n")) {
+            if (raw.trim().equals(SIGNATURE_MIGRATION_MARKER))
+                continue; // marcador interno, nao e novidade
             String line = raw.trim()
                 .replaceAll("^#+\\s*", "")
                 .replaceAll("^[-*]\\s+", "• ")
@@ -458,6 +492,241 @@ final class UpdateCore {
         for (byte b : bytes)
             sb.append(String.format(Locale.ROOT, "%02x", b & 0xff));
         return sb.toString();
+    }
+
+    // ---------- backup v1/v2 (Tempo A, puro e testavel) ----------
+    // Bundle v2: {app, version:2, exportedAt, appVersion,
+    // edition, includesSecrets, counts:{...}, sha256, data}.
+    // v1 continua aceito: {app, version:1, exportedAt, data},
+    // sem checksum (a tela diz que nao houve conferencia).
+    // O sha256 e do JSON canonico de "data" (chaves ordenadas),
+    // entao ordem de escrita nao muda a conferencia.
+    static final long BACKUP_MAX_STRING = 8L * 1024 * 1024;
+    static final long BACKUP_MAX_QUEUE = 2L * 1024 * 1024;
+
+    static class BackupInfo {
+        boolean valid = false;
+        String error = "";       // codigo curto, tela traduz
+        int version = 0;
+        String appVersion = "";
+        String edition = "";     // tv | phone | segura | ""
+        boolean includesSecrets = false;
+        boolean checksumPresent = false;
+        boolean checksumOk = false;
+        final Map<String, Long> counts =
+            new LinkedHashMap<String, Long>();
+        Map<?, ?> data = null;
+    }
+
+    static class BackupReport {
+        int applied = 0;
+        int ignoredUnknown = 0;
+        int ignoredType = 0;
+        int ignoredSecret = 0;
+        int ignoredTooBig = 0;
+        int ignoredDevice = 0;
+        int ignoredMalformed = 0;
+        int ignored() {
+            return ignoredUnknown + ignoredType + ignoredSecret
+                + ignoredTooBig + ignoredDevice + ignoredMalformed;
+        }
+        void add(String reason) {
+            if ("applied".equals(reason)) applied++;
+            else if ("unknown".equals(reason)) ignoredUnknown++;
+            else if ("type".equals(reason)) ignoredType++;
+            else if ("secret".equals(reason)) ignoredSecret++;
+            else if ("tooBig".equals(reason)) ignoredTooBig++;
+            else if ("device".equals(reason)) ignoredDevice++;
+            else ignoredMalformed++;
+        }
+    }
+
+    static BackupInfo parseBackup(String json) {
+        BackupInfo info = new BackupInfo();
+        Object root;
+        try { root = new Json(json).parse(); }
+        catch (Exception e) { info.error = "json"; return info; }
+        if (!(root instanceof Map)) { info.error = "json"; return info; }
+        Map<?, ?> o = (Map<?, ?>) root;
+        if (!"lilhub".equals(str(o.get("app")))) {
+            info.error = "app"; return info;
+        }
+        Object ver = o.get("version");
+        info.version = ver instanceof Number
+            ? ((Number) ver).intValue() : 0;
+        if (info.version < 1 || info.version > 2) {
+            info.error = "version"; return info;
+        }
+        Object data = o.get("data");
+        if (!(data instanceof Map)) {
+            info.error = "data"; return info;
+        }
+        info.data = (Map<?, ?>) data;
+        info.appVersion = str(o.get("appVersion"));
+        info.edition = str(o.get("edition"));
+        info.includesSecrets =
+            Boolean.TRUE.equals(o.get("includesSecrets"));
+        Object counts = o.get("counts");
+        if (counts instanceof Map) {
+            for (Map.Entry<?, ?> e : ((Map<?, ?>) counts).entrySet()) {
+                if (e.getKey() instanceof String
+                        && e.getValue() instanceof Number)
+                    info.counts.put((String) e.getKey(),
+                        ((Number) e.getValue()).longValue());
+            }
+        }
+        String sha = str(o.get("sha256")).trim()
+            .toLowerCase(Locale.ROOT);
+        info.checksumPresent = !sha.isEmpty();
+        if (info.checksumPresent) {
+            info.checksumOk = sha.equals(
+                sha256Hex(canonicalJson(info.data)));
+            if (!info.checksumOk) {
+                info.error = "checksum"; return info;
+            }
+        }
+        info.valid = true;
+        return info;
+    }
+
+    /** JSON deterministico: chaves ordenadas, numeros inteiros
+     *  sem casa decimal. Mesmo conteudo, mesmo texto, em
+     *  qualquer aparelho/ordem de escrita. */
+    static String canonicalJson(Object v) {
+        StringBuilder sb = new StringBuilder();
+        canonicalInto(v, sb);
+        return sb.toString();
+    }
+
+    private static void canonicalInto(Object v, StringBuilder sb) {
+        if (v == null) { sb.append("null"); return; }
+        if (v instanceof String) {
+            sb.append('"');
+            String s = (String) v;
+            for (int i = 0; i < s.length(); i++) {
+                char c = s.charAt(i);
+                if (c == '"' || c == '\\') sb.append('\\').append(c);
+                else if (c == '\n') sb.append("\\n");
+                else if (c == '\r') sb.append("\\r");
+                else if (c == '\t') sb.append("\\t");
+                else if (c < 0x20)
+                    sb.append(String.format(Locale.ROOT,
+                        "\\u%04x", (int) c));
+                else sb.append(c);
+            }
+            sb.append('"');
+            return;
+        }
+        if (v instanceof Boolean) { sb.append(v); return; }
+        if (v instanceof Number) {
+            double d = ((Number) v).doubleValue();
+            if (d == Math.floor(d) && !Double.isInfinite(d)
+                    && Math.abs(d) < 9.0e15)
+                sb.append((long) d);
+            else sb.append(Double.toString(d));
+            return;
+        }
+        if (v instanceof Map) {
+            Map<?, ?> map = (Map<?, ?>) v;
+            List<String> keys = new ArrayList<String>();
+            for (Object k : map.keySet())
+                if (k instanceof String) keys.add((String) k);
+            java.util.Collections.sort(keys);
+            sb.append('{');
+            boolean first = true;
+            for (String k : keys) {
+                if (!first) sb.append(',');
+                first = false;
+                canonicalInto(k, sb);
+                sb.append(':');
+                canonicalInto(map.get(k), sb);
+            }
+            sb.append('}');
+            return;
+        }
+        if (v instanceof List) {
+            sb.append('[');
+            boolean first = true;
+            for (Object item : (List<?>) v) {
+                if (!first) sb.append(',');
+                first = false;
+                canonicalInto(item, sb);
+            }
+            sb.append(']');
+            return;
+        }
+        canonicalInto(String.valueOf(v), sb);
+    }
+
+    static String sha256Hex(String text) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            return hex(md.digest(text.getBytes("UTF-8")));
+        } catch (Exception e) { return ""; }
+    }
+
+    /**
+     * Decide, sem aplicar, o destino de uma chave do pacote:
+     * applied | unknown | type | secret | tooBig | device |
+     * malformed. HubFeatures usa a mesma decisao na previa e
+     * na importacao/sync, entao o relatorio nao mente.
+     * wantType: tipo esperado da allowlist (s/b/i/l/f/set) ou
+     * null se a chave nao e conhecida.
+     */
+    static String classifyBackupEntry(String key, String wantType,
+            Object entry, boolean secret, boolean secretsOk,
+            boolean device) {
+        if (device) return "device";
+        if (wantType == null) return "unknown";
+        if (secret && !secretsOk) return "secret";
+        if (!(entry instanceof Map)) return "malformed";
+        Map<?, ?> o = (Map<?, ?>) entry;
+        Object t = o.get("t");
+        if (!(t instanceof String)) return "malformed";
+        if (!wantType.equals(t)) return "type";
+        Object v = o.get("v");
+        if ("s".equals(t)) {
+            if (!(v instanceof String)) return "type";
+            long len = ((String) v).length();
+            if (len > BACKUP_MAX_STRING) return "tooBig";
+            if ("queue_state".equals(key) && len > BACKUP_MAX_QUEUE)
+                return "tooBig";
+        } else if ("b".equals(t)) {
+            if (!(v instanceof Boolean)) return "type";
+        } else if ("i".equals(t) || "l".equals(t)
+                || "f".equals(t)) {
+            if (!(v instanceof Number)) return "type";
+            double d = ((Number) v).doubleValue();
+            if (Double.isNaN(d) || Double.isInfinite(d))
+                return "type";
+            if ("i".equals(t) && (d < Integer.MIN_VALUE
+                    || d > Integer.MAX_VALUE)) return "type";
+        } else if ("set".equals(t)) {
+            if (!(v instanceof List)) return "type";
+            if (((List<?>) v).size() > 1000) return "tooBig";
+        } else return "type";
+        return "applied";
+    }
+
+    /** Relatorio de previa: conta sem aplicar nada. */
+    static BackupReport backupImportReport(Map<?, ?> data,
+            Map<String, String> allowTypes, Set<String> secretKeys,
+            boolean secretsOk, Set<String> deviceKeys) {
+        BackupReport report = new BackupReport();
+        if (data == null) return report;
+        for (Map.Entry<?, ?> e : data.entrySet()) {
+            if (!(e.getKey() instanceof String)) {
+                report.add("malformed"); continue;
+            }
+            String key = (String) e.getKey();
+            report.add(classifyBackupEntry(key,
+                allowTypes == null ? null : allowTypes.get(key),
+                e.getValue(),
+                secretKeys != null && secretKeys.contains(key),
+                secretsOk,
+                deviceKeys != null && deviceKeys.contains(key)));
+        }
+        return report;
     }
 
     // ---------- JSON minimo (objeto/lista/texto/numero/bool) ----------

@@ -1,0 +1,2040 @@
+'use strict';
+/* Bloco 1+2 (PC): logica pura de diagnostico sanitizado,
+   Watch Next, perfil infantil/PIN e estilo de legenda.
+   Sem DOM, sem rede e sem segredo: o app.js liga isto na
+   interface e o test-pc.js/harness conferem em Node.
+   Nenhuma funcao aqui le token, e-mail, UID ou URL assinada;
+   texto de erro passa por sanitizeText antes de guardar. */
+(function (root) {
+  /* ---------- sanitizacao ---------- */
+  /* Mascara o que nunca pode ir pra tela de diagnostico,
+     resumo copiado/exportado ou registro de erro: e-mail,
+     URL inteira (assinada ou nao), caminho local, bearer/
+     token/chave em query, sequencia longa tipo token/UID. */
+  function sanitizeText(input, max) {
+    let s = String(input == null ? '' : input);
+    s = s.replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g,
+      '[e-mail]');
+    s = s.replace(/\b(?:https?|file|lhmedia):\/\/[^\s"'<>]+/gi,
+      '[url]');
+    s = s.replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi,
+      'Bearer [mascarado]');
+    s = s.replace(/\b(token|key|secret|password|senha|auth|api[_-]?key|access[_-]?token|refresh[_-]?token|uid)\s*[:=]\s*[^\s,;]+/gi,
+      '$1=[mascarado]');
+    s = s.replace(/(?:[A-Za-z]:\\|\/home\/|\/Users\/)[^\s"'<>]+/g,
+      '[caminho]');
+    s = s.replace(/\b[A-Za-z0-9_-]{32,}\b/g, '[mascarado]');
+    s = s.replace(/\s+/g, ' ').trim();
+    const cap = Math.max(40, Number(max) || 240);
+    return s.length > cap ? s.slice(0, cap - 1) + '…' : s;
+  }
+  /* Resumo copiavel/exportavel: so secoes e linhas ja
+     montadas pelo app, tudo sanitizado de novo na saida. */
+  function diagText(sections) {
+    const out = ['Lil Hub PC - diagnostico sanitizado'];
+    (Array.isArray(sections) ? sections : []).forEach(sec => {
+      if (!sec || !sec.title) return;
+      out.push('', sanitizeText(sec.title, 80));
+      (Array.isArray(sec.lines) ? sec.lines : []).forEach(line => {
+        const clean = sanitizeText(line, 300);
+        if (clean) out.push('- ' + clean);
+      });
+    });
+    return out.join('\n');
+  }
+
+  /* ---------- Watch Next ---------- */
+  /* Regra conceitual (mesma do Android): episodio concluido
+     ou perto do fim sugere o proximo; episodio em andamento
+     retoma; filme retoma; serie sem proximo conhecido sai
+     (concluida) sem inventar episodio. Sem a lista de
+     episodios da obra, nao inventa o proximo: mantem a
+     retomada do atual com reason 'next-unknown'. */
+  const FINISH_RATIO = 0.95;
+  const NEAR_RATIO = 0.93;
+  const NEAR_LEFT_MS = 90000;
+  const num = v => Number.isFinite(Number(v)) ? Number(v) : 0;
+  function nextEpisode(episodes, season, episode) {
+    const list = (Array.isArray(episodes) ? episodes : [])
+      .map(e => ({ season: num(e && e.season),
+        episode: num(e && (e.episode || e.number)) }))
+      .filter(e => e.season > 0 && e.episode > 0)
+      .sort((a, b) => a.season - b.season
+        || a.episode - b.episode);
+    const i = list.findIndex(e => e.season === season
+      && e.episode === episode);
+    if (i >= 0) return list[i + 1] || null;
+    /* Atual fora da lista conhecida (ex.: lista parcial):
+       proximo e o primeiro estritamente depois dele. */
+    return list.find(e => e.season > season
+      || (e.season === season && e.episode > episode)) || null;
+  }
+  function watchNext(entries, opts) {
+    const o = opts || {};
+    const profileId = String(o.profileId || '');
+    const firstProfileId = String(o.firstProfileId || '');
+    const byId = o.episodesById || {};
+    const out = [];
+    (Array.isArray(entries) ? entries : []).forEach(entry => {
+      if (!entry || typeof entry !== 'object') return;
+      /* Isolamento estrito: so o perfil ativo; entrada sem
+         perfil (legado) so vale no primeiro perfil, igual
+         ao continueEntries que ja existia. */
+      const owner = entry.profile ? String(entry.profile) : '';
+      if (owner && owner !== profileId) return;
+      if (!owner && profileId !== firstProfileId) return;
+      const type = entry.type === 'series' ? 'series' : 'movie';
+      const season = num(entry.season), episode = num(entry.episode);
+      const pos = Math.max(0, num(entry.pos));
+      const dur = Math.max(0, num(entry.dur));
+      const ratio = dur > 0 ? pos / dur : 0;
+      const left = dur > 0 ? dur - pos : 0;
+      const finished = dur > 0 && ratio >= FINISH_RATIO;
+      if (type === 'movie') {
+        if (finished) return; /* filme concluido sai */
+        out.push({ entry, action: 'resume', season: 0,
+          episode: 0, pos, dur, reason: 'movie-resume' });
+        return;
+      }
+      const nearEnd = dur > 0 && !finished
+        && (ratio >= NEAR_RATIO || left <= NEAR_LEFT_MS);
+      /* pos 0 num episodio = proximo ja apontado (gravado
+         ao concluir o anterior): sugere ele mesmo. */
+      if (pos <= 0 && season > 0 && episode > 0) {
+        out.push({ entry, action: 'next', season, episode,
+          pos: 0, dur: 0, reason: 'next-queued' });
+        return;
+      }
+      if (!finished && !nearEnd) {
+        out.push({ entry, action: 'resume', season, episode,
+          pos, dur, reason: 'episode-resume' });
+        return;
+      }
+      const known = Object.prototype.hasOwnProperty.call(
+        byId, entry.id) ? byId[entry.id] : null;
+      if (!Array.isArray(known) || !known.length) {
+        out.push({ entry, action: 'resume', season, episode,
+          pos, dur, reason: 'next-unknown' });
+        return;
+      }
+      const nx = nextEpisode(known, season, episode);
+      if (!nx) return; /* sem proximo: concluida, sai */
+      out.push({ entry, action: 'next', season: nx.season,
+        episode: nx.episode, pos: 0, dur: 0,
+        reason: finished ? 'episode-finished' : 'episode-near-end' });
+    });
+    const limit = Math.max(1, Number(o.limit) || 15);
+    return out.slice(0, limit);
+  }
+
+  /* ---------- perfil infantil ---------- */
+  /* Classificacao disponivel no catalogo do PC e esparsa:
+     parseMeta guarda ageRating/certification/contentRating/
+     rated quando a fonte manda; na maioria so ha genero.
+     Regra segura e documentada na tela: classificacao
+     conhecida manda; sem classificacao, so entra genero
+     Infantil/Familia sem genero bloqueado junto. Animacao
+     sozinha nao basta (anime adulto) e titulo sem genero
+     conhecido fica fora. */
+  const KIDS_SAFE_GENRES = new Set(['kids', 'infantil',
+    'family', 'familia']);
+  const KIDS_BLOCKED_GENRES = new Set(['horror', 'terror',
+    'thriller', 'suspense', 'crime', 'war', 'guerra',
+    'romance', 'mystery', 'misterio']);
+  const normWord = s => String(s || '').toLowerCase()
+    .normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+  function parseAgeRating(value) {
+    if (value && typeof value === 'object') {
+      const fields = ['ageRating', 'certification',
+        'contentRating', 'classification', 'rated'];
+      for (const f of fields) {
+        const parsed = parseAgeRating(value[f]);
+        if (parsed != null) return parsed;
+      }
+      return null;
+    }
+    if (typeof value === 'number' && Number.isFinite(value)
+        && value >= 0 && value <= 21)
+      return Math.round(value);
+    const s = normWord(value).replace(/\s+/g, ' ');
+    if (!s) return null;
+    if (['l', 'livre', 'g', 'tv-g', 'tv-y', 'tv-y7',
+      'all ages'].includes(s)) return 0;
+    if (s === 'pg' || s === 'tv-pg') return 10;
+    if (s === 'pg-13') return 13;
+    if (s === 'tv-14') return 14;
+    if (s === 'r' || s === 'tv-ma' || s === 'nc-17') return 18;
+    const m = s.match(/^(?:a|age|idade)?\s*(0|6|7|10|12|13|14|16|18)(?:\s*anos?|\+)?$/);
+    return m ? Number(m[1]) : null;
+  }
+  function kidsMaxAge(profile) {
+    const n = Number(profile && profile.kidsMaxAge);
+    return [6, 10, 12, 14].includes(n) ? n : 12;
+  }
+  function kidsAllowed(item, maxAge) {
+    if (!item || typeof item !== 'object') return false;
+    const cap = [6, 10, 12, 14].includes(Number(maxAge))
+      ? Number(maxAge) : 12;
+    const age = parseAgeRating(item);
+    if (age != null) return age <= cap;
+    const genres = (Array.isArray(item.genres)
+      ? item.genres : String(item.genres || item.extra || '')
+        .split(','))
+      .map(normWord).filter(Boolean);
+    if (!genres.length) return false;
+    if (genres.some(g => KIDS_BLOCKED_GENRES.has(g)))
+      return false;
+    return genres.some(g => KIDS_SAFE_GENRES.has(g));
+  }
+  function kidsFilter(items, profile) {
+    const list = Array.isArray(items) ? items : [];
+    if (!profile || !profile.kids) return list.slice();
+    const cap = kidsMaxAge(profile);
+    return list.filter(it => kidsAllowed(it, cap));
+  }
+
+  /* ---------- PIN local ---------- */
+  /* O PIN nunca e guardado em texto puro: o app guarda
+     sal + hash SHA-256(sal:pin) numa chave so deste PC
+     (pc_*, fora do sync/backup). Aqui ficam so o formato
+     e a trava de tentativas. */
+  const PIN_MAX_FAILS = 5;
+  const PIN_LOCK_MS = 5 * 60 * 1000;
+  const validPin = pin => /^[0-9]{4,6}$/.test(String(pin || ''));
+  function pinAttempt(state, ok, nowMs) {
+    const prev = state && typeof state === 'object' ? state : {};
+    const now = Number(nowMs) || Date.now();
+    const lockedUntil = Number(prev.lockedUntil) || 0;
+    if (lockedUntil > now)
+      return { fails: Number(prev.fails) || 0, lockedUntil,
+        locked: true, remainingMs: lockedUntil - now };
+    if (ok) return { fails: 0, lockedUntil: 0, locked: false,
+      remainingMs: 0 };
+    const fails = (Number(prev.fails) || 0) + 1;
+    if (fails >= PIN_MAX_FAILS)
+      return { fails: 0, lockedUntil: now + PIN_LOCK_MS,
+        locked: true, remainingMs: PIN_LOCK_MS };
+    return { fails, lockedUntil: 0, locked: false,
+      remainingMs: 0 };
+  }
+
+  /* ---------- legenda (estilo) ---------- */
+  /* Padrao seguro e leve: sem blur, so cor/fundo/tamanho/
+     linha via CSS ::cue e VTTCue.line. Valores fora da
+     faixa caem no padrao (pref antiga/adulterada nao
+     quebra o player). */
+  const SUB_DEFAULT = { size: 100, color: '#ffffff',
+    bg: 55, line: 92 };
+  const SUB_COLORS = ['#ffffff', '#ffe45e', '#7ee7ff'];
+  function subStyle(raw) {
+    const o = raw && typeof raw === 'object' ? raw : {};
+    const clamp = (v, lo, hi, def) => {
+      const n = Number(v);
+      return Number.isFinite(n)
+        ? Math.max(lo, Math.min(hi, Math.round(n))) : def;
+    };
+    return {
+      size: clamp(o.size, 70, 170, SUB_DEFAULT.size),
+      color: SUB_COLORS.includes(String(o.color || '')
+        .toLowerCase())
+        ? String(o.color).toLowerCase() : SUB_DEFAULT.color,
+      bg: clamp(o.bg, 0, 90, SUB_DEFAULT.bg),
+      line: clamp(o.line, 55, 96, SUB_DEFAULT.line),
+    };
+  }
+
+  /* ---------- fontes do filme no detalhe (PC) ---------- */
+  /* So filme lista fonte clicavel no detalhe; serie mantem
+     temporadas/episodios e nunca recebe linha aqui. A lista
+     vem da mesma busca do Assistir (fetchSources 'dubbed' no
+     app.js): espanhol ja sai la (score -999 em sourceInfo) e
+     aqui sai de novo por defesa, pra nunca aparecer como
+     dublagem. Linha mostra origem/qualidade/idioma e rotulo
+     sanitizado: URL (assinada ou nao) nunca vai pra tela. */
+  function sourceQuality(text) {
+    const s = normWord(text);
+    let q = '';
+    if (/\b(2160p?|4k|uhd)\b/.test(s)) q = '4K';
+    else if (/\b1080p?\b/.test(s)) q = '1080p';
+    else if (/\b720p?\b/.test(s)) q = '720p';
+    else if (/\b480p?\b/.test(s)) q = '480p';
+    else if (/\bsd\b/.test(s)) q = 'SD';
+    else if (/\b360p?\b/.test(s)) q = '360p';
+    if (q && /\bhdr\b/.test(s)) q += ' HDR';
+    return q;
+  }
+  function spanishOnlySource(s) {
+    const label = normWord(((s && s.origin) || '') + ' '
+      + ((s && s.label) || ''));
+    return /(espanol|castellano|latino|spanish)/.test(label)
+      && !/(portugues|dublado|pt br|ptbr)/.test(label);
+  }
+  function movieSourceRows(type, sources) {
+    if (type !== 'movie') return [];
+    return (Array.isArray(sources) ? sources : [])
+      .map((s, index) => ({ s, index }))
+      .filter(({ s }) => s && s.url && !spanishOnlySource(s))
+      .map(({ s, index }) => ({
+        index,
+        origin: sanitizeText(s.origin || 'Fonte', 60)
+          || 'Fonte',
+        quality: sourceQuality((s.label || '') + ' '
+          + (s.origin || '')),
+        lang: s.dubbed ? 'Dublado PT-BR'
+          : (s.subbed ? 'Legendado' : 'Áudio original'),
+        label: sanitizeText(s.label || '', 90),
+      }));
+  }
+
+  /* ---------- tolerancia de seek (player de filme) ---------- */
+  /* Buffering/reconexao logo depois de um seek nao troca de
+     fonte na hora: dentro da tolerancia tenta recuperar na
+     mesma fonte (ate SEEK_MAX_RECOVERIES vezes); so depois
+     da tolerancia, ou com as recuperacoes esgotadas, cai pra
+     proxima fonte preservando a posicao do seek. Fora de
+     seek o comportamento antigo fica: erro troca de fonte. */
+  const SEEK_TOLERANCE_MS = 15000;
+  const SEEK_MAX_RECOVERIES = 2;
+  function seekErrorDecision(opts) {
+    const o = opts || {};
+    const ms = Number(o.msSinceSeek);
+    /* Internet fraca pode alargar a tolerancia/recuperacoes
+       sem mudar a regra: fora dela continua failover. */
+    const tol = Number(o.toleranceMs) > 0
+      ? Number(o.toleranceMs) : SEEK_TOLERANCE_MS;
+    const maxRec = Number(o.maxRecoveries) > 0
+      ? Number(o.maxRecoveries) : SEEK_MAX_RECOVERIES;
+    if (!o.seekActive || !Number.isFinite(ms) || ms > tol)
+      return { action: 'failover', reason: 'outside-seek' };
+    if ((Number(o.recoveries) || 0) >= maxRec)
+      return { action: 'failover',
+        reason: 'recoveries-exhausted' };
+    return { action: 'recover', reason: 'seek-tolerance' };
+  }
+  /* Stall sem erro (waiting eterno pos-seek): espera a
+     tolerancia inteira; pausado/concluido/voltou a andar
+     limpa a guarda sem trocar de fonte. */
+  function seekStallDecision(opts) {
+    const o = opts || {};
+    if (o.paused || o.ended || o.advanced)
+      return { action: 'clear', reason: 'settled' };
+    if (!o.seekActive)
+      return { action: 'watchdog', reason: 'outside-seek' };
+    const ms = Number(o.msSinceSeek);
+    const tol = Number(o.toleranceMs) > 0
+      ? Number(o.toleranceMs) : SEEK_TOLERANCE_MS;
+    if (Number.isFinite(ms) && ms < tol)
+      return { action: 'wait', reason: 'seek-tolerance' };
+    return { action: 'failover', reason: 'tolerance-expired' };
+  }
+
+  /* ---------- Bloco 2: home personalizavel ---------- */
+  /* Layout guardado por perfil neste PC (pc_home_layout_<id>,
+     dentro do namespace da conta/convidado): ordem das
+     secoes/fileiras, ocultas e atalhos fixados. A lista de
+     secoes disponiveis muda adulto/infantil; resolver nunca
+     inventa secao, descarta id desconhecido da tela atual e
+     anexa secao nova visivel no fim. Editar num modo nao
+     apaga o que o outro modo guardou (mergeHomeLayout). */
+  const HOME_SHORTCUT_IDS = ['music', 'tv', 'library',
+    'downloads', 'history', 'search', 'settings',
+    'cat:4k', 'cat:dorama', 'cat:anime', 'cat:terror',
+    'cat:comedia', 'cat:acao', 'cat:romance',
+    'cat:animacao', 'cat:drama'];
+  /* Sem Musica/Biblioteca: la nao ha classificacao por
+     faixa, entao nao e atalho seguro pro infantil. */
+  const HOME_SHORTCUTS_KIDS = ['tv', 'history', 'search',
+    'cat:4k', 'cat:comedia', 'cat:animacao'];
+  const HOME_DEFAULT_PINNED = ['music', 'tv', 'history',
+    'search'];
+  const cleanIds = (list, allowed) => {
+    const seen = new Set(), out = [];
+    (Array.isArray(list) ? list : []).forEach(x => {
+      const id = String(x || '');
+      if (!id || seen.has(id)) return;
+      if (allowed && !allowed.has(id)) return;
+      seen.add(id); out.push(id);
+    });
+    return out;
+  };
+  function resolveHomeLayout(stored, availableIds, opts) {
+    const o = opts || {};
+    const available = cleanIds(availableIds);
+    const availSet = new Set(available);
+    const raw = stored && typeof stored === 'object'
+      ? stored : null;
+    const order = cleanIds(raw && raw.order, availSet);
+    available.forEach(id => {
+      if (!order.includes(id)) order.push(id);
+    });
+    const hidden = cleanIds(raw && raw.hidden, availSet);
+    const shortcutAllowed = new Set(o.kids
+      ? HOME_SHORTCUTS_KIDS : HOME_SHORTCUT_IDS);
+    const pinned = raw && Array.isArray(raw.pinned)
+      ? cleanIds(raw.pinned, shortcutAllowed)
+      : HOME_DEFAULT_PINNED.filter(id =>
+          shortcutAllowed.has(id));
+    return { order, hidden, pinned,
+      visible: order.filter(id => !hidden.includes(id)) };
+  }
+  function moveHomeItem(list, id, dir) {
+    const out = cleanIds(list);
+    const i = out.indexOf(String(id || ''));
+    const j = i + (dir < 0 ? -1 : 1);
+    if (i < 0 || j < 0 || j >= out.length) return out;
+    [out[i], out[j]] = [out[j], out[i]];
+    return out;
+  }
+  function toggleHomeHidden(hidden, id) {
+    const out = cleanIds(hidden);
+    const key = String(id || '');
+    return out.includes(key)
+      ? out.filter(x => x !== key) : out.concat(key);
+  }
+  function toggleHomePinned(pinned, id, kids) {
+    const allowed = new Set(kids ? HOME_SHORTCUTS_KIDS
+      : HOME_SHORTCUT_IDS);
+    const out = cleanIds(pinned, allowed);
+    const key = String(id || '');
+    if (!allowed.has(key)) return out;
+    return out.includes(key)
+      ? out.filter(x => x !== key) : out.concat(key);
+  }
+  /* Salva a edicao da tela atual preservando ids que ela
+     nao mostra (ex.: fileiras de adulto editando no
+     infantil): eles vao pro fim da ordem e o estado
+     oculto deles fica como estava. */
+  function mergeHomeLayout(stored, edited, availableIds) {
+    const availSet = new Set(cleanIds(availableIds));
+    const raw = stored && typeof stored === 'object'
+      ? stored : {};
+    const order = cleanIds(edited && edited.order, availSet)
+      .concat(cleanIds(raw.order)
+        .filter(id => !availSet.has(id)));
+    const hidden = cleanIds(edited && edited.hidden,
+        availSet)
+      .concat(cleanIds(raw.hidden)
+        .filter(id => !availSet.has(id)));
+    return { v: 1, order, hidden,
+      pinned: cleanIds(edited && edited.pinned,
+        new Set(HOME_SHORTCUT_IDS)) };
+  }
+
+  /* ---------- Bloco 2: historico unificado ---------- */
+  /* Junta o que ja existe sem criar formato novo de sync:
+     jam_continue (filme/serie, com perfil), history
+     (musica, carimbada com perfil no PC daqui pra frente;
+     legada sem perfil so vale no primeiro perfil, igual
+     ao Continuar) e TV ao vivo guardada so neste PC por
+     perfil, sem URL de canal. Infantil: video pela regra
+     kidsAllowed, TV so Infantil/Familia e musica fora
+     (sem classificacao conhecida por faixa, nao entra). */
+  const HISTORY_KINDS = ['movie', 'series', 'music', 'tv'];
+  const normText = s => normWord(s)
+    .replace(/[^a-z0-9 ]/g, ' ').replace(/ +/g, ' ').trim();
+  function historyOwnerOk(entry, profileId, firstProfileId) {
+    const owner = entry && entry.profile
+      ? String(entry.profile) : '';
+    if (owner) return owner === String(profileId || '');
+    return String(profileId || '')
+      === String(firstProfileId || '');
+  }
+  function unifiedHistory(sources, opts) {
+    const src = sources || {}, o = opts || {};
+    const profile = o.profile || null;
+    const kids = !!(profile && profile.kids);
+    const cap = kidsMaxAge(profile);
+    const out = [];
+    (Array.isArray(src.video) ? src.video : [])
+      .forEach((e, i) => {
+        if (!e || !e.id || !e.title) return;
+        if (!historyOwnerOk(e, o.profileId,
+            o.firstProfileId)) return;
+        const kind = e.type === 'series' ? 'series' : 'movie';
+        const genres = Array.isArray(e.genres) ? e.genres
+          : String(e.extra || '').split(',')
+            .map(x => x.trim()).filter(Boolean);
+        if (kids && !kidsAllowed(
+            Object.assign({}, e, { genres }), cap)) return;
+        out.push({ kind, key: kind + '|' + e.id,
+          title: String(e.title),
+          subtitle: kind === 'series'
+            ? 'Série' + (num(e.season) && num(e.episode)
+                ? ' · T' + num(e.season)
+                  + ' E' + num(e.episode) : '')
+            : 'Filme',
+          image: e.image || e.poster || '',
+          at: num(e.updatedAt), seq: i, ref: e });
+      });
+    (Array.isArray(src.music) ? src.music : [])
+      .forEach((e, i) => {
+        if (!e || !e.id || !e.title) return;
+        if (kids) return;
+        if (!historyOwnerOk(e, o.profileId,
+            o.firstProfileId)) return;
+        out.push({ kind: 'music', key: 'music|' + e.id,
+          title: String(e.title),
+          subtitle: 'Música'
+            + (e.artist ? ' · ' + e.artist : ''),
+          image: e.image || e.cover || '',
+          at: num(e.at), seq: i, ref: e });
+      });
+    (Array.isArray(src.tv) ? src.tv : []).forEach((e, i) => {
+      if (!e || !e.name) return;
+      if (e.profile
+          && String(e.profile) !== String(o.profileId || ''))
+        return;
+      const group = String(e.group || '');
+      if (kids && !['infantil', 'familia']
+          .includes(normWord(group))) return;
+      out.push({ kind: 'tv',
+        key: 'tv|' + normText(e.name) + '|'
+          + normText(e.source || ''),
+        title: String(e.name),
+        subtitle: 'TV ao vivo'
+          + (group ? ' · ' + group : ''),
+        image: e.logo || '', at: num(e.at), seq: i, ref: e });
+    });
+    const seen = new Set();
+    const deduped = out.filter(e => {
+      if (seen.has(e.key)) return false;
+      seen.add(e.key); return true;
+    });
+    deduped.sort((a, b) => b.at - a.at || a.seq - b.seq);
+    const filter = HISTORY_KINDS.includes(o.filter)
+      ? o.filter : 'all';
+    const q = normText(o.query || '');
+    return deduped.filter(e =>
+      (filter === 'all' || e.kind === filter)
+      && (!q || normText(e.title + ' ' + e.subtitle)
+          .includes(q)));
+  }
+  /* Registro de TV: nome/grupo/fonte/logo e hora, nunca a
+     URL do canal (pode ser assinada). Um por canal+fonte. */
+  function recordTvHistory(list, channel, nowMs) {
+    if (!channel || !channel.name) return cleanIds([]);
+    const key = normText(channel.name) + '|'
+      + normText(channel.source || '');
+    const rest = (Array.isArray(list) ? list : [])
+      .filter(e => e && e.name
+        && normText(e.name) + '|'
+          + normText(e.source || '') !== key);
+    return [{ name: String(channel.name).slice(0, 120),
+      group: String(channel.group || '').slice(0, 60),
+      source: String(channel.source || '').slice(0, 60),
+      logo: /^https:\/\//.test(String(channel.logo || ''))
+        ? String(channel.logo) : '',
+      at: Number(nowMs) || Date.now() }].concat(rest)
+      .slice(0, 30);
+  }
+
+  /* ---------- Bloco 2: busca universal ---------- */
+  /* Agrupa o que as buscas existentes ja trazem, sem rede
+     nova aqui: filme/serie deduplicados entre catalogo e
+     TMDB, musica fora no infantil (sem classificacao
+     conhecida nao entra, igual titulo sem genero), TV so
+     Infantil/Familia no infantil. */
+  function groupUniversalResults(parts, opts) {
+    const p = parts || {}, o = opts || {};
+    const profile = o.profile || null;
+    const kids = !!(profile && profile.kids);
+    const dedupeTitles = list => {
+      const seen = new Set(), out = [];
+      kidsFilter(list, profile).forEach(it => {
+        if (!it || !it.id) return;
+        const k = (it.type || '') + '|'
+          + (it.imdbId || it.id);
+        if (seen.has(k)) return;
+        seen.add(k); out.push(it);
+      });
+      return out.slice(0, 24);
+    };
+    const tv = (Array.isArray(p.tv) ? p.tv : [])
+      .filter(c => c && c.name && (!kids
+        || ['infantil', 'familia']
+          .includes(normWord(c.group || ''))))
+      .slice(0, 18);
+    return {
+      movie: dedupeTitles(p.movie),
+      series: dedupeTitles(p.series),
+      music: kids ? [] : (Array.isArray(p.music)
+        ? p.music.slice(0, 30) : []),
+      albums: kids ? [] : (Array.isArray(p.albums)
+        ? p.albums.slice(0, 12) : []),
+      tv,
+      musicBlockedKids: kids,
+    };
+  }
+  function universalHasAny(groups) {
+    const g = groups || {};
+    return ['movie', 'series', 'music', 'albums', 'tv']
+      .some(k => Array.isArray(g[k]) && g[k].length);
+  }
+
+  /* ---------- Bloco 2: internet fraca ---------- */
+  /* Um perfil de parametros so, usado pelo app inteiro:
+     menos rede em paralelo/pre-busca, espera maior antes
+     de trocar de fonte (sem furar a guarda de seek, que
+     so ganha tolerancia maior) e qualidade leve quando a
+     fonte oferece opcao conhecida. Nada aqui inventa
+     qualidade: fonte sem rotulo fica no meio da fila. */
+  function weakNetProfile(on) {
+    return on ? {
+      on: true, concurrency: 2, searchConcurrency: 2,
+      imageRootMargin: '200px', feedRootMargin: '300px',
+      feedCooldownMs: 1600, feedRowsPerLoad: 1,
+      preloadSongs: 1, preloadCategories: false,
+      prefetchNext: false, suggestPrefetch: false,
+      seekToleranceMs: 30000, seekRecoveries: 3,
+      stallStartMs: 20000, stallMidMs: 18000,
+      audioWatchdogMs: 20000, sourceDeadlineMs: 12000,
+      fetchTimeoutScale: 1.5, maxVideoHeight: 720,
+      clipTargetHeight: 360,
+      hls: { maxBufferLength: 30, maxMaxBufferLength: 60,
+        startFragPrefetch: false,
+        manifestLoadingTimeOut: 15000,
+        levelLoadingTimeOut: 15000,
+        fragLoadingTimeOut: 30000,
+        fragLoadingMaxRetry: 6,
+        manifestLoadingMaxRetry: 4,
+        levelLoadingMaxRetry: 4 },
+    } : {
+      on: false, concurrency: Infinity,
+      searchConcurrency: Infinity,
+      imageRootMargin: '700px', feedRootMargin: '700px',
+      feedCooldownMs: 700, feedRowsPerLoad: 2,
+      preloadSongs: 3, preloadCategories: true,
+      prefetchNext: true, suggestPrefetch: true,
+      seekToleranceMs: SEEK_TOLERANCE_MS,
+      seekRecoveries: SEEK_MAX_RECOVERIES,
+      stallStartMs: 12000, stallMidMs: 10000,
+      audioWatchdogMs: 12000, sourceDeadlineMs: 8000,
+      fetchTimeoutScale: 1, maxVideoHeight: 0,
+      clipTargetHeight: 0,
+      hls: { maxBufferLength: 60, maxMaxBufferLength: 120,
+        startFragPrefetch: true,
+        manifestLoadingTimeOut: 10000,
+        levelLoadingTimeOut: 10000,
+        fragLoadingTimeOut: 20000 },
+    };
+  }
+  function sourceHeight(source) {
+    const q = sourceQuality(((source && source.label) || '')
+      + ' ' + ((source && source.origin) || ''));
+    if (q.startsWith('4K')) return 2160;
+    const m = q.match(/^(1080|720|480|360)p/);
+    if (m) return Number(m[1]);
+    if (q === 'SD') return 480;
+    return 0;
+  }
+  /* Dublado continua primeiro; dentro disso, leve
+     conhecida (<=720p) na frente, desconhecida no meio,
+     pesada (1080p/4K) por ultimo, score original desempata. */
+  function weakSourceOrder(sources) {
+    const bucket = s => {
+      const h = sourceHeight(s);
+      return h && h <= 720 ? 0 : h ? 2 : 1;
+    };
+    return (Array.isArray(sources) ? sources : [])
+      .map((s, i) => ({ s, i }))
+      .sort((a, b) =>
+        (b.s.dubbed ? 1 : 0) - (a.s.dubbed ? 1 : 0)
+        || bucket(a.s) - bucket(b.s)
+        || (Number(b.s.score) || 0)
+          - (Number(a.s.score) || 0)
+        || a.i - b.i)
+      .map(x => x.s);
+  }
+  /* Audio: itags leves conhecidos primeiro DENTRO da mesma
+     origem/confianca (offline > local/VISIONOS > proxy >
+     emergencia que corta); itag desconhecido nao fura fila. */
+  const AUDIO_ITAG_WEIGHT = { 249: 0, 250: 1, 139: 2,
+    140: 3, 251: 4 };
+  function weakAudioOrder(candidates) {
+    const tier = c => {
+      if (!c) return 9;
+      if (c.direct || c.label === 'offline') return 0;
+      const label = String(c.label || '');
+      if (label.startsWith('local/VISIONOS')) return 1;
+      if (label.startsWith('invidious')) return 2;
+      if (label.startsWith('local/')) return 3;
+      return 4;
+    };
+    const weight = c => {
+      const itag = Number(c && (c.itag
+        || String(c.label || '').split('/').pop()));
+      return Object.prototype.hasOwnProperty.call(
+        AUDIO_ITAG_WEIGHT, itag)
+        ? AUDIO_ITAG_WEIGHT[itag] : 5;
+    };
+    return (Array.isArray(candidates) ? candidates : [])
+      .map((c, i) => ({ c, i }))
+      .sort((a, b) => tier(a.c) - tier(b.c)
+        || weight(a.c) - weight(b.c) || a.i - b.i)
+      .map(x => x.c);
+  }
+  /* Teto de nivel HLS: maior nivel ate a altura alvo; se
+     todos passam, o menor deles (o mais leve que existe). */
+  function hlsCapLevel(levels, maxHeight) {
+    const list = Array.isArray(levels) ? levels : [];
+    if (!list.length || !(maxHeight > 0)) return -1;
+    let best = -1, bestH = -1, lowest = -1, lowestH = Infinity;
+    list.forEach((lv, i) => {
+      const h = Number(lv && lv.height) || 0;
+      if (h > 0 && h < lowestH) { lowestH = h; lowest = i; }
+      if (h > 0 && h <= maxHeight && h > bestH) {
+        bestH = h; best = i;
+      }
+    });
+    return best >= 0 ? best : lowest;
+  }
+
+
+  /* ---------- Bloco 3 + paridade infantil (PC) ----------
+     Logica pura: chrome do perfil (selo/tema), placeholder
+     da busca, catalogo infantil denso, estatisticas locais,
+     compartilhamento sanitizado, colecoes por perfil e
+     downloads por perfil. Nada aqui le token/e-mail/UID/URL
+     de fonte/addon; chaves pc_* do app.js ficam no namespace
+     da identidade (conta/convidado) e fora do sync. */
+
+  /* Selo/tema derivam SO do perfil ativo: adulto nunca
+     mostra selo Infantil e infantil sempre mostra, na mesma
+     troca (o app aplica sincrono, sem esperar rede). */
+  function profileChrome(profile) {
+    const kids = !!(profile && profile.kids);
+    return { kids, badge: kids ? 'Infantil' : '',
+      theme: kids ? 'kids' : '',
+      maxAge: kids ? kidsMaxAge(profile) : 0 };
+  }
+  /* Placeholder da busca universal e texto fixo de tela:
+     nunca template com token literal de busca. */
+  const SEARCH_PLACEHOLDERS = {
+    cine: 'Buscar filme, série ou dorama…',
+    music: 'Buscar música, artista ou álbum…',
+    tv: 'Buscar canal…',
+    library: 'Buscar na biblioteca e no Lil Hub…',
+    downloads: 'Buscar filme, série ou música…',
+    settings: 'Buscar filme, série, dorama, música ou canal…',
+    search: 'Buscar de novo…',
+    history: 'Buscar filme, série, música ou canal…',
+    universal: 'Filme, série, música ou canal…',
+  };
+  function searchPlaceholder(view) {
+    return SEARCH_PLACEHOLDERS[view]
+      || SEARCH_PLACEHOLDERS.settings;
+  }
+
+  /* Catalogo infantil denso: uma pagina so de Animacao/
+     Comedia/top passa pelo filtro e sobra 1 titulo (sem
+     genero Familia/Infantil nem classificacao, fica fora).
+     O plano pagina a mesma fileira e cai pra Familia/Kids/
+     Animacao do mesmo tipo; o filtro infantil e a denylist
+     de generos continuam mandando em cada item entregue. */
+  function kidsCatalogPlan(type, spec, skip) {
+    const t = type === 'series' ? 'series' : 'movie';
+    const base = String(spec || '');
+    const start = Math.max(0, Math.floor(num(skip) / 50) * 50);
+    const plan = [], seen = new Set();
+    const add = (s, k) => {
+      const key = t + '|' + s + '|' + k;
+      if (seen.has(key)) return;
+      seen.add(key);
+      plan.push({ type: t, spec: s, skip: k });
+    };
+    [0, 50, 100, 150].forEach(d => add(base, start + d));
+    ['genre=Family', 'genre=Kids', 'genre=Animation']
+      .forEach(s => {
+        if (s === base) return;
+        [0, 50, 100].forEach(k => add(s, k));
+      });
+    return plan;
+  }
+  function denseKidsItems(pages, profile, target) {
+    const cap = Math.max(1, Math.min(60,
+      Number(target) || 18));
+    const seen = new Set(), out = [];
+    (Array.isArray(pages) ? pages : []).forEach(page => {
+      kidsFilter(Array.isArray(page) ? page : [], profile)
+        .forEach(it => {
+          if (!it || !it.id || out.length >= cap) return;
+          const key = (it.type || '') + '|' + it.id;
+          if (seen.has(key)) return;
+          seen.add(key); out.push(it);
+        });
+    });
+    return out;
+  }
+
+  /* ---------- estatisticas de uso por perfil ---------- */
+  const STATS_KINDS = ['movie', 'series', 'music', 'tv'];
+  function emptyStats(nowMs) {
+    return { v: 1, since: Number(nowMs) || 0, lastAt: 0,
+      totalSec: 0, plays: 0, byKind: {}, categories: {} };
+  }
+  function cleanStats(raw) {
+    const o = raw && typeof raw === 'object' ? raw : {};
+    const out = emptyStats(num(o.since));
+    out.lastAt = num(o.lastAt);
+    STATS_KINDS.forEach(k => {
+      const b = o.byKind && o.byKind[k];
+      if (b && typeof b === 'object')
+        out.byKind[k] = { sec: Math.max(0, num(b.sec)),
+          plays: Math.max(0, Math.floor(num(b.plays))) };
+    });
+    const cats = o.categories && typeof o.categories
+      === 'object' ? o.categories : {};
+    Object.keys(cats).slice(0, 80).forEach(name => {
+      const c = cats[name];
+      if (!c || typeof c !== 'object') return;
+      const clean = sanitizeText(name, 48);
+      if (!clean) return;
+      out.categories[clean] = {
+        sec: Math.max(0, num(c.sec)),
+        plays: Math.max(0, Math.floor(num(c.plays))),
+        kind: STATS_KINDS.includes(c.kind) ? c.kind : '' };
+    });
+    out.totalSec = STATS_KINDS.reduce((sum, k) =>
+      sum + (out.byKind[k] ? out.byKind[k].sec : 0), 0);
+    out.plays = STATS_KINDS.reduce((sum, k) =>
+      sum + (out.byKind[k] ? out.byKind[k].plays : 0), 0);
+    return out;
+  }
+  /* Evento: {kind, seconds, play, categories[], at, kids}.
+     Infantil: musica nunca entra (sem classificacao por
+     faixa); o app so chama com titulo/canal permitido. */
+  function statsRecord(raw, event) {
+    const out = cleanStats(raw);
+    const e = event || {};
+    const kind = STATS_KINDS.includes(e.kind) ? e.kind : '';
+    if (!kind || (e.kids && kind === 'music')) return out;
+    const sec = Math.max(0, Math.min(3600, num(e.seconds)));
+    const play = e.play ? 1 : 0;
+    if (!sec && !play) return out;
+    if (!out.since) out.since = num(e.at) || Date.now();
+    out.lastAt = num(e.at) || Date.now();
+    const bucket = out.byKind[kind]
+      || (out.byKind[kind] = { sec: 0, plays: 0 });
+    bucket.sec += sec; bucket.plays += play;
+    (Array.isArray(e.categories) ? e.categories : [])
+      .slice(0, 4).forEach(name => {
+        const clean = sanitizeText(name, 48);
+        if (!clean) return;
+        const cat = out.categories[clean]
+          || (out.categories[clean]
+            = { sec: 0, plays: 0, kind });
+        cat.sec += sec; cat.plays += play; cat.kind = kind;
+      });
+    /* Teto de categorias: fica as mais usadas. */
+    const names = Object.keys(out.categories);
+    if (names.length > 60) {
+      names.sort((a, b) =>
+        out.categories[b].sec - out.categories[a].sec
+        || out.categories[b].plays
+          - out.categories[a].plays);
+      names.slice(60).forEach(n => delete out.categories[n]);
+    }
+    return cleanStats(out);
+  }
+  function statsSummary(raw, profile) {
+    const stats = cleanStats(raw);
+    const kids = !!(profile && profile.kids);
+    const kinds = STATS_KINDS.filter(k =>
+      !(kids && k === 'music')).map(k => ({
+      kind: k,
+      sec: stats.byKind[k] ? stats.byKind[k].sec : 0,
+      plays: stats.byKind[k] ? stats.byKind[k].plays : 0,
+    }));
+    const categories = Object.keys(stats.categories)
+      .map(name => Object.assign({ name },
+        stats.categories[name]))
+      .filter(c => !(kids && c.kind === 'music'))
+      .sort((a, b) => b.sec - a.sec || b.plays - a.plays
+        || a.name.localeCompare(b.name, 'pt-BR'))
+      .slice(0, 6);
+    return { since: stats.since, lastAt: stats.lastAt,
+      totalSec: kinds.reduce((s, k) => s + k.sec, 0),
+      plays: kinds.reduce((s, k) => s + k.plays, 0),
+      kinds, categories, kids };
+  }
+
+  /* ---------- compartilhamento sanitizado ---------- */
+  /* Texto copiado nunca leva URL de fonte/addon, token,
+     e-mail ou caminho: qualquer URL do payload sai, exceto
+     o link publico do IMDb montado so de um id tt valido. */
+  function cleanShareText(value, max) {
+    let s = String(value == null ? '' : value);
+    s = s.replace(/\b(?:https?|file|lhmedia):\/\/[^\s"'<>]+/gi,
+      '');
+    s = s.replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g,
+      '');
+    s = s.replace(/\b(token|key|secret|password|senha|auth|api[_-]?key|access[_-]?token|refresh[_-]?token|uid)\s*[:=]\s*[^\s,;]+/gi,
+      '');
+    s = s.replace(/(?:[A-Za-z]:\\|\/home\/|\/Users\/)[^\s"'<>]+/g,
+      '');
+    s = s.replace(/\s+/g, ' ').trim();
+    const cap = Math.max(20, Number(max) || 160);
+    return s.length > cap ? s.slice(0, cap - 1) + '…' : s;
+  }
+  function shareText(payload) {
+    const p = payload || {};
+    if (p.kind === 'collection') {
+      const name = cleanShareText(p.name, 80)
+        || 'Coleção';
+      const items = (Array.isArray(p.items) ? p.items : [])
+        .map(it => cleanShareText(it && it.title, 90))
+        .filter(Boolean).slice(0, 10);
+      const more = Math.max(0,
+        (Array.isArray(p.items) ? p.items.length : 0)
+          - items.length);
+      return 'Coleção "' + name + '" no Lil Hub'
+        + (items.length ? ':\n- ' + items.join('\n- ') : '')
+        + (more ? '\n- e mais ' + more : '');
+    }
+    if (p.kind === 'music') {
+      const title = cleanShareText(p.title, 120);
+      if (!title) return '';
+      const artist = cleanShareText(p.artist, 90);
+      const album = cleanShareText(p.album, 90);
+      return title + (artist ? ' — ' + artist : '')
+        + (album ? ' (álbum ' + album + ')' : '')
+        + ' · no Lil Hub';
+    }
+    const title = cleanShareText(p.title, 140);
+    if (!title) return '';
+    const year = /^(19|20)\d\d$/.test(String(p.year || ''))
+      ? String(p.year) : '';
+    const genres = (Array.isArray(p.genres) ? p.genres : [])
+      .map(g => cleanShareText(g, 32)).filter(Boolean)
+      .slice(0, 3);
+    const imdb = /^tt\d{5,}$/.test(String(p.imdbId || ''))
+      ? 'https://www.imdb.com/title/' + p.imdbId + '/' : '';
+    return title + (year ? ' (' + year + ')' : '')
+      + (genres.length ? ' · ' + genres.join(', ') : '')
+      + ' · no Lil Hub' + (imdb ? '\n' + imdb : '');
+  }
+
+  /* ---------- colecoes por perfil ---------- */
+  const COLLECTION_KINDS = ['movie', 'series', 'music'];
+  function cleanCollectionItem(raw, profile) {
+    const o = raw && typeof raw === 'object' ? raw : null;
+    if (!o || !o.id || !o.title) return null;
+    const kind = COLLECTION_KINDS.includes(o.kind)
+      ? o.kind : (o.kind2 === 'series' ? 'series' : 'movie');
+    const kids = !!(profile && profile.kids);
+    if (kids && kind === 'music') return null;
+    const genres = (Array.isArray(o.genres) ? o.genres
+      : String(o.extra || '').split(','))
+      .map(g => cleanShareText(g, 32)).filter(Boolean)
+      .slice(0, 6);
+    const item = {
+      kind, id: String(o.id).slice(0, 160),
+      title: cleanShareText(o.title, 140),
+      subtitle: cleanShareText(o.subtitle || o.artist
+        || '', 120),
+      image: /^https:\/\//.test(String(o.image || o.poster
+        || o.cover || ''))
+        ? String(o.image || o.poster || o.cover) : '',
+      genres,
+      year: /^(19|20)\d\d$/.test(String(o.year || ''))
+        ? String(o.year) : '',
+      artist: cleanShareText(o.artist, 90),
+      album: cleanShareText(o.album, 90),
+      ageRating: o.ageRating || o.certification || '',
+      imdbId: /^tt\d{5,}$/.test(String(o.imdbId || o.id))
+        ? String(o.imdbId || o.id) : '',
+    };
+    if (!item.title) return null;
+    if (kids && !kidsAllowed(item, kidsMaxAge(profile)))
+      return null;
+    return item;
+  }
+  function cleanCollections(raw, profile) {
+    const seenIds = new Set(), out = [];
+    (Array.isArray(raw) ? raw : []).forEach(c => {
+      if (!c || typeof c !== 'object' || !c.id) return;
+      const id = String(c.id).slice(0, 80);
+      if (seenIds.has(id)) return;
+      seenIds.add(id);
+      const seenItems = new Set(), items = [];
+      (Array.isArray(c.items) ? c.items : []).forEach(x => {
+        const item = cleanCollectionItem(x, profile);
+        if (!item) return;
+        const key = item.kind + '|' + item.id;
+        if (seenItems.has(key)) return;
+        seenItems.add(key); items.push(item);
+      });
+      out.push({ id,
+        name: cleanShareText(c.name, 60) || 'Coleção',
+        createdAt: num(c.createdAt),
+        updatedAt: num(c.updatedAt),
+        items: items.slice(0, 200) });
+    });
+    return out.slice(0, 60);
+  }
+  function collectionNameTaken(list, name, exceptId) {
+    const want = normWord(name);
+    return list.some(c => c.id !== exceptId
+      && normWord(c.name) === want);
+  }
+  function collectionCreate(raw, name, opts) {
+    const o = opts || {};
+    const list = cleanCollections(raw, o.profile);
+    const clean = cleanShareText(name, 60);
+    if (!clean) return { ok: false, error: 'empty', list };
+    if (collectionNameTaken(list, clean, ''))
+      return { ok: false, error: 'duplicate', list };
+    const now = num(o.now) || Date.now();
+    const collection = { id: String(o.id
+        || ('col-' + now)).slice(0, 80),
+      name: clean, createdAt: now, updatedAt: now,
+      items: [] };
+    if (list.some(c => c.id === collection.id))
+      collection.id = collection.id + '-' + list.length;
+    return { ok: true, collection,
+      list: [collection].concat(list) };
+  }
+  function collectionRename(raw, id, name, opts) {
+    const o = opts || {};
+    const list = cleanCollections(raw, o.profile);
+    const clean = cleanShareText(name, 60);
+    if (!clean) return { ok: false, error: 'empty', list };
+    if (!list.some(c => c.id === id))
+      return { ok: false, error: 'missing', list };
+    if (collectionNameTaken(list, clean, id))
+      return { ok: false, error: 'duplicate', list };
+    const now = num(o.now) || Date.now();
+    return { ok: true, list: list.map(c => c.id === id
+      ? Object.assign({}, c, { name: clean, updatedAt: now })
+      : c) };
+  }
+  function collectionDelete(raw, id, opts) {
+    const list = cleanCollections(raw,
+      (opts || {}).profile);
+    return { ok: list.some(c => c.id === id),
+      list: list.filter(c => c.id !== id) };
+  }
+  function collectionAddItem(raw, id, itemRaw, opts) {
+    const o = opts || {};
+    /* Sem filtrar a colecao inteira pelo perfil aqui: item
+       adulto guardado continua guardado, so nao aparece no
+       infantil (cleanCollections na leitura). O item novo
+       passa pelo filtro do perfil ativo. */
+    const list = cleanCollections(raw, null);
+    const item = cleanCollectionItem(itemRaw, o.profile);
+    if (!item) return { ok: false, error: 'blocked', list };
+    const target = list.find(c => c.id === id);
+    if (!target) return { ok: false, error: 'missing', list };
+    const key = item.kind + '|' + item.id;
+    if (target.items.some(x => x.kind + '|' + x.id === key))
+      return { ok: false, error: 'duplicate', list };
+    const now = num(o.now) || Date.now();
+    return { ok: true, item, list: list.map(c =>
+      c.id === id ? Object.assign({}, c, {
+        items: c.items.concat(item).slice(0, 200),
+        updatedAt: now }) : c) };
+  }
+  function collectionRemoveItem(raw, id, kind, itemId, opts) {
+    const list = cleanCollections(raw, null);
+    const now = num((opts || {}).now) || Date.now();
+    let removed = false;
+    const next = list.map(c => {
+      if (c.id !== id) return c;
+      const items = c.items.filter(x => {
+        const hit = x.kind === kind
+          && x.id === String(itemId);
+        if (hit) removed = true;
+        return !hit;
+      });
+      return Object.assign({}, c, { items,
+        updatedAt: removed ? now : c.updatedAt });
+    });
+    return { ok: removed, list: next };
+  }
+
+  /* ---------- downloads por perfil ---------- */
+  /* Entrada nova carimba profile; legada sem dono so vale
+     no primeiro perfil (igual Continuar/Historico).
+     Infantil: musica fora sempre e filme/serie so pelo
+     filtro kids, mesmo que outro perfil tenha baixado. */
+  function downloadVisible(entry, kind, profile,
+      firstProfileId) {
+    if (!entry || typeof entry !== 'object' || !entry.id)
+      return false;
+    const profileId = profile && profile.id
+      ? String(profile.id) : '';
+    const owner = entry.profile ? String(entry.profile) : '';
+    if (owner && owner !== profileId) return false;
+    if (!owner && profileId
+        && profileId !== String(firstProfileId || ''))
+      return false;
+    if (profile && profile.kids) {
+      if (kind === 'music') return false;
+      const item = entry.item || {};
+      return kidsAllowed({
+        genres: item.genres || String(item.extra || '')
+          .split(',').map(s => s.trim()).filter(Boolean),
+        ageRating: item.ageRating || entry.ageRating || '',
+      }, kidsMaxAge(profile));
+    }
+    return true;
+  }
+  function downloadsSummary(byKind, profile,
+      firstProfileId) {
+    const src = byKind || {};
+    const out = { total: 0, totalBytes: 0,
+      music: { count: 0, bytes: 0 },
+      movie: { count: 0, bytes: 0 },
+      series: { count: 0, bytes: 0 },
+      states: {} };
+    ['music', 'movie'].forEach(kind => {
+      (Array.isArray(src[kind]) ? src[kind] : [])
+        .forEach(entry => {
+          if (!downloadVisible(entry, kind, profile,
+              firstProfileId)) return;
+          const bucket = kind === 'music' ? out.music
+            : entry.type === 'series' ? out.series
+              : out.movie;
+          const bytes = Math.max(0, num(entry.size));
+          bucket.count++; bucket.bytes += bytes;
+          out.total++; out.totalBytes += bytes;
+          const state = String(entry.state || 'failed');
+          out.states[state] = (out.states[state] || 0) + 1;
+        });
+    });
+    return out;
+  }
+  /* Retomada honesta: so anexa no .part se o servidor
+     aceitou Range (206); 200 recomeca o arquivo; parte ja
+     completa nao baixa de novo. */
+  function downloadResumePlan(haveBytes, totalBytes, status) {
+    const have = Math.max(0, num(haveBytes));
+    const total = Math.max(0, num(totalBytes));
+    if (have > 0 && total > 0 && have >= total)
+      return 'done';
+    if (have > 0 && Number(status) === 206) return 'append';
+    return 'restart';
+  }
+
+
+  /* ---------- Bloco 4: EPG da TV ao vivo ----------
+     Programacao so quando a fonte entrega: timeline da
+     Pluto, campos epg/programs/guide no canal ou guia
+     XMLTV declarado pela lista (url-tvg/x-tvg-url, buscado
+     pelo app). Sem fonte, fallback limpo e honesto: nunca
+     inventa horario nem titulo. Infantil: canal so
+     Infantil/Familia e programa fora da idade/genero nao
+     mostra titulo. Nada aqui guarda URL de canal/guia. */
+  const EPG_KIDS_GROUPS = ['infantil', 'familia'];
+  function epgChannelAllowed(channel, profile) {
+    if (!channel || !channel.name) return false;
+    if (!profile || !profile.kids) return true;
+    return EPG_KIDS_GROUPS.includes(
+      normWord(channel.group || ''));
+  }
+  function parseEpgTime(value) {
+    if (value == null || value === '') return 0;
+    if (typeof value === 'number' && Number.isFinite(value))
+      return value > 1e11 ? Math.round(value)
+        : Math.round(value * 1000);
+    const s = String(value).trim();
+    if (/^\d{10,13}$/.test(s)) return parseEpgTime(Number(s));
+    /* XMLTV: 20261221193000 -0300 (segundos opcionais). */
+    const x = s.match(/^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})?\s*([+-]\d{2}:?\d{2}|Z)?$/);
+    if (x) {
+      const base = Date.UTC(Number(x[1]), Number(x[2]) - 1,
+        Number(x[3]), Number(x[4]), Number(x[5]),
+        Number(x[6] || 0));
+      if (!x[7] || x[7] === 'Z') return base;
+      const off = x[7].replace(':', '');
+      const sign = off[0] === '-' ? -1 : 1;
+      const mins = sign * (Number(off.slice(1, 3)) * 60
+        + Number(off.slice(3, 5)));
+      return base - mins * 60000;
+    }
+    const parsed = Date.parse(s);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+  function epgGenres(raw) {
+    const list = Array.isArray(raw) ? raw
+      : String(raw || '').split(/[,;/]/);
+    return list.map(g => cleanShareText(g, 40))
+      .filter(Boolean).slice(0, 6);
+  }
+  function normalizeProgram(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const ep = raw.episode && typeof raw.episode === 'object'
+      ? raw.episode : {};
+    const title = cleanShareText(raw.title || raw.name
+      || ep.title || ep.name || '', 140);
+    const start = parseEpgTime(raw.start != null ? raw.start
+      : raw.startTime != null ? raw.startTime
+        : raw.begin != null ? raw.begin : raw.from);
+    if (!title || !start) return null;
+    let stop = parseEpgTime(raw.stop != null ? raw.stop
+      : raw.end != null ? raw.end
+        : raw.stopTime != null ? raw.stopTime
+          : raw.endTime != null ? raw.endTime : raw.to);
+    if (stop && stop <= start) stop = 0;
+    const rating = raw.rating != null ? raw.rating
+      : raw.ageRating != null ? raw.ageRating
+        : ep.rating != null ? ep.rating : '';
+    return { title,
+      subtitle: cleanShareText(raw.subtitle
+        || raw.subTitle || ep.subtitle || '', 140),
+      desc: cleanShareText(raw.desc || raw.description
+        || ep.description || '', 280),
+      start, stop,
+      rating: cleanShareText(rating, 24),
+      genres: epgGenres(raw.genres || raw.genre
+        || raw.category || raw.categories
+        || ep.genre || ep.genres) };
+  }
+  function cleanPrograms(list, nowMs) {
+    const now = Number(nowMs) || 0;
+    const seen = new Set(), out = [];
+    (Array.isArray(list) ? list : []).forEach(raw => {
+      const p = normalizeProgram(raw);
+      if (!p) return;
+      /* Janela util: ontem nao interessa, semana que vem
+         nao cabe na grade de agora. */
+      if (now && ((p.stop && p.stop < now - 3600000)
+          || p.start > now + 48 * 3600000)) return;
+      const key = p.start + '|' + normText(p.title);
+      if (seen.has(key)) return;
+      seen.add(key); out.push(p);
+    });
+    out.sort((a, b) => a.start - b.start);
+    /* Sem stop conhecido: vale ate o proximo comecar. */
+    out.forEach((p, i) => {
+      if (!p.stop && out[i + 1]) p.stop = out[i + 1].start;
+    });
+    return out.slice(0, 120);
+  }
+  function programsFromChannel(channel) {
+    if (!channel || typeof channel !== 'object') return [];
+    const raw = channel.epg || channel.programs
+      || channel.programmes || channel.timelines
+      || channel.timeline || channel.guide || [];
+    return cleanPrograms(Array.isArray(raw) ? raw : []);
+  }
+  const xmlDecode = s => String(s || '')
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"').replace(/&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_m, n) =>
+      String.fromCharCode(Number(n) || 32))
+    .replace(/&amp;/g, '&').trim();
+  const xmlAttr = (attrs, name) => {
+    const m = String(attrs || '').match(
+      new RegExp(name + '\\s*=\\s*"([^"]*)"'));
+    return m ? xmlDecode(m[1]) : '';
+  };
+  const xmlChild = (body, name) => {
+    const m = String(body || '').match(new RegExp(
+      '<' + name + '(?:\\s[^>]*)?>([\\s\\S]*?)</' + name + '>'));
+    return m ? xmlDecode(m[1].replace(/<[^>]+>/g, ' ')) : '';
+  };
+  /* XMLTV declarado pela lista: so os canais pedidos (ou
+     todos, com teto), janela de 48h, texto com teto de
+     tamanho. Devolve mapa idDoGuia -> programas limpos. */
+  function parseXmltv(text, opts) {
+    const o = opts || {};
+    const now = Number(o.nowMs) || Date.now();
+    const wanted = Array.isArray(o.channelIds)
+      && o.channelIds.length
+      ? new Set(o.channelIds.map(String)) : null;
+    const src = String(text || '').slice(0, 8 * 1024 * 1024);
+    const byId = {};
+    const re = /<programme\s+([^>]*)>([\s\S]*?)<\/programme>/g;
+    let m, total = 0;
+    while ((m = re.exec(src)) && total < 4000) {
+      const channelId = xmlAttr(m[1], 'channel');
+      if (!channelId || (wanted && !wanted.has(channelId)))
+        continue;
+      const ratingBody = (m[2].match(
+        /<rating(?:\s[^>]*)?>([\s\S]*?)<\/rating>/) || [])[1]
+        || '';
+      const p = normalizeProgram({
+        title: xmlChild(m[2], 'title'),
+        subtitle: xmlChild(m[2], 'sub-title'),
+        desc: xmlChild(m[2], 'desc'),
+        start: xmlAttr(m[1], 'start'),
+        stop: xmlAttr(m[1], 'stop'),
+        rating: xmlChild(ratingBody, 'value')
+          || xmlDecode(ratingBody.replace(/<[^>]+>/g, ' ')),
+        genres: [...m[2].matchAll(
+          /<category(?:\s[^>]*)?>([\s\S]*?)<\/category>/g)]
+          .map(x => xmlDecode(x[1])),
+      });
+      if (!p) continue;
+      if ((p.stop && p.stop < now - 3600000)
+          || p.start > now + 48 * 3600000) continue;
+      (byId[channelId] = byId[channelId] || []).push(p);
+      total++;
+    }
+    Object.keys(byId).forEach(id => {
+      byId[id] = cleanPrograms(byId[id], now);
+    });
+    return byId;
+  }
+  function epgProgramAllowed(program, channel, profile) {
+    if (!profile || !profile.kids) return true;
+    if (!epgChannelAllowed(channel, profile)) return false;
+    if (!program) return false;
+    const cap = kidsMaxAge(profile);
+    const age = parseAgeRating(program.rating || program);
+    if (age != null) return age <= cap;
+    const genres = (program.genres || []).map(normWord);
+    if (genres.some(g => KIDS_BLOCKED_GENRES.has(g)))
+      return false;
+    if (genres.some(g => KIDS_SAFE_GENRES.has(g)))
+      return true;
+    /* Sem classificacao nem genero: vale o grupo do canal
+       (Infantil/Familia ja conferido acima), nao inventa
+       liberacao pra canal de outro grupo. */
+    return true;
+  }
+  const epgClock = ms => {
+    const d = new Date(Number(ms) || 0);
+    return String(d.getHours()).padStart(2, '0') + ':'
+      + String(d.getMinutes()).padStart(2, '0');
+  };
+  /* Grade de um canal: agora/proximos ou fallback. source
+     pode ser lista de programas, mapa do XMLTV ou o proprio
+     canal com programas embutidos. */
+  function epgForChannel(channel, source, nowMs, profile) {
+    const now = Number(nowMs) || Date.now();
+    const fallback = { state: 'none', now: null, next: null,
+      upcoming: [], progress: null,
+      label: 'Sem programação desta fonte' };
+    if (!channel || !channel.name) return fallback;
+    if (!epgChannelAllowed(channel, profile))
+      return Object.assign({}, fallback,
+        { state: 'blocked',
+          label: 'Fora do perfil infantil' });
+    let list = [];
+    if (Array.isArray(source)) list = source;
+    else if (source && typeof source === 'object') {
+      const keys = [channel.tvgId, channel.epgId,
+        channel.id, channel.name].filter(Boolean)
+        .map(String);
+      for (const k of keys)
+        if (Array.isArray(source[k])) { list = source[k]; break; }
+    }
+    if (!list.length) list = programsFromChannel(channel);
+    const programs = cleanPrograms(list, now)
+      .filter(p => !p.stop || p.stop > now);
+    if (!programs.length) return fallback;
+    const visible = programs.filter(p =>
+      epgProgramAllowed(p, channel, profile));
+    if (!visible.length)
+      return Object.assign({}, fallback,
+        { state: 'blocked',
+          label: 'Programação fora do perfil infantil' });
+    const current = visible.find(p => p.start <= now
+      && (!p.stop || p.stop > now)) || null;
+    const upcoming = visible.filter(p => p.start > now)
+      .slice(0, 4);
+    const progress = current && current.stop > current.start
+      ? Math.max(0, Math.min(1,
+          (now - current.start)
+            / (current.stop - current.start)))
+      : null;
+    const withClock = p => p ? Object.assign({}, p, {
+      startLabel: epgClock(p.start),
+      stopLabel: p.stop ? epgClock(p.stop) : '' }) : null;
+    return {
+      state: current ? 'now' : 'upcoming',
+      now: withClock(current),
+      next: withClock(upcoming[0] || null),
+      upcoming: upcoming.map(withClock),
+      progress,
+      label: current
+        ? 'Agora: ' + current.title
+        : 'A seguir às ' + epgClock(upcoming[0].start)
+          + ': ' + upcoming[0].title,
+    };
+  }
+
+  /* ---------- Bloco 4: temas por perfil ----------
+     Skin/cor/densidade/texto guardados por perfil neste PC
+     (pc_theme_<perfil>, namespace da conta). Sem escolha do
+     perfil, vale a skin sincronizada antiga como ponto de
+     partida. Infantil manda por cima de tudo enquanto ativo
+     e nao apaga a escolha guardada do perfil. So variaveis
+     CSS: sem blur/backdrop, sem custo por frame. */
+  const THEME_DENSITIES = ['comfortable', 'compact'];
+  const THEME_TEXTS = ['normal', 'large'];
+  function cleanTheme(raw, legacy) {
+    const o = raw && typeof raw === 'object' ? raw : {};
+    const old = legacy && typeof legacy === 'object'
+      ? legacy : {};
+    const pick = (v, fallback, max) => {
+      const n = Number(v);
+      return Number.isFinite(n) && v !== '' && v != null
+        ? Math.max(0, Math.min(max, Math.round(n)))
+        : Math.max(0, Math.min(max,
+            Math.round(Number(fallback) || 0)));
+    };
+    return {
+      skin: pick(o.skin, old.skin, 3),
+      accent: pick(o.accent, old.accent, 5),
+      density: THEME_DENSITIES.includes(o.density)
+        ? o.density : 'comfortable',
+      text: THEME_TEXTS.includes(o.text) ? o.text : 'normal',
+    };
+  }
+  function resolveTheme(stored, legacy, profile) {
+    const theme = cleanTheme(stored, legacy);
+    const kids = !!(profile && profile.kids);
+    return Object.assign({}, theme, {
+      kids,
+      effectiveSkin: kids ? 'kids' : String(theme.skin),
+      effectiveAccent: kids ? 'kids' : theme.accent,
+      effectiveDensity: kids ? 'comfortable' : theme.density,
+      effectiveText: kids ? 'large' : theme.text,
+    });
+  }
+
+  /* ---------- Bloco 4: musica no infantil + controle ----
+     Faixa so entra no infantil com sinal positivo seguro
+     (classificacao dentro da idade, genero Infantil/
+     Familia ou kidsSafe da fonte) e nunca explicita: sem
+     sinal, fica fora, igual titulo sem genero conhecido. */
+  const KIDS_MUSIC_GENRES = new Set(['kids', 'infantil',
+    'family', 'familia', 'children', 'criancas']);
+  function kidsMusicAllowed(track, profile) {
+    if (!profile || !profile.kids) return true;
+    if (!track || typeof track !== 'object') return false;
+    if (track.explicit === true || track.isExplicit === true)
+      return false;
+    const age = parseAgeRating(track);
+    if (age != null) return age <= kidsMaxAge(profile);
+    if (track.kidsSafe === true) return true;
+    const genres = (Array.isArray(track.genres)
+      ? track.genres
+      : String(track.genre || track.genres || '')
+          .split(',')).map(normWord).filter(Boolean);
+    if (genres.some(g => KIDS_BLOCKED_GENRES.has(g)))
+      return false;
+    return genres.some(g => KIDS_MUSIC_GENRES.has(g));
+  }
+  const REMOTE_COMMAND_TYPES = ['play', 'pause', 'toggle',
+    'next', 'prev', 'seek', 'shuffle', 'repeat', 'infinity',
+    'select', 'playSong', 'queue', 'queueAdd',
+    'queueRemove', 'queueMove', 'queueClearUpcoming',
+    'queueShuffle', 'volume'];
+  function remotePayloadSongs(cmd) {
+    const p = (cmd && cmd.payload) || {};
+    const out = [];
+    const add = s => { if (s && typeof s === 'object') out.push(s); };
+    add(p.song);
+    (Array.isArray(p.songs) ? p.songs : []).forEach(add);
+    (Array.isArray(p.queue) ? p.queue : []).forEach(add);
+    if (p.queue && Array.isArray(p.queue.songs))
+      p.queue.songs.forEach(add);
+    return out;
+  }
+  /* Decisao pura de comando remoto (receber do celular ou
+     mandar do PC), sem schema novo: perfil do comando tem
+     que ser o ativo e, no infantil, comando que toca/troca
+     pra faixa sem sinal seguro e bloqueado (com ack, sem
+     aplicar). Pausar/volume/remover da fila sempre pode:
+     nao introduzem conteudo novo. */
+  function remoteCommandDecision(cmd, ctx) {
+    const c = ctx || {};
+    const profile = c.profile || null;
+    const type = String((cmd && cmd.type) || '');
+    if (!REMOTE_COMMAND_TYPES.includes(type))
+      return { ok: false, reason: 'unknown', ack: true };
+    if (cmd && cmd.profileId && c.profileId
+        && String(cmd.profileId) !== String(c.profileId))
+      return { ok: false, reason: 'profile', ack: true };
+    if (!profile || !profile.kids)
+      return { ok: true, reason: 'adult', ack: false };
+    const queue = Array.isArray(c.queue) ? c.queue : [];
+    const index = Number.isFinite(Number(c.index))
+      ? Number(c.index) : -1;
+    const currentOk = kidsMusicAllowed(c.current, profile);
+    const allOk = list => list.length > 0
+      && list.every(s => kidsMusicAllowed(s, profile));
+    const p = (cmd && cmd.payload) || {};
+    let ok = false;
+    if (['pause', 'volume', 'queueRemove', 'queueMove',
+      'queueClearUpcoming'].includes(type)) ok = true;
+    else if (type === 'seek' || type === 'play'
+        || type === 'toggle') ok = currentOk;
+    else if (type === 'next' || type === 'prev') {
+      const count = Math.max(1, Math.min(20,
+        Number(p.count) || 1));
+      const target = queue[index
+        + (type === 'next' ? count : -count)];
+      ok = kidsMusicAllowed(target, profile);
+    } else if (['select', 'playSong', 'queue',
+        'queueAdd'].includes(type))
+      ok = allOk(remotePayloadSongs(cmd));
+    else if (type === 'queueShuffle') ok = allOk(queue);
+    else if (type === 'shuffle')
+      ok = p.shuffle === false || allOk(queue);
+    else if (type === 'repeat')
+      ok = Number(p.repeat) === 0 || currentOk;
+    else if (type === 'infinity') ok = p.enabled === false;
+    return { ok, reason: ok ? 'kids-ok' : 'kids-blocked',
+      ack: !ok };
+  }
+
+  /* ---------- Bloco 4: importar playlist por link -------
+     So link publico https de Spotify (playlist/album) e
+     YouTube/YouTube Music (playlist?list=). Sem token de
+     terceiro, sem login, sem URL arbitraria: o app busca
+     so o endereco publico fixo do plano (embed do Spotify,
+     feed/colecao do YouTube) e, se a fonte nao entregar,
+     o caminho manual CSV/JSON/M3U colado resolve. Link
+     local/privado/com credencial/malformado e recusado
+     aqui, antes de qualquer rede. */
+  const IMPORT_MAX_TRACKS = 300;
+  function importHostPrivate(host) {
+    const h = String(host || '').toLowerCase()
+      .replace(/^\[|\]$/g, '');
+    if (!h || h === 'localhost' || h.endsWith('.localhost')
+        || h.endsWith('.local') || h.endsWith('.internal'))
+      return true;
+    const v4 = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+    if (v4) {
+      const a = Number(v4[1]), b = Number(v4[2]);
+      return a === 0 || a === 10 || a === 127
+        || (a === 169 && b === 254)
+        || (a === 172 && b >= 16 && b <= 31)
+        || (a === 192 && b === 168)
+        || (a === 100 && b >= 64 && b <= 127) || a >= 224;
+    }
+    if (h.includes(':'))
+      return h === '::' || h === '::1'
+        || /^f[cd]/.test(h) || /^fe[89ab]/.test(h);
+    return false;
+  }
+  function parsePlaylistLink(raw) {
+    const fail = reason => ({ ok: false, reason });
+    const text = String(raw || '').trim();
+    if (!text || text.length > 2048) return fail('empty');
+    let u;
+    try { u = new URL(text); } catch (e) {
+      return fail('malformed');
+    }
+    if (u.protocol !== 'https:') return fail('not-https');
+    if (u.username || u.password) return fail('credentials');
+    if (u.port && u.port !== '443') return fail('port');
+    const host = u.hostname.toLowerCase();
+    if (importHostPrivate(host)) return fail('private');
+    const parts = u.pathname.split('/').filter(Boolean)
+      .map(x => { try { return decodeURIComponent(x); }
+        catch (e) { return x; } });
+    if (host === 'open.spotify.com'
+        || host === 'play.spotify.com') {
+      const clean = parts.filter(p => !/^intl-[a-z-]+$/i.test(p));
+      let kind = '', id = '';
+      if (clean.length === 2
+          && ['playlist', 'album'].includes(clean[0])) {
+        kind = clean[0]; id = clean[1];
+      } else if (clean.length === 4 && clean[0] === 'user'
+          && clean[2] === 'playlist') {
+        kind = 'playlist'; id = clean[3];
+      } else return fail('spotify-kind');
+      if (!/^[A-Za-z0-9]{16,30}$/.test(id))
+        return fail('spotify-id');
+      return { ok: true, provider: 'spotify', kind, id,
+        canonicalUrl: 'https://open.spotify.com/'
+          + kind + '/' + id };
+    }
+    const ytHosts = ['youtube.com', 'www.youtube.com',
+      'm.youtube.com', 'music.youtube.com',
+      'www.youtube-nocookie.com'];
+    if (ytHosts.includes(host) || host === 'youtu.be') {
+      const list = u.searchParams.get('list') || '';
+      const pathOk = host === 'youtu.be'
+        ? parts.length === 1
+        : ['playlist', 'watch'].includes(parts[0])
+          && parts.length === 1;
+      if (!pathOk || !list) return fail('youtube-kind');
+      /* WL/LL sao listas privadas da conta, nao publicas. */
+      if (['WL', 'LL', 'LM'].includes(list))
+        return fail('youtube-private');
+      if (!/^[A-Za-z0-9_-]{10,64}$/.test(list))
+        return fail('youtube-id');
+      return { ok: true, provider: 'youtube',
+        kind: 'playlist', id: list,
+        canonicalUrl: 'https://music.youtube.com/playlist?list='
+          + list };
+    }
+    return fail('host');
+  }
+  /* Endereco publico fixo por provedor: o processo
+     principal monta a busca so daqui, nunca da URL colada. */
+  function playlistFetchPlan(parsed) {
+    if (!parsed || !parsed.ok) return null;
+    if (parsed.provider === 'spotify')
+      return { provider: 'spotify', kind: parsed.kind,
+        id: parsed.id,
+        url: 'https://open.spotify.com/embed/'
+          + parsed.kind + '/' + parsed.id };
+    return { provider: 'youtube', kind: 'playlist',
+      id: parsed.id,
+      url: 'https://www.youtube.com/feeds/videos.xml'
+        + '?playlist_id=' + encodeURIComponent(parsed.id) };
+  }
+  function cleanImportTrack(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const t = raw.track && typeof raw.track === 'object'
+      ? raw.track : raw;
+    const artists = Array.isArray(t.artists)
+      ? t.artists.map(a => typeof a === 'string' ? a
+          : (a && a.name) || '').filter(Boolean).join(', ')
+      : '';
+    const title = cleanShareText(t.title || t.name
+      || t.trackName || '', 180);
+    const artist = cleanShareText(t.artist || artists
+      || t.artistName || t.author || t.subtitle || '', 180);
+    if (!title) return null;
+    const dur = Number(t.durationSec || t.duration
+      || (t.duration_ms ? t.duration_ms / 1000 : 0)
+      || (t.durationMs ? t.durationMs / 1000 : 0)) || 0;
+    const videoId = /^[A-Za-z0-9_-]{11}$/.test(
+      String(t.videoId || '')) ? String(t.videoId) : '';
+    return { title, artist,
+      album: cleanShareText(
+        (t.album && typeof t.album === 'object'
+          ? t.album.name : t.album) || '', 180),
+      durationSec: dur > 0 && dur < 3600
+        ? Math.round(dur) : 0,
+      explicit: t.explicit === true || t.isExplicit === true
+        ? true
+        : t.explicit === false || t.isExplicit === false
+          ? false : null,
+      genres: epgGenres(t.genres || t.genre),
+      kidsSafe: t.kidsSafe === true,
+      ageRating: cleanShareText(t.ageRating || t.rating
+        || '', 24),
+      videoId };
+  }
+  const importTrackKey = t => normText(
+    (t && t.artist) || '') + '|' + normText((t && t.title) || '');
+  function dedupeImportTracks(tracks) {
+    const seen = new Set(), out = [];
+    let duplicates = 0;
+    (Array.isArray(tracks) ? tracks : []).forEach(raw => {
+      const t = cleanImportTrack(raw);
+      if (!t) return;
+      const key = t.videoId ? 'id|' + t.videoId
+        : importTrackKey(t);
+      if (seen.has(key)) { duplicates++; return; }
+      seen.add(key); out.push(t);
+    });
+    return { tracks: out.slice(0, IMPORT_MAX_TRACKS),
+      duplicates,
+      truncated: Math.max(0, out.length - IMPORT_MAX_TRACKS) };
+  }
+  /* Embed publico do Spotify: le o JSON da pagina publica
+     (sem login/token) e fica so com nome + faixas. Qualquer
+     campo de sessao/token da pagina e ignorado. */
+  function parseSpotifyEmbed(html) {
+    const src = String(html || '').slice(0, 4 * 1024 * 1024);
+    const m = src.match(
+      /<script[^>]*id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
+    if (!m) return { name: '', tracks: [] };
+    let data;
+    try { data = JSON.parse(m[1]); } catch (e) {
+      return { name: '', tracks: [] };
+    }
+    let name = '', best = [];
+    const walk = (node, depth) => {
+      if (!node || typeof node !== 'object' || depth > 14)
+        return;
+      if (!name && typeof node.name === 'string'
+          && (node.trackList || node.type === 'playlist'
+            || node.type === 'album'))
+        name = cleanShareText(node.name, 120);
+      if (Array.isArray(node.trackList)
+          && node.trackList.length > best.length)
+        best = node.trackList;
+      Object.values(node).forEach(v => walk(v, depth + 1));
+    };
+    walk(data, 0);
+    const tracks = best.map(item => cleanImportTrack({
+      title: item && item.title,
+      artist: item && (item.subtitle || item.artist),
+      durationMs: item && item.duration,
+      isExplicit: item && item.isExplicit,
+    })).filter(Boolean);
+    return { name, tracks };
+  }
+  /* Feed publico da playlist do YouTube (sem chave/login).
+     O feed entrega so as primeiras faixas: limite honesto
+     mostrado na tela; a colecao do YouTube Music, quando
+     responde, vem antes no app. */
+  function parseYoutubeFeed(xml) {
+    const src = String(xml || '').slice(0, 2 * 1024 * 1024);
+    const head = src.split('<entry>')[0] || '';
+    const name = xmlChild(head, 'title');
+    const tracks = [];
+    [...src.matchAll(/<entry>([\s\S]*?)<\/entry>/g)]
+      .forEach(m => {
+        const body = m[1];
+        const t = cleanImportTrack({
+          title: xmlChild(body, 'title'),
+          artist: xmlChild(body, 'name')
+            .replace(/ - Topic$/, ''),
+          videoId: xmlChild(body, 'yt:videoId'),
+        });
+        if (t) tracks.push(t);
+      });
+    return { name: cleanShareText(name, 120), tracks };
+  }
+  function splitCsvLine(line, delim) {
+    const out = [];
+    let cur = '', quoted = false;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (quoted) {
+        if (ch === '"' && line[i + 1] === '"') {
+          cur += '"'; i++;
+        } else if (ch === '"') quoted = false;
+        else cur += ch;
+      } else if (ch === '"') quoted = true;
+      else if (ch === delim) { out.push(cur); cur = ''; }
+      else cur += ch;
+    }
+    out.push(cur);
+    return out.map(x => x.trim());
+  }
+  const IMPORT_HEADER = {
+    title: ['title', 'titulo', 'track', 'track name', 'name',
+      'musica', 'song', 'faixa'],
+    artist: ['artist', 'artista', 'artist name',
+      'artist name(s)', 'artists', 'autor', 'author'],
+    album: ['album', 'álbum'],
+    explicit: ['explicit', 'explicita', 'explícita'],
+    genre: ['genre', 'genero', 'gênero'],
+    duration: ['duration', 'duracao', 'duração',
+      'track duration (ms)'],
+  };
+  function parseManualTracks(text) {
+    const src = String(text || '').slice(0, 1024 * 1024);
+    const trimmed = src.trim();
+    if (!trimmed) return { format: 'empty', name: '',
+      tracks: [], duplicates: 0, truncated: 0 };
+    let format = 'lines', name = '', rawTracks = [];
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      format = 'json';
+      let data;
+      try { data = JSON.parse(trimmed); } catch (e) {
+        return { format: 'json-invalid', name: '',
+          tracks: [], duplicates: 0, truncated: 0 };
+      }
+      const root = Array.isArray(data) ? { tracks: data }
+        : data;
+      name = cleanShareText(root.name || root.title || '', 120);
+      rawTracks = root.tracks || root.items || root.songs
+        || (root.playlist && root.playlist.tracks) || [];
+      if (!Array.isArray(rawTracks)) rawTracks = [];
+    } else if (/#EXTM3U|#EXTINF/i.test(trimmed)) {
+      format = 'm3u';
+      let pending = null;
+      trimmed.split(/\r?\n/).forEach(lineRaw => {
+        const line = lineRaw.trim();
+        if (line.startsWith('#EXTINF')) {
+          const rest = line.slice(line.indexOf(',') + 1).trim();
+          const dash = rest.indexOf(' - ');
+          pending = dash > 0
+            ? { artist: rest.slice(0, dash),
+                title: rest.slice(dash + 3) }
+            : { title: rest, artist: '' };
+          const dur = Number(
+            (line.match(/#EXTINF:\s*(-?\d+)/) || [])[1]);
+          if (dur > 0) pending.durationSec = dur;
+        } else if (pending && line && !line.startsWith('#')) {
+          /* URL da lista nao e guardada: so o id publico do
+             YouTube, quando a linha e um video dele. */
+          const vid = line.match(
+            /(?:youtube\.com\/watch\?[^#]*v=|youtu\.be\/)([A-Za-z0-9_-]{11})/);
+          if (vid) pending.videoId = vid[1];
+          rawTracks.push(pending);
+          pending = null;
+        }
+      });
+      if (pending) rawTracks.push(pending);
+    } else {
+      const lines = trimmed.split(/\r?\n/)
+        .map(x => x.trim()).filter(Boolean);
+      const delim = ['\t', ';', ','].find(d =>
+        lines[0] && lines[0].includes(d));
+      const first = delim ? splitCsvLine(lines[0], delim)
+        .map(x => normWord(x)) : [];
+      const colOf = kind => first.findIndex(h =>
+        IMPORT_HEADER[kind].some(x => normWord(x) === h));
+      if (delim && colOf('title') >= 0) {
+        format = 'csv';
+        const cols = { title: colOf('title'),
+          artist: colOf('artist'), album: colOf('album'),
+          explicit: colOf('explicit'), genre: colOf('genre'),
+          duration: colOf('duration') };
+        lines.slice(1).forEach(line => {
+          const cells = splitCsvLine(line, delim);
+          const get = i => i >= 0 ? cells[i] || '' : '';
+          const durRaw = Number(get(cols.duration)) || 0;
+          rawTracks.push({
+            title: get(cols.title), artist: get(cols.artist),
+            album: get(cols.album), genre: get(cols.genre),
+            explicit: /^(true|sim|yes|1|explicit)$/i
+              .test(get(cols.explicit)) ? true
+              : /^(false|nao|não|no|0)$/i
+                  .test(get(cols.explicit)) ? false : null,
+            durationSec: durRaw > 3600
+              ? Math.round(durRaw / 1000) : durRaw });
+        });
+      } else {
+        lines.forEach(line => {
+          if (delim) {
+            const cells = splitCsvLine(line, delim);
+            if (cells.length >= 2) {
+              rawTracks.push({ artist: cells[0],
+                title: cells[1], album: cells[2] || '' });
+              return;
+            }
+          }
+          const dash = line.indexOf(' - ');
+          rawTracks.push(dash > 0
+            ? { artist: line.slice(0, dash),
+                title: line.slice(dash + 3) }
+            : { title: line, artist: '' });
+        });
+      }
+    }
+    const deduped = dedupeImportTracks(rawTracks);
+    return { format, name, tracks: deduped.tracks,
+      duplicates: deduped.duplicates,
+      truncated: deduped.truncated };
+  }
+  /* Casamento com as fontes que ja existem (busca do
+     YouTube Music): titulo manda, artista confirma,
+     duracao proxima desempata. Abaixo do corte vira
+     pendente, nunca entra faixa errada calada. */
+  const matchTitleNorm = s => normText(s)
+    .replace(/\b(official|oficial|video|audio|lyrics|letra|visualizer|hd|4k)\b/g, ' ')
+    .replace(/ +/g, ' ').trim();
+  const matchArtistNorm = s => normText(
+    String(s || '').split(/,|&|\bfeat\.?\b|\bft\.?\b/i)[0])
+    .replace(/ topic$/, '').trim();
+  function matchImportTrack(track, candidates) {
+    const t = cleanImportTrack(track);
+    if (!t) return null;
+    let best = null, bestScore = 0;
+    (Array.isArray(candidates) ? candidates : [])
+      .forEach(song => {
+        if (!song || !song.id || !song.title) return;
+        if (t.videoId && song.id === t.videoId) {
+          best = song; bestScore = 100; return;
+        }
+        const titleA = matchTitleNorm(t.title);
+        const titleB = matchTitleNorm(song.title);
+        let score = 0;
+        if (titleA && titleA === titleB) score += 60;
+        else if (titleA && titleB
+            && (titleB.includes(titleA)
+              || titleA.includes(titleB))) score += 38;
+        const artistA = matchArtistNorm(t.artist);
+        const artistB = matchArtistNorm(song.artist);
+        if (artistA && artistB && artistA === artistB)
+          score += 35;
+        else if (artistA && artistB
+            && (artistB.includes(artistA)
+              || artistA.includes(artistB))) score += 22;
+        else if (artistA && normText(song.title)
+            .includes(artistA)) score += 8;
+        const dur = Number(song.duration || song.dur) || 0;
+        if (t.durationSec && dur
+            && Math.abs(t.durationSec - dur) <= 4) score += 8;
+        else if (t.durationSec && dur
+            && Math.abs(t.durationSec - dur) > 45) score -= 18;
+        if (score > bestScore) {
+          bestScore = score; best = song;
+        }
+      });
+    return bestScore >= 70
+      ? { song: best, score: bestScore } : null;
+  }
+  function cleanImportedSong(raw) {
+    if (!raw || typeof raw !== 'object' || !raw.id
+        || !raw.title) return null;
+    const image = /^https:\/\//.test(String(raw.image || ''))
+      ? String(raw.image).slice(0, 600) : '';
+    return { id: String(raw.id).slice(0, 80),
+      title: cleanShareText(raw.title, 180),
+      artist: cleanShareText(raw.artist, 180),
+      album: cleanShareText(raw.album, 180),
+      albumId: String(raw.albumId || '').slice(0, 120),
+      artistId: String(raw.artistId || '').slice(0, 120),
+      image, enc: '',
+      duration: Math.max(0, Math.min(3600,
+        Math.round(Number(raw.duration || raw.dur) || 0))),
+      source: 'yt',
+      explicit: raw.explicit === true ? true
+        : raw.explicit === false ? false : null,
+      genres: epgGenres(raw.genres || raw.genre),
+      kidsSafe: raw.kidsSafe === true,
+      ageRating: cleanShareText(raw.ageRating || '', 24) };
+  }
+  /* Monta a playlist importada ja filtrada: no infantil,
+     faixa bloqueada nao guarda nem o titulo (so conta no
+     resumo); pendente guarda artista+titulo pra tentar de
+     novo depois, sem URL nenhuma. */
+  function buildImportedPlaylist(opts) {
+    const o = opts || {};
+    const profile = o.profile || null;
+    const entries = Array.isArray(o.entries) ? o.entries : [];
+    const songs = [], pending = [];
+    let blocked = 0;
+    const seenSongs = new Set();
+    entries.slice(0, IMPORT_MAX_TRACKS).forEach(entry => {
+      const track = cleanImportTrack(entry && entry.track);
+      if (!track) return;
+      const songRaw = entry.song || null;
+      const probe = Object.assign({}, track,
+        songRaw ? { explicit: track.explicit != null
+            ? track.explicit : songRaw.explicit,
+          genres: track.genres.length ? track.genres
+            : songRaw.genres,
+          kidsSafe: track.kidsSafe || songRaw.kidsSafe,
+          ageRating: track.ageRating || songRaw.ageRating }
+          : {});
+      if (!kidsMusicAllowed(probe, profile)) {
+        blocked++; return;
+      }
+      const song = songRaw
+        ? cleanImportedSong(Object.assign({}, songRaw, {
+            explicit: probe.explicit, genres: probe.genres,
+            kidsSafe: probe.kidsSafe,
+            ageRating: probe.ageRating }))
+        : null;
+      if (song && !seenSongs.has(song.id)) {
+        seenSongs.add(song.id); songs.push(song);
+      } else if (!song) {
+        pending.push({ title: track.title,
+          artist: track.artist, album: track.album,
+          durationSec: track.durationSec,
+          explicit: track.explicit, genres: track.genres,
+          kidsSafe: track.kidsSafe,
+          ageRating: track.ageRating,
+          videoId: track.videoId });
+      }
+    });
+    const now = Number(o.nowMs) || Date.now();
+    const source = o.source && typeof o.source === 'object'
+      ? { provider: cleanShareText(o.source.provider, 24),
+          kind: cleanShareText(o.source.kind, 24),
+          id: String(o.source.id || '').slice(0, 80) }
+      : { provider: 'manual', kind: 'text', id: '' };
+    return {
+      playlist: {
+        id: String(o.id || ('imp-' + now)).slice(0, 80),
+        name: cleanShareText(o.name, 80)
+          || 'Playlist importada',
+        source, createdAt: now, updatedAt: now,
+        songs, pending: pending.slice(0, IMPORT_MAX_TRACKS),
+      },
+      summary: { total: entries.length,
+        imported: songs.length, pending: pending.length,
+        blocked,
+        duplicates: Math.max(0,
+          Number(o.duplicates) || 0) },
+    };
+  }
+  function cleanImportedPlaylists(raw, profile) {
+    const out = [], seen = new Set();
+    (Array.isArray(raw) ? raw : []).forEach(p => {
+      if (!p || typeof p !== 'object' || !p.id) return;
+      const id = String(p.id).slice(0, 80);
+      if (seen.has(id)) return;
+      seen.add(id);
+      const songs = (Array.isArray(p.songs) ? p.songs : [])
+        .map(cleanImportedSong).filter(Boolean)
+        .filter(s => kidsMusicAllowed(s, profile))
+        .slice(0, IMPORT_MAX_TRACKS);
+      const pending = (Array.isArray(p.pending)
+        ? p.pending : []).map(cleanImportTrack)
+        .filter(t => t && kidsMusicAllowed(t, profile))
+        .slice(0, IMPORT_MAX_TRACKS);
+      out.push({ id,
+        name: cleanShareText(p.name, 80)
+          || 'Playlist importada',
+        source: p.source && typeof p.source === 'object'
+          ? { provider: cleanShareText(p.source.provider, 24),
+              kind: cleanShareText(p.source.kind, 24),
+              id: String(p.source.id || '').slice(0, 80) }
+          : { provider: 'manual', kind: 'text', id: '' },
+        createdAt: num(p.createdAt),
+        updatedAt: num(p.updatedAt), songs, pending });
+    });
+    return out.slice(0, 30);
+  }
+  /* Reimportar o mesmo link atualiza a mesma playlist em
+     vez de duplicar; manual sempre entra como nova. */
+  function mergeImportedPlaylist(list, playlist) {
+    const current = cleanImportedPlaylists(list, null);
+    if (!playlist || !playlist.id) return current;
+    const src = playlist.source || {};
+    const sameSource = p => src.provider
+      && src.provider !== 'manual' && src.id
+      && p.source && p.source.provider === src.provider
+      && p.source.kind === src.kind
+      && p.source.id === src.id;
+    const kept = current.filter(p =>
+      p.id !== playlist.id && !sameSource(p));
+    const previous = current.find(sameSource);
+    const merged = previous
+      ? Object.assign({}, playlist,
+          { id: previous.id,
+            createdAt: previous.createdAt || playlist.createdAt })
+      : playlist;
+    return [merged].concat(kept).slice(0, 30);
+  }
+
+  const api = { sanitizeText, diagText, watchNext,
+    sourceQuality, spanishOnlySource, movieSourceRows,
+    seekErrorDecision, seekStallDecision,
+    SEEK_TOLERANCE_MS, SEEK_MAX_RECOVERIES,
+    nextEpisode, FINISH_RATIO, NEAR_RATIO, NEAR_LEFT_MS,
+    parseAgeRating, kidsAllowed, kidsFilter, kidsMaxAge,
+    validPin, pinAttempt, PIN_MAX_FAILS, PIN_LOCK_MS,
+    subStyle, SUB_DEFAULT, SUB_COLORS,
+    HOME_SHORTCUT_IDS, HOME_SHORTCUTS_KIDS,
+    HOME_DEFAULT_PINNED, resolveHomeLayout, moveHomeItem,
+    toggleHomeHidden, toggleHomePinned, mergeHomeLayout,
+    HISTORY_KINDS, unifiedHistory, recordTvHistory,
+    groupUniversalResults, universalHasAny,
+    weakNetProfile, sourceHeight, weakSourceOrder,
+    weakAudioOrder, hlsCapLevel,
+    profileChrome, SEARCH_PLACEHOLDERS, searchPlaceholder,
+    kidsCatalogPlan, denseKidsItems,
+    STATS_KINDS, emptyStats, cleanStats, statsRecord,
+    statsSummary, cleanShareText, shareText,
+    COLLECTION_KINDS, cleanCollectionItem,
+    cleanCollections, collectionCreate, collectionRename,
+    collectionDelete, collectionAddItem,
+    collectionRemoveItem, downloadVisible,
+    downloadsSummary, downloadResumePlan,
+    epgChannelAllowed, parseEpgTime, normalizeProgram,
+    cleanPrograms, programsFromChannel, parseXmltv,
+    epgProgramAllowed, epgClock, epgForChannel,
+    THEME_DENSITIES, THEME_TEXTS, cleanTheme, resolveTheme,
+    kidsMusicAllowed, REMOTE_COMMAND_TYPES,
+    remotePayloadSongs, remoteCommandDecision,
+    IMPORT_MAX_TRACKS, parsePlaylistLink, playlistFetchPlan,
+    cleanImportTrack, dedupeImportTracks, parseSpotifyEmbed,
+    parseYoutubeFeed, parseManualTracks, matchImportTrack,
+    cleanImportedSong, buildImportedPlaylist,
+    cleanImportedPlaylists, mergeImportedPlaylist };
+  if (typeof module !== 'undefined' && module.exports)
+    module.exports = api;
+  root.LilFeatures = api;
+})(typeof window !== 'undefined' ? window : globalThis);

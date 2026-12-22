@@ -40,6 +40,9 @@ class PtMeta {
         boolean complete; // sinopse real em PT (nao gerada)
         boolean anime;    // origem anime comprovada/marcada
         boolean titleOk;  // titulo PT/BR resolvido (anime)
+        boolean titleSameOriginal; // TMDB pt-BR confirmou: o
+        // titulo oficial no Brasil e o proprio original (sem
+        // versao PT cadastrada). Nao e falha: nao traduzir.
         // Pronto de verdade: sinopse PT e, se anime, titulo
         // resolvido. Anime sem titulo PT = incompleto (cache
         // curto, tenta de novo), nao congela por 180 dias.
@@ -348,20 +351,10 @@ class PtMeta {
                 ? it.title : it.origTitle).isEmpty();
     }
 
-    // Traducao literal so pro detalhe, quando nao ha nome
-    // brasileiro conhecido: grade mantem o original.
-    static String translateTitle(Host h, String title) {
-        if (title == null) return "";
-        String t = title.trim();
-        if (t.length() < 4 || !t.contains(" ")) return "";
-        if (looksPortugueseName(t)) return "";
-        String out = translateChunkGoogle(h, t);
-        if (out.isEmpty()) out = translateChunkMyMemory(h, t);
-        out = out.trim();
-        if (out.isEmpty() || norm(out).equals(norm(t))) return "";
-        return Character.toUpperCase(out.charAt(0)) + out.substring(1);
-    }
-
+    // Nome de obra nao se traduz automaticamente (21/12):
+    // titulo oficial PT-BR do TMDB ou o original, igual
+    // Netflix. A funcao de traducao literal de titulo que
+    // existia pro detalhe de anime foi removida de proposito.
     // Nomes de episodio em lote (uma chamada): so aceita se a
     // quantidade de linhas voltar igual, senao mantem original.
     // Anime de verdade (nao animacao ocidental): so aqui a
@@ -408,6 +401,84 @@ class PtMeta {
         boolean accent = t.matches(".*[áàâãéêíóôõúçÁÀÂÃÉÊÍÓÔÕÚÇ].*");
         return hits >= 2 || (accent && hits >= 1);
     }
+    // Nome generico do catalogo ("Episode 3", "Chapter 2"):
+    // nao e titulo de verdade, a tela mostra "Episodio N".
+    static boolean isGenericEpisodeName(String t) {
+        if (t == null) return true;
+        // Tira o acento antes do norm, senao "Episodio" com
+        // acento vira duas palavras e nao casa.
+        String x = norm(java.text.Normalizer.normalize(t,
+            java.text.Normalizer.Form.NFD).replaceAll("\\p{M}+", ""));
+        return x.isEmpty() || x.matches(
+            "(episode|episodio|chapter|capitulo|part|parte) [0-9]+")
+            || x.matches("[0-9]+");
+    }
+    // Precisa traduzir? Vazio/generico e o que ja esta em
+    // portugues ficam como estao (nome proprio nao se mexe).
+    static boolean episodeNameNeedsPt(String t) {
+        return t != null && !t.trim().isEmpty()
+            && !isGenericEpisodeName(t) && !looksPortugueseName(t);
+    }
+    // Motivo real da ultima falha de traducao (classe/mensagem
+    // sem URL), pro log de diagnostico de quem chama. Sem isso
+    // a falha era muda: titulo ficava em ingles e ninguem via
+    // se era HTTP, cota ou timeout (teste real 21/12).
+    static volatile String lastTranslateError = "";
+    static String translateErr(Exception e) {
+        String m = e == null ? "" : String.valueOf(e.getMessage());
+        m = m.replaceAll("https?://\\S+", "[url]");
+        return (e == null ? "?" : e.getClass().getSimpleName())
+            + (m.isEmpty() || m.equals("null") ? "" : ": " + m);
+    }
+    // Traduz nomes curtos em lote (uma chamada por lote de ate
+    // ~3000 chars). Devolve lista do mesmo tamanho, com ""
+    // onde falhou (quem chama mantem o original). Lote que
+    // falha ou volta com linhas trocadas cai pro Google nome
+    // a nome e depois pro MyMemory, sem derrubar os outros
+    // lotes. Linha que volta igual ao original nao conta
+    // como traducao. Roda fora da UI: quem chama garante a
+    // thread de fundo.
+    static java.util.List<String> translateNames(Host h,
+            java.util.List<String> names) {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        if (names == null) return out;
+        for (int i = 0; i < names.size(); i++) out.add("");
+        int at = 0;
+        while (at < names.size()) {
+            StringBuilder batch = new StringBuilder();
+            int end = at;
+            while (end < names.size()
+                    && batch.length() + names.get(end).length() + 1
+                        <= 3000) {
+                if (batch.length() > 0) batch.append("\n");
+                batch.append(names.get(end).replace("\n", " "));
+                end++;
+            }
+            if (end == at) end = at + 1; // nome gigante sozinho
+            String done = translateChunkGoogle(h, batch.toString());
+            String[] lines = done.isEmpty()
+                ? new String[0] : done.split("\n");
+            if (lines.length == end - at) {
+                for (int j = at; j < end; j++) {
+                    String t = lines[j - at].trim();
+                    if (!t.isEmpty() && !norm(t).equals(
+                            norm(names.get(j))))
+                        out.set(j, t);
+                }
+            }
+            for (int j = at; j < end; j++) {
+                if (!out.get(j).isEmpty()) continue;
+                String t = translateChunkGoogle(h, names.get(j));
+                if (t.isEmpty() || norm(t).equals(norm(names.get(j))))
+                    t = translateChunkMyMemory(h, names.get(j));
+                if (!t.isEmpty() && !norm(t).equals(
+                        norm(names.get(j))))
+                    out.set(j, t.trim());
+            }
+            at = end;
+        }
+        return out;
+    }
     static void translateEpisodeNames(Host h, Info info) {
         if (info == null || info.videos == null) return;
         java.util.List<Integer> idx = new java.util.ArrayList<>();
@@ -417,42 +488,19 @@ class PtMeta {
             JSONObject v = info.videos.optJSONObject(i);
             if (v == null) continue;
             String name = v.optString("name").trim();
-            if (name.isEmpty() || looksPortugueseName(name)
-                    || name.toLowerCase(Locale.ROOT).startsWith("episode"))
-                continue;
+            if (!episodeNameNeedsPt(name)) continue;
             idx.add(i);
-            names.add(name.replace("\n", " "));
+            names.add(name);
         }
-        // Lotes de ate ~3000 chars: lote grande nao desiste
-        // inteiro e um lote que falha nao derruba os outros.
-        int at = 0;
-        while (at < idx.size()) {
-            StringBuilder batch = new StringBuilder();
-            int end = at;
-            while (end < idx.size()
-                    && batch.length() + names.get(end).length() + 1
-                        <= 3000) {
-                if (batch.length() > 0) batch.append("\n");
-                batch.append(names.get(end));
-                end++;
+        java.util.List<String> done = translateNames(h, names);
+        try {
+            for (int j = 0; j < idx.size(); j++) {
+                String t = done.get(j).trim();
+                if (!t.isEmpty())
+                    info.videos.optJSONObject(idx.get(j))
+                        .put("name", t);
             }
-            if (end == at) end = at + 1; // nome gigante sozinho
-            String out = translateChunkGoogle(h, batch.toString());
-            if (!out.isEmpty()) {
-                String[] lines = out.split("\n");
-                if (lines.length == end - at) {
-                    try {
-                        for (int j = at; j < end; j++) {
-                            String t = lines[j - at].trim();
-                            if (!t.isEmpty())
-                                info.videos.optJSONObject(idx.get(j))
-                                    .put("name", t);
-                        }
-                    } catch (Exception ignored) {}
-                }
-            }
-            at = end;
-        }
+        } catch (Exception ignored) {}
     }
 
     // Heuristica simples e conservadora: portugues de verdade tem
@@ -564,11 +612,20 @@ class PtMeta {
             else info.imdbId = "";
         }
         info.videos = meta.optJSONArray("videos");
-        // Titulo igual ao original + sinopse nao-PT = config
-        // ignorada (veio ingles): nao aceita como PT.
-        if (info.syn.isEmpty()
-                && norm(info.title).equals(norm(it.origTitle)))
+        // Titulo igual ao original: ou nao ha titulo oficial
+        // PT-BR cadastrado (TMDB devolve o original, mesmo com
+        // sinopse PT) ou a config foi ignorada. Nos dois casos
+        // esse nome nao pode sobrescrever um titulo PT ja
+        // conhecido; marca confirmado-sem-versao-PT e limpa,
+        // pra merge/cache negativo tratarem certo. Titulo
+        // oficial curto/sem acento (ex. "Round 6", "Wandinha")
+        // difere do original e passa direto, sem heuristica
+        // de portugues barrando.
+        if (!info.title.isEmpty() && !nz(it.origTitle).isEmpty()
+                && norm(info.title).equals(norm(it.origTitle))) {
+            info.titleSameOriginal = true;
             info.title = "";
+        }
         return info;
     }
 
@@ -581,7 +638,8 @@ class PtMeta {
                 JSONObject o = new JSONObject(h.httpGet(url));
                 Info info = fromMeta(h, o.optJSONObject("meta"), it);
                 if (info != null && (!info.title.isEmpty()
-                        || !info.syn.isEmpty())) return info;
+                        || !info.syn.isEmpty()
+                        || info.titleSameOriginal)) return info;
             } catch (Exception ignored) {}
         }
         return null;
@@ -647,7 +705,8 @@ class PtMeta {
                     }
                 }
                 if (info != null && (!info.title.isEmpty()
-                        || !info.syn.isEmpty())) return info;
+                        || !info.syn.isEmpty()
+                        || info.titleSameOriginal)) return info;
             } catch (Exception ignored) {}
         }
         return null;
@@ -657,9 +716,11 @@ class PtMeta {
         String id = nz(it.id);
         if (!id.startsWith("tt")) return null;
         try {
-            String q = "SELECT ?item ?label ?desc ?article WHERE { "
+            String q = "SELECT ?item ?labelBr ?label ?desc ?article WHERE { "
                 + "VALUES ?imdb { \"" + id + "\" } "
                 + "?item wdt:P345 ?imdb. "
+                + "OPTIONAL { ?item rdfs:label ?labelBr. "
+                + "FILTER(LANG(?labelBr) = \"pt-br\") } "
                 + "OPTIONAL { ?item rdfs:label ?label. "
                 + "FILTER(LANG(?label) = \"pt\") } "
                 + "OPTIONAL { ?item schema:description ?desc. "
@@ -675,8 +736,16 @@ class PtMeta {
             JSONObject r = rows.optJSONObject(0);
             if (r == null) return null;
             Info info = new Info();
-            JSONObject label = r.optJSONObject("label");
+            // pt-BR primeiro; rotulo "pt" generico so como
+            // reserva (pode ser pt-PT, nunca ganha do pt-BR).
+            JSONObject label = r.optJSONObject("labelBr");
+            if (label == null) label = r.optJSONObject("label");
             if (label != null) info.title = label.optString("value");
+            if (!info.title.isEmpty()
+                    && norm(info.title).equals(norm(it.origTitle))) {
+                info.titleSameOriginal = true;
+                info.title = "";
+            }
             JSONObject article = r.optJSONObject("article");
             if (article != null) {
                 String aurl = article.optString("value");
@@ -758,7 +827,10 @@ class PtMeta {
                 if (p != null) b.append(p.optString(0));
             }
             return b.toString().trim();
-        } catch (Exception e) { return ""; }
+        } catch (Exception e) {
+            lastTranslateError = "google " + translateErr(e);
+            return "";
+        }
     }
 
     static String translateChunkMyMemory(Host h, String text) {
@@ -771,11 +843,22 @@ class PtMeta {
             JSONObject o = new JSONObject(h.httpGet(url));
             JSONObject rd = o.optJSONObject("responseData");
             String t = rd == null ? "" : rd.optString("translatedText");
-            if (t.toUpperCase(Locale.ROOT).contains("QUERY LENGTH LIMIT")
-                    || t.toUpperCase(Locale.ROOT).contains("QUOTA"))
+            String up = t.toUpperCase(Locale.ROOT);
+            // Aviso de cota do MyMemory vem como se fosse a
+            // traducao: nunca pode ir pra tela nem pro cache.
+            if (up.contains("QUERY LENGTH LIMIT")
+                    || up.contains("QUOTA")
+                    || up.contains("MYMEMORY WARNING")
+                    || up.contains("USED ALL AVAILABLE")
+                    || up.contains("VISIT HTTPS")) {
+                lastTranslateError = "mymemory cota esgotada";
                 return "";
+            }
             return t.trim();
-        } catch (Exception e) { return ""; }
+        } catch (Exception e) {
+            lastTranslateError = "mymemory " + translateErr(e);
+            return "";
+        }
     }
 
     static String translate(Host h, String text) {
@@ -818,10 +901,10 @@ class PtMeta {
         if (id.startsWith("tt") || id.startsWith("tmdb:"))
             tmdb = tmdbMeta(h, it, id);
         if (tmdb == null || (tmdb.syn.isEmpty() && !info.complete))
-            tmdb = merge(tmdb, tmdbSearch(h, it));
-        info = merge(info, tmdb);
+            tmdb = merge(tmdb, tmdbSearch(h, it), it.origTitle);
+        info = merge(info, tmdb, it.origTitle);
         if (info.syn.isEmpty() || info.title.isEmpty())
-            info = merge(info, wikidata(h, it));
+            info = merge(info, wikidata(h, it), it.origTitle);
         if (info.syn.isEmpty()) {
             String en = englishSynopsis(h, it);
             String pt = translate(h, en);
@@ -829,14 +912,12 @@ class PtMeta {
         }
         if (info.title.isEmpty()) info.title = knownTitle(it.origTitle);
         info.anime = isStrongAnime(it);
-        if (info.anime) {
-            if (info.title.isEmpty()
-                    || norm(info.title).equals(norm(it.origTitle)))
-                info.detailTitle = translateTitle(h, it.origTitle);
-            translateEpisodeNames(h, info);
-        }
+        // Nome de obra NUNCA passa por tradutor automatico
+        // (pedido 21/12, estilo Netflix): sem titulo oficial
+        // PT-BR, fica o original. Episodio continua traduzindo.
+        if (info.anime) translateEpisodeNames(h, info);
         info.titleOk = !knownTitle(it.origTitle).isEmpty()
-            || !nz(info.detailTitle).isEmpty()
+            || info.titleSameOriginal
             || (!info.title.isEmpty()
                 && !norm(info.title).equals(norm(it.origTitle)))
             || looksPortugueseName(info.title);
@@ -844,6 +925,56 @@ class PtMeta {
         return info;
     }
 
+    // Titulo que ganha: conhecido PT-BR > oficial diferente do
+    // original > qualquer um. Nome igual ao original nunca
+    // derruba titulo PT ja resolvido (bug do merge antigo:
+    // primeiro nao-vazio ganhava, mesmo sendo o ingles).
+    static String betterTitle(String a, String b, String orig) {
+        String known = knownTitle(orig);
+        if (!known.isEmpty()) return known;
+        boolean aDiff = !nz(a).isEmpty()
+            && !norm(a).equals(norm(orig));
+        boolean bDiff = !nz(b).isEmpty()
+            && !norm(b).equals(norm(orig));
+        if (aDiff) return a;
+        if (bDiff) return b;
+        return nz(a).isEmpty() ? nz(b) : a;
+    }
+    static Info merge(Info a, Info b, String orig) {
+        Info m = merge(a, b);
+        if (m != null) {
+            m.title = betterTitle(a == null ? "" : a.title,
+                b == null ? "" : b.title, orig);
+            m.titleSameOriginal = (a != null && a.titleSameOriginal)
+                || (b != null && b.titleSameOriginal);
+            if (!m.title.isEmpty()
+                    && !norm(m.title).equals(norm(orig)))
+                m.titleSameOriginal = false;
+        }
+        return m;
+    }
+    // Busca LEVE so do titulo oficial (cards/grades): uma
+    // chamada ao TMDB pt-BR, sem sinopse, sem Wikidata, sem
+    // tradutor. Antes cada card esperava a cadeia inteira do
+    // fetch() na fila de 4 threads e o ingles ficava na tela.
+    // Retorna null quando nao deu pra confirmar (rede fora):
+    // quem chama nao grava cache negativo nesse caso.
+    static Info fetchTitle(Host h, MainActivity.Item it) {
+        Info info = new Info();
+        info.title = knownTitle(it.origTitle);
+        if (!info.title.isEmpty()) { info.titleOk = true; return info; }
+        String id = nz(it.id);
+        Info tmdb = null;
+        if (id.startsWith("tt") || id.startsWith("tmdb:"))
+            tmdb = tmdbMeta(h, it, id);
+        if (tmdb == null) tmdb = tmdbSearch(h, it);
+        if (tmdb == null) return null;
+        info = merge(info, tmdb, it.origTitle);
+        info.titleOk = info.titleSameOriginal
+            || (!info.title.isEmpty()
+                && !norm(info.title).equals(norm(it.origTitle)));
+        return info;
+    }
     static Info merge(Info a, Info b) {
         if (b == null) return a;
         if (a == null) return b;

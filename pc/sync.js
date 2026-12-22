@@ -1,30 +1,112 @@
 'use strict';
 /* Dados + conta no PC, no mesmo formato do Android:
-   prefs = { chave: {t, v} } em localStorage; sincroniza com
-   celular/projetor pela mesma conta (merge.js), inclusive
-   perfil ativo e addons. Downloads sao so deste PC. */
+   prefs = { chave: {t, v} } em localStorage, num namespace
+   por identidade (lilhub_prefs_v2:uid:<uid>,
+   lilhub_prefs_v2:guest:<guestId> ou :anon). Logout/troca
+   de conta nunca mostra perfil/addons/historico/Continuar
+   da conta anterior: o convidado nasce zerado e outra
+   conta so ve os dados dela. Sincroniza com celular/
+   projetor pela mesma conta (merge.js). */
 (function () {
   const M = window.LilMerge;
   const KEY = 'lilhub_prefs_v2';
+  const ID_KEY = 'lilhub_identity_v1';
+  /* Comeca anonimo e vazio: nada da identidade anterior e
+     lido/renderizado antes do Account.init conferir a
+     sessao no processo principal. */
+  let identity = { kind: 'anon' };
+  let identityGen = 0;
   let prefs = {};
-  try { prefs = JSON.parse(localStorage.getItem(KEY) || '{}'); }
-  catch (e) { prefs = {}; }
   const listeners = [];
   let applyingRemote = false;
   let lastKnownLists = {};
-  let account = { configured: false, google: false, logged: false,
-    email: '', provider: '' };
-  let syncing = false, syncTimer = 0, autoTimer = 0;
+  let account = { configured: false, google: false,
+    googleReady: false, googlePending: '', logged: false,
+    uid: '', email: '', provider: '',
+    sessionStorage: '', sessionWarningCode: '',
+    sessionWarning: '' };
+  let syncingGen = 0, syncTimer = 0, autoTimer = 0;
   let onSyncUi = () => {};
   let onRemoteApplied = () => {};
+  let onIdentitySwitch = () => {};
+  let onProfileChange = () => {};
+  const scopeOf = id => !id || id.kind === 'anon' ? 'anon'
+    : id.kind === 'uid' ? 'uid:' + id.uid
+    : 'guest:' + id.guestId;
+  const scopeKey = id => KEY + ':' + scopeOf(id || identity);
+  function readPointer() {
+    try {
+      const p = JSON.parse(localStorage.getItem(ID_KEY) || 'null');
+      if (p && p.kind === 'uid' && p.uid)
+        return { kind: 'uid', uid: String(p.uid) };
+      if (p && p.kind === 'guest' && p.guestId)
+        return { kind: 'guest', guestId: String(p.guestId) };
+      if (p && p.kind === 'anon')
+        return { kind: 'anon',
+          guestId: p.guestId ? String(p.guestId) : '' };
+    } catch (e) {}
+    return null;
+  }
+  function loadScope(id) {
+    prefs = {};
+    try {
+      const raw = JSON.parse(
+        localStorage.getItem(scopeKey(id)) || '{}');
+      if (raw && typeof raw === 'object' && !Array.isArray(raw))
+        prefs = raw;
+    } catch (e) { prefs = {}; }
+  }
+  function newGuestId() {
+    const c = window.crypto;
+    return 'convidado-' + (c && c.randomUUID
+      ? c.randomUUID()
+      : Date.now().toString(36)
+        + Math.random().toString(36).slice(2));
+  }
+  /* Troca de identidade: geracao nova cancela sync/poll/
+     resposta atrasada, timers param, namespace troca e o
+     app limpa a memoria (onIdentitySwitch). A nuvem e o
+     namespace local da conta anterior ficam intactos. */
+  function switchIdentity(next) {
+    if (scopeOf(next) === scopeOf(identity)
+        && identityGen > 0) return false;
+    const prev = identity;
+    identityGen++;
+    clearTimeout(syncTimer);
+    identity = next;
+    loadScope(next);
+    try {
+      localStorage.setItem(ID_KEY, JSON.stringify(next));
+    } catch (e) {}
+    snapshotLists();
+    try { onIdentitySwitch(next, prev); } catch (e) {}
+    onSyncUi(account);
+    return true;
+  }
+  function enterGuest(fresh) {
+    const pointer = readPointer();
+    const guestId = !fresh && pointer && pointer.guestId
+        ? pointer.guestId
+      : identity.kind === 'guest' && !fresh
+        ? identity.guestId : newGuestId();
+    switchIdentity({ kind: 'guest', guestId });
+    return identity;
+  }
+  function exitGuest() {
+    switchIdentity({ kind: 'anon',
+      guestId: identity.kind === 'guest'
+        ? identity.guestId : '' });
+    return identity;
+  }
 
   const typeOf = v => typeof v === 'boolean' ? 'b'
     : typeof v === 'number'
       ? (Number.isInteger(v) && Math.abs(v) > 2147483647 ? 'l' : 'i')
       : 's';
   function persist() {
-    try { localStorage.setItem(KEY, JSON.stringify(prefs)); }
-    catch (e) {}
+    try {
+      localStorage.setItem(scopeKey(), JSON.stringify(prefs));
+    } catch (e) {}
   }
   function get(key, def) {
     const e = prefs[key];
@@ -108,15 +190,22 @@
     prefs.lilhub_key_at = { t: 's', v: JSON.stringify(keyAt) };
     prefs.fb_data_changed_at = { t: 'l', v: Date.now() };
     persist();
-    if (account.logged && get('fb_sync_auto', true)) {
+    if (identity.kind === 'uid' && account.logged
+        && account.uid === identity.uid
+        && get('fb_sync_auto', true)) {
       clearTimeout(syncTimer);
-      syncTimer = setTimeout(() => syncNow(false), 6000);
+      const gen = identityGen;
+      syncTimer = setTimeout(() => {
+        if (gen === identityGen) syncNow(false);
+      }, 6000);
     }
   }
 
-  /* Migracao da v1 do PC (chaves soltas) pro formato da conta. */
-  function migrateV1() {
-    if (localStorage.getItem(KEY)) return;
+  /* Migracao da v1 do PC (chaves soltas): so na identidade
+     confirmada na abertura (sessao/convidado legado), nunca
+     adotando dado sem dono numa conta nova. */
+  function migrateV1(allow) {
+    if (!allow || Object.keys(prefs).length) return;
     const old = k => {
       try { return JSON.parse(localStorage.getItem(k)); }
       catch (e) { return null; }
@@ -147,6 +236,16 @@
     const extra = old('extra_addon');
     if (extra) prefs.pc_extra_addon = { t: 's', v: String(extra) };
     persist();
+    ['liked', 'mylist', 'continue', 'rd_token', 'extra_addon']
+      .forEach(k => {
+        try { localStorage.removeItem(k); } catch (e) {}
+      });
+  }
+  function dropLegacy() {
+    [KEY, 'liked', 'mylist', 'continue', 'rd_token',
+      'extra_addon'].forEach(k => {
+      try { localStorage.removeItem(k); } catch (e) {}
+    });
   }
   function songJson(s) {
     return { id: s.id || '', title: s.title || '',
@@ -203,12 +302,22 @@
     const saved = get('taste_profile', '');
     return list.find(p => p.id === saved) || list[0];
   }
+  function notifyProfileChange(prev, next) {
+    if (prev && next && prev !== next) {
+      try { onProfileChange(prev, next); } catch (e) {}
+    }
+  }
   function setActiveProfile(id) {
-    if (profiles().some(p => p.id === id))
+    if (profiles().some(p => p.id === id)) {
+      const prev = get('taste_profile', '');
       set('taste_profile', id);
+      /* Sincrono: Connect isola o perfil anterior antes de
+         qualquer clique/tick publicar no perfil novo. */
+      notifyProfileChange(prev || activeProfile().id, id);
+    }
   }
   function saveProfiles(list) { set('taste_profiles_v2', list); }
-  function createProfile(name, color) {
+  function createProfile(name, color, opts) {
     const list = profiles().slice();
     const clean = String(name || '').trim().slice(0, 24)
       || 'Perfil ' + (list.length + 1);
@@ -217,8 +326,28 @@
         : color, updatedAt: Date.now() };
     list.push(p);
     saveProfiles(list);
-    setActiveProfile(p.id);
+    /* Criar perfil nao troca quem esta usando (Bloco 1):
+       so ativa se quem chamou pedir explicitamente. */
+    if (!opts || opts.activate !== false) setActiveProfile(p.id);
     return p;
+  }
+  /* Patch generico do perfil (ex.: flag infantil/kidsMaxAge)
+     sem trocar o perfil ativo e sem tocar nos outros. O PIN
+     infantil NAO entra aqui: ele e local (pc_*, fora do
+     sync), nunca no objeto sincronizado do perfil. */
+  function updateProfile(id, patch) {
+    if (!patch || typeof patch !== 'object') return false;
+    let found = false;
+    const list = profiles().map(p => {
+      if (p.id !== id) return p;
+      found = true;
+      const next = Object.assign({}, p, patch,
+        { id: p.id, updatedAt: Date.now() });
+      delete next.pin; delete next.pinHash; delete next.pinSalt;
+      return next;
+    });
+    if (found) saveProfiles(list);
+    return found;
   }
   function renameProfile(id, name) {
     if (id === 'convidado') return false;
@@ -249,9 +378,18 @@
     tomb[id] = Date.now();
     prefs.taste_profiles_deleted = { t: 's', v: JSON.stringify(tomb) };
     delete prefs['taste_' + id];
+    /* PIN infantil e estilo de legenda sao locais por perfil:
+       perfil apagado nao deixa PIN/estilo orfao neste PC. */
+    delete prefs['pc_kids_pin_' + id];
+    delete prefs['pc_subs_' + id];
+    delete prefs['pc_stats_' + id];
+    delete prefs['pc_collections_' + id];
+    delete prefs['pc_home_layout_' + id];
+    delete prefs['pc_weak_net_' + id];
+    delete prefs['pc_tv_history_' + id];
     persist();
     saveProfiles(list.filter(p => p.id !== id));
-    if (activeProfile().id === id)
+    if (get('taste_profile', '') === id)
       setActiveProfile(profiles()[0].id);
     changed('taste_profiles_v2');
     return true;
@@ -276,6 +414,7 @@
       && (!String(p.name || '').trim()
         || /^Perfil \d+$/.test(String(p.name).trim())));
     const localOnlyDefaults = beforeList.every(generic);
+    const prevActive = get('taste_profile', '');
     applyingRemote = true;
     try {
       Object.keys(merged).forEach(k => {
@@ -300,14 +439,19 @@
       persist();
     } finally { applyingRemote = false; }
     snapshotLists();
+    notifyProfileChange(prevActive, get('taste_profile', ''));
     onRemoteApplied();
   }
   async function syncNow(announce, localWins) {
-    if (!account.logged || syncing) return false;
-    syncing = true;
+    if (identity.kind !== 'uid' || !account.logged
+        || account.uid !== identity.uid
+        || syncingGen === identityGen) return false;
+    const gen = identityGen, uid = identity.uid;
+    syncingGen = gen;
     onSyncUi(account, 'syncing');
     try {
-      const down = await window.lilhub.syncDownload();
+      const down = await window.lilhub.syncDownload(uid);
+      if (gen !== identityGen) return false;
       if (!down.ok) throw new Error(down.error);
       const remote = down.remote;
       const local = exportAccount();
@@ -315,8 +459,11 @@
       const merged = !remote || !remote.data ? local
         : M.mergeData(local, M.sanitizeEntries(remote.data),
             !localWins && remote.updatedAt > localAt);
+      if (gen !== identityGen) return false;
       if (!localWins) applyMerged(merged);
-      const up = await window.lilhub.syncUpload(merged);
+      if (gen !== identityGen) return false;
+      const up = await window.lilhub.syncUpload(merged, uid);
+      if (gen !== identityGen) return false;
       if (!up.ok) throw new Error(up.error);
       prefs.fb_sync_updated_at = { t: 'l', v: up.updatedAt };
       persist();
@@ -324,22 +471,41 @@
       if (announce && window.toast) window.toast('Tudo atualizado');
       return true;
     } catch (e) {
+      if (gen !== identityGen) return false;
       await refreshAccount();
+      if (gen !== identityGen) return false;
+      /* Sessao revogada: sai do namespace da conta na hora
+         (anonimo zerado atras da tela de entrar), sem apagar
+         o namespace local nem a nuvem dela. */
+      if (!account.logged && identity.kind === 'uid')
+        switchIdentity({ kind: 'anon' });
       onSyncUi(account, 'error');
       if (announce && window.toast)
         window.toast(e.message
           || 'Não consegui atualizar. Confira a internet.');
       return false;
-    } finally { syncing = false; }
+    } finally {
+      if (syncingGen === gen) syncingGen = 0;
+    }
   }
   async function afterLogin() {
     await refreshAccount();
-    await syncNow(true);
+    if (account.logged && account.uid) {
+      /* Dado legado sem dono nunca entra numa conta nova. */
+      dropLegacy();
+      switchIdentity({ kind: 'uid', uid: account.uid });
+      profiles();
+      snapshotLists();
+      await syncNow(true);
+    }
+    return account;
   }
-  /* Deslogar igual Android: guarda na conta primeiro; so depois
-     limpa este PC (downloads inclusive). Sem guardar, nao sai. */
+  /* Deslogar: guarda na conta primeiro (uid conferido);
+     depois convidado NOVO e zerado, downloads da conta
+     limpos neste PC, nuvem intacta. Sem guardar, nao sai. */
   async function logout() {
-    if (account.logged) {
+    const wasUid = identity.kind === 'uid' ? identity.uid : '';
+    if (account.logged && wasUid) {
       const ok = await syncNow(false, true);
       if (!ok) {
         if (window.toast) window.toast(
@@ -348,14 +514,13 @@
         return false;
       }
     }
-    const keep = ['fb_login_opens', 'fb_login_reminder_at',
-      'fb_login_reminder_off', 'fb_sync_auto'];
-    Object.keys(prefs).forEach(k => {
-      if (!keep.includes(k)) delete prefs[k];
-    });
-    persist();
+    clearTimeout(syncTimer);
+    const oldScope = scopeOf(identity);
+    enterGuest(true);
+    profiles();
     snapshotLists();
-    try { await window.lilhub.downloadClear(); } catch (e) {}
+    try { await window.lilhub.downloadClear(oldScope); }
+    catch (e) {}
     try { account = await window.lilhub.logout(); } catch (e) {}
     onSyncUi(account);
     onRemoteApplied();
@@ -365,18 +530,80 @@
   }
   async function init(opts) {
     onSyncUi = (opts && opts.onSyncUi) || onSyncUi;
-    onRemoteApplied = (opts && opts.onRemoteApplied) || onRemoteApplied;
-    migrateV1();
+    onRemoteApplied = (opts && opts.onRemoteApplied)
+      || onRemoteApplied;
+    onIdentitySwitch = (opts && opts.onIdentitySwitch)
+      || onIdentitySwitch;
+    onProfileChange = (opts && opts.onProfileChange)
+      || onProfileChange;
+    const pointer = readPointer();
+    await refreshAccount();
+    let allowLegacy = false;
+    if (account.logged && account.uid) {
+      const target = { kind: 'uid', uid: account.uid };
+      /* Upgrade: sessao ja existia na abertura e ainda nao
+         havia namespace/ponteiro: o dado legado e desta
+         conta. Login novo depois da abertura nunca adota. */
+      if (!pointer
+          && !localStorage.getItem(scopeKey(target))
+          && localStorage.getItem(KEY)) {
+        try {
+          localStorage.setItem(scopeKey(target),
+            localStorage.getItem(KEY));
+        } catch (e) {}
+        allowLegacy = true;
+      }
+      if (allowLegacy) dropLegacy();
+      switchIdentity(target);
+    } else if (pointer && pointer.kind === 'guest') {
+      switchIdentity(pointer);
+    } else if (!pointer && localStorage.getItem(KEY)) {
+      /* Convidado legado (flag dentro do dado antigo) volta
+         como o mesmo convidado; qualquer outro legado fica
+         em quarentena, invisivel, ate um login novo apaga-lo
+         sem adotar (afterLogin). */
+      let legacyGuest = null;
+      try {
+        const legacy = JSON.parse(
+          localStorage.getItem(KEY) || '{}');
+        const active = legacy.guest_active
+          && legacy.guest_active.v;
+        const gid = legacy.guest_id && legacy.guest_id.v;
+        if (active && gid)
+          legacyGuest = { kind: 'guest',
+            guestId: String(gid) };
+      } catch (e) {}
+      if (legacyGuest
+          && !localStorage.getItem(scopeKey(legacyGuest))) {
+        try {
+          localStorage.setItem(scopeKey(legacyGuest),
+            localStorage.getItem(KEY));
+        } catch (e) {}
+        allowLegacy = true;
+        dropLegacy();
+        switchIdentity(legacyGuest);
+      } else {
+        switchIdentity({ kind: 'anon' });
+      }
+    } else {
+      switchIdentity({ kind: 'anon' });
+    }
+    migrateV1(allowLegacy);
     profiles();
     snapshotLists();
-    await refreshAccount();
-    if (account.logged && get('fb_sync_auto', true)) syncNow(false);
+    if (identity.kind === 'uid'
+        && get('fb_sync_auto', true)) syncNow(false);
     clearInterval(autoTimer);
     autoTimer = setInterval(() => {
-      if (account.logged && get('fb_sync_auto', true)) syncNow(false);
+      if (identity.kind === 'uid'
+          && get('fb_sync_auto', true)) syncNow(false);
     }, 2 * 60 * 1000);
   }
-
+  function stopTimers() {
+    clearTimeout(syncTimer);
+    clearInterval(autoTimer);
+    autoTimer = 0;
+  }
   /* Grava sem carimbar nem agendar sync: estado que veio de
      outro aparelho (fila da musica sincronizada) nao precisa
      subir de volta no pacote inteiro. */
@@ -390,11 +617,17 @@
   window.Prefs = { get, getJson, set, setQuiet, del,
     all: () => prefs, onChange: fn => listeners.push(fn) };
   window.Account = { init, state: () => account, refreshAccount,
-    syncNow, afterLogin, logout, exportAccount };
+    syncNow, afterLogin, logout, exportAccount,
+    identity: () => Object.assign({}, identity),
+    generation: () => identityGen,
+    scope: () => scopeOf(identity),
+    isGuest: () => identity.kind === 'guest',
+    enterGuest, exitGuest, stopTimers,
+    switchToAnon: () => switchIdentity({ kind: 'anon' }) };
   window.Profiles = { list: profiles, active: activeProfile,
     setActive: setActiveProfile, create: createProfile,
     rename: renameProfile, color: colorProfile,
-    avatar: avatarProfile,
+    avatar: avatarProfile, update: updateProfile,
     remove: deleteProfile, COLORS: PROFILE_COLORS };
   window.LilData = { songJson, itemJson };
 })();

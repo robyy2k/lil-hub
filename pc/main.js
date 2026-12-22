@@ -5,7 +5,8 @@
    pela ponte do preload.js. Configuracao do projeto fica em
    firebase-config.json ao lado do app (fora do Git, igual ao
    assets/firebase-config.json do Android); sessao cifrada com
-   safeStorage do sistema quando disponivel. */
+   safeStorage do sistema ou so em memoria (session-store.js),
+   nunca em texto puro no disco. */
 const { app, BrowserWindow, Menu, shell, ipcMain, protocol,
   safeStorage, Notification, dialog, session } = require('electron');
 const path = require('path');
@@ -14,8 +15,18 @@ const crypto = require('crypto');
 const { parseHttpUrl, GITHUB_HOSTS, cmpVer, isNewerPc } =
   require('./security');
 const { Firebase } = require('./firebase');
+const { createSessionStore } = require('./session-store');
+const { MprisService } = require('./mpris');
 const { Ytm, UA } = require('./ytm');
+const LilFeatures = require('./features');
 
+/* Linux: quem publica MPRIS e o servico proprio (mpris.js,
+   estado local E seguidor); o MediaSession do Chromium
+   publicaria um segundo player sem metadados no seguidor. */
+if (process.platform === 'linux') {
+  app.commandLine.appendSwitch('disable-features',
+    'HardwareMediaKeyHandling,MediaSessionService');
+}
 protocol.registerSchemesAsPrivileged([{
   scheme: 'lhmedia',
   privileges: { standard: true, secure: true, supportFetchAPI: true,
@@ -37,28 +48,16 @@ function loadConfig() {
   return {};
 }
 
-/* ---------- sessao cifrada ---------- */
-const sessionFile = () => path.join(app.getPath('userData'),
-  'session.bin');
-const sessionStore = {
-  get() {
-    try {
-      const raw = fs.readFileSync(sessionFile());
-      const text = safeStorage.isEncryptionAvailable()
-        ? safeStorage.decryptString(raw) : raw.toString('utf8');
-      return JSON.parse(text);
-    } catch (e) { return null; }
-  },
-  set(s) {
-    try {
-      if (!s) { fs.rmSync(sessionFile(), { force: true }); return; }
-      const text = JSON.stringify(s);
-      const data = safeStorage.isEncryptionAvailable()
-        ? safeStorage.encryptString(text) : Buffer.from(text);
-      fs.writeFileSync(sessionFile(), data, { mode: 0o600 });
-    } catch (e) {}
-  },
-};
+/* ---------- sessao: cofre do sistema ou so memoria ----------
+   Sem safeStorage de verdade a sessao nao vai pro disco
+   (nada de refresh token em texto puro): vive neste processo
+   e a interface avisa pelo estado da conta. Legado em claro
+   e apagado/recusado. Ver session-store.js. */
+const sessionStore = createSessionStore({
+  file: () => path.join(app.getPath('userData'),
+    'session.bin'),
+  safeStorage,
+});
 
 let win = null;
 const firebase = new Firebase(loadConfig(), sessionStore);
@@ -72,12 +71,12 @@ function send(channel, payload) {
 /* Abrir fora do app: so https de verdade (URL parseada, sem
    credencial embutida). Vale pros 3 caminhos: window-open,
    URL do broker do Google e IPC open-external. */
-function openExternalHttps(raw) {
+async function openExternalHttps(raw) {
   const u = parseHttpUrl(raw, { httpsOnly: true,
     allowPrivate: true });
   if (!u) return false;
-  shell.openExternal(u.href);
-  return true;
+  try { await shell.openExternal(u.href); return true; }
+  catch (e) { return false; }
 }
 
 /* IPC so da janela principal no index.html local. */
@@ -100,8 +99,23 @@ function jsonSize(v) {
 }
 
 /* ---------- downloads offline ---------- */
-const downloadsDir = () => {
+/* Downloads num diretorio por identidade (hash do escopo
+   uid/guest/anon): convidado e outra conta nao veem nem
+   apagam os arquivos da conta anterior. Arquivo legado
+   (sem escopo) fica na raiz e so sai no clear da conta. */
+const downloadsBase = () => {
   const d = path.join(app.getPath('userData'), 'downloads');
+  fs.mkdirSync(d, { recursive: true });
+  return d;
+};
+const downloadsDir = scope => {
+  const base = downloadsBase();
+  const clean = typeof scope === 'string'
+    ? scope.slice(0, 200) : '';
+  if (!clean) return base;
+  const sub = crypto.createHash('sha256').update(clean)
+    .digest('hex').slice(0, 24);
+  const d = path.join(base, sub);
   fs.mkdirSync(d, { recursive: true });
   return d;
 };
@@ -113,29 +127,73 @@ async function downloadOne(url, dest, minBytes, onProgress, opts) {
     hosts: o.hosts || null });
   if (!parsed) throw new Error('endereco nao permitido');
   const maxBytes = o.maxBytes || 16 * 1024 * 1024 * 1024;
+  const part = dest + '.part';
+  /* Pausa/retomada: .part fica no disco e a retomada pede
+     Range; so anexa se o servidor aceitar (206), 200
+     recomeca o arquivo do zero. Sem fingir progresso. */
+  let have = 0;
+  if (o.resume) {
+    try { have = fs.statSync(part).size; } catch (e) {}
+  }
   const c = new AbortController();
-  const r = await netFetch(parsed.href, {
-    signal: c.signal, redirect: 'follow',
-    headers: { 'User-Agent': UA, Accept: '*/*' },
-  });
-  if (!r.ok || !r.body) throw new Error('HTTP ' + r.status);
+  const onExternalAbort = () => c.abort();
+  if (o.signal) {
+    if (o.signal.aborted) c.abort();
+    else o.signal.addEventListener('abort',
+      onExternalAbort, { once: true });
+  }
+  const headers = { 'User-Agent': UA, Accept: '*/*' };
+  if (have > 0) headers.Range = 'bytes=' + have + '-';
+  let r;
+  try {
+    r = await netFetch(parsed.href, {
+      signal: c.signal, redirect: 'follow', headers });
+  } catch (e) {
+    if (o.signal) o.signal.removeEventListener('abort',
+      onExternalAbort);
+    throw e;
+  }
+  if (have > 0 && r.status === 416 && have >= minBytes) {
+    /* Parte ja tem o arquivo inteiro. */
+    if (o.signal) o.signal.removeEventListener('abort',
+      onExternalAbort);
+    fs.renameSync(part, dest);
+    return have;
+  }
+  if (!r.ok || !r.body) {
+    if (o.signal) o.signal.removeEventListener('abort',
+      onExternalAbort);
+    throw new Error('HTTP ' + r.status);
+  }
+  const append = have > 0 && r.status === 206;
+  if (!append) have = 0;
   const type = r.headers.get('content-type') || '';
+  const bail = msg => {
+    if (o.signal) o.signal.removeEventListener('abort',
+      onExternalAbort);
+    throw new Error(msg);
+  };
   if (/text\/html|application\/json/.test(type))
-    throw new Error('nao e arquivo');
-  const total = Number(r.headers.get('content-length')) || 0;
-  if (total > 0 && total < minBytes) throw new Error('pequeno demais');
-  if (total > maxBytes) throw new Error('grande demais');
+    bail('nao e arquivo');
+  const rangeTotal = Number(String(
+    r.headers.get('content-range') || '')
+    .split('/')[1]) || 0;
+  const total = rangeTotal
+    || ((Number(r.headers.get('content-length')) || 0)
+      + have);
+  if (total > 0 && total < minBytes) bail('pequeno demais');
+  if (total > maxBytes) bail('grande demais');
   if (o.expectedSize > 0 && total > 0
       && total !== o.expectedSize)
-    throw new Error('tamanho nao confere');
-  const part = dest + '.part';
-  const out = fs.createWriteStream(part);
+    bail('tamanho nao confere');
+  const out = fs.createWriteStream(part,
+    append ? { flags: 'a' } : {});
   let outError = null;
   out.on('error', e => { outError = e; });
   const reader = r.body.getReader();
-  const hash = o.expectedDigest
+  const hash = o.expectedDigest && !append
     ? crypto.createHash('sha256') : null;
-  let done = 0, lastPct = -1, head = Buffer.alloc(0);
+  let done = have, lastPct = -1, head = Buffer.alloc(0);
   try {
     for (;;) {
       if (outError) throw outError;
@@ -160,8 +218,14 @@ async function downloadOne(url, dest, minBytes, onProgress, opts) {
   } catch (e) {
     c.abort();
     out.destroy();
-    fs.rmSync(part, { force: true });
+    /* Pausa/cancelamento com keepPart preserva o .part pra
+       retomar; erro comum limpa como antes. */
+    if (!o.keepPartOnAbort || !(o.signal && o.signal.aborted))
+      fs.rmSync(part, { force: true });
     throw e;
+  } finally {
+    if (o.signal) o.signal.removeEventListener('abort',
+      onExternalAbort);
   }
   out.end();
   await new Promise((res, rej) => {
@@ -169,7 +233,7 @@ async function downloadOne(url, dest, minBytes, onProgress, opts) {
     out.on('finish', res);
     out.on('error', rej);
   });
-  if (head.toString('utf8').startsWith('#EXTM3U')
+  if ((!append && head.toString('utf8').startsWith('#EXTM3U'))
       || done < minBytes
       || (o.expectedSize > 0 && done !== o.expectedSize)
       || (hash && hash.digest('hex')
@@ -181,6 +245,12 @@ async function downloadOne(url, dest, minBytes, onProgress, opts) {
   return done;
 }
 const activeDownloads = new Map();
+/* Job pausado fica SO na memoria do main (URLs de fonte
+   nunca vao pro disco/prefs): fechar o app perde a sessao
+   de retomada e a interface oferece baixar de novo. */
+const pausedDownloads = new Map();
+const downloadKey = (id, scope) =>
+  String(scope || '') + '|' + String(id || '');
 async function startDownload(job) {
   /* job: {id, title, kind:'music'|'movie', urls:[{url,ua}]} */
   if (!job || typeof job !== 'object'
@@ -191,27 +261,46 @@ async function startDownload(job) {
   job = { id: String(job.id).slice(0, 300),
     title: String(job.title || '').slice(0, 300),
     kind: job.kind,
+    scope: typeof job.scope === 'string'
+      ? job.scope.slice(0, 200) : '',
+    fromPause: !!job.fromPause,
+    candIndex: Math.max(0, Math.floor(Number(job.candIndex)
+      || 0)),
     urls: job.urls.slice(0, 12)
       .filter(cand => cand && strArg(cand.url, 8192)
         && parseHttpUrl(cand.url)) };
   if (!job.urls.length)
     return { ok: false, error: 'nenhuma fonte valida' };
-  if (activeDownloads.has(job.id)) return { ok: false, busy: true };
-  activeDownloads.set(job.id, true);
+  const key = downloadKey(job.id, job.scope);
+  if (activeDownloads.has(key)) return { ok: false, busy: true };
+  pausedDownloads.delete(key);
+  const ctl = new AbortController();
+  const live = { job, controller: ctl, paused: false,
+    cancelled: false };
+  activeDownloads.set(key, live);
   const ext = job.kind === 'music' ? '.m4a' : '.mp4';
   const file = safeName(job.kind + '-' + job.id + '-' + job.title) + ext;
-  const dest = path.join(downloadsDir(), file);
+  const dest = path.join(downloadsDir(job.scope), file);
   const minBytes = job.kind === 'music' ? 100000 : 1000000;
   let lastErr = null;
+  /* Download novo nao anexa em .part velho (pode ser de
+     outra fonte/arquivo): so a retomada da pausa, na mesma
+     candidata, reaproveita a parte. */
+  if (!job.fromPause) fs.rmSync(dest + '.part',
+    { force: true });
   try {
-    for (const cand of job.urls || []) {
+    const urls = job.urls || [];
+    for (let ci = job.candIndex || 0; ci < urls.length; ci++) {
+      const cand = urls[ci];
       try {
         send('download-progress',
           { id: job.id, title: job.title, pct: 0 });
         const size = await downloadOne(cand.url, dest, minBytes,
           (pct, done, total) => send('download-progress',
             { id: job.id, title: job.title, pct, done, total }),
-          { maxBytes: job.kind === 'music'
+          { signal: ctl.signal, keepPartOnAbort: true,
+            resume: true,
+            maxBytes: job.kind === 'music'
               ? 200 * 1024 * 1024
               : 16 * 1024 * 1024 * 1024 });
         send('download-done', { id: job.id, title: job.title, ok: true });
@@ -220,14 +309,68 @@ async function startDownload(job) {
             body: job.title }).show();
         return { ok: true, file, size,
           url: 'file://' + dest.replace(/\\/g, '/') };
-      } catch (e) { lastErr = e; }
+      } catch (e) {
+        lastErr = e;
+        if (live.paused || live.cancelled) {
+          job.candIndex = ci;
+          break;
+        }
+      }
+    }
+    if (live.paused && !live.cancelled) {
+      pausedDownloads.set(key, job);
+      send('download-done',
+        { id: job.id, title: job.title, ok: false,
+          paused: true });
+      return { ok: false, paused: true };
+    }
+    if (live.cancelled) {
+      fs.rmSync(dest + '.part', { force: true });
+      return { ok: false, cancelled: true };
     }
     send('download-done', { id: job.id, title: job.title, ok: false });
     if (Notification.isSupported())
       new Notification({ title: 'Download não concluído',
         body: job.title }).show();
     return { ok: false, error: String(lastErr && lastErr.message || '') };
-  } finally { activeDownloads.delete(job.id); }
+  } finally { activeDownloads.delete(key); }
+}
+function pauseDownload(id, scope) {
+  const key = downloadKey(id, scope);
+  if (pausedDownloads.has(key)) return { ok: true, paused: true };
+  const live = activeDownloads.get(key);
+  if (!live) return { ok: false, error: 'sem-sessao' };
+  live.paused = true;
+  live.controller.abort();
+  return { ok: true, paused: true };
+}
+async function resumeDownload(id, scope) {
+  const key = downloadKey(id, scope);
+  const job = pausedDownloads.get(key);
+  if (!job) return { ok: false, error: 'sem-sessao' };
+  pausedDownloads.delete(key);
+  job.fromPause = true;
+  return startDownload(job);
+}
+function cancelDownload(id, scope) {
+  const key = downloadKey(id, scope);
+  const live = activeDownloads.get(key);
+  if (live) {
+    live.cancelled = true;
+    live.controller.abort();
+    return { ok: true };
+  }
+  const job = pausedDownloads.get(key);
+  if (job) {
+    pausedDownloads.delete(key);
+    const ext = job.kind === 'music' ? '.m4a' : '.mp4';
+    const file = safeName(job.kind + '-' + job.id + '-'
+      + job.title) + ext;
+    fs.rmSync(path.join(downloadsDir(job.scope),
+      file + '.part'), { force: true });
+    return { ok: true };
+  }
+  return { ok: false, error: 'sem-sessao' };
 }
 
 
@@ -368,6 +511,44 @@ async function downloadUpdate() {
   } finally { updateDownloading = false; }
 }
 
+
+/* Bloco 4: texto publico com teto (guia EPG declarado pela
+   lista e embed/feed publico de playlist). Sem cookie de
+   login, sem token, sem log de URL: so https publico ja
+   validado por quem chama, tamanho e tempo limitados. */
+async function fetchPublicText(url, maxBytes, timeoutMs) {
+  const ctl = new AbortController();
+  const to = setTimeout(() => ctl.abort(),
+    timeoutMs || 20000);
+  try {
+    const r = await netFetch(url, {
+      signal: ctl.signal, redirect: 'follow',
+      headers: { 'User-Agent': UA,
+        Accept: 'text/html,application/xml,text/xml,'
+          + 'application/json,text/plain;q=0.8' },
+    });
+    if (!r.ok || !r.body) return null;
+    const type = String(r.headers.get('content-type') || '')
+      .toLowerCase();
+    if (type && !/(text|xml|json|html)/.test(type))
+      return null;
+    const reader = r.body.getReader();
+    const chunks = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.length;
+      if (total > maxBytes) {
+        try { await reader.cancel(); } catch (e) {}
+        return null;
+      }
+      chunks.push(Buffer.from(value));
+    }
+    return Buffer.concat(chunks).toString('utf8');
+  } catch (e) { return null; } finally { clearTimeout(to); }
+}
+
 function registerIpc() {
   /* Todo canal confere o remetente (janela principal no
      index.html local) e o tamanho/tipo dos argumentos. */
@@ -392,14 +573,10 @@ function registerIpc() {
   handle('account-google', async () => {
     try {
       const state = await firebase.googleAuth(code => {
-        /* So o codigo vai pra tela; a URL do broker so abre
-           se for https de verdade. */
+        /* Fluxo de codigo do broker: so o codigo vai pra
+           tela; a URL so abre se for google.com/device. */
         send('google-code', { userCode: String(
           (code && code.userCode) || '').slice(0, 64) });
-        /* Navegador do sistema direto na aprovacao do Google,
-           com a conta ja logada la (seletor de contas dele).
-           Broker comprometido nao manda pra pagina falsa: so
-           google.com/device em https abre. */
         let dest = 'https://www.google.com/device';
         try {
           const u = new URL(String((code && code.url) || ''));
@@ -409,37 +586,55 @@ function registerIpc() {
               && u.pathname.startsWith('/device')) dest = u.href;
         } catch (e) {}
         openExternalHttps(dest);
+      }, {
+        /* Loopback: navegador padrao so em accounts.google.com
+           https; o retorno cai em 127.0.0.1 porta efemera. */
+        openUrl: async raw => {
+          try {
+            const u = new URL(String(raw || ''));
+            if (u.protocol !== 'https:'
+                || u.hostname !== 'accounts.google.com')
+              return false;
+            await shell.openExternal(u.href);
+            return true;
+          } catch (e) { return false; }
+        },
       });
       return { ok: true, state };
-    } catch (e) { return { ok: false, error: e.message }; }
+    } catch (e) {
+      return { ok: false, error: e.message,
+        code: e.code || '' };
+    }
   });
   handle('account-google-cancel', () => {
-    firebase.googleCancel = true; return true;
+    firebase.googleCancelAuth(); return true;
   });
   handle('account-logout', () => {
     firebase.logout(); return firebase.state();
   });
-  handle('sync-download', async () => {
-    try { return { ok: true, remote: await firebase.download() }; }
-    catch (e) { return { ok: false, error: e.message }; }
+  handle('sync-download', async uid => {
+    try {
+      return { ok: true,
+        remote: await firebase.download(strArg(uid, 200) || '') };
+    } catch (e) { return { ok: false, error: e.message }; }
   });
-  handle('sync-upload', async data => {
+  handle('sync-upload', async (data, uid) => {
     const size = jsonSize(data);
     if (!data || typeof data !== 'object' || Array.isArray(data)
         || size < 0 || size > 24 * 1024 * 1024)
       return { ok: false, error: 'dados grandes demais' };
-    try { return { ok: true, updatedAt: await firebase.upload(data) }; }
+    try { return { ok: true, updatedAt: await firebase.upload(data, strArg(uid, 200) || '') }; }
     catch (e) { return { ok: false, error: e.message }; }
   });
-  handle('music-now-get', async () => {
-    try { return await firebase.musicNowGet(); }
+  handle('music-now-get', async uid => {
+    try { return await firebase.musicNowGet(strArg(uid, 200) || ''); }
     catch (e) { return null; }
   });
-  handle('music-now-put', async (now, queue) => {
+  handle('music-now-put', async (now, queue, uid) => {
     if (jsonSize(now) < 0 || jsonSize(now) > 256 * 1024
         || jsonSize(queue) < 0 || jsonSize(queue) > 1024 * 1024)
       return false;
-    try { return await firebase.musicNowPut(now, queue); }
+    try { return await firebase.musicNowPut(now, queue, strArg(uid, 200) || ''); }
     catch (e) { return false; }
   });
   const ytmArg = (v, max) => strArg(v, max || 500) || '';
@@ -462,27 +657,176 @@ function registerIpc() {
     jsonSize(job) > 256 * 1024
       ? { ok: false, error: 'pedido grande demais' }
       : startDownload(job));
-  handle('download-delete', file => {
+  handle('download-delete', (file, scope) => {
     try {
       const name = path.basename(strArg(file, 500) || '');
       if (!name) return false;
-      const dest = path.join(downloadsDir(), name);
-      fs.rmSync(dest, { force: true });
+      fs.rmSync(path.join(
+        downloadsDir(strArg(scope, 200) || ''), name),
+        { force: true });
+      fs.rmSync(path.join(
+        downloadsDir(strArg(scope, 200) || ''),
+        name + '.part'), { force: true });
+      /* Legado sem escopo, mesmo nome. */
+      fs.rmSync(path.join(downloadsBase(), name),
+        { force: true });
       return true;
     } catch (e) { return false; }
   });
-  handle('download-clear', () => {
+  handle('download-pause', (id, scope) =>
+    pauseDownload(strArg(id, 300) || '',
+      strArg(scope, 200) || ''));
+  handle('download-resume', (id, scope) =>
+    resumeDownload(strArg(id, 300) || '',
+      strArg(scope, 200) || ''));
+  handle('download-cancel', (id, scope) =>
+    cancelDownload(strArg(id, 300) || '',
+      strArg(scope, 200) || ''));
+  handle('download-clear', scope => {
     try {
-      fs.rmSync(downloadsDir(), { recursive: true, force: true });
+      const clean = strArg(scope, 200) || '';
+      if (clean) {
+        fs.rmSync(downloadsDir(clean),
+          { recursive: true, force: true });
+        /* Clear da conta tambem tira arquivo legado da raiz,
+           sem tocar nos diretorios de outras identidades. */
+        if (clean.startsWith('uid:')) {
+          fs.readdirSync(downloadsBase(),
+            { withFileTypes: true }).forEach(e => {
+            if (e.isFile())
+              fs.rmSync(path.join(downloadsBase(), e.name),
+                { force: true });
+          });
+        }
+      } else {
+        fs.rmSync(downloadsBase(),
+          { recursive: true, force: true });
+      }
       return true;
     } catch (e) { return false; }
+  });
+
+  /* Importar playlist: renderer manda so provedor/tipo/id
+     ja validados; o endereco buscado e o plano fixo do
+     features.js, nunca a URL colada pela pessoa. */
+  handle('playlist-import-fetch', async (provider, kind, id) => {
+    const prov = strArg(provider, 24) || '';
+    const kd = strArg(kind, 24) || '';
+    const pid = strArg(id, 80) || '';
+    const valid = (prov === 'spotify'
+        && ['playlist', 'album'].includes(kd)
+        && /^[A-Za-z0-9]{16,30}$/.test(pid))
+      || (prov === 'youtube' && kd === 'playlist'
+        && /^[A-Za-z0-9_-]{10,64}$/.test(pid)
+        && !['WL', 'LL', 'LM'].includes(pid));
+    if (!valid) return { ok: false };
+    const plan = LilFeatures.playlistFetchPlan(
+      { ok: true, provider: prov, kind: kd, id: pid });
+    if (!plan) return { ok: false };
+    const text = await fetchPublicText(plan.url,
+      4 * 1024 * 1024, 20000);
+    return text ? { ok: true, text } : { ok: false };
+  });
+  /* Guia EPG (XMLTV) declarado pela lista de canais: https
+     publico sem credencial/host privado, teto de 8 MB. */
+  handle('epg-guide-fetch', async rawUrl => {
+    const u = parseHttpUrl(strArg(rawUrl, 2048) || '',
+      { httpsOnly: true });
+    if (!u) return { ok: false };
+    const text = await fetchPublicText(u.href,
+      8 * 1024 * 1024, 25000);
+    return text ? { ok: true, text } : { ok: false };
   });
   handle('open-external', url =>
     openExternalHttps(strArg(url, 4096) || ''));
   handle('app-version', () => app.getVersion());
+  /* Diagnostico (Ajustes): so estado e numeros. Nunca
+     e-mail, UID, token, URL do broker ou caminho pessoal. */
+  handle('diagnostics', async () => {
+    const st = firebase.state();
+    let disk = null;
+    try {
+      const s = fs.statfsSync(app.getPath('userData'));
+      disk = { freeBytes: Number(s.bavail) * Number(s.bsize),
+        totalBytes: Number(s.blocks) * Number(s.bsize) };
+    } catch (e) {}
+    let httpCacheBytes = null;
+    try {
+      httpCacheBytes = await session.defaultSession.getCacheSize();
+    } catch (e) {}
+    return { version: app.getVersion(),
+      platform: process.platform, arch: process.arch,
+      electron: process.versions.electron || '',
+      chrome: process.versions.chrome || '',
+      node: process.versions.node || '',
+      account: { configured: !!st.configured,
+        logged: !!st.logged,
+        provider: st.provider === 'google' ? 'google'
+          : st.provider ? 'email' : '' },
+      /* So o modo de guarda da sessao, sem nenhum segredo. */
+      session: { storage: st.sessionStorage || '',
+        warningCode: st.sessionWarningCode || '' },
+      broker: { configured: !!st.configured,
+        googleReady: !!st.googleReady,
+        pending: String(st.googlePending || '') },
+      mpris: mpris.status(), disk, httpCacheBytes };
+  });
+  /* Limpeza segura: so o cache HTTP do Chromium. Nao toca
+     em cookies, localStorage, sessao, downloads ou dados
+     (clearStorageData nunca e chamado aqui). */
+  handle('diag-clear-http-cache', async () => {
+    try {
+      await session.defaultSession.clearCache();
+      return true;
+    } catch (e) { return false; }
+  });
   handle('update-check', () => checkUpdate());
   handle('update-download', () => downloadUpdate());
+  /* MPRIS: renderer manda o estado efetivo (local/seguidor);
+     comandos do widget voltam pra ele decidir local x remoto.
+     Raise/Quit sao do processo principal. */
+  handle('mpris-state', (state, seeked) => {
+    if (state != null
+        && (typeof state !== 'object' || Array.isArray(state)
+          || jsonSize(state) > 8192))
+      return false;
+    const clean = state ? {
+      songId: strArg(String(state.songId || ''), 200) || '',
+      title: strArg(String(state.title || ''), 500) || '',
+      artist: strArg(String(state.artist || ''), 500) || '',
+      album: strArg(String(state.album || ''), 500) || '',
+      artUrl: strArg(String(state.artUrl || ''), 2048) || '',
+      durationMs: Math.max(0,
+        Math.min(86400000, Number(state.durationMs) || 0)),
+      positionMs: Math.max(0,
+        Math.min(86400000, Number(state.positionMs) || 0)),
+      playing: !!state.playing,
+      canNext: state.canNext !== false,
+      canPrevious: state.canPrevious !== false,
+      volume: Math.max(0, Math.min(1,
+        Number(state.volume) || 0)),
+      loopStatus: ['None', 'Track', 'Playlist'].includes(
+        state.loopStatus) ? state.loopStatus : 'None',
+      shuffle: !!state.shuffle,
+    } : null;
+    mpris.setState(clean && clean.songId ? clean : null,
+      { seeked: !!seeked });
+    return true;
+  });
 }
+
+const mpris = new MprisService(cmd => {
+  if (cmd.type === 'raise') {
+    if (win) {
+      if (win.isMinimized()) win.restore();
+      win.show();
+      win.focus();
+    }
+    return;
+  }
+  if (cmd.type === 'quit') { app.quit(); return; }
+  send('mpris-command', cmd);
+});
 
 /* Proxy de midia da musica/clipe: mesma origem pro WebAudio
    (equalizador/crossfade) e Range funcionando. */
@@ -612,6 +956,7 @@ else {
     if (win) { if (win.isMinimized()) win.restore(); win.focus(); }
   });
   app.whenReady().then(() => {
+    mpris.start();
     registerMediaProxy();
     registerIpc();
     createWindow();
@@ -619,6 +964,7 @@ else {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();
     });
   });
+  app.on('before-quit', () => mpris.stop());
   app.on('window-all-closed', () => {
     if (process.platform !== 'darwin') app.quit();
   });

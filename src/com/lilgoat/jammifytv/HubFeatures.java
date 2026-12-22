@@ -1,6 +1,7 @@
 package com.lilgoat.jammifytv;
 
 import android.app.AlertDialog;
+import android.app.Dialog;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.content.Context;
@@ -18,6 +19,8 @@ import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
 import android.graphics.Bitmap;
+import android.database.Cursor;
+import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.widget.ImageView;
 import android.widget.EditText;
@@ -97,11 +100,13 @@ class HubFeatures {
     // vira UMA rodada seguinte com todos os callbacks.
     static class SyncReq {
         boolean announce, localWins;
+        long gen; String uid = "";
         final java.util.List<Runnable> onOk = new ArrayList<>();
         final java.util.List<Runnable> onFail = new ArrayList<>();
     }
     SyncReq fbSyncPending;
     long lastSessionToastAt = 0;
+    static class DownloadPaused extends Exception {}
     final java.util.Set<String> downloadingMovies =
         java.util.Collections.synchronizedSet(new java.util.HashSet<String>());
     volatile boolean googleAuthCancel = false;
@@ -119,14 +124,25 @@ class HubFeatures {
     volatile long syncPendingAt = 0;
     final Map<String, String> lastKnownLists = new HashMap<>();
     SharedPreferences.OnSharedPreferenceChangeListener prefsListener;
-    List<JSONObject> epgProgrammes; // cache em memoria
+    // Isolamento por identidade: toda troca de conta/convidado
+    // sobe a geracao; resposta assincrona (sync, Connect,
+    // token, login) capturada antes da troca e descartada em
+    // vez de aplicar dado da identidade anterior na nova.
+    volatile long accountGeneration = 0;
+    volatile int loginAttempt = 0;
+    List<Bloco4Core.Prog> epgProgrammes; // cache em memoria
     Map<String, String> epgChannelNames;
+    // Timelines do Pluto (quando a fonte traz), por id do canal.
+    final Map<String, List<Bloco4Core.Prog>> epgPluto =
+        new java.util.concurrent.ConcurrentHashMap<>();
+    volatile boolean epgLoading = false;
 
     HubFeatures(MainActivity a) { this.a = a; }
 
     void init() {
         // Conta agora e so Firebase: servidor proprio e pareamento
         // local sairam da interface e nao sobem mais em segundo plano.
+        reconcileIdentityOnInit();
         reconcileDownloads();
         applyEqualizer();
         snapshotLists();
@@ -144,10 +160,275 @@ class HubFeatures {
         // o portao na abertura cuida de quem nao entrou.
     }
     void destroy() {
+        accountGeneration++;
         serverOn = false;
         try { if (server != null) server.close(); } catch (Exception ignored) {}
         try { if (equalizer != null) equalizer.release(); } catch (Exception ignored) {}
         try { if (bassBoost != null) bassBoost.release(); } catch (Exception ignored) {}
+    }
+    // ---------- isolamento por identidade ----------
+    // Dados ativos nas preferencias tem um dono registrado
+    // (acct_owner: uid:<uid> ou guest:<id>). Ao trocar, o dono
+    // anterior e guardado no cofre dele (arquivo de prefs
+    // separado, nome em hash) e o novo dono entra com o cofre
+    // dele -- ou zerado, se nunca esteve neste aparelho.
+    // Convidado nao herda a conta anterior, outra conta nao
+    // herda nada da anterior, e a nuvem de ninguem e apagada:
+    // logout continua guardando na conta antes de sair.
+    // Excecao unica: convidado que faz o primeiro login leva
+    // os dados dele pra conta (e o cofre do convidado some,
+    // pra um convidado futuro comecar zerado).
+    String currentOwner() {
+        String o = a.prefs.getString("acct_owner", "");
+        if (!o.isEmpty()) return o;
+        return AccountScope.ownerFor(
+            a.prefs.getString("fb_uid", ""),
+            a.prefs.getString("guest_id", ""), guestActive());
+    }
+    String currentUid() {
+        return a.prefs.getString("fb_uid", "");
+    }
+    boolean stillCurrent(long gen, String uid) {
+        return AccountScope.stillCurrent(gen, accountGeneration,
+            uid, currentUid());
+    }
+    // Contrato com a frente da interface: chamar quando a
+    // troca de conta foi confirmada. Para listeners/timers/
+    // polls/heartbeat da identidade anterior, pausa o audio
+    // local e limpa a memoria; a transicao de dados em si
+    // acontece em transitionToOwner (login/convidado/logout).
+    public void onAccountSwitching() {
+        accountGeneration++;
+        loginAttempt++;
+        googleAuthCancel = true;
+        syncPendingAt = 0;
+        syncDeferredBg = false;
+        synchronized (this) { fbSyncPending = null; }
+        cancelQrLogin();
+        stopConnectState();
+        lastKnownLists.clear();
+        epgProgrammes = null; epgChannelNames = null; epgPluto.clear();
+        keyAtCache = null;
+        a.ui.post(new Runnable() { public void run() {
+            a.musicWantPlay = false;
+            try {
+                if (a.player != null) a.player.pause();
+            } catch (Exception ignored) {}
+            a.queue.clear(); a.qIndex = -1;
+            a.setNowKind(""); a.nowItem = null;
+            a.loadedSongId = "";
+            a.setMusicResume(0, "");
+            a.likedIdCache = null;
+            a.tvAll = null;
+            try { a.clearAccountCaches(); }
+            catch (Exception ignored) {}
+            a.refreshPlayerBar();
+        }});
+    }
+    // Para o Connect sem apagar a nuvem: snapshot/presenca/
+    // fila otimista da identidade anterior nao atravessam.
+    // O heartbeat para porque connectOn() cai (sem sessao ou
+    // convidado) e as tarefas em voo conferem a geracao.
+    void stopConnectState() {
+        msSnapshot = null; msQueueSnapshot = null;
+        msSnapshotAt = 0; msPolledOnce = false;
+        msLeader = ""; msMyCommandId = "";
+        msMySessionUpdatedAt = 0; msFollowerLabel = "";
+        msPendingSession = null; msPendingQueueEntry = null;
+        msPendingTransfer = false;
+        msGateProceed = null; msGateExtra = null;
+        msAfterPoll = null;
+        msPushAgain = false; msPushAgainSession = null;
+        msPushAgainQueue = null; msPushAgainPresence = false;
+        msPushAgainCommand = null;
+        msPrevSongId = null; msPrevQueueSig = null;
+        msPublishedQueueSig = "";
+        msFirstApply = true; msProfileSeen = "";
+        msLastPresenceAt = 0; msLastPublishAt = 0;
+        msLastPollAt = 0; msDialogOpen = false;
+        msGateProfile = ""; msAfterPollProfile = "";
+        msAdoptSig = ""; msCommandRetried = "";
+        if (msDialog != null) {
+            android.app.Dialog d = msDialog; msDialog = null;
+            a.ui.post(new Runnable() { public void run() {
+                try { d.dismiss(); } catch (Exception ignored) {}
+            }});
+        }
+        msSeenCommandIds.clear();
+        msAckedCommandId = "";
+        clearOptimistic();
+        msVolume.reset(); msVolumeTargetDevice = "";
+        msVolumeSendScheduled = false;
+    }
+    void vaultSave(String owner) {
+        String name = AccountScope.vaultName(owner);
+        if (name.isEmpty()) return;
+        try {
+            JSONObject data = new JSONObject();
+            for (Map.Entry<String, ?> e
+                    : a.prefs.getAll().entrySet()) {
+                String k = e.getKey();
+                if (!AccountScope.isIdentityKey(k)) continue;
+                Object v = e.getValue();
+                JSONObject item = new JSONObject();
+                if (v instanceof String) {
+                    item.put("t", "s"); item.put("v", (String) v);
+                } else if (v instanceof Boolean) {
+                    item.put("t", "b");
+                    item.put("v", ((Boolean) v).booleanValue());
+                } else if (v instanceof Integer) {
+                    item.put("t", "i");
+                    item.put("v", ((Integer) v).intValue());
+                } else if (v instanceof Long) {
+                    item.put("t", "l");
+                    item.put("v", ((Long) v).longValue());
+                } else if (v instanceof Float) {
+                    item.put("t", "f");
+                    item.put("v", ((Float) v).doubleValue());
+                } else if (v instanceof Set) {
+                    item.put("t", "set");
+                    JSONArray arr = new JSONArray();
+                    for (Object x : (Set<?>) v)
+                        arr.put(String.valueOf(x));
+                    item.put("v", arr);
+                } else continue;
+                data.put(k, item);
+            }
+            a.getSharedPreferences(name, Context.MODE_PRIVATE)
+                .edit().clear()
+                .putString("data", data.toString())
+                .putLong("saved_at", System.currentTimeMillis())
+                .commit();
+        } catch (Exception ignored) {}
+    }
+    void vaultClear(String owner) {
+        String name = AccountScope.vaultName(owner);
+        if (name.isEmpty()) return;
+        try {
+            a.getSharedPreferences(name, Context.MODE_PRIVATE)
+                .edit().clear().commit();
+        } catch (Exception ignored) {}
+    }
+    // Esvazia as preferencias ativas (fica so o que e do
+    // aparelho, Tempo A inclusive) e restaura o cofre do novo
+    // dono, se houver. Sem cofre = identidade zerada.
+    void applyVault(String owner) {
+        applyingRemote = true;
+        try {
+            SharedPreferences.Editor ed = a.prefs.edit();
+            for (String k
+                    : new ArrayList<>(a.prefs.getAll().keySet()))
+                if (!AccountScope.isDeviceKeepKey(k)) ed.remove(k);
+            String name = AccountScope.vaultName(owner);
+            if (!name.isEmpty()) {
+                String raw = a.getSharedPreferences(name,
+                    Context.MODE_PRIVATE).getString("data", "");
+                if (!raw.isEmpty()) {
+                    JSONObject data = new JSONObject(raw);
+                    Iterator<String> keys = data.keys();
+                    while (keys.hasNext()) {
+                        String k = keys.next();
+                        if (!AccountScope.isIdentityKey(k))
+                            continue;
+                        JSONObject item = data.optJSONObject(k);
+                        if (item == null) continue;
+                        String t = item.optString("t");
+                        if ("s".equals(t))
+                            ed.putString(k, item.optString("v"));
+                        else if ("b".equals(t))
+                            ed.putBoolean(k, item.optBoolean("v"));
+                        else if ("i".equals(t))
+                            ed.putInt(k, item.optInt("v"));
+                        else if ("l".equals(t))
+                            ed.putLong(k, item.optLong("v"));
+                        else if ("f".equals(t))
+                            ed.putFloat(k,
+                                (float) item.optDouble("v"));
+                        else if ("set".equals(t)) {
+                            JSONArray arr = item.optJSONArray("v");
+                            Set<String> set = new HashSet<>();
+                            if (arr != null)
+                                for (int i = 0; i < arr.length(); i++)
+                                    set.add(arr.optString(i));
+                            ed.putStringSet(k, set);
+                        }
+                    }
+                }
+            }
+            ed.putString("acct_owner", owner);
+            ed.putBoolean("guest_active",
+                AccountScope.isGuestOwner(owner));
+            ed.commit();
+            keyAtCache = null;
+            a.taste = new Taste(a.prefs);
+        } catch (Exception ignored) {
+        } finally { applyingRemote = false; }
+        snapshotLists();
+    }
+    boolean hasIdentityData() {
+        for (String k : a.prefs.getAll().keySet())
+            if (AccountScope.isIdentityKey(k)) return true;
+        return false;
+    }
+    // Troca o dono dos dados ativos. mergeGuestData so vale
+    // convidado -> conta (primeiro login leva os dados dele).
+    void transitionToOwner(String newOwner,
+            boolean mergeGuestData) {
+        String old = currentOwner();
+        if (old.equals(newOwner)) {
+            a.prefs.edit().putString("acct_owner", newOwner)
+                .apply();
+            return;
+        }
+        boolean guestMerge = mergeGuestData
+            && AccountScope.isGuestOwner(old)
+            && AccountScope.isAccountOwner(newOwner);
+        if (guestMerge) {
+            // Dados e audio continuam; so o Connect/sync da
+            // identidade anterior param (convidado nem tinha).
+            accountGeneration++;
+            stopConnectState();
+            syncPendingAt = 0; syncDeferredBg = false;
+            synchronized (this) { fbSyncPending = null; }
+            vaultClear(old);
+            a.prefs.edit().putString("acct_owner", newOwner)
+                .putBoolean("guest_active", false).apply();
+            return;
+        }
+        onAccountSwitching();
+        if (!old.isEmpty()) vaultSave(old);
+        else if (hasIdentityData())
+            // Dono desconhecido com dado local (sessao apagada
+            // por versao antiga): quarentena, nao entrega pra
+            // proxima identidade nem apaga.
+            vaultSave("orphan:local");
+        applyVault(newOwner);
+    }
+    // Abertura: dono registrado x sessao atual precisam bater.
+    // Divergencia e resto de versao sem isolamento: guarda o
+    // dono antigo no cofre dele e entra com o dono da sessao.
+    void reconcileIdentityOnInit() {
+        try {
+            String owner = a.prefs.getString("acct_owner", "");
+            String uid = currentUid();
+            if (owner.isEmpty()) {
+                String inferred = currentOwner();
+                if (!inferred.isEmpty())
+                    a.prefs.edit()
+                        .putString("acct_owner", inferred).apply();
+                return;
+            }
+            if (AccountScope.isAccountOwner(owner)
+                    && !owner.equals("uid:" + uid))
+                transitionToOwner(uid.isEmpty() ? ""
+                    : "uid:" + uid, false);
+            else if (AccountScope.isGuestOwner(owner)
+                    && !guestActive() && uid.isEmpty())
+                transitionToOwner("", false);
+            else if (AccountScope.isGuestOwner(owner)
+                    && !uid.isEmpty())
+                transitionToOwner("uid:" + uid, false);
+        } catch (Exception ignored) {}
     }
     void tick() {
         try { musicSyncTick(); } catch (Exception ignored) {}
@@ -184,53 +465,213 @@ class HubFeatures {
         }
     }
 
-    // ---------- musica sincronizada em tempo real ----------
-    // Pedido dele (17/12): mesma musica e mesmo minuto no PC,
-    // celular e TV, nos dois sentidos, em tempo real e ao
-    // trocar de aparelho. Documento pequeno da conta
-    // users/{uid}/state/music_now (regra: so o dono), separado
-    // do pacote grande: quem esta tocando e o lider e publica
-    // play/pause/seek/troca na hora + heartbeat a cada 8s com a
-    // posicao; os outros consultam a cada 2,5s, extrapolam a
-    // posicao pelo relogio e corrigem deriva > 2,5s. Acao em
-    // qualquer aparelho (pausar no celular) vira lideranca e
-    // vale nos outros. Fechar o app do lider libera (released):
-    // quem ja tocava junto assume e continua; aparelho que
-    // abre depois pega a musica pausada no mesmo minuto.
-    // Filme/TV tocando aqui nunca e interrompido: fica pendente
-    // e entra quando liberar. Sem login ou com o ajuste
-    // desligado, nada muda.
+    // ---------- musica sincronizada: Connect v2 ----------
+    // Antes (v1) todos os aparelhos TOCAVAM JUNTO na mesma
+    // posicao. Agora e estilo Spotify Connect: uma sessao ativa
+    // por (conta, perfil); quem toca e o activeDeviceId e publica
+    // posicao a cada 8s + em mudancas; os outros aparelhos do
+    // mesmo perfil adotam fila/faixa/posicao PAUSADOS, mostram
+    // "Tocando em <aparelho>" e nunca tocam junto. Play local com
+    // outro aparelho tocando pergunta onde ouvir; o botao de
+    // aparelhos transfere nos dois sentidos. Outro perfil/conta
+    // e independente; convidado, deslogado ou sync desligado e
+    // tudo local, sem presenca nem dialogo.
+    // Documento e o mesmo users/{uid}/state/music_now (regra: so
+    // o dono), campos string now/queue; o v2 vive dentro das
+    // strings (ConnectCore), sem path novo. Escrita e
+    // read-modify-write sobre o ultimo snapshot lido, preservando
+    // sessoes/filas de outros perfis; snapshot velho (>6s) busca
+    // antes de escrever (presenca velha simplesmente pula).
+    // Filme/TV/radio tocando aqui nunca e interrompido: sessao
+    // que chega (inclusive transferencia pra ca) fica pendente,
+    // com aviso na tela, e entra quando liberar.
+    // A fila salva do pacote grande de sync tambem e por
+    // perfil (queue_*_<profileId>, com queue_profile_id no
+    // legado): fila do Perfil B nao sobrescreve a do A nem
+    // no aparelho nem na conta. O perfil ATIVO e escolha do
+    // aparelho: sync so adota o da conta num aparelho ainda
+    // de fabrica, senao projetor no A e celular no B se
+    // derrubavam a cada sincronizacao.
     String msDeviceId = "", msLeader = "";
     long msLastRemoteAt = 0, msLastPollAt = 0, msLastPublishAt = 0;
     long msApplyingUntil = 0, msSeq = 0;
     volatile boolean msPolling = false, msPublishing = false;
-    volatile boolean msPublishAgain = false;
     String msPrevSongId = null, msPrevQueueSig = null;
     boolean msPrevWant = false;
     long msPrevPos = 0, msPrevPosAt = 0;
     String msPublishedQueueSig = "";
-    JSONObject msPendingNow = null, msPendingQueue = null;
     boolean msFirstApply = true;
+    // Snapshot v2 mais recente lido (ou escrito) deste documento.
+    volatile ConnectCore.NowDoc msSnapshot;
+    volatile ConnectCore.QueueDoc msQueueSnapshot;
+    volatile long msSnapshotAt = 0;
+    volatile boolean msPolledOnce = false;
+    String msProfileSeen = "";
+    String msMyCommandId = "";
+    long msMySessionUpdatedAt = 0;
+    String msFollowerLabel = "";
+    long msLastPresenceAt = 0;
+    int msBypass = 0; // play interno (transferencia/claim): sem gate
+    boolean msDialogOpen = false;
+    android.app.Dialog msDialog;
+    String msGateProfile = "", msAfterPollProfile = "";
+    long msPushStartedAt = 0;
+    int msPushSeq = 0;
+    String msAdoptSig = "";
+    Runnable msGateProceed, msGateExtra;
+    long msGateDeadline = 0;
+    Runnable msAfterPoll;
+    long msAfterPollDeadline = 0;
+    boolean msClaimPublishQueued = false;
+    ConnectCore.Session msPendingSession;
+    ConnectCore.QueueEntry msPendingQueueEntry;
+    boolean msPendingTransfer = false;
+    // Coalescencia de escrita: pedido durante um PATCH em
+    // andamento vira o proximo, com o estado mais novo.
+    ConnectCore.Session msPushAgainSession;
+    ConnectCore.QueueEntry msPushAgainQueue;
+    boolean msPushAgain = false, msPushAgainPresence = false;
+    ConnectCore.Command msPushAgainCommand;
+    long msPushGen = -1, msPollGen = -1;
+    // Comando remoto: dedupe local + ack publicado na sessao.
+    final java.util.Set<String> msSeenCommandIds =
+        new java.util.LinkedHashSet<String>();
+    String msAckedCommandId = "";
+    String msCommandRetried = "";
+    // Otimista do seguidor: estado ja mostrado na tela
+    // esperando o ativo confirmar; snapshot anterior ao
+    // comando nao reverte a tela (anti-snapshot).
+    String msOptCommandId = "", msOptType = "";
+    String msOptProfile = "";
+    long msOptUntil = 0, msOptCreatedAt = 0;
+    boolean msOptPlaying = false;
+    // Volume remoto: coalescedor puro (alvo absoluto, fila
+    // de 1 slot com o ultimo nivel, reenvio ate confirmar).
+    final ConnectCore.VolumeCoalescer msVolume =
+        new ConnectCore.VolumeCoalescer();
+    String msVolumeTargetDevice = "";
+    boolean msVolumeSendScheduled = false;
 
     boolean musicLiveOn() {
         return firebaseLogged()
             && a.prefs.getBoolean("fb_sync_auto", true)
             && a.prefs.getBoolean("sync_music_live", true);
     }
+    String connectProfileId() {
+        if (a.taste != null) return nz(a.taste.profileId());
+        return a.prefs.getString("taste_profile", "");
+    }
+    boolean connectOn() {
+        String p = connectProfileId();
+        return musicLiveOn() && !p.isEmpty()
+            && !Taste.GUEST_ID.equals(p);
+    }
+    // A edicao Segura tem pacote proprio
+    // (com.lilgoat.jammifytv.androidtv), entao da pra distinguir
+    // da TV normal sem flag de build.
+    String connectPlatform() {
+        try {
+            if (a.getPackageName().endsWith(".androidtv"))
+                return "androidtv";
+        } catch (Exception ignored) {}
+        return a.PHONE ? "phone" : "tv";
+    }
+    String connectDeviceName() {
+        return ConnectCore.defaultDeviceName(connectPlatform());
+    }
     String musicDeviceId() {
         if (!msDeviceId.isEmpty()) return msDeviceId;
         msDeviceId = a.prefs.getString("sync_device_id", "");
         if (msDeviceId.isEmpty()) {
-            msDeviceId = (a.PHONE ? "phone-" : "tv-")
+            msDeviceId = connectPlatform() + "-"
                 + Long.toHexString(new SecureRandom().nextLong());
             a.prefs.edit().putString("sync_device_id", msDeviceId).apply();
         }
         return msDeviceId;
     }
+    // Igualdade estrita (uid, profileId): o documento e do
+    // uid da sessao e a sessao/fila lidas sao so as do perfil
+    // ativo NESTE aparelho. Outro perfil nao e enxergado,
+    // adotado, sobrescrito nem comandado daqui.
+    ConnectCore.Session connectSession() {
+        ConnectCore.NowDoc doc = msSnapshot;
+        if (doc == null) return null;
+        String pid = connectProfileId();
+        ConnectCore.Session s = doc.sessions.get(pid);
+        return s != null && pid.equals(s.profileId) ? s : null;
+    }
+    ConnectCore.QueueEntry connectQueueEntry() {
+        ConnectCore.QueueDoc doc = msQueueSnapshot;
+        if (doc == null) return null;
+        String pid = connectProfileId();
+        ConnectCore.QueueEntry q = doc.byProfile.get(pid);
+        return q != null && pid.equals(q.profileId) ? q : null;
+    }
     boolean musicFollowerFresh() {
-        return musicLiveOn() && !msLeader.isEmpty()
-            && !msLeader.equals(musicDeviceId())
-            && System.currentTimeMillis() - msLastRemoteAt < 20000;
+        return connectOn() && ConnectCore.isFollower(
+            connectSession(), musicDeviceId(),
+            System.currentTimeMillis(), connectProfileId());
+    }
+    String connectFollowerLabel() { return msFollowerLabel; }
+    // Seguidor comandavel agora (sessao de outro aparelho do
+    // mesmo perfil dentro do TTL ou com presenca online):
+    // a tela inteira (icone, posicao, seek) segue a sessao
+    // remota, mesmo pausada -- nao so quando o rotulo
+    // "Tocando em ..." esta aceso.
+    boolean connectIsFollowerUi() {
+        if (!connectOn()) return false;
+        ConnectCore.NowDoc doc = msSnapshot;
+        return ConnectCore.canCommand(connectSession(),
+            doc == null ? null : doc.devices, musicDeviceId(),
+            System.currentTimeMillis(), connectProfileId());
+    }
+    // Playing pra tela do seguidor: sessao remota, com o
+    // otimista por cima ate o ack. null = nao e seguidor.
+    Boolean connectFollowerPlaying() {
+        if (!connectOn()) return null;
+        ConnectCore.NowDoc doc = msSnapshot;
+        // Otimista so vale pro perfil que enviou o comando:
+        // trocar de perfil nao carrega o playing do outro.
+        boolean optMine = !msOptCommandId.isEmpty()
+            && connectProfileId().equals(msOptProfile);
+        return ConnectCore.followerPlaying(connectSession(),
+            doc == null ? null : doc.devices, musicDeviceId(),
+            System.currentTimeMillis(),
+            optMine, msOptPlaying, msOptUntil,
+            connectProfileId());
+    }
+    // Rotulo de estado pro subtitulo do player: tocando ou
+    // pausado no outro aparelho. "" = nao e seguidor.
+    String connectFollowerStatusLabel() {
+        Boolean playing = connectFollowerPlaying();
+        if (playing == null) return "";
+        ConnectCore.Session s = connectSession();
+        String name = s == null || s.deviceName.isEmpty()
+            ? ConnectCore.defaultDeviceName(
+                s == null ? "" : s.platform) : s.deviceName;
+        return (playing.booleanValue()
+            ? "Tocando em " : "Pausado em ") + name;
+    }
+    String connectNewCommandId() {
+        return musicDeviceId() + "-" + System.currentTimeMillis()
+            + "-" + Long.toHexString(new SecureRandom().nextLong());
+    }
+    ConnectCore.Device connectMyDevice(long now) {
+        return connectMyDevice(now, connectProfileId());
+    }
+    // Presenca carimbada com o perfil capturado no inicio da
+    // escrita: trocar de perfil com o PATCH em voo nao
+    // etiqueta este aparelho no perfil novo por engano.
+    ConnectCore.Device connectMyDevice(long now, String profileId) {
+        ConnectCore.Device d = new ConnectCore.Device();
+        d.deviceId = musicDeviceId();
+        d.deviceName = connectDeviceName();
+        d.platform = connectPlatform();
+        d.profileId = profileId == null ? "" : profileId;
+        d.lastSeen = now;
+        d.isPlaying = msLeader.equals(d.deviceId)
+            && "music".equals(a.nowKind) && a.musicWantPlay;
+        return d;
     }
     String musicQueueSig() {
         StringBuilder sb = new StringBuilder();
@@ -239,19 +680,25 @@ class HubFeatures {
         for (MainActivity.Song x : a.queue) sb.append('|').append(x.id);
         return sb.toString();
     }
-    JSONObject musicQueueJson() throws Exception {
-        JSONArray arr = new JSONArray();
+    ConnectCore.QueueEntry musicQueueEntry() {
+        ConnectCore.QueueEntry q = new ConnectCore.QueueEntry();
         int from = Math.max(0, a.qIndex - 5);
-        for (int i = from; i < a.queue.size() && arr.length() < 80; i++)
-            arr.put(a.queue.get(i).toJson());
-        JSONObject o = new JSONObject();
-        o.put("songs", arr); o.put("index", a.qIndex - from);
-        o.put("shuffle", a.shuffle); o.put("repeat", a.repeat);
-        o.put("at", System.currentTimeMillis());
-        o.put("device", musicDeviceId());
-        return o;
+        for (int i = from; i < a.queue.size() && q.songs.size() < 80; i++)
+            q.songs.add(ConnectCore.parseJson(
+                a.queue.get(i).toJson().toString()));
+        q.index = a.qIndex - from;
+        q.shuffle = a.shuffle; q.repeat = a.repeat;
+        q.at = System.currentTimeMillis();
+        q.device = musicDeviceId();
+        q.profileId = connectProfileId();
+        return q;
     }
-    JSONObject musicNowJson(boolean released) throws Exception {
+    // Sessao local pronta pra publicar. claim=true nasce comando
+    // novo (sessionUpdatedAt/commandId novos e este aparelho vira
+    // o ativo na hora, antes mesmo do PATCH voltar); continuidade
+    // mantem o comando do claim.
+    ConnectCore.Session connectLocalSession(boolean released,
+            boolean claim) {
         MainActivity.Song cur = a.currentSong();
         long pos = cur != null && cur.id != null
                 && cur.id.equals(a.queueResumeSongId)
@@ -267,140 +714,426 @@ class HubFeatures {
             }
         } catch (Exception ignored) {}
         if (dur <= 0 && cur != null) dur = cur.duration * 1000L;
-        JSONObject o = new JSONObject();
-        o.put("v", 1); o.put("device", musicDeviceId());
-        o.put("kind", a.PHONE ? "phone" : "tv");
-        o.put("song", cur == null ? new JSONObject() : cur.toJson());
-        o.put("posMs", pos); o.put("durMs", dur);
-        o.put("playing", "music".equals(a.nowKind) && a.musicWantPlay);
-        o.put("released", released);
-        o.put("profile", a.prefs.getString("taste_profile", ""));
-        o.put("updatedAt", System.currentTimeMillis());
-        o.put("seq", ++msSeq);
-        return o;
+        long now = System.currentTimeMillis();
+        if (claim) {
+            msMySessionUpdatedAt = now;
+            msMyCommandId = connectNewCommandId();
+            msLeader = musicDeviceId();
+            msFollowerLabel = "";
+        } else if (msMyCommandId.isEmpty()) {
+            msMySessionUpdatedAt = now;
+            msMyCommandId = connectNewCommandId();
+        }
+        ConnectCore.Session s = new ConnectCore.Session();
+        s.profileId = connectProfileId();
+        s.activeDeviceId = musicDeviceId();
+        s.deviceName = connectDeviceName();
+        s.platform = connectPlatform();
+        s.song = cur == null ? null
+            : ConnectCore.parseJson(cur.toJson().toString());
+        s.posMs = pos; s.durMs = dur;
+        s.playing = "music".equals(a.nowKind) && a.musicWantPlay;
+        s.released = released;
+        s.updatedAt = now;
+        s.sessionUpdatedAt = msMySessionUpdatedAt;
+        s.seq = ++msSeq;
+        s.commandId = msMyCommandId;
+        s.volume = localVolumeLevel();
+        s.command = null; // ack abaixo limpa o pendente
+        s.lastCommandId = msAckedCommandId;
+        s.commandAckAt = msAckedCommandId.isEmpty() ? 0
+            : System.currentTimeMillis();
+        return s;
     }
-    void musicPublish(final boolean released) {
-        if (!musicLiveOn() || !"music".equals(a.nowKind)
-                || a.currentSong() == null) return;
-        if (msPublishing) { msPublishAgain = true; return; }
-        final JSONObject nowJ, queueJ;
-        final String sig = musicQueueSig();
-        try {
-            nowJ = musicNowJson(released);
-            queueJ = sig.equals(msPublishedQueueSig)
-                ? null : musicQueueJson();
-        } catch (Exception e) { return; }
-        msLeader = musicDeviceId();
-        msLastPublishAt = System.currentTimeMillis();
+    // Escrita read-modify-write do documento. presenceOnly so
+    // atualiza meu aparelho em devices (sessao intocada); com
+    // snapshot velho, busca antes -- se a busca falhar, presenca
+    // pula a escrita e sessao escreve sobre o snapshot que tem.
+    void connectPush(final ConnectCore.Session session,
+            final ConnectCore.QueueEntry queueEntry,
+            final boolean presenceOnly) {
+        connectPush(session, queueEntry, presenceOnly, null);
+    }
+    void connectPush(final ConnectCore.Session session,
+            final ConnectCore.QueueEntry queueEntry,
+            final boolean presenceOnly,
+            final ConnectCore.Command command) {
+        if (!connectOn()) return;
+        // Escrita presa (rede morta na fila do pool) nao trava
+        // o Connect pra sempre: passado o teto, libera e a
+        // conclusao velha nao limpa a escrita nova (seq).
+        if (msPublishing && System.currentTimeMillis()
+                - msPushStartedAt > 20000)
+            msPublishing = false;
+        if (msPublishing) {
+            msPushAgain = true;
+            if (session != null) msPushAgainSession = session;
+            if (queueEntry != null) msPushAgainQueue = queueEntry;
+            if (command != null) {
+                // Fila de 1 slot: o comando mais novo vence.
+                // Volume descartado aqui e recuperado pelo
+                // reenvio ate confirmar (alvo absoluto).
+                if (msPushAgainCommand != null
+                        && !msPushAgainCommand.commandId
+                            .equals(command.commandId))
+                    android.util.Log.i("LilHub",
+                        "connect cmd coalescido tipo="
+                            + msPushAgainCommand.type
+                            + "->" + command.type);
+                msPushAgainCommand = command;
+            }
+            msPushAgainPresence = presenceOnly
+                && msPushAgainSession == null
+                && msPushAgainCommand == null;
+            return;
+        }
         msPublishing = true;
+        msPushStartedAt = System.currentTimeMillis();
+        final int pushSeq = ++msPushSeq;
+        final long gen = accountGeneration;
+        msPushGen = gen;
+        final String uid = currentUid();
+        // Dono da escrita capturado agora: sessao/comando ja
+        // carregam o profileId deles; presenca usa o mesmo.
+        // Trocar de perfil com a escrita em voo escreve SO no
+        // perfil de origem (merge preserva os outros).
+        final String pushProfile = session != null
+            ? session.profileId
+            : command != null ? command.profileId
+            : connectProfileId();
+        msLastPresenceAt = System.currentTimeMillis();
+        final String queueSig = queueEntry == null ? null
+            : musicQueueSig();
         a.net.execute(new Runnable() { public void run() {
             boolean ok = false;
             try {
                 String token = firebaseIdToken();
-                if (!token.isEmpty()) {
-                    String uid = a.prefs.getString("fb_uid", "");
-                    JSONObject fields = new JSONObject();
-                    fields.put("now", fsString(nowJ.toString()));
-                    String mask = "?updateMask.fieldPaths=now";
-                    if (queueJ != null) {
-                        fields.put("queue", fsString(queueJ.toString()));
-                        mask += "&updateMask.fieldPaths=queue";
+                if (!token.isEmpty() && stillCurrent(gen, uid)) {
+                    String path = "users/" + a.enc(uid)
+                        + "/state/music_now";
+                    long now = System.currentTimeMillis();
+                    boolean fetched = true;
+                    // Le antes de escrever com snapshot de mais
+                    // de 1s: a escrita e do documento inteiro,
+                    // entao heartbeat/presenca sobre snapshot
+                    // velho (antes ate 6s) apagava comando de
+                    // volume recem-escrito pelo seguidor, que o
+                    // merge nem chegava a ver. A janela que
+                    // resta e so o GET->PATCH.
+                    if (msSnapshot == null
+                            || now - msSnapshotAt > 1000)
+                        fetched = connectFetch(token, path, gen, uid);
+                    // Comando/presenca sobre snapshot velho sem
+                    // leitura nova apagaria a sessao do ativo:
+                    // pula e tenta de novo no proximo ciclo.
+                    boolean mayWrite = fetched
+                        || (session != null && command == null);
+                    if (mayWrite && stillCurrent(gen, uid)) {
+                        ConnectCore.NowDoc merged =
+                            ConnectCore.mergeNow(msSnapshot, session,
+                                connectMyDevice(now, pushProfile),
+                                command, now);
+                        JSONObject fields = new JSONObject();
+                        fields.put("now", fsString(
+                            ConnectCore.serializeNow(merged)));
+                        String mask = "?updateMask.fieldPaths=now";
+                        ConnectCore.QueueDoc mergedQueue = null;
+                        if (queueEntry != null) {
+                            mergedQueue = ConnectCore.mergeQueue(
+                                msQueueSnapshot, queueEntry);
+                            fields.put("queue", fsString(
+                                ConnectCore.serializeQueue(
+                                    mergedQueue)));
+                            mask += "&updateMask.fieldPaths=queue";
+                        }
+                        JSONObject doc = new JSONObject();
+                        doc.put("fields", fields);
+                        Resp r = http(firestoreDocUrl(path) + mask,
+                            "PATCH", doc.toString(),
+                            "application/json", bearer(token));
+                        ok = r.code == 200;
+                        if (ok && stillCurrent(gen, uid)) {
+                            msSnapshot = merged;
+                            msSnapshotAt =
+                                System.currentTimeMillis();
+                            if (mergedQueue != null)
+                                msQueueSnapshot = mergedQueue;
+                        }
                     }
-                    JSONObject doc = new JSONObject();
-                    doc.put("fields", fields);
-                    Resp r = http(firestoreDocUrl("users/" + a.enc(uid)
-                        + "/state/music_now") + mask, "PATCH",
-                        doc.toString(), "application/json", bearer(token));
-                    ok = r.code == 200;
                 }
             } catch (Exception ignored) {}
-            msPublishing = false;
-            if (ok && queueJ != null) msPublishedQueueSig = sig;
-            if (!ok) msLastPublishAt =
-                System.currentTimeMillis() - 5000;
-            if (msPublishAgain) {
-                msPublishAgain = false;
+            if (msPushSeq == pushSeq) msPublishing = false;
+            if (!stillCurrent(gen, uid)) return;
+            if (!ok && command != null
+                    && !command.commandId.equals(msCommandRetried)) {
+                msCommandRetried = command.commandId;
+                final ConnectCore.Command retry = command;
+                a.ui.postDelayed(new Runnable() {
+                    public void run() {
+                        connectPush(null, null, false, retry);
+                    }}, 1200);
+            }
+            if (ok && queueSig != null)
+                msPublishedQueueSig = queueSig;
+            if (!ok && session != null)
+                msLastPublishAt = System.currentTimeMillis() - 5000;
+            if (msPushAgain) {
+                msPushAgain = false;
+                final ConnectCore.Session s2 = msPushAgainSession;
+                final ConnectCore.QueueEntry q2 = msPushAgainQueue;
+                final boolean p2 = msPushAgainPresence;
+                final ConnectCore.Command c2 = msPushAgainCommand;
+                msPushAgainSession = null; msPushAgainQueue = null;
+                msPushAgainPresence = false;
+                msPushAgainCommand = null;
                 a.ui.post(new Runnable() { public void run() {
-                    musicPublish(false);
+                    connectPush(s2, q2, p2, c2);
                 }});
             }
         }});
     }
-    // Fechar o app libera a lideranca sem pausar os outros.
+    // GET do documento e atualiza o snapshot. false = nao deu
+    // pra ler (rede/token); 404 e documento vazio, leitura ok.
+    boolean connectFetch(String token, String path) {
+        return connectFetch(token, path, accountGeneration,
+            currentUid());
+    }
+    boolean connectFetch(String token, String path, long gen,
+            String uid) {
+        try {
+            Resp r = http(firestoreDocUrl(path), "GET", null, null,
+                bearer(token));
+            if (!stillCurrent(gen, uid)) return false;
+            if (r.code == 404) {
+                msSnapshot = new ConnectCore.NowDoc();
+                msQueueSnapshot = new ConnectCore.QueueDoc();
+                msSnapshotAt = System.currentTimeMillis();
+                return true;
+            }
+            if (r.code != 200) return false;
+            JSONObject doc = new JSONObject(r.body);
+            String ns = fsFieldString(doc, "now");
+            String qs = fsFieldString(doc, "queue");
+            ConnectCore.NowDoc nowDoc = ConnectCore.parseNow(ns);
+            msSnapshot = nowDoc;
+            msQueueSnapshot = ConnectCore.parseQueue(qs,
+                nowDoc.fromV1 ? nowDoc.v1Profile : "");
+            msSnapshotAt = System.currentTimeMillis();
+            return true;
+        } catch (Exception e) { return false; }
+    }
+    void musicPublish(final boolean released) {
+        if (!connectOn() || !"music".equals(a.nowKind)
+                || a.currentSong() == null) return;
+        ConnectCore.Session remote = connectSession();
+        long now = System.currentTimeMillis();
+        boolean iAmActive = msLeader.equals(musicDeviceId())
+            && !msMyCommandId.isEmpty();
+        if (!released && !iAmActive) {
+            // Seguidor nao rouba a sessao publicando mudanca
+            // local (seek, shuffle, fila adotada): quem decide
+            // trocar de aparelho e o gate ou o seletor, que
+            // fazem claim explicito antes de chegar aqui.
+            if (remote != null && !remote.released
+                    && !remote.activeDeviceId.equals(musicDeviceId())
+                    && msMySessionUpdatedAt
+                        < remote.sessionUpdatedAt)
+                return;
+            if (!a.musicWantPlay) return;
+        }
+        boolean claim = !iAmActive;
+        ConnectCore.Session session =
+            connectLocalSession(released, claim);
+        String sig = musicQueueSig();
+        ConnectCore.QueueEntry entry =
+            sig.equals(msPublishedQueueSig) ? null : musicQueueEntry();
+        msLastPublishAt = now;
+        connectPush(session, entry, false);
+    }
+    // Fechar o app libera a sessao sem pausar quem assumiu:
+    // released=true mantem o resto; quem ja era o ativo continua
+    // sendo, e sessao released nao bloqueia o gate de ninguem.
     void musicRelease() {
-        if (!musicLiveOn() || !msLeader.equals(musicDeviceId())
+        if (!connectOn() || !msLeader.equals(musicDeviceId())
                 || !"music".equals(a.nowKind)
                 || a.currentSong() == null) return;
         try {
-            final JSONObject nowJ = musicNowJson(true);
+            final ConnectCore.Session session =
+                connectLocalSession(true, false);
+            final long gen = accountGeneration;
+            final String uid = currentUid();
             Thread t = new Thread(new Runnable() { public void run() {
                 try {
                     String token = firebaseIdToken();
-                    if (token.isEmpty()) return;
-                    String uid = a.prefs.getString("fb_uid", "");
+                    if (token.isEmpty() || !stillCurrent(gen, uid))
+                        return;
+                    String path = "users/" + a.enc(uid)
+                        + "/state/music_now";
+                    long now = System.currentTimeMillis();
+                    if (msSnapshot == null
+                            || now - msSnapshotAt
+                                > ConnectCore.SNAPSHOT_STALE_MS)
+                        connectFetch(token, path, gen, uid);
+                    if (!stillCurrent(gen, uid)) return;
+                    ConnectCore.Device me = connectMyDevice(now);
+                    me.isPlaying = false;
+                    // Sai de cena na hora: nao aparece online
+                    // fantasma por 35s depois de fechar.
+                    me.lastSeen = now - ConnectCore.ONLINE_MS - 1000;
+                    ConnectCore.NowDoc merged = ConnectCore.mergeNow(
+                        msSnapshot, session, me, now);
                     JSONObject fields = new JSONObject();
-                    fields.put("now", fsString(nowJ.toString()));
+                    fields.put("now", fsString(
+                        ConnectCore.serializeNow(merged)));
                     JSONObject doc = new JSONObject();
                     doc.put("fields", fields);
-                    http(firestoreDocUrl("users/" + a.enc(uid)
-                        + "/state/music_now")
+                    http(firestoreDocUrl(path)
                         + "?updateMask.fieldPaths=now", "PATCH",
-                        doc.toString(), "application/json", bearer(token));
+                        doc.toString(), "application/json",
+                        bearer(token));
                 } catch (Exception ignored) {}
             }});
-            t.start(); t.join(700);
+            t.start(); t.join(900);
         } catch (Exception ignored) {}
     }
     void musicPoll() {
-        if (msPolling) return;
+        // Poll preso na fila nao congela a ressincronizacao:
+        // passado o teto, um novo pode sair.
+        if (msPolling && System.currentTimeMillis()
+                - msLastPollAt > 15000)
+            msPolling = false;
+        if (msPolling || !connectOn()) return;
         msPolling = true;
+        final long gen = accountGeneration;
+        msPollGen = gen;
+        final String uid = currentUid();
         msLastPollAt = System.currentTimeMillis();
         a.net.execute(new Runnable() { public void run() {
-            JSONObject nowJ = null, queueJ = null;
-            boolean empty = false;
+            boolean ok = false;
             try {
                 String token = firebaseIdToken();
-                if (!token.isEmpty()) {
-                    String uid = a.prefs.getString("fb_uid", "");
-                    Resp r = http(firestoreDocUrl("users/" + a.enc(uid)
-                        + "/state/music_now"), "GET", null, null,
-                        bearer(token));
-                    if (r.code == 404) empty = true;
-                    else if (r.code == 200) {
-                        JSONObject doc = new JSONObject(r.body);
-                        String ns = fsFieldString(doc, "now");
-                        String qs = fsFieldString(doc, "queue");
-                        if (!ns.isEmpty()) nowJ = new JSONObject(ns);
-                        if (!qs.isEmpty()) queueJ = new JSONObject(qs);
-                        if (nowJ == null) empty = true;
-                    }
+                if (!token.isEmpty() && stillCurrent(gen, uid)) {
+                    ok = connectFetch(token, "users/" + a.enc(uid)
+                        + "/state/music_now", gen, uid);
                 }
             } catch (Exception ignored) {}
-            msPolling = false;
-            final JSONObject fNow = nowJ, fQueue = queueJ;
-            final boolean fEmpty = empty;
+            if (msPollGen == gen) msPolling = false;
+            if (!ok || !stillCurrent(gen, uid)) return;
+            msPolledOnce = true;
             a.ui.post(new Runnable() { public void run() {
-                if (fNow != null) applyRemoteMusic(fNow, fQueue);
-                else if (fEmpty && "music".equals(a.nowKind)
-                        && a.musicWantPlay && a.currentSong() != null
-                        && msLeader.isEmpty())
-                    musicPublish(false);
+                if (!stillCurrent(gen, uid)) return;
+                applyRemoteMusic();
+                connectResolveWaiting();
             }});
         }});
     }
     boolean musicVideoBusy() {
-        return ("cine".equals(a.nowKind) || "tv".equals(a.nowKind))
+        return ("cine".equals(a.nowKind) || "tv".equals(a.nowKind)
+                || "radio".equals(a.nowKind))
             && a.player != null && a.player.isPlaying();
     }
-    void musicSyncTick() {
-        if (!musicLiveOn()) return;
-        long now = System.currentTimeMillis();
-        if (msPendingNow != null && !musicVideoBusy()) {
-            JSONObject pn = msPendingNow, pq = msPendingQueue;
-            msPendingNow = null; msPendingQueue = null;
-            applyRemoteMusic(pn, pq);
+    // Troca de perfil com reproducao ativa: nada do perfil
+    // antigo atravessa (lider, otimista, ack, fila de escrita,
+    // gate esperando, dialogo aberto, volume). O snapshot do
+    // documento fica (tem todos os perfis; a leitura e pelo
+    // perfil novo), mas o gate espera uma consulta nova.
+    // Quem era o ativo libera a sessao do perfil antigo antes
+    // de sair, sem bloquear a tela.
+    public void onProfileSwitching() {
+        ConnectCore.Session release = null;
+        try {
+            if (connectOn() && msLeader.equals(musicDeviceId())
+                    && "music".equals(a.nowKind)
+                    && a.currentSong() != null)
+                release = connectLocalSession(true, false);
+        } catch (Exception ignored) {}
+        resetConnectForProfile();
+        msProfileSeen = "";
+        // Depois do reset pra escrita liberada nao ser apagada
+        // da fila de coalescencia; o perfil dela ja esta
+        // capturado na sessao.
+        if (release != null) connectPush(release, null, false);
+    }
+    void resetConnectForProfile() {
+        msPolledOnce = false;
+        msLeader = ""; msMyCommandId = "";
+        msMySessionUpdatedAt = 0; msFollowerLabel = "";
+        msFirstApply = true; msLastPresenceAt = 0;
+        msPendingSession = null; msPendingQueueEntry = null;
+        msPendingTransfer = false;
+        msGateProceed = null; msGateExtra = null;
+        msGateProfile = "";
+        msAfterPoll = null; msAfterPollProfile = "";
+        msPushAgain = false; msPushAgainSession = null;
+        msPushAgainQueue = null; msPushAgainPresence = false;
+        msPushAgainCommand = null;
+        msPrevSongId = null; msPrevQueueSig = null;
+        msPublishedQueueSig = ""; msAdoptSig = "";
+        msSeenCommandIds.clear(); msAckedCommandId = "";
+        msCommandRetried = ""; msClaimPublishQueued = false;
+        clearOptimistic();
+        msVolume.reset(); msVolumeTargetDevice = "";
+        msVolumeSendScheduled = false;
+        if (msDialog != null) {
+            android.app.Dialog d = msDialog; msDialog = null;
+            msDialogOpen = false;
+            try { d.dismiss(); } catch (Exception ignored) {}
         }
-        if (now - msLastPollAt >= 2500) musicPoll();
+        a.refreshPlayerBar();
+    }
+    void musicSyncTick() {
+        if (!connectOn()) {
+            if (!msFollowerLabel.isEmpty()) {
+                msFollowerLabel = "";
+                a.refreshPlayerBar();
+            }
+            // Gate esperando consulta nao fica preso se o sync
+            // desligar no meio: toca local.
+            if (msGateProceed != null || msAfterPoll != null)
+                connectResolveWaiting();
+            return;
+        }
+        long now = System.currentTimeMillis();
+        // Troca de perfil: a sessao passa a ser a do novo perfil;
+        // ate consultar, o gate espera o poll como na abertura.
+        String profile = connectProfileId();
+        if (!profile.equals(msProfileSeen)) {
+            boolean first = msProfileSeen.isEmpty();
+            msProfileSeen = profile;
+            if (!first) resetConnectForProfile();
+        }
+        // Gate/seletor esperando a primeira consulta: estourou o
+        // prazo, decide sem ela (claim local / lista do snapshot).
+        if ((msGateProceed != null && now > msGateDeadline)
+                || (msAfterPoll != null && now > msAfterPollDeadline))
+            connectResolveWaiting();
+        if (msPendingSession != null && !musicVideoBusy()
+                && (msPendingTransfer || "music".equals(a.nowKind)
+                    || a.nowKind.isEmpty())) {
+            msPendingSession = null; msPendingQueueEntry = null;
+            boolean wasTransfer = msPendingTransfer;
+            msPendingTransfer = false;
+            applyRemoteMusic();
+            if (wasTransfer) a.toast(
+                "A música passou pra este aparelho.");
+        }
+        // Poll mais curto quando comando precisa chegar ou
+        // ack precisa voltar: ativo tocando (recebe volume/
+        // play do seguidor) ou seguidor esperando confirmacao
+        // do otimista. Ocioso segue 2,5s.
+        boolean fastPoll = !msOptCommandId.isEmpty()
+            || (msLeader.equals(musicDeviceId())
+                && "music".equals(a.nowKind) && a.musicWantPlay);
+        if (now - msLastPollAt >= (fastPoll ? 1200 : 2500))
+            musicPoll();
+        // Presenca: mesmo ocioso, pra ser alvo de transferencia.
+        // Celular em segundo plano sem musica nao anuncia: o
+        // aparelho sai do ar sozinho pelo TTL.
+        boolean bgIdlePhone = a.PHONE && !a.activityResumed
+            && !a.musicWantPlay;
+        if (!bgIdlePhone && now - msLastPresenceAt >= 12000
+                && now - msLastPublishAt >= 12000)
+            connectPush(null, null, true);
         MainActivity.Song cur = a.currentSong();
         if (!"music".equals(a.nowKind) || cur == null) {
             msPrevSongId = null; msPrevQueueSig = null;
@@ -436,23 +1169,33 @@ class HubFeatures {
             && !sig.equals(msPrevQueueSig);
         msPrevSongId = cur.id; msPrevWant = want;
         msPrevPos = pos; msPrevPosAt = now; msPrevQueueSig = sig;
+        // So o ativo publica mudanca/heartbeat; seguidor fica
+        // quieto (musicPublish tambem barra, aqui e pra nao
+        // gastar escrita a toa).
+        boolean iAmActive = msLeader.equals(musicDeviceId());
+        if (!iAmActive) return;
         if ((changed || queueChanged) && now > msApplyingUntil) {
             musicPublish(false);
             return;
         }
-        if (want && msLeader.equals(musicDeviceId())
-                && now - msLastPublishAt >= 8000) {
-            musicPublish(false);
-            return;
-        }
-        // Lider sumiu (fechou/caiu) e aqui a musica segue: assume.
-        if (want && !msLeader.isEmpty()
-                && !msLeader.equals(musicDeviceId())
-                && msLastRemoteAt > 0 && now - msLastRemoteAt > 20000)
+        if (want && now - msLastPublishAt >= 8000)
             musicPublish(false);
     }
-    boolean adoptRemoteQueue(JSONObject queueJ,
+    JSONObject queueEntryJson(ConnectCore.QueueEntry q) {
+        try {
+            java.util.Map<String, Object> m =
+                new java.util.LinkedHashMap<String, Object>();
+            m.put("songs", new ArrayList<Object>(q.songs));
+            m.put("index", Long.valueOf(q.index));
+            m.put("shuffle", Boolean.valueOf(q.shuffle));
+            m.put("repeat", Long.valueOf(q.repeat));
+            return new JSONObject(ConnectCore.stringify(m));
+        } catch (Exception e) { return null; }
+    }
+    boolean adoptRemoteQueue(ConnectCore.QueueEntry entry,
             MainActivity.Song song) {
+        JSONObject queueJ = entry == null ? null
+            : queueEntryJson(entry);
         try {
             JSONArray arr = queueJ == null ? null
                 : queueJ.optJSONArray("songs");
@@ -463,6 +1206,13 @@ class HubFeatures {
                     list.add(MainActivity.Song.fromJson(o));
             }
             if (list.isEmpty()) { list.add(song); }
+            if (a.kidsActive()) {
+                // Remoto do mesmo perfil infantil nao injeta
+                // faixa fora da faixa neste aparelho.
+                if (!a.kidsSongAllowed(song)) return false;
+                list = a.kidsSongFilter(list);
+                if (list.isEmpty()) return false;
+            }
             int idx = queueJ == null ? 0 : queueJ.optInt("index", 0);
             idx = Math.max(0, Math.min(idx, list.size() - 1));
             if (!list.get(idx).id.equals(song.id)) {
@@ -486,125 +1236,268 @@ class HubFeatures {
             return true;
         } catch (Exception e) { return false; }
     }
-    void applyRemoteMusic(JSONObject nowJ, JSONObject queueJ) {
+    MainActivity.Song songFromSession(ConnectCore.Session s) {
         try {
-            String device = nowJ.optString("device");
-            long updatedAt = nowJ.optLong("updatedAt");
-            if (device.isEmpty() || updatedAt <= 0) return;
+            if (s == null || s.song == null) return null;
+            MainActivity.Song song = MainActivity.Song.fromJson(
+                new JSONObject(ConnectCore.stringify(s.song)));
+            return song.id.isEmpty() ? null : song;
+        } catch (Exception e) { return null; }
+    }
+    void connectSetFollowerLabel(String label) {
+        if (!label.equals(msFollowerLabel)) {
+            msFollowerLabel = label;
+            a.refreshPlayerBar();
+        }
+    }
+    // Aplica a sessao do MEU perfil vinda do snapshot. Seguidor
+    // nunca toca junto: adota pausado. So toca aqui se a sessao
+    // disser que o ativo sou eu com comando novo (transferencia
+    // pra ca) -- e mesmo assim nao por cima de filme/TV/radio.
+    void applyRemoteMusic() {
+        try {
+            ConnectCore.Session s = connectSession();
             long now = System.currentTimeMillis();
-            if (device.equals(musicDeviceId())) {
-                msLeader = device;
-                msLastRemoteAt = Math.max(msLastRemoteAt, updatedAt);
+            String me = musicDeviceId();
+            if (s == null || s.activeDeviceId.isEmpty()) {
+                msLeader = "";
+                connectSetFollowerLabel("");
                 msFirstApply = false;
+                if ("music".equals(a.nowKind) && a.musicWantPlay
+                        && a.currentSong() != null)
+                    musicPublish(false);
                 return;
             }
-            if (updatedAt <= msLastRemoteAt
-                    && device.equals(msLeader)) return;
-            long age = now - updatedAt;
+            long age = now - s.updatedAt;
+            // Comando remoto enderecado a mim: aplico uma vez
+            // e publico o confirmado; o snapshot velho nao
+            // continua daqui pra nao reverter o que apliquei.
+            if (s.activeDeviceId.equals(me)
+                    && maybeApplyRemoteCommand(s, now))
+                return;
+            // Otimista do seguidor esperando confirmacao:
+            // snapshot sem o ack nao reverte a tela. Confirmou
+            // (ack) ou venceu o prazo, adota o estado real.
+            if (!msOptCommandId.isEmpty()) {
+                if (msOptCommandId.equals(s.lastCommandId)) {
+                    clearOptimistic();
+                } else if (now < msOptUntil
+                        && !s.activeDeviceId.equals(me)) {
+                    connectSetFollowerLabel(msOptPlaying
+                        ? "Tocando em " + (s.deviceName.isEmpty()
+                            ? ConnectCore.defaultDeviceName(
+                                s.platform) : s.deviceName)
+                        : "");
+                    return;
+                } else {
+                    clearOptimistic();
+                }
+            }
             // Abrindo o app: estado velho nao derruba fila local
             // mais nova (este aparelho foi o ultimo usado).
             if (msFirstApply && age > 45000
-                    && a.prefs.getLong("queue_updated_at", 0) > updatedAt) {
+                    && a.savedQueueUpdatedAt(connectProfileId())
+                        > s.updatedAt) {
                 msFirstApply = false;
                 return;
             }
             msFirstApply = false;
-            JSONObject songJ = nowJ.optJSONObject("song");
-            if (songJ == null) return;
-            MainActivity.Song song = MainActivity.Song.fromJson(songJ);
-            if (song.id.isEmpty()) return;
-            boolean playing = nowJ.optBoolean("playing");
-            boolean released = nowJ.optBoolean("released");
-            msLeader = device; msLastRemoteAt = updatedAt;
-            MainActivity.Song cur = a.currentSong();
-            boolean same = "music".equals(a.nowKind) && cur != null
-                && cur.id.equals(song.id);
-            // Lider fechou o app tocando e aqui ja toca junto:
-            // assume sem pausar.
-            if (released && playing && same && a.musicWantPlay) {
+            MainActivity.Song song = songFromSession(s);
+            if (song == null) return;
+            ConnectCore.QueueEntry entry = connectQueueEntry();
+            boolean mine = s.activeDeviceId.equals(me);
+            boolean iWasPlaying = "music".equals(a.nowKind)
+                && a.musicWantPlay && msLeader.equals(me);
+            int decision = ConnectCore.applyDecision(s, me,
+                msMyCommandId, msMySessionUpdatedAt, iWasPlaying, now);
+            if (mine) {
+                connectSetFollowerLabel("");
+                msLeader = me;
+                msLastRemoteAt = Math.max(msLastRemoteAt, s.updatedAt);
+                if (decision == ConnectCore.APPLY_ECHO)
+                    return; // eco do meu proprio claim
+                // Transferencia pra ca (ou pausa remota de mim).
+                msMyCommandId = s.commandId;
+                msMySessionUpdatedAt = s.sessionUpdatedAt;
+                if (musicVideoBusy()) {
+                    msPendingSession = s;
+                    msPendingQueueEntry = entry;
+                    msPendingTransfer = s.playing;
+                    if (s.playing) a.toast("A música foi transferida"
+                        + " pra este aparelho e começa quando o"
+                        + " vídeo terminar.");
+                    return;
+                }
+                boolean playHere =
+                    decision == ConnectCore.APPLY_PLAY_HERE;
+                connectAdopt(s, entry, song, playHere);
+                if (playHere) musicPublish(false);
+                return;
+            }
+            // Sessao de outro aparelho. Se o meu claim e mais novo
+            // que o registro, o documento esta atrasado (minha
+            // escrita foi sobrescrita): reafirmo em vez de pausar.
+            if (decision == ConnectCore.APPLY_REAFFIRM
+                    && !s.released) {
                 musicPublish(false);
                 return;
             }
-            if (musicVideoBusy()) {
-                msPendingNow = nowJ; msPendingQueue = queueJ;
+            msLeader = s.activeDeviceId;
+            msLastRemoteAt = s.updatedAt;
+            if (s.released) {
+                // Liberou: nao bloqueia gate nem toca sozinho aqui.
+                connectSetFollowerLabel("");
+                if (decision == ConnectCore.APPLY_REAFFIRM)
+                    musicPublish(false);
+                else connectAdopt(s, entry, song, false);
                 return;
             }
-            boolean effPlaying = playing && !released && age <= 45000;
-            long target = nowJ.optLong("posMs")
-                + (effPlaying ? Math.max(0, age) : 0);
-            long dur = nowJ.optLong("durMs");
-            if (dur > 0) target = Math.min(target,
-                Math.max(0, dur - 1000));
-            target = Math.max(0, target);
-            msApplyingUntil = now + 1800;
-            if (!same) {
-                adoptRemoteQueue(queueJ, song);
-                a.setNowKind("music"); a.nowItem = null;
-                a.queueRestored = true;
-                a.setMusicResume(target, song.id);
+            boolean fresh = age <= ConnectCore.GATE_FRESH_MS;
+            if (s.playing && fresh)
+                connectSetFollowerLabel("Tocando em "
+                    + (s.deviceName.isEmpty()
+                        ? ConnectCore.defaultDeviceName(s.platform)
+                        : s.deviceName));
+            else connectSetFollowerLabel("");
+            if (decision == ConnectCore.APPLY_PAUSE_AND_ADOPT) {
+                // Outro assumiu (claim pelo dialogo, transferencia
+                // pra la ou corrida perdida): pauso na hora. So a
+                // corrida simultanea abre o dialogo de escolha.
+                int race = ConnectCore.raceResult(
+                    msMySessionUpdatedAt, me, s);
+                a.musicWantPlay = false;
+                try { a.player.pause(); } catch (Exception ignored) {}
+                msMyCommandId = "";
+                msMySessionUpdatedAt = 0;
+                connectAdopt(s, entry, song, false);
+                if (race < 0 && s.playing && fresh && !msDialogOpen)
+                    connectShowGateDialog(s, new Runnable() {
+                        public void run() {
+                            // Ouvir aqui: retoma do ponto adotado.
+                            msBypass++;
+                            try { a.togglePlay(); }
+                            finally { msBypass--; }
+                        }
+                    }, null);
+                return;
+            }
+            if (musicVideoBusy() || "cine".equals(a.nowKind)
+                    || "tv".equals(a.nowKind)
+                    || "radio".equals(a.nowKind)) {
+                // Nao sequestra a tela de filme/TV/radio, nem
+                // pausada: adota quando voltar pra musica.
+                msPendingSession = s;
+                msPendingQueueEntry = entry;
+                msPendingTransfer = false;
+                return;
+            }
+            // Seguidor (ou sessao pausada/fantasma): adota a
+            // fila/faixa/posicao sem tocar.
+            connectAdopt(s, entry, song, false);
+        } catch (Exception ignored) {}
+    }
+    // Adota fila/faixa/posicao da sessao. playHere so e true na
+    // transferencia pra este aparelho; seguidor sempre pausado.
+    void connectAdopt(ConnectCore.Session s,
+            ConnectCore.QueueEntry entry, MainActivity.Song song,
+            boolean playHere) {
+        if (!a.kidsSongAllowed(song)) {
+            // Sessao remota com faixa fora da faixa infantil:
+            // nao adota, nao mostra no mini-player, nao toca.
+            connectSetFollowerLabel("");
+            a.musicWantPlay = false;
+            try { a.player.pause(); } catch (Exception ignored) {}
+            return;
+        }
+        long now = System.currentTimeMillis();
+        boolean effPlaying = s.playing && !s.released
+            && now - s.updatedAt <= 45000;
+        long target = ConnectCore.extrapolatedPos(s, now);
+        if (!effPlaying && !playHere)
+            target = Math.max(0, s.posMs);
+        msApplyingUntil = now + 1800;
+        MainActivity.Song cur = a.currentSong();
+        boolean same = "music".equals(a.nowKind) && cur != null
+            && cur.id.equals(song.id);
+        // Poll repetido com o mesmo estado (faixa/fila/playing
+        // do mesmo perfil): so atualiza a posicao de retomada.
+        // Sem isto cada poll de 1,2-2,5s fazia seek +
+        // refreshPlayerBar + saveQueueState em cascata no
+        // projetor fraco, mesmo sem nada ter mudado.
+        String adoptSig = s.profileId + "|" + song.id + "|"
+            + (s.playing && !s.released) + "|" + playHere + "|"
+            + (entry == null ? "" : remoteQueueSig(entry));
+        if (same && !playHere && adoptSig.equals(msAdoptSig)) {
+            a.setMusicResume(target, song.id);
+            msPrevSongId = song.id; msPrevWant = false;
+            msPrevPos = target; msPrevPosAt = now;
+            return;
+        }
+        msAdoptSig = adoptSig;
+        if (!same) {
+            adoptRemoteQueue(entry, song);
+            a.setNowKind("music"); a.nowItem = null;
+            a.queueRestored = true;
+            a.setMusicResume(target, song.id);
+            applyingRemote = true;
+            try { a.saveQueueState(); }
+            finally { applyingRemote = false; }
+            if (playHere) {
+                msBypass++;
+                try { a.playCurrent(); } finally { msBypass--; }
+            } else {
+                a.musicWantPlay = false;
+                a.loadedSongId = "";
+                try {
+                    a.player.pause(); a.player.stop();
+                    a.player.clearMediaItems();
+                } catch (Exception ignored) {}
+                a.refreshPlayerBar();
+            }
+        } else {
+            if (entry != null && !musicUpcomingSig().equals(
+                    remoteQueueSig(entry))) {
+                adoptRemoteQueue(entry, song);
                 applyingRemote = true;
                 try { a.saveQueueState(); }
                 finally { applyingRemote = false; }
-                if (effPlaying) {
-                    a.playCurrent();
+            }
+            long pos = 0;
+            boolean idle = true, ready = false;
+            try {
+                idle = a.player.getPlaybackState()
+                    == androidx.media3.common.Player.STATE_IDLE;
+                ready = a.player.getPlaybackState()
+                    == androidx.media3.common.Player.STATE_READY;
+                if (!idle) pos = Math.max(0,
+                    a.player.getCurrentPosition());
+            } catch (Exception ignored) {}
+            if (playHere) {
+                a.musicWantPlay = true;
+                if (idle) {
+                    a.setMusicResume(target, song.id);
+                    msBypass++;
+                    try { a.playCurrent(); } finally { msBypass--; }
                 } else {
-                    a.musicWantPlay = false;
-                    a.loadedSongId = "";
-                    try {
-                        a.player.pause(); a.player.stop();
-                        a.player.clearMediaItems();
-                    } catch (Exception ignored) {}
-                    a.refreshPlayerBar();
+                    a.player.play();
+                    if (ready && Math.abs(pos - target) > 2500)
+                        a.player.seekTo(target);
                 }
             } else {
-                if (queueJ != null
-                        && !musicUpcomingSig().equals(remoteQueueSig(queueJ))) {
-                    adoptRemoteQueue(queueJ, song);
-                    applyingRemote = true;
-                    try { a.saveQueueState(); }
-                    finally { applyingRemote = false; }
+                a.musicWantPlay = false;
+                try { a.player.pause(); } catch (Exception ignored) {}
+                if (!idle && Math.abs(pos - target) > 1500) {
+                    try { a.player.seekTo(target); }
+                    catch (Exception ignored) {}
                 }
-                long pos = 0;
-                boolean idle = true, ready = false;
-                try {
-                    idle = a.player.getPlaybackState()
-                        == androidx.media3.common.Player.STATE_IDLE;
-                    ready = a.player.getPlaybackState()
-                        == androidx.media3.common.Player.STATE_READY;
-                    if (!idle) pos = Math.max(0,
-                        a.player.getCurrentPosition());
-                } catch (Exception ignored) {}
-                if (effPlaying) {
-                    if (!a.musicWantPlay) {
-                        a.musicWantPlay = true;
-                        if (idle) {
-                            a.setMusicResume(target, song.id);
-                            a.playCurrent();
-                        } else {
-                            a.player.play();
-                            if (ready && Math.abs(pos - target) > 2500)
-                                a.player.seekTo(target);
-                        }
-                    } else if (ready && !a.crossfading
-                            && Math.abs(pos - target) > 2500) {
-                        a.player.seekTo(target);
-                    }
-                } else {
-                    a.musicWantPlay = false;
-                    try { a.player.pause(); } catch (Exception ignored) {}
-                    if (!idle && Math.abs(pos - target) > 1500) {
-                        try { a.player.seekTo(target); }
-                        catch (Exception ignored) {}
-                    }
-                    a.setMusicResume(target, song.id);
-                }
-                a.refreshPlayerBar();
+                a.setMusicResume(target, song.id);
             }
-            msPrevSongId = song.id; msPrevWant = effPlaying;
-            msPrevPos = target; msPrevPosAt = now;
-            msPrevQueueSig = musicQueueSig();
-            a.updatePipParams();
-        } catch (Exception ignored) {}
+            a.refreshPlayerBar();
+        }
+        msPrevSongId = song.id; msPrevWant = playHere;
+        msPrevPos = target; msPrevPosAt = now;
+        msPrevQueueSig = musicQueueSig();
+        a.updatePipParams();
     }
     // Compara so do indice atual pra frente (a fatia remota
     // corta o historico): e o que importa tocar a seguir.
@@ -615,19 +1508,1330 @@ class HubFeatures {
             sb.append('|').append(a.queue.get(i).id);
         return sb.toString();
     }
-    String remoteQueueSig(JSONObject queueJ) {
+    String remoteQueueSig(ConnectCore.QueueEntry entry) {
         try {
             StringBuilder sb = new StringBuilder();
-            sb.append(queueJ.optBoolean("shuffle")).append('|')
-                .append(queueJ.optInt("repeat"));
-            JSONArray arr = queueJ.optJSONArray("songs");
-            int from = Math.max(0, queueJ.optInt("index", 0));
-            if (arr != null) for (int i = from; i < arr.length(); i++) {
-                JSONObject o = arr.optJSONObject(i);
-                sb.append('|').append(o == null ? "" : o.optString("id"));
+            sb.append(entry.shuffle).append('|').append(entry.repeat);
+            int from = Math.max(0, entry.index);
+            for (int i = from; i < entry.songs.size(); i++) {
+                java.util.Map<String, Object> o =
+                    ConnectCore.asMap(entry.songs.get(i));
+                sb.append('|').append(o == null ? ""
+                    : ConnectCore.asStr(o.get("id")));
             }
             return sb.toString();
         } catch (Exception e) { return ""; }
+    }
+    // ---------- gate de play local ----------
+    // Antes de iniciar audio local: se outro aparelho do mesmo
+    // perfil esta tocando agora, pergunta onde ouvir em vez de
+    // tocar junto. extra roda so quando a escolha no dialogo e
+    // "neste aparelho" (ex.: anterior pausado vira play aqui).
+    void connectGate(Runnable proceed, Runnable extra) {
+        if (!connectOn() || msBypass > 0) { proceed.run(); return; }
+        if (!msPolledOnce) {
+            // Nunca consultou nesta sessao: consulta e espera ate
+            // ~1,5s sem travar a tela; timeout = claim local.
+            msGateProceed = proceed; msGateExtra = extra;
+            msGateProfile = connectProfileId();
+            msGateDeadline = System.currentTimeMillis() + 1500;
+            musicPoll();
+            return;
+        }
+        connectGateDecide(proceed, extra);
+    }
+    void connectGateDecide(Runnable proceed, Runnable extra) {
+        ConnectCore.Session s = connectSession();
+        long now = System.currentTimeMillis();
+        ConnectCore.NowDoc doc = msSnapshot;
+        boolean ask = ConnectCore.gateAsk(s,
+            doc == null ? null : doc.devices, musicDeviceId(), now,
+                connectProfileId())
+            && msMySessionUpdatedAt < s.sessionUpdatedAt;
+        if (ask) {
+            if (!msDialogOpen) connectShowGateDialog(s, proceed, extra);
+            return;
+        }
+        connectClaimState(s);
+        proceed.run();
+        connectQueueClaimPublish();
+    }
+    // Marca este aparelho como ativo ja, sem esperar o PATCH:
+    // playCurrent/next aninhados no proceed nao perguntam de novo.
+    void connectClaimState(ConnectCore.Session s) {
+        String me = musicDeviceId();
+        if (s != null && s.activeDeviceId.equals(me) && !s.released
+                && s.sessionUpdatedAt >= msMySessionUpdatedAt) {
+            msLeader = me;
+            msMyCommandId = s.commandId;
+            msMySessionUpdatedAt = s.sessionUpdatedAt;
+            connectSetFollowerLabel("");
+            return;
+        }
+        if (msLeader.equals(me) && !msMyCommandId.isEmpty()
+                && (s == null
+                    || msMySessionUpdatedAt >= s.sessionUpdatedAt))
+            return;
+        msMySessionUpdatedAt = System.currentTimeMillis();
+        msMyCommandId = connectNewCommandId();
+        msLeader = me;
+        connectSetFollowerLabel("");
+    }
+    void connectQueueClaimPublish() {
+        if (msClaimPublishQueued) return;
+        msClaimPublishQueued = true;
+        a.ui.post(new Runnable() { public void run() {
+            msClaimPublishQueued = false;
+            // Depois do proceed assentar (ex.: restartAudioAt
+            // pausa logo em seguida): publica o estado real.
+            if ("music".equals(a.nowKind) && a.currentSong() != null)
+                musicPublish(false);
+        }});
+    }
+    void connectResolveWaiting() {
+        if (msGateProceed != null) {
+            Runnable p = msGateProceed, e = msGateExtra;
+            String gateProfile = msGateProfile;
+            msGateProceed = null; msGateExtra = null;
+            msGateProfile = "";
+            // Clique era de outro perfil: nao toca a escolha
+            // antiga no perfil novo; a pessoa clica de novo.
+            if (!gateProfile.isEmpty()
+                    && !gateProfile.equals(connectProfileId())) {
+                // descarta em silencio, sem claim nem dialogo
+            } else if (msPolledOnce && connectOn())
+                connectGateDecide(p, e);
+            else {
+                connectClaimState(connectSession());
+                p.run();
+                connectQueueClaimPublish();
+            }
+        }
+        if (msAfterPoll != null) {
+            Runnable r = msAfterPoll;
+            String afterProfile = msAfterPollProfile;
+            msAfterPoll = null; msAfterPollProfile = "";
+            if (afterProfile.isEmpty()
+                    || afterProfile.equals(connectProfileId()))
+                r.run();
+        }
+    }
+    // ---------- dialogo de aparelhos (gate e seletor) ----------
+    static class ConnectRow {
+        String icon, title, sub;
+        Runnable action;
+        // 0 normal, 1 tocando agora, 2 ativo pausado, 3 online
+        int state = 0;
+        ConnectRow(String icon, String title, String sub,
+                Runnable action) {
+            this.icon = icon; this.title = title; this.sub = sub;
+            this.action = action;
+        }
+        ConnectRow(String icon, String title, String sub,
+                Runnable action, int state) {
+            this(icon, title, sub, action);
+            this.state = state;
+        }
+    }
+    // Mesmo padrao visual dos menus do app: linhas focaveis no
+    // D-pad e tocaveis no celular. A primeira linha recebe o
+    // foco na TV (quem monta a lista poe a opcao segura primeiro:
+    // continuar onde esta). Voltar fecha sem tocar em nada.
+    void connectShowDialog(String title, String subtitle,
+            List<ConnectRow> rows) {
+        // Dialogo que sumiu sem onDismiss (troca de tela/
+        // perfil) nao trava o seletor pra sempre.
+        if (msDialogOpen && (msDialog == null
+                || !msDialog.isShowing())) {
+            msDialogOpen = false; msDialog = null;
+        }
+        if (msDialogOpen || a.isFinishing()) return;
+        msDialogOpen = true;
+        final String dialogProfile = connectProfileId();
+        final View focusBefore = a.PHONE ? null
+            : a.getCurrentFocus();
+        // Superficie na familia do player expandido (Orb):
+        // tingida pela capa atual (orbLastBase), translucida
+        // escura com borda sutil e cantos largos -- nao o
+        // bloco grafite solido de antes. Capa clara tambem
+        // vira superficie escura tingida (texto branco legivel
+        // em qualquer capa), sem blur novo: so gradiente.
+        int base = a.orbLastBase;
+        // Quase solido: com E8/F2 o texto da tela atras vazava
+        // pelo dialogo no celular. Tingido pela capa, mas
+        // escuro o bastante pra ler so o dialogo.
+        int deepTop = a.orbWithAlpha(
+            a.orbMix(base, android.graphics.Color.BLACK, 0.66f),
+            0xF7);
+        int deepBot = a.orbWithAlpha(
+            a.orbMix(base, android.graphics.Color.BLACK, 0.82f),
+            0xFF);
+        android.graphics.drawable.GradientDrawable sheetBg =
+            new android.graphics.drawable.GradientDrawable(
+                android.graphics.drawable.GradientDrawable
+                    .Orientation.TOP_BOTTOM,
+                new int[]{deepTop, deepBot});
+        sheetBg.setCornerRadius(a.s(36));
+        sheetBg.setStroke(Math.max(1, a.s(1.5f)),
+            a.orbWithAlpha(android.graphics.Color.WHITE, 0x2E));
+        LinearLayout box = a.col();
+        box.setBackground(sheetBg);
+        // Margem interna maior: cartao nao encosta na borda
+        // da folha (celular principalmente).
+        a.pad(box, a.PHONE ? 48 : 44, 36,
+            a.PHONE ? 48 : 44, 36);
+        TextView h = a.tv(title, 20, MainActivity.TXT, true);
+        h.setMaxLines(2);
+        box.addView(h, a.lpM(-1, -2, 0, 0, 0, 6));
+        if (subtitle != null && !subtitle.isEmpty()) {
+            TextView st = a.tv(subtitle, 14,
+                a.orbWithAlpha(android.graphics.Color.WHITE, 0xB3),
+                false);
+            st.setMaxLines(3);
+            box.addView(st, a.lpM(-1, -2, 0, 0, 0, 20));
+        }
+        final android.app.Dialog dlg = new android.app.Dialog(a);
+        View firstRow = null;
+        for (int i = 0; i < rows.size(); i++) {
+            final ConnectRow row = rows.get(i);
+            boolean playing = row.state == 1;
+            boolean pausedActive = row.state == 2;
+            LinearLayout r = a.row();
+            r.setGravity(Gravity.CENTER_VERTICAL);
+            // Cartao suave: vidro tingido da capa, sem
+            // retangulo duro; tocando agora ganha tint e
+            // borda do acento, ativo pausado fica no vidro
+            // neutro com ponto apagado, online so o ponto.
+            int cardTint = playing
+                ? a.orbWithAlpha(MainActivity.GREEN, 0x2E)
+                : a.orbWithAlpha(android.graphics.Color.WHITE,
+                    pausedActive ? 0x1F : 0x14);
+            int cardStroke = playing
+                ? a.orbWithAlpha(MainActivity.GREEN, 0x8C)
+                : a.orbWithAlpha(android.graphics.Color.WHITE,
+                    0x24);
+            r.setBackground(a.roundStroke(cardTint, 24,
+                cardStroke, 1.5f));
+            // Icone em circulo suave da mesma familia.
+            android.widget.FrameLayout chip =
+                new android.widget.FrameLayout(a);
+            chip.setBackground(a.round(
+                playing
+                    ? a.orbWithAlpha(MainActivity.GREEN, 0x40)
+                    : a.orbWithAlpha(
+                        android.graphics.Color.WHITE, 0x1A),
+                100));
+            PlayerIcon icon = new PlayerIcon(a, row.icon,
+                playing ? MainActivity.GREEN
+                    : MainActivity.TXT);
+            chip.addView(icon,
+                new android.widget.FrameLayout.LayoutParams(
+                    a.s(46), a.s(46), Gravity.CENTER));
+            r.addView(chip, a.lp(a.s(72), a.s(72)));
+            LinearLayout texts = a.col();
+            TextView t = a.tv(row.title, 17, MainActivity.TXT, true);
+            t.setMaxLines(1);
+            t.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            texts.addView(t);
+            if (row.sub != null && !row.sub.isEmpty()) {
+                LinearLayout subRow = a.row();
+                subRow.setGravity(Gravity.CENTER_VERTICAL);
+                if (row.state > 0) {
+                    View dot = new View(a);
+                    dot.setBackground(a.round(
+                        playing || row.state == 3
+                            ? MainActivity.GREEN
+                            : a.orbWithAlpha(
+                                android.graphics.Color.WHITE,
+                                0x66),
+                        100));
+                    subRow.addView(dot, a.lp(a.s(14), a.s(14)));
+                }
+                TextView sb = a.tv(row.sub, 13,
+                    playing ? MainActivity.GREEN
+                        : a.orbWithAlpha(
+                            android.graphics.Color.WHITE, 0xB3),
+                    playing);
+                sb.setMaxLines(2);
+                subRow.addView(sb, a.lpM(0, -2,
+                    row.state > 0 ? 10 : 0, 0, 0, 0));
+                ((LinearLayout.LayoutParams)
+                    sb.getLayoutParams()).weight = 1;
+                texts.addView(subRow, a.lpM(-1, -2, 0, 4, 0, 0));
+            }
+            r.addView(texts, a.lpM(0, -2, 22, 0, 0, 0));
+            ((LinearLayout.LayoutParams) texts.getLayoutParams())
+                .weight = 1;
+            a.pad(r, 28, 22, 28, 22);
+            // Fundo preset preservado pelo focusable (anel de
+            // foco no foreground na TV, pressionado no celular).
+            a.focusable(r, MainActivity.CARD, 24);
+            r.setContentDescription(row.title
+                + (row.sub == null || row.sub.isEmpty()
+                    ? "" : ". " + row.sub));
+            r.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    dlg.dismiss();
+                    // Linha montada pra outro perfil nao age
+                    // no perfil novo.
+                    if (row.action != null
+                            && dialogProfile.equals(
+                                connectProfileId()))
+                        row.action.run();
+                }});
+            box.addView(r, a.lpM(-1, -2, 4, i == 0 ? 0 : 16, 4, 0));
+            if (firstRow == null) firstRow = r;
+        }
+        ScrollView sv = new ScrollView(a);
+        sv.addView(box, new android.view.ViewGroup.LayoutParams(-1, -2));
+        dlg.setContentView(sv);
+        msDialog = dlg;
+        dlg.setOnDismissListener(
+            new DialogInterface.OnDismissListener() {
+                public void onDismiss(DialogInterface d) {
+                    msDialogOpen = false;
+                    if (msDialog == dlg) msDialog = null;
+                    // Foco D-pad recuperavel: volta pra onde
+                    // estava; se sumiu (troca de perfil/tela),
+                    // cai no play da barra, nunca em lugar
+                    // nenhum.
+                    if (!a.PHONE) a.ui.post(new Runnable() {
+                        public void run() {
+                            View cur = a.getCurrentFocus();
+                            if (cur != null && cur.isShown())
+                                return;
+                            View back = focusBefore != null
+                                    && focusBefore.isShown()
+                                ? focusBefore
+                                : a.barPlay != null
+                                    && a.barPlay.isShown()
+                                    ? a.barPlay : null;
+                            if (back != null) back.requestFocus();
+                        }});
+                }});
+        if (dlg.getWindow() != null) {
+            dlg.getWindow().setBackgroundDrawable(
+                new android.graphics.drawable.ColorDrawable(0x00000000));
+            // Respiro nas bordas da tela: nao cola de ponta a
+            // ponta como bloco reto.
+            android.util.DisplayMetrics dm =
+                a.getResources().getDisplayMetrics();
+            int want = a.PHONE ? a.s(900) : a.s(980);
+            int maxW = dm.widthPixels - a.s(a.PHONE ? 56 : 160);
+            dlg.getWindow().setLayout(
+                Math.min(want, Math.max(a.s(560), maxW)), -2);
+            // Escurece o fundo: nada de texto da tela competindo
+            // com o dialogo.
+            dlg.getWindow().addFlags(android.view.WindowManager
+                .LayoutParams.FLAG_DIM_BEHIND);
+            android.view.WindowManager.LayoutParams wlp =
+                dlg.getWindow().getAttributes();
+            wlp.dimAmount = 0.62f;
+            dlg.getWindow().setAttributes(wlp);
+        }
+        dlg.show();
+        if (!a.PHONE && firstRow != null) {
+            final View fr = firstRow;
+            fr.requestFocus();
+            a.ui.post(new Runnable() { public void run() {
+                if (dlg.isShowing() && !fr.isFocused())
+                    fr.requestFocus();
+            }});
+        }
+    }
+    List<ConnectCore.Device> connectOnlineDevices(long now) {
+        List<ConnectCore.Device> out =
+            new ArrayList<ConnectCore.Device>();
+        ConnectCore.NowDoc doc = msSnapshot;
+        if (doc == null) return out;
+        String profile = connectProfileId();
+        for (ConnectCore.Device d : doc.devices.values()) {
+            if (d.deviceId.equals(musicDeviceId())) continue;
+            if (!profile.equals(d.profileId)) continue;
+            if (ConnectCore.isOnline(d, now)) out.add(d);
+        }
+        return out;
+    }
+    String connectDeviceIcon(String platform) {
+        if ("phone".equals(platform)) return "devices";
+        if ("pc".equals(platform)) return "devices";
+        return "tv";
+    }
+    void connectShowGateDialog(final ConnectCore.Session s,
+            final Runnable proceed, final Runnable extra) {
+        long now = System.currentTimeMillis();
+        String activeName = s.deviceName.isEmpty()
+            ? ConnectCore.defaultDeviceName(s.platform) : s.deviceName;
+        MainActivity.Song song = songFromSession(s);
+        List<ConnectRow> rows = new ArrayList<ConnectRow>();
+        rows.add(new ConnectRow(connectDeviceIcon(s.platform),
+            "Continuar em " + activeName,
+            song == null ? "Tocando agora"
+                : "Tocando agora: " + a.songTitle(song),
+            new Runnable() { public void run() {
+                // Fica mudo aqui, com a fila sincronizada visivel.
+                applyRemoteMusic();
+            }}, 1));
+        rows.add(new ConnectRow("devices", "Ouvir neste aparelho",
+            connectDeviceName(), new Runnable() {
+                public void run() {
+                    msMySessionUpdatedAt =
+                        System.currentTimeMillis();
+                    msMyCommandId = connectNewCommandId();
+                    msLeader = musicDeviceId();
+                    connectSetFollowerLabel("");
+                    proceed.run();
+                    if (extra != null) extra.run();
+                    connectQueueClaimPublish();
+                }}));
+        for (final ConnectCore.Device d : connectOnlineDevices(now)) {
+            if (d.deviceId.equals(s.activeDeviceId)) continue;
+            rows.add(new ConnectRow(connectDeviceIcon(d.platform),
+                "Ouvir em " + d.deviceName, "Transferir pra la",
+                new Runnable() { public void run() {
+                    connectTransferTo(d);
+                }}, 3));
+        }
+        connectShowDialog("Onde você quer ouvir?",
+            "Este perfil já está tocando em outro aparelho.", rows);
+    }
+    // Botao de aparelhos dos players: lista os online do mesmo
+    // perfil, transfere nos dois sentidos e pausa o remoto.
+    void connectShowDevices() {
+        if (!musicLiveOn()) {
+            List<ConnectRow> rows = new ArrayList<ConnectRow>();
+            rows.add(new ConnectRow("check", "Entendi", "", null));
+            connectShowDialog("Aparelhos",
+                guestActive()
+                    ? "Como convidado, a música fica só neste"
+                        + " aparelho. Entre na conta pra ouvir em"
+                        + " outro aparelho."
+                    : "Entre na conta e ligue a música sincronizada"
+                        + " nos Ajustes pra ouvir em outro aparelho.",
+                rows);
+            return;
+        }
+        if (Taste.GUEST_ID.equals(connectProfileId())) {
+            List<ConnectRow> rows = new ArrayList<ConnectRow>();
+            rows.add(new ConnectRow("check", "Entendi", "", null));
+            connectShowDialog("Aparelhos",
+                "O perfil Convidado fica só neste aparelho."
+                    + " Troque pra um perfil da conta pra ouvir"
+                    + " em outro aparelho.", rows);
+            return;
+        }
+        if (!msPolledOnce
+                || System.currentTimeMillis() - msSnapshotAt > 6000) {
+            msAfterPoll = new Runnable() { public void run() {
+                connectShowDevicesNow();
+            }};
+            msAfterPollProfile = connectProfileId();
+            msAfterPollDeadline = System.currentTimeMillis() + 1500;
+            musicPoll();
+            return;
+        }
+        connectShowDevicesNow();
+    }
+    void connectShowDevicesNow() {
+        long now = System.currentTimeMillis();
+        final ConnectCore.Session s = connectSession();
+        String me = musicDeviceId();
+        boolean iAmActive = s != null && s.activeDeviceId.equals(me)
+            && !s.released;
+        boolean follower = ConnectCore.isFollower(s, me, now,
+            connectProfileId());
+        List<ConnectCore.Device> online = connectOnlineDevices(now);
+        List<ConnectRow> rows = new ArrayList<ConnectRow>();
+        // Opcao segura primeiro (foco inicial no D-pad): onde a
+        // musica ja esta.
+        if (follower) {
+            String activeName = s.deviceName.isEmpty()
+                ? ConnectCore.defaultDeviceName(s.platform)
+                : s.deviceName;
+            rows.add(new ConnectRow(connectDeviceIcon(s.platform),
+                activeName, "Tocando agora",
+                new Runnable() { public void run() {
+                    applyRemoteMusic();
+                }}, 1));
+        }
+        rows.add(new ConnectRow("devices", "Este aparelho",
+            iAmActive
+                ? (s.playing ? "Tocando agora" : "Ativo pausado")
+                : follower ? "Ouvir aqui"
+                : connectDeviceName(),
+            new Runnable() { public void run() {
+                boolean bringHere = follower || (s != null
+                    && !s.released
+                    && !s.activeDeviceId.equals(me)
+                    && songFromSession(s) != null);
+                if (!bringHere) return;
+                msMySessionUpdatedAt = System.currentTimeMillis();
+                msMyCommandId = connectNewCommandId();
+                msLeader = musicDeviceId();
+                connectSetFollowerLabel("");
+                if ("music".equals(a.nowKind)
+                        && a.currentSong() != null
+                        && songFromSession(s) != null
+                        && a.currentSong().id.equals(
+                            songFromSession(s).id)) {
+                    if (!a.musicWantPlay) {
+                        msBypass++;
+                        try { a.togglePlay(); }
+                        finally { msBypass--; }
+                    }
+                } else if (songFromSession(s) != null) {
+                    connectAdopt(s, connectQueueEntry(),
+                        songFromSession(s), true);
+                }
+                connectQueueClaimPublish();
+            }}, iAmActive ? (s.playing ? 1 : 2) : 0));
+        for (final ConnectCore.Device d : online) {
+            if (s != null && d.deviceId.equals(s.activeDeviceId)
+                    && follower) continue;
+            boolean isActive = s != null
+                && d.deviceId.equals(s.activeDeviceId) && !s.released;
+            rows.add(new ConnectRow(connectDeviceIcon(d.platform),
+                d.deviceName,
+                isActive ? (s.playing ? "Tocando agora"
+                        : "Ativo pausado")
+                    : "Online",
+                new Runnable() { public void run() {
+                    connectTransferTo(d);
+                }}, isActive ? (s.playing ? 1 : 2) : 3));
+        }
+        if (follower) {
+            String activeName = s.deviceName.isEmpty()
+                ? ConnectCore.defaultDeviceName(s.platform)
+                : s.deviceName;
+            // Painel de controle: play/pause, faixas, volume,
+            // fila e busca pra tocar la (Connect existente).
+            rows.add(new ConnectRow("devices",
+                "Controlar " + activeName,
+                "Tocar, pausar, volume, fila e buscar músicas",
+                new Runnable() { public void run() {
+                    a.showRemoteControl();
+                }}));
+            rows.add(new ConnectRow("pause",
+                "Pausar em " + activeName, "",
+                new Runnable() { public void run() {
+                    connectPauseRemote();
+                }}));
+        }
+        String subtitle = online.isEmpty()
+            ? "Nenhum outro aparelho online neste perfil agora."
+                + " Abra o Lil Hub no outro aparelho, na mesma"
+                + " conta e no mesmo perfil."
+            : "Escolha onde a música toca.";
+        connectShowDialog("Aparelhos", subtitle, rows);
+    }
+    // Transfere a sessao do perfil pro aparelho alvo: playing e
+    // posicao extrapolada preservados, comando novo. O destino
+    // comeca ao ver activeDeviceId == ele; a origem pausa ao ver.
+    void connectTransferTo(ConnectCore.Device target) {
+        if (!connectOn() || target == null) return;
+        if (!connectProfileId().equals(target.profileId)) return;
+        ConnectCore.Session s = connectSession();
+        long now = System.currentTimeMillis();
+        ConnectCore.Session out;
+        if (s != null && songFromSession(s) != null) {
+            // Se sou o ativo, a posicao/fila locais sao as mais
+            // novas; senao transfiro a sessao como esta.
+            if (s.activeDeviceId.equals(musicDeviceId())
+                    && "music".equals(a.nowKind)
+                    && a.currentSong() != null) {
+                out = connectLocalSession(false, false);
+                out = ConnectCore.transfer(out, target, now,
+                    connectNewCommandId());
+                String sig = musicQueueSig();
+                ConnectCore.QueueEntry entry =
+                    sig.equals(msPublishedQueueSig)
+                        ? null : musicQueueEntry();
+                connectPush(out, entry, false);
+            } else {
+                out = ConnectCore.transfer(s, target, now,
+                    connectNewCommandId());
+                connectPush(out, null, false);
+            }
+        } else if ("music".equals(a.nowKind)
+                && a.currentSong() != null) {
+            out = ConnectCore.transfer(
+                connectLocalSession(false, false), target, now,
+                connectNewCommandId());
+            connectPush(out, musicQueueEntry(), false);
+        } else {
+            a.toast("Toque uma música primeiro pra transferir.");
+            return;
+        }
+        msLeader = target.deviceId;
+        msMyCommandId = "";
+        msMySessionUpdatedAt = 0;
+        connectSetFollowerLabel(out.playing
+            ? "Tocando em " + target.deviceName : "");
+        // Origem pausa ja, sem esperar o proximo poll.
+        if ("music".equals(a.nowKind) && a.musicWantPlay) {
+            a.musicWantPlay = false;
+            try { a.player.pause(); } catch (Exception ignored) {}
+            a.refreshPlayerBar();
+        }
+        a.toast("Música em " + target.deviceName + ".");
+    }
+    void connectPauseRemote() {
+        ConnectCore.Session s = connectSession();
+        if (s == null || s.activeDeviceId.equals(musicDeviceId()))
+            return;
+        ConnectCore.Session out = ConnectCore.pauseRemote(s,
+            System.currentTimeMillis(), connectNewCommandId());
+        connectPush(out, null, false);
+        connectSetFollowerLabel("");
+    }
+
+    // ---------- comando remoto do seguidor ----------
+    // Contrato com a interface: true = sou seguidor e o
+    // comando foi enviado pro aparelho ativo (sem audio
+    // local); false = nao sou seguidor, a interface segue o
+    // caminho local/gate de sempre.
+    // Escrita SO canonica (ConnectCore): comando em
+    // sessions[profileId].command com expiresAt, tipos e
+    // payloads canonicos, volume 0..100. A interface pode
+    // mandar aliases/payloads antigos (previous, jumpQueue,
+    // playQueue, queuePlayNext, queueClear, seek
+    // positionMs, volume 0..1): normaliza antes de enviar.
+    // Operacao de fila vira queue (estado inteiro), o mais
+    // novo vence. Payload e JSON (pode ser null/"{}").
+
+    // Faixas que um comando faria tocar/entrar, do payload
+    // generico (song/songs/queue.songs), p/ trava infantil.
+    List<String[]> connectTargetSongs(
+            java.util.Map<String, Object> payload) {
+        List<String[]> out = new ArrayList<>();
+        if (payload == null) return out;
+        java.util.Map<String, Object> song =
+            ConnectCore.asMap(payload.get("song"));
+        if (song != null) out.add(songTriple(song));
+        java.util.List<Object> songs =
+            ConnectCore.asList(payload.get("songs"));
+        if (songs == null) {
+            java.util.Map<String, Object> q =
+                ConnectCore.asMap(payload.get("queue"));
+            if (q != null) songs = ConnectCore.asList(q.get("songs"));
+        }
+        if (songs != null) for (Object o : songs) {
+            java.util.Map<String, Object> m = ConnectCore.asMap(o);
+            if (m != null) out.add(songTriple(m));
+        }
+        return out;
+    }
+    String[] songTriple(java.util.Map<String, Object> m) {
+        return new String[]{ConnectCore.asStr(m.get("title")),
+            ConnectCore.asStr(m.get("artist")),
+            ConnectCore.asStr(m.get("album"))};
+    }
+    boolean connectCurrentAllowed() {
+        MainActivity.Song cur = a.currentSong();
+        return cur != null && a.kidsSongAllowed(cur);
+    }
+    // Painel de controle (celular/TV): sessao comandavel do
+    // mesmo perfil agora? Nome/volume do aparelho ativo.
+    boolean connectCanCommandUi() {
+        if (!connectOn()) return false;
+        ConnectCore.NowDoc doc = msSnapshot;
+        return ConnectCore.canCommand(connectSession(),
+            doc == null ? null : doc.devices, musicDeviceId(),
+            System.currentTimeMillis(), connectProfileId());
+    }
+    String connectActiveDeviceName() {
+        ConnectCore.Session s = connectSession();
+        if (s == null) return "";
+        return s.deviceName.isEmpty()
+            ? ConnectCore.defaultDeviceName(s.platform)
+            : s.deviceName;
+    }
+    double connectActiveVolume() {
+        ConnectCore.Session s = connectSession();
+        return s == null ? -1 : s.volume;
+    }
+    public boolean connectRemoteCommand(String type,
+            String payloadJson) {
+        try {
+            if (type == null || !connectOn()) return false;
+            long now = System.currentTimeMillis();
+            ConnectCore.Session s = connectSession();
+            ConnectCore.NowDoc doc = msSnapshot;
+            if (!ConnectCore.canCommand(s,
+                    doc == null ? null : doc.devices,
+                    musicDeviceId(), now, connectProfileId()))
+                return false;
+            String t = ConnectCore.canonicalType(type);
+            if (!ConnectCore.isCanonicalType(t)) return false;
+            // Infantil: faixa fora da faixa nao comanda o outro
+            // aparelho. Consome (true) pra UI nao cair em play
+            // local; pausar/volume continuam liberados.
+            if (a.kidsActive()) {
+                java.util.Map<String, Object> peek =
+                    ConnectCore.asMap(ConnectCore.parseJson(
+                        payloadJson == null
+                            || payloadJson.isEmpty()
+                            ? "{}" : payloadJson));
+                List<String[]> targets = connectTargetSongs(peek);
+                // next/prev sem faixa no payload: alvo e a
+                // proxima/anterior da fila espelhada.
+                if (targets.isEmpty()
+                        && ("next".equals(t) || "prev".equals(t))) {
+                    int at = a.qIndex + ("next".equals(t) ? 1 : -1);
+                    if (at >= 0 && at < a.queue.size()) {
+                        MainActivity.Song x = a.queue.get(at);
+                        targets.add(new String[]{a.songTitle(x),
+                            a.songArtist(x), x.album});
+                    }
+                }
+                if (Bloco4Core.remoteKidsBlocked(t, targets,
+                        connectCurrentAllowed(), s.playing, true)) {
+                    toast("Esta música não está disponível no "
+                        + "perfil infantil.");
+                    return true;
+                }
+            }
+            java.util.Map<String, Object> payload =
+                ConnectCore.asMap(ConnectCore.parseJson(
+                    payloadJson == null || payloadJson.isEmpty()
+                        ? "{}" : payloadJson));
+            if (payload == null)
+                payload = new java.util.LinkedHashMap<String, Object>();
+            // Toggle vira estado explicito; next/prev repetidos
+            // em sequencia coalescem em count (um comando por
+            // perfil no documento, nada se perde).
+            if ("toggle".equals(t)) {
+                boolean playing = !msOptCommandId.isEmpty()
+                    ? msOptPlaying : s.playing;
+                t = playing ? "pause" : "play";
+            }
+            msOptStep = 1;
+            if ("next".equals(t) || "prev".equals(t)) {
+                long count = ConnectCore.asLong(
+                    payload.get("count"), 1);
+                msOptStep = (int) Math.max(1, Math.min(20, count));
+                if (t.equals(msOptType)
+                        && now - msOptCreatedAt < 1200)
+                    count += msOptCount;
+                payload.put("count", Long.valueOf(
+                    Math.max(1, Math.min(20, count))));
+            }
+            ConnectCore.Command raw = new ConnectCore.Command();
+            raw.commandId = connectNewCommandId();
+            raw.targetDeviceId = s.activeDeviceId;
+            raw.originDeviceId = musicDeviceId();
+            raw.profileId = connectProfileId();
+            raw.type = type;
+            raw.payload = payload;
+            raw.createdAt = now;
+            raw.expiresAt = now + ConnectCore.COMMAND_TTL_MS;
+            // Toggle ja virou play/pause acima.
+            if ("play".equals(t) || "pause".equals(t))
+                raw.type = t;
+            ConnectCore.Command cmd =
+                ConnectCore.normalizeCommand(raw,
+                    raw.profileId, raw.targetDeviceId);
+            if (cmd == null) return false;
+            t = cmd.type;
+            payload = ConnectCore.asMap(cmd.payload);
+            applyOptimistic(cmd, s, payload);
+            if (t.startsWith("queue") && !"queue".equals(t)) {
+                // Operacao de fila vira estado inteiro da fila
+                // (capturado depois que a interface aplicou a
+                // mutacao local): comando unico por perfil com
+                // o estado mais novo, nenhuma operacao se perde
+                // em sequencia rapida.
+                final ConnectCore.Command fCmd = cmd;
+                final long gen = accountGeneration;
+                final String uid = currentUid();
+                final String cmdProfile = cmd.profileId;
+                a.ui.post(new Runnable() { public void run() {
+                    if (!stillCurrent(gen, uid)) return;
+                    // Trocou de perfil: a fila local agora e a
+                    // do outro perfil; mandar ela como comando
+                    // do perfil antigo era o conflito. Descarta.
+                    if (!cmdProfile.equals(connectProfileId()))
+                        return;
+                    ConnectCore.QueueEntry entry = musicQueueEntry();
+                    java.util.Map<String, Object> q =
+                        new java.util.LinkedHashMap<String, Object>();
+                    q.put("songs", new ArrayList<Object>(entry.songs));
+                    q.put("index", Long.valueOf(entry.index));
+                    q.put("shuffle", Boolean.valueOf(entry.shuffle));
+                    q.put("repeat", Long.valueOf(entry.repeat));
+                    java.util.Map<String, Object> pl =
+                        new java.util.LinkedHashMap<String, Object>();
+                    pl.put("queue", q);
+                    fCmd.type = "queue";
+                    fCmd.payload = pl;
+                    fCmd.createdAt = System.currentTimeMillis();
+                    fCmd.expiresAt = fCmd.createdAt
+                        + ConnectCore.COMMAND_TTL_MS;
+                    ConnectCore.Command canon =
+                        ConnectCore.normalizeCommand(fCmd,
+                            fCmd.profileId, fCmd.targetDeviceId);
+                    connectPush(null, null, false,
+                        canon == null ? fCmd : canon);
+                }});
+                return true;
+            }
+            connectPush(null, null, false, cmd);
+            return true;
+        } catch (Exception e) { return false; }
+    }
+    int msOptCount = 0, msOptStep = 1;
+    void clearOptimistic() {
+        msOptCommandId = ""; msOptType = ""; msOptProfile = "";
+        msOptUntil = 0; msOptCreatedAt = 0; msOptCount = 0;
+    }
+    // Segura o estado otimista que a interface ja mostrou
+    // (ela espelha play/seek/fila na tela do seguidor sem
+    // tocar audio local): aqui so registro o comando pra o
+    // snapshot anterior ao ack nao reverter a tela, e ajusto
+    // o rotulo "Tocando em ...". Mutacao duplicada aqui
+    // avancaria a fila duas vezes.
+    void applyOptimistic(ConnectCore.Command cmd,
+            ConnectCore.Session s,
+            java.util.Map<String, Object> payload) {
+        if ("volume".equals(cmd.type)) return;
+        msOptCommandId = cmd.commandId;
+        msOptType = cmd.type;
+        msOptProfile = cmd.profileId;
+        msOptCreatedAt = cmd.createdAt;
+        msOptUntil = cmd.createdAt + 7000;
+        msOptPlaying = s.playing;
+        msOptCount = (int) ConnectCore.asLong(
+            payload.get("count"), 0);
+        // playSong faltava: clicar outra musica com o ativo
+        // pausado mostrava Play por ate 7s com a musica ja
+        // tocando la (otimista herdava o pausado da sessao).
+        if ("play".equals(cmd.type)
+                || "next".equals(cmd.type)
+                || "prev".equals(cmd.type)
+                || "select".equals(cmd.type)
+                || "playSong".equals(cmd.type))
+            msOptPlaying = true;
+        else if ("pause".equals(cmd.type))
+            msOptPlaying = false;
+        connectSetFollowerLabel(msOptPlaying
+            ? "Tocando em " + (s.deviceName.isEmpty()
+                ? ConnectCore.defaultDeviceName(s.platform)
+                : s.deviceName) : "");
+    }
+    // Fila inteira vinda no payload (add/remover/reordenar/
+    // escolher): adota sem tocar, preservando a faixa atual.
+    void adoptPayloadQueue(java.util.Map<String, Object> payload) {
+        java.util.Map<String, Object> q =
+            ConnectCore.asMap(payload.get("queue"));
+        if (q == null
+                && ConnectCore.asList(payload.get("songs"))
+                    != null) {
+            q = new java.util.LinkedHashMap<String, Object>();
+            q.put("songs", payload.get("songs"));
+            q.put("index", payload.get("index"));
+            q.put("shuffle", payload.get("shuffle"));
+            q.put("repeat", payload.get("repeat"));
+        }
+        if (q == null) return;
+        ConnectCore.QueueEntry entry = new ConnectCore.QueueEntry();
+        java.util.List<Object> songs =
+            ConnectCore.asList(q.get("songs"));
+        if (songs != null) entry.songs.addAll(songs);
+        entry.index = (int) ConnectCore.asLong(q.get("index"), 0);
+        entry.shuffle = ConnectCore.asBool(q.get("shuffle"));
+        entry.repeat = (int) ConnectCore.asLong(q.get("repeat"), 0);
+        entry.profileId = connectProfileId();
+        MainActivity.Song cur = a.currentSong();
+        if (cur != null && adoptRemoteQueue(entry, cur)) {
+            applyingRemote = true;
+            try { a.saveQueueState(); }
+            finally { applyingRemote = false; }
+        }
+    }
+    MainActivity.Song songFromPayload(
+            java.util.Map<String, Object> payload) {
+        try {
+            Object song = payload.get("song");
+            if (song == null) return null;
+            MainActivity.Song out = MainActivity.Song.fromJson(
+                new JSONObject(ConnectCore.stringify(song)));
+            return out.id.isEmpty() ? null : out;
+        } catch (Exception e) { return null; }
+    }
+    // Indice da fila conferido pelo songId: fila do ativo pode
+    // ter mudado desde o comando; id manda, indice e pista.
+    int queueIndexFromPayload(
+            java.util.Map<String, Object> payload) {
+        int idx = (int) ConnectCore.asLong(
+            payload.containsKey("index")
+                ? payload.get("index")
+                : payload.get("fromIndex"), -1);
+        String songId = ConnectCore.asStr(payload.get("songId"));
+        if (idx >= 0 && idx < a.queue.size()
+                && (songId.isEmpty()
+                    || songId.equals(a.queue.get(idx).id)))
+            return idx;
+        if (!songId.isEmpty())
+            for (int i = 0; i < a.queue.size(); i++)
+                if (songId.equals(a.queue.get(i).id)) return i;
+        return -1;
+    }
+    // Fila generica atual (pra logica pura do ConnectCore).
+    java.util.List<Object> queueAsGeneric() {
+        java.util.List<Object> out =
+            new ArrayList<Object>();
+        for (MainActivity.Song x : a.queue)
+            out.add(ConnectCore.parseJson(
+                x.toJson().toString()));
+        return out;
+    }
+    // Aplica resultado da fila pura preservando a faixa atual.
+    boolean applyQueueResult(ConnectCore.QueueResult out) {
+        if (out == null || !out.changed) return false;
+        java.util.List<MainActivity.Song> list =
+            new ArrayList<MainActivity.Song>();
+        for (Object o : out.songs) {
+            try {
+                MainActivity.Song song =
+                    MainActivity.Song.fromJson(new JSONObject(
+                        ConnectCore.stringify(o)));
+                if (!song.id.isEmpty()
+                        && a.kidsSongAllowed(song)) list.add(song);
+            } catch (Exception ignored) {}
+        }
+        if (list.isEmpty()) return false;
+        a.queue = list;
+        a.qIndex = Math.max(0,
+            Math.min(out.index, list.size() - 1));
+        if (out.hasShuffle) a.shuffle = out.shuffle;
+        if (out.hasRepeat) a.repeat = out.repeat;
+        applyingRemote = true;
+        try { a.saveQueueState(); }
+        finally { applyingRemote = false; }
+        return true;
+    }
+    // Escolher faixa com fila nova (playQueue): payload.songs
+    // vira a fila do ativo; o indice do payload aponta nela.
+    void adoptPayloadSongs(java.util.Map<String, Object> payload) {
+        java.util.List<Object> songs =
+            ConnectCore.asList(payload.get("songs"));
+        if (songs == null || songs.isEmpty()) return;
+        java.util.List<MainActivity.Song> list =
+            new ArrayList<MainActivity.Song>();
+        for (Object o : songs) {
+            try {
+                MainActivity.Song song = MainActivity.Song.fromJson(
+                    new JSONObject(ConnectCore.stringify(o)));
+                if (!song.id.isEmpty()
+                        && a.kidsSongAllowed(song)) list.add(song);
+            } catch (Exception ignored) {}
+        }
+        if (!list.isEmpty()) {
+            a.queue = list;
+            a.queueContextSeed = list.get(0);
+        }
+    }
+    double localVolumeLevel() {
+        try {
+            AudioManager am = (AudioManager) a.getSystemService(
+                Context.AUDIO_SERVICE);
+            if (am == null) return -1;
+            int max = am.getStreamMaxVolume(
+                AudioManager.STREAM_MUSIC);
+            if (max <= 0) return -1;
+            // Canonico: percentual 0..100 (-1 desconhecido).
+            return am.getStreamVolume(AudioManager.STREAM_MUSIC)
+                * 100.0 / max;
+        } catch (Exception e) { return -1; }
+    }
+    // Contrato com a interface: tecla de volume. true =
+    // consumiu como comando pro outro aparelho (tocando
+    // agora, audio local parado, app em primeiro plano);
+    // false = tecla segue pro sistema/volume local.
+    public boolean connectVolumeKey(int delta) {
+        try {
+            if (delta == 0 || !connectOn()) return false;
+            long now = System.currentTimeMillis();
+            ConnectCore.Session s = connectSession();
+            ConnectCore.NowDoc doc = msSnapshot;
+            boolean localPlaying = (a.player != null
+                    && a.player.isPlaying())
+                || ("music".equals(a.nowKind) && a.musicWantPlay);
+            if (!ConnectCore.volumeKeyRemote(s,
+                    doc == null ? null : doc.devices,
+                    musicDeviceId(), now, localPlaying,
+                    a.activityResumed, connectProfileId()))
+                return false;
+            if (!s.activeDeviceId.equals(msVolumeTargetDevice)) {
+                // Trocou o aparelho ativo no meio: alvo antigo
+                // nao vale pro novo.
+                msVolume.reset();
+                msVolumeTargetDevice = s.activeDeviceId;
+            }
+            double level = msVolume.press(s.volume, delta, now);
+            // HUD otimista na hora, a cada tecla (pilula na
+            // tela, sem fila de toast): mostra o alvo ja
+            // coalescido, nao o volume velho da sessao.
+            String name = s.deviceName.isEmpty()
+                ? ConnectCore.defaultDeviceName(s.platform)
+                : s.deviceName;
+            a.showRemoteVolumeHud(level >= 0
+                ? "Volume em " + name + ": "
+                    + Math.round(level) + "%"
+                : "Volume em " + name
+                    + (delta > 0 ? " +" : " -"));
+            // Coalescencia curta (~130ms desde a primeira
+            // tecla da janela, sem esticar a cada tecla):
+            // rajada vira um comando com o ultimo alvo.
+            if (!msVolumeSendScheduled) {
+                msVolumeSendScheduled = true;
+                final long gen = accountGeneration;
+                final String uid = currentUid();
+                final String volProfile = connectProfileId();
+                a.ui.postDelayed(new Runnable() {
+                    public void run() {
+                        msVolumeSendScheduled = false;
+                        if (!stillCurrent(gen, uid)) return;
+                        if (!volProfile.equals(
+                                connectProfileId())) return;
+                        connectVolumeSend(gen, uid);
+                    }}, 130);
+            }
+            return true;
+        } catch (Exception e) { return false; }
+    }
+    // Envia o alvo coalescido (fila de 1 slot no connectPush:
+    // comando novo sobrescreve o pendente, e o alvo aqui ja
+    // e o ultimo). Agenda a conferencia de confirmacao.
+    void connectVolumeSend(final long gen, final String uid) {
+        if (!msVolume.hasPending()) return;
+        int presses = msVolume.presses;
+        double[] send = msVolume.takeSend(
+            System.currentTimeMillis());
+        connectVolumeDispatch(send, presses, gen, uid);
+    }
+    void connectVolumeDispatch(double[] send, int presses,
+            final long gen, final String uid) {
+        JSONObject pj = new JSONObject();
+        try {
+            if (send[0] >= 0) {
+                pj.put("level", send[0]);
+                pj.put("levelScale", 100);
+            } else {
+                pj.put("delta", send[1]);
+                pj.put("deltaScale", 100);
+            }
+        } catch (Exception ignored) {}
+        android.util.Log.i("LilHub", "connect vol send lvl="
+            + (send[0] >= 0 ? Math.round(send[0]) : -1)
+            + " teclas=" + presses);
+        final String dispatchProfile = connectProfileId();
+        connectRemoteCommand("volume", pj.toString());
+        // Ack/volume do ativo volta no poll: adianta um pra
+        // confirmar sem esperar o ciclo normal.
+        a.ui.postDelayed(new Runnable() { public void run() {
+            if (stillCurrent(gen, uid)) musicPoll();
+        }}, 1000);
+        a.ui.postDelayed(new Runnable() { public void run() {
+            if (!stillCurrent(gen, uid)) return;
+            if (!dispatchProfile.equals(connectProfileId()))
+                return;
+            ConnectCore.Session cur = connectSession();
+            double sessionLevel = cur == null ? -1 : cur.volume;
+            if (msVolume.confirmDue(sessionLevel,
+                    System.currentTimeMillis())) {
+                // Ultimo alvo nao confirmado (comando perdido
+                // em escrita concorrente/fila): reenvia o
+                // mesmo nivel absoluto, sem somar delta.
+                android.util.Log.i("LilHub",
+                    "connect vol reenvio lvl="
+                        + Math.round(msVolume.sentLevel));
+                connectVolumeDispatch(msVolume.takeResend(
+                    System.currentTimeMillis()), 0, gen, uid);
+            }
+        }}, 2000);
+    }
+    // Publica o ack: sessao com lastCommandId + commandAckAt
+    // + command=null (merge limpa o pendente). Sem faixa
+    // local, confirma sobre a sessao do snapshot.
+    void publishCommandAck(ConnectCore.Session s) {
+        msLastPublishAt = 0;
+        if ("music".equals(a.nowKind) && a.currentSong() != null)
+            musicPublish(false);
+        else if (a.currentSong() != null)
+            connectPush(connectLocalSession(false, false),
+                null, false);
+        else if (s != null) {
+            ConnectCore.Session ack = s.copy();
+            ack.command = null;
+            ack.lastCommandId = msAckedCommandId;
+            ack.commandAckAt = System.currentTimeMillis();
+            ack.updatedAt = ack.commandAckAt;
+            ack.volume = localVolumeLevel();
+            connectPush(ack, null, false);
+        }
+    }
+    // Aparelho ativo: aplica o comando do seguidor uma vez e
+    // publica o estado confirmado (com ack). true se aplicou
+    // ou limpou duplicado/expirado. Le o canonico
+    // sessions[pid].command (legado commands[pid] ja dobrou
+    // no parse) e os tipos/payloads das duas frentes.
+    boolean maybeApplyRemoteCommand(ConnectCore.Session s,
+            long now) {
+        ConnectCore.NowDoc doc = msSnapshot;
+        if (doc == null || s == null) return false;
+        if (!connectProfileId().equals(s.profileId)) return false;
+        ConnectCore.Command raw = s.command;
+        if (raw == null) {
+            ConnectCore.Command legacy =
+                doc.commands.get(connectProfileId());
+            raw = legacy;
+        }
+        if (raw == null) return false;
+        ConnectCore.Command cmd = ConnectCore.normalizeCommand(
+            raw, connectProfileId(), s.activeDeviceId);
+        if (cmd == null) return false;
+        String me = musicDeviceId();
+        if (!me.equals(cmd.targetDeviceId)
+                || !connectProfileId().equals(cmd.profileId)
+                || me.equals(cmd.originDeviceId))
+            return false;
+        if (s.sessionUpdatedAt > msMySessionUpdatedAt) {
+            msMySessionUpdatedAt = s.sessionUpdatedAt;
+            msMyCommandId = s.commandId;
+        }
+        String acked = msAckedCommandId.isEmpty()
+            ? s.lastCommandId : msAckedCommandId;
+        if (!ConnectCore.shouldApplyCommand(cmd, me,
+                connectProfileId(), now, msSeenCommandIds,
+                acked)) {
+            // Duplicado/expirado enderecado a mim: so confirma
+            // (ack limpa), sem reaplicar.
+            if (ConnectCore.commandExpired(cmd, now)
+                    || msSeenCommandIds.contains(cmd.commandId)
+                    || cmd.commandId.equals(acked)
+                    || cmd.commandId.equals(s.lastCommandId)) {
+                msSeenCommandIds.add(cmd.commandId);
+                msAckedCommandId = cmd.commandId;
+                msLeader = me;
+                publishCommandAck(s);
+                return true;
+            }
+            return false;
+        }
+        msSeenCommandIds.add(cmd.commandId);
+        while (msSeenCommandIds.size() > 64) {
+            java.util.Iterator<String> it =
+                msSeenCommandIds.iterator();
+            it.next(); it.remove();
+        }
+        msAckedCommandId = cmd.commandId;
+        msLeader = me;
+        java.util.Map<String, Object> payload =
+            ConnectCore.asMap(cmd.payload);
+        if (payload == null)
+            payload = new java.util.LinkedHashMap<String, Object>();
+        String t = cmd.type;
+        // Infantil neste aparelho: comando que tocaria faixa
+        // fora da faixa so confirma (ack), nao aplica. Pausar
+        // e volume passam; o resto segue o caminho normal.
+        if (a.kidsActive()) {
+            List<String[]> targets = connectTargetSongs(payload);
+            if (targets.isEmpty()
+                    && ("next".equals(t) || "prev".equals(t))) {
+                int count = (int) Math.max(1, Math.min(20,
+                    ConnectCore.asLong(payload.get("count"), 1)));
+                int at = a.qIndex
+                    + ("next".equals(t) ? count : -count);
+                if (at >= 0 && at < a.queue.size()) {
+                    MainActivity.Song x = a.queue.get(at);
+                    targets.add(new String[]{a.songTitle(x),
+                        a.songArtist(x), x.album});
+                }
+            }
+            boolean playingNow = "music".equals(a.nowKind)
+                && a.musicWantPlay;
+            if (Bloco4Core.remoteKidsBlocked(t, targets,
+                    connectCurrentAllowed(), playingNow, true)) {
+                // So play/toggle bloqueado pausa (a atual e a
+                // fora da faixa); next/select bloqueado apenas
+                // nao avanca/troca, a atual permitida segue.
+                if ("play".equals(t) || "toggle".equals(t)) {
+                    a.musicWantPlay = false;
+                    try { a.player.pause(); }
+                    catch (Exception ignored) {}
+                }
+                a.refreshPlayerBar();
+                publishCommandAck(s);
+                return true;
+            }
+        }
+        boolean videoBusy = musicVideoBusy()
+            || "cine".equals(a.nowKind) || "tv".equals(a.nowKind)
+            || "radio".equals(a.nowKind);
+        msBypass++;
+        try {
+            if ("volume".equals(t)) {
+                applyRemoteVolume(payload);
+            } else if (videoBusy) {
+                // Filme/TV/radio aqui nao e sequestrado por
+                // comando de musica; o ack confirma o estado.
+            } else if ("play".equals(t)
+                    || ("toggle".equals(t)
+                        && !a.musicWantPlay)) {
+                a.musicWantPlay = true;
+                if ("music".equals(a.nowKind)
+                        && a.currentSong() != null) {
+                    if (a.player != null && a.player
+                            .getPlaybackState()
+                            == androidx.media3.common.Player
+                                .STATE_IDLE)
+                        a.playCurrent();
+                    else if (a.player != null) a.player.play();
+                }
+            } else if ("pause".equals(t)
+                    || "toggle".equals(t)) {
+                a.musicWantPlay = false;
+                try { a.player.pause(); }
+                catch (Exception ignored) {}
+            } else if ("next".equals(t) || "prev".equals(t)) {
+                int count = (int) Math.max(1, Math.min(20,
+                    ConnectCore.asLong(payload.get("count"), 1)));
+                if ("next".equals(t)) {
+                    a.qIndex = Math.min(a.queue.size() - 1,
+                        a.qIndex + count);
+                } else if (count == 1 && a.player != null
+                        && a.player.getCurrentPosition() > 4000) {
+                    a.player.seekTo(0);
+                    count = 0;
+                } else {
+                    a.qIndex = Math.max(0, a.qIndex - count);
+                }
+                if (count > 0 && a.currentSong() != null) {
+                    a.setMusicResume(0, a.currentSong().id);
+                    a.musicWantPlay = true;
+                    a.playCurrentFresh();
+                }
+            } else if ("seek".equals(t)) {
+                long pos = Math.max(0, ConnectCore.asLong(
+                    payload.containsKey("posMs")
+                        ? payload.get("posMs")
+                        : payload.get("positionMs"), 0));
+                MainActivity.Song cur = a.currentSong();
+                if (cur != null) a.setMusicResume(pos, cur.id);
+                try {
+                    if (a.player != null && a.player
+                            .getPlaybackState()
+                            != androidx.media3.common.Player
+                                .STATE_IDLE)
+                        a.player.seekTo(pos);
+                } catch (Exception ignored) {}
+            } else if ("shuffle".equals(t)) {
+                a.shuffle = payload.containsKey("shuffle")
+                    ? ConnectCore.asBool(payload.get("shuffle"))
+                    : !a.shuffle;
+                a.saveQueueState();
+            } else if ("repeat".equals(t)) {
+                a.repeat = payload.containsKey("repeat")
+                    ? (int) Math.max(0, Math.min(2,
+                        ConnectCore.asLong(
+                            payload.get("repeat"), 0)))
+                    : (a.repeat + 1) % 3;
+                a.saveQueueState();
+            } else if ("infinity".equals(t)) {
+                boolean enabled = payload.containsKey("enabled")
+                    ? ConnectCore.asBool(payload.get("enabled"))
+                    : !a.prefs.getBoolean(
+                        "set_autoplay_radio", true);
+                a.prefs.edit().putBoolean("set_autoplay_radio",
+                    enabled).apply();
+            } else if ("queueAdd".equals(t)
+                    || "queueRemove".equals(t)
+                    || "queueMove".equals(t)
+                    || "queueClearUpcoming".equals(t)
+                    || "queueShuffle".equals(t)
+                    || "queue".equals(t)) {
+                if ("queueAdd".equals(t)) {
+                    java.util.Map<String, Object> song =
+                        ConnectCore.asMap(payload.get("song"));
+                    if (song != null) {
+                        song.put("manualQueue", Boolean.TRUE);
+                        if (ConnectCore.asStr(
+                                song.get("queueReason"))
+                                .isEmpty())
+                            song.put("queueReason",
+                                "next".equals(ConnectCore.asStr(
+                                    payload.get("position")))
+                                    ? "Você colocou a seguir"
+                                    : "Você adicionou à fila");
+                    }
+                }
+                applyQueueResult(ConnectCore.applyQueueCommand(
+                    queueAsGeneric(), a.qIndex, cmd));
+            } else if ("select".equals(t)
+                    || "playSong".equals(t)) {
+                boolean applied = applyQueueResult(
+                    ConnectCore.applyQueueCommand(
+                        queueAsGeneric(), a.qIndex, cmd));
+                if (!applied) {
+                    // Sem fila no payload e indice fora: tenta
+                    // pelo songId na fila atual.
+                    int idx = queueIndexFromPayload(payload);
+                    if (idx >= 0 && idx < a.queue.size()) {
+                        a.qIndex = idx;
+                        applied = true;
+                    }
+                }
+                if (applied && a.currentSong() != null) {
+                    a.queueContextSeed = a.currentSong();
+                    a.setMusicResume(0, a.currentSong().id);
+                    a.musicWantPlay = true;
+                    a.setNowKind("music");
+                    a.playCurrentFresh();
+                }
+            }
+            // Tipo desconhecido: ack confirma sem aplicar.
+        } catch (Exception ignored) {
+        } finally { msBypass--; }
+        a.refreshPlayerBar();
+        // Confirmado: sessao com ack + volume + fila nova.
+        publishCommandAck(s);
+        return true;
+    }
+    void applyRemoteVolume(java.util.Map<String, Object> payload) {
+        try {
+            AudioManager am = (AudioManager) a.getSystemService(
+                Context.AUDIO_SERVICE);
+            if (am == null) return;
+            int max = am.getStreamMaxVolume(
+                AudioManager.STREAM_MUSIC);
+            if (max <= 0) return;
+            int cur = am.getStreamVolume(
+                AudioManager.STREAM_MUSIC);
+            double currentPercent = cur * 100.0 / max;
+            // Canonico e legado viram percentual 0..100 aqui;
+            // converte pra escala do stream do aparelho.
+            double percent = ConnectCore.volumeAfterPercent(
+                currentPercent, payload);
+            int target = (int) Math.round(percent / 100.0 * max);
+            java.util.Map<String, Object> canon =
+                ConnectCore.canonicalPayload(
+                    "volume", "volume", payload);
+            if (!canon.containsKey("level")
+                    && canon.containsKey("delta")
+                    && ConnectCore.asDouble(
+                        canon.get("delta"), 0) != 0
+                    && target == cur)
+                target = cur + (ConnectCore.asDouble(
+                    canon.get("delta"), 0) > 0 ? 1 : -1);
+            target = Math.max(0, Math.min(max, target));
+            // Sem flag de UI: nada de painel do sistema
+            // piscando no aparelho que esta tocando.
+            am.setStreamVolume(AudioManager.STREAM_MUSIC,
+                target, 0);
+            android.util.Log.i("LilHub", "connect vol aplicado lvl="
+                + Math.round(target * 100.0 / max));
+        } catch (Exception ignored) {}
     }
 
     String nz(String s) { return s == null ? "" : s; }
@@ -653,23 +2857,32 @@ class HubFeatures {
     }
     boolean deviceKey(String k) {
         // So deste aparelho: sessao, caches de rede/fonte/categoria
-        // e avisos. Perfil ATIVO (taste_profile) SINCRONIZA desde a
-        // v2.37.8 (pedido dele: logou no PC e o perfil nao veio,
-        // ficou "Perfil 1"): quem troca de perfil num aparelho
-        // troca em todos. A fila (queue_state/index) tambem
-        // sincroniza: da pra continuar no outro aparelho.
-        return k.startsWith("sync_") || k.startsWith("fb_")
+        // e avisos. Perfil ATIVO (taste_profile) viaja no pacote
+        // so pra aparelho novo adotar (mergeActiveProfile): com
+        // perfis reais neste aparelho, o ativo local vence e
+        // trocar num aparelho NAO troca nos outros -- projetor
+        // no Perfil A e celular no B sao independentes. A fila
+        // salva sincroniza por perfil (queue_*_<profileId>).
+        return k.equals("acct_owner")
+            || k.equals("sync_device_id")
+            || k.startsWith("sync_") || k.startsWith("fb_")
             || k.startsWith("guest_") || k.startsWith("jam_src_")
             || k.startsWith("clipvid2_")
             || k.startsWith("remote_")
             || k.startsWith("oauth_") || k.startsWith("last_crash")
+            // PIN do perfil infantil (hash/recuperacao/
+            // tentativas) e erros de diagnostico: locais deste
+            // aparelho e desta identidade, nunca sincronizam
+            // nem entram em backup.
+            || k.startsWith("kids_pin_") || k.startsWith("diag_")
             || k.startsWith("proxy_") || k.startsWith("upd_")
             || k.startsWith("goodsrc_") || k.startsWith("addons_defaults_")
             || k.startsWith("skip_cache_") || k.startsWith("catcache_")
             || k.equals("tv_dead_urls") || k.equals("tv_dead_map")
             || k.equals("movie_downloads") || k.equals("music_downloads")
             || k.equals("pluto_client_id") || k.equals("sc_client_id")
-            || k.equals("epg_cache_at") || k.equals("sleep_deadline");
+            || k.equals("epg_cache_at") || k.equals("epg_url_auto")
+            || k.equals("sleep_deadline");
     }
     // ---------- allowlist do applyData (auditoria 20/12) ----------
     // So chave conhecida, com o tipo certo, entra vinda de
@@ -687,6 +2900,7 @@ class HubFeatures {
                 + "jam_continue jam_favorites jam_mylist jelly_key "
                 + "jelly_url liked lilhub_key_at lilhub_readded "
                 + "lilhub_tombstones plex_token plex_url playlists "
+                + "queue_profile_id queue_song_id queue_state "
                 + "recent_searches resolver_url saved_albums "
                 + "skip_segments_v2 spotify_client_id spotify_refresh "
                 + "spotify_token sync_token taste_profile "
@@ -720,15 +2934,51 @@ class HubFeatures {
     static String applyAllowType(String k) {
         String t = APPLY_ALLOW.get(k);
         if (t != null) return t;
+        // Fila salva por perfil: queue_state_<pid> etc.
+        if ((k.startsWith("queue_state_")
+                || k.startsWith("queue_song_id_"))
+                && k.length() <= 90) return "s";
+        if ((k.startsWith("queue_index_")
+                || k.startsWith("queue_repeat_"))
+                && k.length() <= 90) return "i";
+        if ((k.startsWith("queue_pos_")
+                || k.startsWith("queue_updated_at_"))
+                && k.length() <= 90) return "l";
+        if (k.startsWith("queue_shuffle_")
+                && k.length() <= 90) return "b";
         if (k.startsWith("taste_") && k.length() > 6
                 && k.length() <= 80) return "s";
         if (k.startsWith("cine_finished_") && k.length() <= 80)
             return "s";
+        // Curtidas/historico por perfil (liked_<pid> etc).
+        if ((k.startsWith("liked_") || k.startsWith("history_"))
+                && k.length() <= 90) return "s";
+        // Bloco 2 por perfil: layout da home, historico de
+        // TV (sem URL/cabecalho) e datas do historico.
+        if ((k.startsWith("home_layout_")
+                || k.startsWith("tv_history_")
+                || k.startsWith("history_at_"))
+                && k.length() <= 90) return "s";
         if (k.startsWith("skip_intro_") && k.length() <= 120)
             return "s";
         if (k.startsWith("tv_src_") && k.length() <= 40) return "b";
         if (k.startsWith("eq_custom_") && k.length() <= 20)
             return "i";
+        // Legenda avancada por perfil: sub_size_<profileId> etc.
+        // (o profileId pode ter hifen; teto igual ao da fila).
+        if (k.startsWith("sub_size_") && k.length() <= 90)
+            return "f";
+        if ((k.startsWith("sub_bg_") || k.startsWith("sub_color_")
+                || k.startsWith("sub_pos_")
+                || k.startsWith("set_sub_default_"))
+                && k.length() <= 90) return "i";
+        if (k.startsWith("sub_offset_") && k.length() <= 90)
+            return "l";
+        // Bloco 4 por perfil: tema e playlists importadas
+        // (dono conferido no texto, Bloco4Core).
+        if ((k.startsWith("bloco4_theme_")
+                || k.startsWith("bloco4_imports_"))
+                && k.length() <= 90) return "s";
         return null;
     }
     // Origem do pacote aplicado: conta (segredos/addons da
@@ -834,7 +3084,9 @@ class HubFeatures {
     void onLocalDataChanged(String key) {
         if (applyingRemote || key == null) return;
         if (key.equals("lilhub_key_at")) return;
-        boolean isList = key.equals("playlists");
+        boolean isList = key.equals("playlists")
+            || key.startsWith("liked_")
+            || key.startsWith("history_");
         for (String k : UNION_KEYS) if (k.equals(key)) isList = true;
         if (isList) recordListDiff(key);
         if (deviceKey(key)) return;
@@ -956,23 +3208,121 @@ class HubFeatures {
         } catch (Exception ignored) {}
         return data;
     }
+    String editionName() {
+        if (Edition.SECURE_ONLY) return "segura";
+        return a.PHONE ? "phone" : "tv";
+    }
+    int jsonArrayLen(String key) {
+        try {
+            return new JSONArray(a.prefs.getString(key, "[]")).length();
+        } catch (Exception e) { return 0; }
+    }
+    int jsonObjectLen(String key) {
+        try {
+            return new JSONObject(a.prefs.getString(key, "{}")).length();
+        } catch (Exception e) { return 0; }
+    }
+    // Downloads prontos de verdade (indice + arquivo no
+    // aparelho). Baixando/falhou nao conta como perda na
+    // troca de assinatura. Retorna {filmes, musicas}.
+    int[] countOfflineDownloads() {
+        int movies = 0, songs = 0;
+        try {
+            JSONArray idx = movieIndex();
+            File dir = movieDir();
+            for (int i = 0; i < idx.length(); i++) {
+                JSONObject o = idx.optJSONObject(i);
+                if (o == null
+                        || !"done".equals(o.optString("state", "done")))
+                    continue;
+                String name = o.optString("file");
+                if (name.isEmpty() || name.contains("/")
+                        || name.contains("\\") || name.contains(".."))
+                    continue;
+                File f = new File(dir, name);
+                if (f.isFile() && f.length() > 0) movies++;
+            }
+        } catch (Exception ignored) {}
+        try {
+            JSONArray idx = a.musicDownloadIndex();
+            for (int i = 0; i < idx.length(); i++) {
+                JSONObject o = idx.optJSONObject(i);
+                if (o == null
+                        || !"done".equals(o.optString("state", "done")))
+                    continue;
+                if (a.isDownloaded(MainActivity.Song.fromJson(o)))
+                    songs++;
+            }
+        } catch (Exception ignored) {}
+        return new int[]{movies, songs};
+    }
+    // JSONObject/JSONArray -> Map/List puros, para o checksum
+    // canonico do UpdateCore conferir igual na volta.
+    Object jsonToPure(Object v) {
+        try {
+            if (v == null || v == JSONObject.NULL) return null;
+            if (v instanceof JSONObject) {
+                JSONObject o = (JSONObject) v;
+                Map<String, Object> map = new HashMap<>();
+                Iterator<String> it = o.keys();
+                while (it.hasNext()) {
+                    String k = it.next();
+                    map.put(k, jsonToPure(o.opt(k)));
+                }
+                return map;
+            }
+            if (v instanceof JSONArray) {
+                JSONArray arr = (JSONArray) v;
+                List<Object> list = new ArrayList<>();
+                for (int i = 0; i < arr.length(); i++)
+                    list.add(jsonToPure(arr.opt(i)));
+                return list;
+            }
+            return v;
+        } catch (Exception e) { return null; }
+    }
+    // Bundle v2 (Tempo A): metadados + contagens + sha256 do
+    // data canonico. Importacao antiga (v1) continua aceita;
+    // app antigo lendo v2 ignora os campos novos e usa data.
     JSONObject exportBundle(boolean includeSecrets) {
         JSONObject root = new JSONObject();
         try {
+            JSONObject data = exportData(includeSecrets);
+            int[] downloads = countOfflineDownloads();
+            JSONObject counts = new JSONObject();
+            counts.put("keys", data.length());
+            counts.put("profiles", jsonArrayLen("taste_profiles_v2"));
+            counts.put("liked", jsonArrayLen("liked"));
+            counts.put("playlists", jsonObjectLen("playlists"));
+            counts.put("continue", jsonArrayLen("jam_continue"));
+            counts.put("addons", includeSecrets
+                ? jsonArrayLen("addons_v2") : 0);
+            counts.put("downloadsNotIncludedMovies", downloads[0]);
+            counts.put("downloadsNotIncludedSongs", downloads[1]);
             root.put("app", "lilhub");
-            root.put("version", 1);
+            root.put("version", 2);
             root.put("exportedAt", System.currentTimeMillis());
-            root.put("data", exportData(includeSecrets));
+            root.put("appVersion", a.appVersionName());
+            root.put("edition", editionName());
+            root.put("includesSecrets", includeSecrets);
+            root.put("counts", counts);
+            root.put("sha256", UpdateCore.sha256Hex(
+                UpdateCore.canonicalJson(jsonToPure(data))));
+            root.put("data", data);
         } catch (Exception ignored) {}
         return root;
     }
-    void applyData(JSONObject data, boolean replace) {
-        applyData(data, replace, APPLY_ACCOUNT);
+    UpdateCore.BackupReport applyData(JSONObject data,
+            boolean replace) {
+        return applyData(data, replace, APPLY_ACCOUNT);
     }
-    void applyData(JSONObject data, boolean replace, int origin) {
-        if (data == null) return;
+    UpdateCore.BackupReport applyData(JSONObject data,
+            boolean replace, int origin) {
+        if (data == null) return new UpdateCore.BackupReport();
         int skinBefore = a.prefs.getInt("set_skin", 0);
         int accentBefore = a.prefs.getInt("set_accent", 0);
+        String themeBefore = a.prefs.getString(
+            Bloco4Core.themeKey(a.profilePart()), "");
         boolean coverBgBefore =
             a.prefs.getBoolean("set_music_cover_bg", true);
         int clipQBefore = a.prefs.getInt("set_clip_quality", 0);
@@ -981,7 +3331,8 @@ class HubFeatures {
         String queueBefore = a.prefs.getString("queue_state", "")
             + a.prefs.getLong("queue_updated_at", 0);
         applyingRemote = true;
-        try { applyDataInner(data, replace, origin); }
+        UpdateCore.BackupReport report;
+        try { report = applyDataInner(data, replace, origin); }
         finally { applyingRemote = false; }
         snapshotLists();
         boolean profilesChanged = !profilesBefore.equals(
@@ -990,9 +3341,14 @@ class HubFeatures {
         boolean queueChanged = !queueBefore.equals(
             a.prefs.getString("queue_state", "")
             + a.prefs.getLong("queue_updated_at", 0));
-        // Fila nova da conta entra sem interromper o que toca aqui.
-        if (queueChanged && !(a.nowKind.equals("music")
-                && a.player != null && a.player.isPlaying())) {
+        // Fila nova da conta entra sem interromper o que toca
+        // aqui -- e so se for a fila DESTE perfil: o legado
+        // queue_state de outro perfil nao sequestra a fila
+        // local (restoreQueueState confere o dono).
+        boolean queueMine = a.savedQueueIsMine();
+        if ((queueChanged || profilesChanged) && queueMine
+                && !(a.nowKind.equals("music")
+                    && a.player != null && a.player.isPlaying())) {
             a.restoreQueueState();
             a.refreshPlayerBar();
         }
@@ -1005,6 +3361,9 @@ class HubFeatures {
         boolean skinChanged =
             a.prefs.getInt("set_skin", 0) != skinBefore
             || a.prefs.getInt("set_accent", 0) != accentBefore
+            || !a.prefs.getString(
+                Bloco4Core.themeKey(a.profilePart()), "")
+                .equals(themeBefore)
             || a.prefs.getBoolean("set_music_cover_bg", true)
                 != coverBgBefore;
         if (skinChanged) {
@@ -1015,12 +3374,46 @@ class HubFeatures {
         // esta (foto dele 19/12: entrou na conta e a tela Perfil
         // continuou "Perfil 1" porque o sync chegou depois e
         // nada redesenhava): avatar do topo + tela atual.
-        if (profilesChanged) a.fillHeaderAvatar();
+        if (profilesChanged) {
+            a.fillHeaderAvatar();
+            // Perfis da conta chegando no sync inicial:
+            // saudacao atualiza e o seletor "Quem esta
+            // assistindo?" pode aparecer (so na abertura).
+            a.maybeShowProfilePickerAfterSync();
+        }
         if ("settings".equals(a.screen)) a.showSettings();
-        else if (skinChanged || profilesChanged)
-            a.redrawCurrentScreen();
+        else if (skinChanged || profilesChanged) {
+            // Player expandido aberto: nao remonta a tela por
+            // sync (perdia foco D-pad e engasgava o projetor);
+            // atualiza no lugar.
+            if (a.expandedOpen) {
+                a.refreshPlayerBar();
+                a.refreshExpanded();
+            } else a.redrawCurrentScreen();
+        }
+        return report;
     }
-    void applyDataInner(JSONObject data, boolean replace, int origin) {
+    // Previa de importação: mesma decisao do apply, sem
+    // aplicar nada. secretsOk explicito para a tela poder
+    // mostrar os dois cenarios (com/sem addons e tokens).
+    UpdateCore.BackupReport previewImport(JSONObject data,
+            boolean secretsOk) {
+        UpdateCore.BackupReport report =
+            new UpdateCore.BackupReport();
+        if (data == null) return report;
+        Iterator<String> it = data.keys();
+        while (it.hasNext()) {
+            String k = it.next();
+            report.add(UpdateCore.classifyBackupEntry(k,
+                applyAllowType(k), jsonToPure(data.opt(k)),
+                SECRET_KEYS.contains(k), secretsOk, deviceKey(k)));
+        }
+        return report;
+    }
+    UpdateCore.BackupReport applyDataInner(JSONObject data,
+            boolean replace, int origin) {
+        UpdateCore.BackupReport report =
+            new UpdateCore.BackupReport();
         SharedPreferences.Editor ed = a.prefs.edit();
         if (replace) {
             for (String k : new ArrayList<>(a.prefs.getAll().keySet())) {
@@ -1036,47 +3429,60 @@ class HubFeatures {
         Iterator<String> it = data.keys();
         while (it.hasNext()) {
             String k = it.next();
-            if (deviceKey(k)) continue;
-            String want = applyAllowType(k);
-            if (want == null) continue;
-            if (SECRET_KEYS.contains(k) && !secretsOk) continue;
+            // Mesma decisao da previa (UpdateCore): relatorio
+            // real de aplicadas/ignoradas, sem silencio.
+            String reason = UpdateCore.classifyBackupEntry(k,
+                applyAllowType(k), jsonToPure(data.opt(k)),
+                SECRET_KEYS.contains(k), secretsOk, deviceKey(k));
+            if (!"applied".equals(reason)) {
+                report.add(reason); continue;
+            }
+            // Perfil ativo vindo da conta/servidor nao troca o
+            // perfil deste aparelho quando ele ja tem perfis
+            // reais (isolamento A x B). Importacao explicita
+            // (replace) continua valendo.
+            if ("taste_profile".equals(k) && !replace
+                    && origin != APPLY_IMPORT) {
+                String incoming = stampStr(data, k);
+                String current = a.prefs.getString(
+                    "taste_profile", "");
+                boolean localReal = false;
+                try {
+                    localReal = !profilesDefaultOnly(new JSONArray(
+                        a.prefs.getString(
+                            "taste_profiles_v2", "[]")));
+                } catch (Exception ignored) {}
+                if (localReal && incoming != null
+                        && !incoming.isEmpty()
+                        && !incoming.equals(current)) {
+                    report.add("device");
+                    continue;
+                }
+            }
             JSONObject o = data.optJSONObject(k);
-            if (o == null) continue;
             String t = o.optString("t");
-            if (!want.equals(t)) continue; // tipo errado: ignora
             Object v = o.opt("v");
             try {
                 if (t.equals("s")) {
-                    if (!(v instanceof String)) continue;
                     String sv = (String) v;
-                    if (sv.length() > 8 * 1024 * 1024) continue;
                     if (ENCRYPTED_KEYS.contains(k)) {
                         // Cifra de outro aparelho nao abre aqui:
                         // nao sobrescreve o token bom local.
-                        if (sv.startsWith("enc1:")) continue;
+                        if (sv.startsWith("enc1:")) {
+                            report.add("secret"); continue;
+                        }
                         putSecretPref(ed, k, sv);
                     } else ed.putString(k, sv);
                 } else if (t.equals("b")) {
-                    if (!(v instanceof Boolean)) continue;
                     ed.putBoolean(k, (Boolean) v);
                 } else if (t.equals("i")) {
-                    if (!(v instanceof Number)) continue;
-                    long lv = ((Number) v).longValue();
-                    if (lv < Integer.MIN_VALUE
-                            || lv > Integer.MAX_VALUE) continue;
-                    ed.putInt(k, (int) lv);
+                    ed.putInt(k, ((Number) v).intValue());
                 } else if (t.equals("l")) {
-                    if (!(v instanceof Number)) continue;
                     ed.putLong(k, ((Number) v).longValue());
                 } else if (t.equals("f")) {
-                    if (!(v instanceof Number)) continue;
-                    double dv = ((Number) v).doubleValue();
-                    if (Double.isNaN(dv) || Double.isInfinite(dv))
-                        continue;
-                    ed.putFloat(k, (float) dv);
+                    ed.putFloat(k, ((Number) v).floatValue());
                 } else if (t.equals("set")) {
                     JSONArray arr = o.optJSONArray("v");
-                    if (arr == null || arr.length() > 1000) continue;
                     Set<String> set = new HashSet<>();
                     for (int i = 0; i < arr.length(); i++) {
                         Object x = arr.opt(i);
@@ -1085,8 +3491,13 @@ class HubFeatures {
                             set.add((String) x);
                     }
                     ed.putStringSet(k, set);
+                } else {
+                    report.add("type"); continue;
                 }
-            } catch (Exception ignored) {}
+                report.add("applied");
+            } catch (Exception e) {
+                report.add("malformed");
+            }
         }
         ed.apply();
         keyAtCache = null; // lilhub_key_at pode ter vindo do remoto
@@ -1094,6 +3505,7 @@ class HubFeatures {
         a.taste = new Taste(a.prefs);
         a.likedIdCache = null;
         a.tvAll = null;
+        return report;
     }
     // Perfil ativo vindo da conta pode nao existir mais na lista
     // (apagado em outro aparelho, backup antigo sem ativo): cai
@@ -1180,7 +3592,20 @@ class HubFeatures {
                 o.put("t", "s"); o.put("v", readded.toString());
                 out.put("lilhub_readded", o);
             }
-            for (String k : UNION_KEYS) {
+            java.util.Set<String> unionKeys =
+                new java.util.HashSet<String>(
+                    java.util.Arrays.asList(UNION_KEYS));
+            for (JSONObject side : new JSONObject[]{local, remote}) {
+                if (side == null) continue;
+                Iterator<String> kit = side.keys();
+                while (kit.hasNext()) {
+                    String kk = kit.next();
+                    if (kk.startsWith("liked_")
+                            || kk.startsWith("history_"))
+                        unionKeys.add(kk);
+                }
+            }
+            for (String k : unionKeys) {
                 JSONArray merged = unionSongArrays(local, remote, k);
                 if (merged != null) {
                     merged = filterTombstoned(merged, k, tomb, readded);
@@ -1259,14 +3684,44 @@ class HubFeatures {
             }
             // Fila+posicao: lado que mexeu por ultimo vence inteiro,
             // senao misturava fila de um com posicao do outro.
+            // Legado leva o dono (queue_profile_id) junto; a fila
+            // por perfil (queue_*_<pid>) mescla perfil a perfil,
+            // entao o B do celular nao apaga o A do projetor.
             long lq = stampLong(local, "queue_updated_at");
             long rq = stampLong(remote, "queue_updated_at");
             JSONObject qsrc = rq > lq ? remote : local;
             String[] qkeys = {"queue_state", "queue_index", "queue_pos",
                 "queue_song_id", "queue_updated_at", "queue_shuffle",
-                "queue_repeat"};
+                "queue_repeat", "queue_profile_id"};
             for (String qk : qkeys)
                 if (qsrc != null && qsrc.has(qk)) out.put(qk, qsrc.opt(qk));
+            java.util.Set<String> queueProfiles =
+                new java.util.HashSet<String>();
+            for (JSONObject side : new JSONObject[]{local, remote}) {
+                if (side == null) continue;
+                Iterator<String> qit = side.keys();
+                while (qit.hasNext()) {
+                    String k = qit.next();
+                    if (k.startsWith("queue_updated_at_")
+                            && k.length() > 17)
+                        queueProfiles.add(k.substring(17));
+                }
+            }
+            String[] qbase = {"queue_state", "queue_index",
+                "queue_pos", "queue_song_id", "queue_updated_at",
+                "queue_shuffle", "queue_repeat"};
+            for (String pid : queueProfiles) {
+                long lp = stampLong(local,
+                    "queue_updated_at_" + pid);
+                long rp = stampLong(remote,
+                    "queue_updated_at_" + pid);
+                JSONObject src = rp > lp ? remote : local;
+                for (String qb : qbase) {
+                    String k = qb + "_" + pid;
+                    if (src != null && src.has(k))
+                        out.put(k, src.opt(k));
+                }
+            }
             // Aprendizado de abertura: amostras dos dois aparelhos
             // unem (mediana), correcao de episodio mais recente vence.
             JSONObject skipL = stampObj(local, "skip_segments_v2");
@@ -1309,6 +3764,9 @@ class HubFeatures {
     // vence perfil personalizado da conta (nome/foto de verdade).
     static boolean profileGeneric(JSONObject o) {
         if (o == null) return true;
+        // Perfil infantil nunca e generico: a restricao nao
+        // pode perder o merge pra versao antiga sem a flag.
+        if (o.optBoolean("kids", false)) return false;
         String name = o.optString("name").trim();
         String avatar = o.optString("avatar").trim();
         return avatar.isEmpty()
@@ -1353,7 +3811,14 @@ class HubFeatures {
             boolean rGen = profileGeneric(profileById(
                 songArray(remote, "taste_profiles_v2"), ra));
             String pick;
-            if (lDef && !rDef && ra != null && !ra.isEmpty()) pick = ra;
+            // Isolamento estrito: aparelho com perfis reais
+            // mantem o perfil ativo dele. O da conta so entra
+            // em aparelho de fabrica (primeiro login), que era
+            // o pedido original -- trocar no celular nao pode
+            // derrubar o projetor tocando em outro perfil.
+            if (!lDef && la != null && !la.isEmpty()) pick = la;
+            else if (lDef && !rDef && ra != null && !ra.isEmpty())
+                pick = ra;
             else if (rDef && !lDef && la != null && !la.isEmpty())
                 pick = la;
             else if (lGen && !rGen && ra != null && !ra.isEmpty()
@@ -1975,9 +4440,12 @@ class HubFeatures {
             return;
         }
         if (announce) toast("Sincronizando…");
+        final long gen = accountGeneration;
+        final String uid = currentUid();
         a.net.execute(new Runnable() { public void run() {
             try {
                 Resp g = http(base + "/sync", "GET", null, null, bearer(token));
+                if (!stillCurrent(gen, uid)) return;
                 if (g.code != 200) { toast("Sync falhou (servidor " + g.code + ")."); return; }
                 JSONObject remote = new JSONObject(g.body);
                 JSONObject remoteData = remote.optJSONObject("data");
@@ -1987,7 +4455,10 @@ class HubFeatures {
                 JSONObject merged = remoteData == null ? local
                     : mergeData(local, remoteData, remoteAt > localAt);
                 final JSONObject fMerged = merged;
-                a.ui.post(new Runnable() { public void run() { applyData(fMerged, false, APPLY_SERVER); }});
+                a.ui.post(new Runnable() { public void run() {
+                    if (stillCurrent(gen, uid))
+                        applyData(fMerged, false, APPLY_SERVER);
+                }});
                 JSONObject put = new JSONObject();
                 put.put("data", merged);
                 Resp p = http(base + "/sync", "PUT", put.toString(),
@@ -2045,6 +4516,126 @@ class HubFeatures {
             && !a.prefs.getString("guest_id", "").isEmpty();
     }
     boolean hasSession() { return firebaseLogged() || guestActive(); }
+    // ---------- Tempo A: preparo pra troca de assinatura ----
+    // Marca so apos confirmacao real: sync da conta concluido
+    // ou backup exportado e fechado sem erro. Prefixo guest_
+    // e deviceKey: nao exporta, nao sincroniza, nao finge
+    // preparo na instalacao nova.
+    boolean guestMigrationReady() {
+        return a.prefs.getBoolean("guest_migration_ready", false);
+    }
+    void markGuestMigrationReady(String how) {
+        if (!"conta".equals(how) && !"backup".equals(how)) return;
+        a.prefs.edit()
+            .putBoolean("guest_migration_ready", true)
+            .putLong("guest_migration_ready_at",
+                System.currentTimeMillis())
+            .putString("guest_migration_ready_how", how)
+            .apply();
+    }
+    boolean hasLocalDataToProtect() {
+        if (jsonArrayLen("liked") > 0
+                || jsonArrayLen("history") > 0
+                || jsonArrayLen("jam_continue") > 0
+                || jsonArrayLen("jam_mylist") > 0
+                || jsonArrayLen("jam_favorites") > 0
+                || jsonArrayLen("tv_favorites") > 0
+                || jsonArrayLen("addons_v2") > 0
+                || jsonObjectLen("playlists") > 0)
+            return true;
+        int[] downloads = countOfflineDownloads();
+        return downloads[0] + downloads[1] > 0;
+    }
+    private int guestNoticeDeferrals = 0;
+    // Aviso periodico (7 dias) so para convidado/sem conta com
+    // algo a perder. Nunca sobre reproducao, overlay ou
+    // portao de login: adia e tenta de novo nesta sessao.
+    void maybeShowGuestMigrationNotice() {
+        a.ui.postDelayed(new Runnable() { public void run() {
+            showGuestMigrationNoticeIfDue();
+        }}, 6000);
+    }
+    void showGuestMigrationNoticeIfDue() {
+        try {
+            if (a.isFinishing() || guestMigrationReady()
+                    || firebaseLogged()) return;
+            if (loginGateActive || loginRequired()) return;
+            if (!guestActive() && firebaseConfigured()) return;
+            if (!hasLocalDataToProtect()) return;
+            long last = a.prefs.getLong(
+                "guest_migration_notice_at", 0);
+            if (System.currentTimeMillis() - last
+                    < 7L * 24 * 60 * 60 * 1000) return;
+            boolean busy = a.cinePlayerOpen
+                || a.overlayHost.getVisibility() == View.VISIBLE
+                || (a.player != null && a.player.isPlaying());
+            if (busy) {
+                if (guestNoticeDeferrals < 10) {
+                    guestNoticeDeferrals++;
+                    a.ui.postDelayed(new Runnable() {
+                        public void run() {
+                            if (!a.isFinishing())
+                                showGuestMigrationNoticeIfDue();
+                        }}, 60000);
+                }
+                return;
+            }
+            guestNoticeDeferrals = 0;
+            a.prefs.edit()
+                .putLong("guest_migration_notice_at",
+                    System.currentTimeMillis())
+                .putInt("guest_migration_notice_count",
+                    a.prefs.getInt(
+                        "guest_migration_notice_count", 0) + 1)
+                .apply();
+            int[] downloads = countOfflineDownloads();
+            StringBuilder msg = new StringBuilder();
+            msg.append("O Lil Hub vai trocar a assinatura do "
+                + "app numa versão futura. Sem conta, suas "
+                + "coisas ficam só neste aparelho e podem "
+                + "apagar nessa troca.\n\n");
+            msg.append("Para não perder perfis, curtidas, "
+                + "playlists e onde você parou, crie uma conta "
+                + "grátis ou guarde um backup agora.");
+            if (downloads[0] + downloads[1] > 0) {
+                msg.append("\n\nVocê tem ");
+                if (downloads[0] > 0)
+                    msg.append(downloads[0])
+                        .append(downloads[0] == 1
+                            ? " filme baixado" : " filmes baixados");
+                if (downloads[0] > 0 && downloads[1] > 0)
+                    msg.append(" e ");
+                if (downloads[1] > 0)
+                    msg.append(downloads[1])
+                        .append(downloads[1] == 1
+                            ? " música baixada"
+                            : " músicas baixadas");
+                msg.append(". Downloads não vão no backup nem "
+                    + "na conta: depois da troca, precisa baixar "
+                    + "de novo.");
+            }
+            if (Edition.SECURE_ONLY)
+                msg.append("\n\nEste aviso é do próprio Lil Hub, "
+                    + "dentro do app. Ninguém vai pedir sua senha "
+                    + "fora da tela de entrar.");
+            new AlertDialog.Builder(a,
+                    android.R.style.Theme_Material_Dialog_Alert)
+                .setTitle("Guarde suas coisas do Lil Hub")
+                .setMessage(msg.toString())
+                .setPositiveButton("Criar conta grátis",
+                    new DialogInterface.OnClickListener() {
+                        public void onClick(DialogInterface d, int w) {
+                            showLoginModal(true);
+                        } })
+                .setNeutralButton("Guardar backup agora",
+                    new DialogInterface.OnClickListener() {
+                        public void onClick(DialogInterface d, int w) {
+                            exportBackup();
+                        } })
+                .setNegativeButton("Depois", null)
+                .show();
+        } catch (Exception ignored) {}
+    }
     String ensureGuestId() {
         String id = a.prefs.getString("guest_id", "");
         if (id.isEmpty()) {
@@ -2054,16 +4645,20 @@ class HubFeatures {
         return id;
     }
     void enterAsGuest() {
-        ensureGuestId();
-        a.prefs.edit().putBoolean("guest_active", true).apply();
+        String id = ensureGuestId();
+        // Convidado isolado: nao herda dado nem sessao da conta
+        // anterior (ela fica no cofre/nuvem dela) e nao sobe
+        // nada pra nuvem nem entra no Connect.
+        transitionToOwner("guest:" + id, false);
         toast("Você entrou como convidado.");
         closeLoginModal();
     }
     void exitGuest() {
-        // Sai do convidado sem apagar nada: o ID e os dados
-        // ficam neste aparelho; entrar como convidado de novo
-        // retoma o mesmo ID. Volta pro portao de login.
-        a.prefs.edit().putBoolean("guest_active", false).apply();
+        // Sai do convidado sem apagar nada: os dados dele ficam
+        // no cofre do convidado neste aparelho; entrar como
+        // convidado de novo retoma o mesmo ID e os dados.
+        // A tela ativa volta zerada pro portao de login.
+        transitionToOwner("", false);
         refreshSettings();
         showLoginGate();
     }
@@ -2181,19 +4776,43 @@ class HubFeatures {
         if (msg.contains("WEAK_PASSWORD")) return "Senha fraca: use pelo menos 6 caracteres.";
         if (msg.contains("OPERATION_NOT_ALLOWED"))
             return "Esse jeito de entrar ainda não está liberado. Tente outro.";
+        if (msg.contains("INVALID_IDP_RESPONSE")
+                || msg.contains("FEDERATED_USER_ID_ALREADY_LINKED")
+                || msg.contains("Unable to verify"))
+            return "Não consegui confirmar sua conta. Tente de novo.";
         if (msg.contains("TOO_MANY_ATTEMPTS")) return "Muitas tentativas. Espere um pouco.";
         if (msg.contains("INVALID_EMAIL")) return "E-mail inválido.";
         if (msg.contains("API key not valid") || r.code == 400 && msg.contains("API_KEY"))
             return "Não consegui entrar agora. Tente de novo em instantes.";
         return "Não consegui entrar agora. Tente de novo em instantes.";
     }
+    // Codigo de erro do Firebase so pro log (nunca token/senha):
+    // distingue provedor desligado de token recusado sem expor
+    // termo tecnico na tela.
+    String firebaseErrorCode(Resp r) {
+        try {
+            JSONObject o = new JSONObject(r.body);
+            JSONObject err = o.optJSONObject("error");
+            String msg = err == null ? o.optString("error")
+                : err.optString("message");
+            return "http=" + r.code + " " + msg;
+        } catch (Exception e) { return "http=" + r.code; }
+    }
     void firebaseSaveSession(JSONObject o, String provider) {
         String idToken = o.optString("idToken", o.optString("id_token"));
         String refresh = o.optString("refreshToken", o.optString("refresh_token"));
         long expires = o.optLong("expiresIn", o.optLong("expires_in", 3600));
+        String newUid = o.optString("localId",
+            o.optString("user_id", ""));
+        // Troca de conta (ou primeiro login): isola ANTES de
+        // gravar a sessao nova, pra sync nenhum misturar os
+        // dados da identidade anterior na conta nova.
+        // Convidado -> conta leva os dados do convidado.
+        if (!newUid.isEmpty() && !newUid.equals(currentUid()))
+            transitionToOwner("uid:" + newUid, true);
         SharedPreferences.Editor ed = a.prefs.edit();
-        ed.putString("fb_uid", o.optString("localId", o.optString("user_id",
-            a.prefs.getString("fb_uid", ""))));
+        ed.putString("fb_uid", newUid.isEmpty()
+            ? a.prefs.getString("fb_uid", "") : newUid);
         String email = o.optString("email");
         if (!email.isEmpty()) ed.putString("fb_email", email);
         if (!provider.isEmpty()) ed.putString("fb_provider", provider);
@@ -2216,16 +4835,132 @@ class HubFeatures {
     // tela antiga "Sua conta": titulo, conta/e-mail, senha,
     // esqueceu a senha, botao principal e outras opcoes reais
     // (Google). Sem termo tecnico, sem botao morto.
+    // Estado da tela de login: erro/aviso aparece NA tela (linha
+    // fixa no painel), nunca so num toast que some -- foi assim
+    // que o "nao funciona" do Google ficou sem pista nenhuma.
+    TextView loginStatusView;
+    LinearLayout googleBtnView;
+    TextView googleBtnLabel;
+    boolean googleBusy = false;
+    int googleAttempt = 0;
+    void loginStatus(final String msg, final boolean error) {
+        if (error) android.util.Log.w("LilHub", "login: " + msg);
+        a.ui.post(new Runnable() { public void run() {
+            TextView v = loginStatusView;
+            if (v != null && v.isShown()) {
+                v.setText(msg);
+                v.setTextColor(error ? 0xFFFF9E9E : MainActivity.GREEN);
+                v.setVisibility(View.VISIBLE);
+            } else toast(msg);
+        }});
+    }
+    void loginError(String msg) { loginStatus(msg, true); }
+    void loginInfo(String msg) { loginStatus(msg, false); }
+    void setGoogleBusy(final boolean busy) {
+        googleBusy = busy;
+        a.ui.post(new Runnable() { public void run() {
+            if (googleBtnLabel != null)
+                googleBtnLabel.setText(busy
+                    ? "Abrindo contas do Google…"
+                    : "Continuar com Google");
+            if (googleBtnView != null) {
+                googleBtnView.setEnabled(!busy);
+                googleBtnView.setAlpha(busy ? 0.65f : 1f);
+            }
+        }});
+    }
+    // "G" multicolor desenhado (logo oficial, sem glyph/emoji):
+    // quatro arcos nas cores do Google + a barra azul do meio.
+    class GoogleGView extends View {
+        final android.graphics.Paint paint =
+            new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        GoogleGView() {
+            super(a);
+            paint.setStyle(android.graphics.Paint.Style.STROKE);
+            paint.setStrokeCap(android.graphics.Paint.Cap.BUTT);
+            setContentDescription("Google");
+        }
+        protected void onMeasure(int wSpec, int hSpec) {
+            int sz = a.s(46);
+            setMeasuredDimension(sz, sz);
+        }
+        protected void onDraw(android.graphics.Canvas c) {
+            float size = Math.min(getWidth(), getHeight());
+            // Sem escala de Canvas aqui: traco proporcional ao
+            // tamanho da View, uma vez so. Reset explicito pra
+            // estilo/cap nao vazarem entre desenhos.
+            paint.reset();
+            paint.setFlags(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            paint.setStyle(android.graphics.Paint.Style.STROKE);
+            paint.setStrokeCap(android.graphics.Paint.Cap.BUTT);
+            paint.setStrokeJoin(android.graphics.Paint.Join.MITER);
+            float w = size * 0.235f;
+            float r = (size - w) / 2f;
+            float cx = getWidth() / 2f, cy = getHeight() / 2f;
+            android.graphics.RectF oval = new android.graphics.RectF(
+                cx - r, cy - r, cx + r, cy + r);
+            paint.setStrokeWidth(w);
+            // Vermelho (topo), amarelo (esquerda), verde (baixo),
+            // azul (direita): angulos do canvas, 0 = leste.
+            paint.setColor(0xFFEA4335); c.drawArc(oval, 180, 132, false, paint);
+            paint.setColor(0xFFFBBC05); c.drawArc(oval, 128, 54, false, paint);
+            paint.setColor(0xFF34A853); c.drawArc(oval, 38, 92, false, paint);
+            paint.setColor(0xFF4285F4); c.drawArc(oval, -48, 88, false, paint);
+            // Barra horizontal azul do centro ate a borda direita.
+            paint.setStyle(android.graphics.Paint.Style.FILL);
+            c.drawRect(cx, cy - w / 2f, cx + r + w / 2f, cy + w / 2f, paint);
+            paint.setStyle(android.graphics.Paint.Style.STROKE);
+        }
+    }
+    // Botao Google oficial em largura total: branco no celular;
+    // na TV a variante escura oficial, porque o anel de foco do
+    // controle e branco e sumiria num botao branco.
+    LinearLayout googleButton() {
+        LinearLayout btn = a.row();
+        btn.setGravity(Gravity.CENTER);
+        btn.setBackground(a.roundStroke(
+            a.PHONE ? 0xFFFFFFFF : 0xFF1F1F1F, 40,
+            a.PHONE ? 0xFFDADCE0 : 0xFF5F6368, 2));
+        a.pad(btn, 30, 16, 30, 16);
+        btn.addView(new GoogleGView(), a.lp(a.s(46), a.s(46)));
+        googleBtnLabel = a.tv("Continuar com Google", 16,
+            a.PHONE ? 0xFF1F1F1F : 0xFFFFFFFF, true);
+        googleBtnLabel.setGravity(Gravity.CENTER);
+        btn.addView(googleBtnLabel, a.lpM(-2, -2, 18, 0, 0, 0));
+        a.focusable(btn, a.PHONE ? 0xFFFFFFFF : 0xFF1F1F1F, 40);
+        btn.setContentDescription("Continuar com Google");
+        btn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { firebaseGoogleAuth(); } });
+        googleBtnView = btn;
+        return btn;
+    }
+    // Link de texto simples, sem pilula/fundo (Esqueceu a senha,
+    // Mostrar senha, Criar conta): fundo transparente, so o
+    // anel de foco da TV e o toque aparecem.
+    TextView loginLink(String text, int color) {
+        TextView v = a.tv(text, 14, color, true);
+        v.setBackground(a.round(0x00000000, 40));
+        a.pad(v, 10, 10, 10, 10);
+        a.focusable(v, 0x00000000, 40);
+        return v;
+    }
     void showLoginModal(final boolean register) {
+        // Tela nova de login: resposta atrasada da tentativa
+        // anterior (e-mail/Google) nao entra por cima.
+        loginAttempt++;
         final boolean gate = loginGateActive && loginRequired();
         android.widget.FrameLayout fr = new android.widget.FrameLayout(a);
         // Portao: fundo opaco cobrindo tudo, nada da home atras.
-        fr.setBackgroundColor(gate ? MainActivity.BG : 0xB3000000);
+        // No celular, fundo aurora do app em vez de preto chapado
+        // (o card nao fica flutuando num vazio enorme).
+        if (gate && a.PHONE) fr.setBackground(a.auroraBg());
+        else fr.setBackgroundColor(gate ? MainActivity.BG : 0xB3000000);
         if (gate) sealGateFrame(fr);
         LinearLayout panel = a.col();
         panel.setClickable(true);
-        panel.setBackground(a.settingsGrad(MainActivity.CARD2, MainActivity.BG, 26));
-        if (a.PHONE) a.pad(panel, 40, 34, 40, 36);
+        panel.setBackground(a.PHONE ? a.glassDark(36)
+            : a.settingsGrad(MainActivity.CARD2, MainActivity.BG, 26));
+        if (a.PHONE) a.pad(panel, 36, 30, 36, 32);
         else a.pad(panel, 54, 40, 54, 44);
         // topo: marca + fechar
         LinearLayout top = a.row();
@@ -2245,46 +4980,100 @@ class HubFeatures {
             top.addView(close);
         }
         panel.addView(top);
-        TextView title = a.tv(register ? "Criar conta" : "Login",
+        TextView title = a.tv(register ? "Criar conta" : "Entrar",
             30, MainActivity.TXT, true);
         title.setGravity(Gravity.CENTER);
-        panel.addView(title, a.lpM(-1, -2, 0, 10, 0, 4));
+        panel.addView(title, a.lpM(-1, -2, 0, 14, 0, 6));
         TextView sub = a.tv(gate
-            ? "Entre pra guardar seus favoritos e continuar de onde "
-                + "parou em qualquer aparelho."
+            ? "Guarde seus favoritos e continue de onde parou "
+                + "em qualquer aparelho."
             : "Suas coisas iguais no celular e no projetor.",
             14, MainActivity.MUT, false);
         sub.setGravity(Gravity.CENTER);
-        panel.addView(sub, a.lpM(-1, -2, 0, 0, 0, 30));
-        panel.addView(a.tv("Conta:", 15, MainActivity.TXT, true),
-            a.lpM(-1, -2, 0, 0, 0, 8));
+        panel.addView(sub, a.lpM(-1, -2, 0, 0, 0, 26));
+        // Linha de erro/aviso fixa: nasce escondida, qualquer
+        // falha de login escreve aqui (e no log), nunca some.
+        loginStatusView = a.tv("", 14, 0xFFFF9E9E, true);
+        loginStatusView.setGravity(Gravity.CENTER);
+        loginStatusView.setVisibility(View.GONE);
+        panel.addView(loginStatusView, a.lpM(-1, -2, 0, 0, 0, 18));
+        // Google primeiro, largura total: um toque e a lista de
+        // contas do aparelho abre (celular) ou o codigo (TV).
+        panel.addView(googleButton(), a.lpM(-1, -2, 0, 0, 0, 14));
+        if (!a.PHONE) {
+            TextView qrBtn = a.tv("{qr}  Entrar pelo celular", 16,
+                MainActivity.TXT, true);
+            qrBtn.setGravity(Gravity.CENTER);
+            a.pad(qrBtn, 30, 16, 30, 16);
+            qrBtn.setBackground(a.roundStroke(0x2EFFFFFF, 40,
+                0x33FFFFFF, 2));
+            a.focusable(qrBtn, MainActivity.CARD2, 40);
+            qrBtn.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) { startQrLogin(); } });
+            panel.addView(qrBtn, a.lpM(-1, -2, 0, 0, 0, 14));
+        }
+        // divisor + e-mail
+        LinearLayout div = a.row();
+        div.setGravity(Gravity.CENTER_VERTICAL);
+        View line1 = new View(a);
+        line1.setBackgroundColor(0x33FFFFFF);
+        div.addView(line1, a.lpM(0, a.s(2), 0, 0, 18, 0));
+        ((LinearLayout.LayoutParams) line1.getLayoutParams()).weight = 1;
+        div.addView(a.tv("ou com e-mail", 14, MainActivity.MUT, true));
+        View line2 = new View(a);
+        line2.setBackgroundColor(0x33FFFFFF);
+        div.addView(line2, a.lpM(0, a.s(2), 18, 0, 0, 0));
+        ((LinearLayout.LayoutParams) line2.getLayoutParams()).weight = 1;
+        panel.addView(div, a.lpM(-1, -2, 0, 8, 0, 22));
         final EditText emailEt = loginField("Seu e-mail", false);
         emailEt.setText(a.prefs.getString("fb_email", ""));
         emailEt.setSelection(emailEt.getText().length());
-        panel.addView(emailEt, a.lpM(-1, -2, 0, 0, 0, 22));
-        panel.addView(a.tv("Senha:", 15, MainActivity.TXT, true),
-            a.lpM(-1, -2, 0, 0, 0, 8));
+        emailEt.setImeOptions(android.view.inputmethod.EditorInfo
+            .IME_ACTION_NEXT);
+        panel.addView(emailEt, a.lpM(-1, -2, 0, 0, 0, 14));
         final EditText passEt = loginField("Sua senha", true);
-        panel.addView(passEt, a.lpM(-1, -2, 0, 0, 0, 10));
-        LinearLayout forgotRow = a.row();
-        forgotRow.setGravity(Gravity.RIGHT);
-        TextView forgot = a.tv("Esqueceu a senha", 14,
-            MainActivity.GREEN, true);
-        a.pad(forgot, 16, 10, 16, 10);
-        a.focusable(forgot, MainActivity.CARD2, 40);
-        forgot.setOnClickListener(new View.OnClickListener() {
+        passEt.setImeOptions(android.view.inputmethod.EditorInfo
+            .IME_ACTION_DONE);
+        panel.addView(passEt, a.lpM(-1, -2, 0, 0, 0, 4));
+        // Mostrar senha (esquerda) e Esqueceu a senha (direita),
+        // links de texto na mesma linha, sem pilula solta.
+        LinearLayout links = a.row();
+        links.setGravity(Gravity.CENTER_VERTICAL);
+        final TextView showPass = loginLink("Mostrar senha",
+            MainActivity.MUT);
+        showPass.setOnClickListener(new View.OnClickListener() {
+            boolean shown = false;
             public void onClick(View v) {
-                String email = emailEt.getText().toString().trim();
-                if (email.isEmpty() || !email.contains("@")) {
-                    toast("Digite seu e-mail primeiro.");
-                    emailEt.requestFocus(); return;
-                }
-                a.prefs.edit().putString("fb_email", email).apply();
-                firebaseResetPasswordWith(email);
+                shown = !shown;
+                int pos = passEt.getSelectionStart();
+                passEt.setTransformationMethod(shown ? null
+                    : PasswordTransformationMethod.getInstance());
+                if (pos >= 0) passEt.setSelection(
+                    Math.min(pos, passEt.getText().length()));
+                showPass.setText(shown ? "Esconder senha"
+                    : "Mostrar senha");
             }});
-        forgotRow.addView(forgot);
-        panel.addView(forgotRow, a.lpM(-1, -2, 0, 0, 0, 22));
-        TextView main = a.tv(register ? "Criar conta" : "Login",
+        links.addView(showPass);
+        LinearLayout lsp = a.col();
+        links.addView(lsp, a.lpM(0, 1, 0, 0, 0, 0));
+        ((LinearLayout.LayoutParams) lsp.getLayoutParams()).weight = 1;
+        if (!register) {
+            TextView forgot = loginLink("Esqueceu a senha",
+                MainActivity.GREEN);
+            forgot.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    String email = emailEt.getText().toString().trim();
+                    if (email.isEmpty() || !email.contains("@")) {
+                        loginError("Digite seu e-mail primeiro.");
+                        emailEt.requestFocus(); return;
+                    }
+                    a.prefs.edit().putString("fb_email", email).apply();
+                    firebaseResetPasswordWith(email);
+                }});
+            links.addView(forgot);
+        }
+        panel.addView(links, a.lpM(-1, -2, 0, 0, 0, 16));
+        TextView main = a.tv(register ? "Criar conta" : "Entrar",
             18, android.graphics.Color.BLACK, true);
         main.setGravity(Gravity.CENTER);
         a.pad(main, 30, 18, 30, 18);
@@ -2295,76 +5084,39 @@ class HubFeatures {
                 String email = emailEt.getText().toString().trim();
                 String pass = passEt.getText().toString();
                 if (email.isEmpty() || !email.contains("@")) {
-                    toast("Digite seu e-mail.");
+                    loginError("Digite seu e-mail.");
                     emailEt.requestFocus(); return;
                 }
                 if (pass.length() < 6) {
-                    toast("Senha precisa de pelo menos 6 caracteres.");
+                    loginError("Senha precisa de pelo menos 6 caracteres.");
                     passEt.requestFocus(); return;
                 }
                 a.prefs.edit().putString("fb_email", email).apply();
                 firebaseEmailAuthWith(email, pass, register);
             }});
-        panel.addView(main, a.lpM(-1, -2, 0, 0, 0, 30));
-        // divisor + outras opcoes reais
-        LinearLayout div = a.row();
-        div.setGravity(Gravity.CENTER_VERTICAL);
-        View line1 = new View(a);
-        line1.setBackgroundColor(0x33FFFFFF);
-        div.addView(line1, a.lpM(0, a.s(2), 0, 0, 18, 0));
-        ((LinearLayout.LayoutParams) line1.getLayoutParams()).weight = 1;
-        div.addView(a.tv("Outras opções de login", 14,
-            MainActivity.MUT, true));
-        View line2 = new View(a);
-        line2.setBackgroundColor(0x33FFFFFF);
-        div.addView(line2, a.lpM(0, a.s(2), 18, 0, 0, 0));
-        ((LinearLayout.LayoutParams) line2.getLayoutParams()).weight = 1;
-        panel.addView(div, a.lpM(-1, -2, 0, 0, 0, 24));
-        LinearLayout opts = a.row();
-        opts.setGravity(Gravity.CENTER);
-        LinearLayout google = a.col();
-        google.setGravity(Gravity.CENTER_HORIZONTAL);
-        TextView gIcon = a.tv("G", 24, MainActivity.TXT, true);
-        gIcon.setGravity(Gravity.CENTER);
-        gIcon.setBackground(a.roundStroke(0x1FFFFFFF, 100,
-            MainActivity.GREEN, 3));
-        google.addView(gIcon, a.lp(a.s(84), a.s(84)));
-        TextView gLabel = a.tv("Google", 14, MainActivity.TXT, true);
-        gLabel.setGravity(Gravity.CENTER);
-        google.addView(gLabel, a.lpM(-1, -2, 0, 10, 0, 0));
-        a.pad(google, 26, 14, 26, 14);
-        a.focusable(google, MainActivity.CARD2, 24);
-        google.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) { firebaseGoogleAuth(); } });
-        opts.addView(google);
-        if (!a.PHONE) {
-            LinearLayout qrOpt = a.col();
-            qrOpt.setGravity(Gravity.CENTER_HORIZONTAL);
-            TextView qIcon = a.tv("{qr}", 24, MainActivity.TXT, true);
-            qIcon.setGravity(Gravity.CENTER);
-            qIcon.setBackground(a.roundStroke(0x1FFFFFFF, 100,
-                MainActivity.GREEN, 3));
-            qrOpt.addView(qIcon, a.lp(a.s(84), a.s(84)));
-            TextView qLabel = a.tv("Pelo celular", 14,
-                MainActivity.TXT, true);
-            qLabel.setGravity(Gravity.CENTER);
-            qrOpt.addView(qLabel, a.lpM(-1, -2, 0, 10, 0, 0));
-            a.pad(qrOpt, 26, 14, 26, 14);
-            a.focusable(qrOpt, MainActivity.CARD2, 24);
-            qrOpt.setOnClickListener(new View.OnClickListener() {
-                public void onClick(View v) { startQrLogin(); } });
-            opts.addView(qrOpt, a.lpM(-2, -2, 36, 0, 0, 0));
-        }
-        panel.addView(opts, a.lpM(-1, -2, 0, 0, 0, 24));
-        TextView toggle = a.tv(register
+        panel.addView(main, a.lpM(-1, -2, 0, 0, 0, 18));
+        // Enter no teclado da senha = tocar em Entrar.
+        final TextView mainRef = main;
+        passEt.setOnEditorActionListener(
+            new TextView.OnEditorActionListener() {
+                public boolean onEditorAction(TextView v, int actionId,
+                        KeyEvent event) {
+                    if (actionId == android.view.inputmethod
+                            .EditorInfo.IME_ACTION_DONE) {
+                        mainRef.performClick();
+                        return true;
+                    }
+                    return false;
+                }});
+        TextView toggle = loginLink(register
             ? "Já tem conta? Entrar" : "Primeira vez? Criar conta",
-            15, MainActivity.GREEN, true);
+            MainActivity.GREEN);
         toggle.setGravity(Gravity.CENTER);
-        a.pad(toggle, 20, 12, 20, 12);
-        a.focusable(toggle, MainActivity.CARD2, 40);
+        toggle.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX,
+            15 * a.S * 1.9f);
         toggle.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) { showLoginModal(!register); } });
-        panel.addView(toggle, a.lpM(-1, -2, 0, 0, 0, gate ? 18 : 0));
+        panel.addView(toggle, a.lpM(-1, -2, 0, 0, 0, gate ? 16 : 0));
         if (gate) {
             TextView guest = a.tv("Entrar como convidado", 17,
                 MainActivity.TXT, true);
@@ -2375,44 +5127,72 @@ class HubFeatures {
             a.focusable(guest, MainActivity.CARD2, 40);
             guest.setOnClickListener(new View.OnClickListener() {
                 public void onClick(View v) { enterAsGuest(); } });
-            panel.addView(guest, a.lpM(-1, -2, 0, 0, 0, 12));
-            TextView guestNote = a.tv("Convidado usa na hora, sem "
-                + "conta. Suas coisas ficam só neste aparelho: pra "
-                + "sincronizar e não perder ao trocar de celular, "
-                + "faça login depois.", 13, MainActivity.MUT, false);
+            panel.addView(guest, a.lpM(-1, -2, 0, 0, 0, 10));
+            TextView guestNote = a.tv("Convidado entra na hora, sem "
+                + "conta. Suas coisas ficam só neste aparelho.",
+                13, MainActivity.MUT, false);
             guestNote.setGravity(Gravity.CENTER);
             panel.addView(guestNote, a.lpM(-1, -2, 0, 0, 0, 0));
         }
-        android.widget.FrameLayout.LayoutParams mp =
-            new android.widget.FrameLayout.LayoutParams(
-                a.PHONE ? -1 : a.s(780), -2);
-        if (a.PHONE) mp.setMargins(a.s(30), a.s(30), a.s(30), a.s(30));
-        mp.gravity = Gravity.CENTER;
-        fr.addView(panel, mp);
+        if (a.PHONE) {
+            // Rolavel e centrado: em tela baixa/paisagem nada
+            // corta; em retrato o card fica no meio, sem vazio
+            // enorme dentro dele.
+            ScrollView sv = new ScrollView(a);
+            sv.setFillViewport(true);
+            sv.setVerticalScrollBarEnabled(false);
+            LinearLayout wrap = a.col();
+            wrap.setGravity(Gravity.CENTER_VERTICAL);
+            wrap.addView(panel, a.lpM(-1, -2, 0, 0, 0, 0));
+            sv.addView(wrap, new android.widget.FrameLayout
+                .LayoutParams(-1, -2));
+            android.widget.FrameLayout.LayoutParams mp =
+                new android.widget.FrameLayout.LayoutParams(-1, -1);
+            mp.setMargins(a.s(24), a.s(24), a.s(24), a.s(24));
+            fr.addView(sv, mp);
+        } else {
+            android.widget.FrameLayout.LayoutParams mp =
+                new android.widget.FrameLayout.LayoutParams(a.s(780), -2);
+            mp.gravity = Gravity.CENTER;
+            fr.addView(panel, mp);
+        }
         a.overlayKind = gate ? "loginGate" : "login";
         a.showOverlay(fr);
-        a.ui.post(new Runnable() { public void run() {
-            emailEt.requestFocus();
+        if (!a.PHONE) a.ui.post(new Runnable() { public void run() {
+            // Controle: seletor nasce visivel no botao principal.
+            if (googleBtnView != null) googleBtnView.requestFocus();
         }});
+        // Celular: sem foco automatico no e-mail (abriria o
+        // teclado por cima da tela sem a pessoa pedir).
     }
     EditText loginField(String hint, boolean password) {
         EditText et = new EditText(a);
         et.setHint(hint);
-        et.setHintTextColor(0xFF8A8A8A);
+        // Contraste de verdade: dica clara, borda visivel e
+        // fundo um tom acima do painel (antes cinza apagado).
+        et.setHintTextColor(0xFFB8B8B8);
         et.setTextColor(MainActivity.TXT);
         et.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX,
             17 * a.S * 1.9f);
         et.setSingleLine(true);
-        et.setBackground(a.roundStroke(0x2EFFFFFF, 16, 0x33FFFFFF, 2));
-        a.pad(et, 26, 18, 26, 18);
+        et.setBackground(a.roundStroke(0x1AFFFFFF, 18, 0x59FFFFFF, 2));
+        a.pad(et, 24, 20, 24, 20);
+        et.setOnFocusChangeListener(new View.OnFocusChangeListener() {
+            public void onFocusChange(View v, boolean focused) {
+                v.setBackground(a.roundStroke(0x1AFFFFFF, 18,
+                    focused ? MainActivity.GREEN : 0x59FFFFFF,
+                    focused ? 3 : 2));
+            }});
         if (password) {
             et.setInputType(InputType.TYPE_CLASS_TEXT
                 | InputType.TYPE_TEXT_VARIATION_PASSWORD);
             et.setTransformationMethod(
                 PasswordTransformationMethod.getInstance());
+            et.setAutofillHints(View.AUTOFILL_HINT_PASSWORD);
         } else {
             et.setInputType(InputType.TYPE_CLASS_TEXT
                 | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
+            et.setAutofillHints(View.AUTOFILL_HINT_EMAIL_ADDRESS);
         }
         return et;
     }
@@ -2431,6 +5211,10 @@ class HubFeatures {
                 if (!pendingQrUri.isEmpty()) {
                     String u = pendingQrUri; pendingQrUri = "";
                     showQrApproveModal(Uri.parse(u));
+                } else {
+                    // Entrou/trocou de conta ou convidado:
+                    // seletor de perfil se o escopo tiver >1.
+                    a.maybeShowProfilePicker();
                 }
                 return;
             }
@@ -2449,6 +5233,9 @@ class HubFeatures {
                 a.settingsFocusTag = "set_acct_primary";
                 a.showSettings();
             }
+            // Login/troca de conta fora do portao (Ajustes):
+            // mesmo seletor, uma vez por escopo no processo.
+            a.maybeShowProfilePicker();
         }});
     }
     // ---------- QR code (login Google e login pelo celular) ----------
@@ -3004,10 +5791,11 @@ class HubFeatures {
     void firebaseEmailAuthWith(final String email, final String pass,
             final boolean register) {
         if (!firebaseConfigured()) {
-            toast("O login ainda não está liberado nesta versão.");
+            loginError("O login ainda não está liberado nesta versão.");
             return;
         }
-                toast(register ? "Criando conta…" : "Entrando…");
+        loginInfo(register ? "Criando conta…" : "Entrando…");
+        final int attempt = ++loginAttempt;
         a.net.execute(new Runnable() { public void run() {
             try {
                 JSONObject body = new JSONObject();
@@ -3019,24 +5807,30 @@ class HubFeatures {
                     + endpoint + "?key=" + a.enc(fbCfg("fb_api_key")),
                     "POST", body.toString(), "application/json", null);
                 JSONObject o = new JSONObject(r.body);
+                if (attempt != loginAttempt) return;
                 if (r.code == 200 && !o.optString("idToken").isEmpty()) {
                     firebaseSaveSession(o, "password");
                     toast(register ? "Conta criada. Guardando suas coisas…"
                         : "Bem-vindo de volta!");
                     closeLoginModal();
                     firebaseSyncNow(true);
-                } else toast(firebaseError(r));
+                } else {
+                    android.util.Log.w("LilHub", "login e-mail: "
+                        + firebaseErrorCode(r));
+                    loginError(firebaseError(r));
+                }
             } catch (Exception e) {
-                toast("Sem internet agora. Tente de novo.");
+                loginError("Sem internet agora. Tente de novo.");
             }
             refreshSettings();
         }});
     }
     void firebaseResetPasswordWith(final String email) {
         if (!firebaseConfigured()) {
-            toast("O login ainda não está liberado nesta versão.");
+            loginError("O login ainda não está liberado nesta versão.");
             return;
         }
+        loginInfo("Enviando e-mail pra trocar a senha…");
         a.net.execute(new Runnable() { public void run() {
             try {
                 JSONObject body = new JSONObject();
@@ -3046,11 +5840,16 @@ class HubFeatures {
                     + "accounts:sendOobCode?key="
                     + a.enc(fbCfg("fb_api_key")), "POST",
                     body.toString(), "application/json", null);
-                toast(r.code == 200
-                    ? "Enviamos um e-mail para você trocar a senha."
-                    : firebaseError(r));
+                if (r.code == 200)
+                    loginInfo("Enviamos um e-mail para você "
+                        + "trocar a senha.");
+                else {
+                    android.util.Log.w("LilHub", "reset senha: "
+                        + firebaseErrorCode(r));
+                    loginError(firebaseError(r));
+                }
             } catch (Exception e) {
-                toast("Sem internet agora. Tente de novo.");
+                loginError("Sem internet agora. Tente de novo.");
             }
         }});
     }
@@ -3065,14 +5864,18 @@ class HubFeatures {
         }
         firebaseResetPasswordWith(email);
     }
-    // Google sem segredo no aparelho: o fluxo de codigo pra TVs
-    // exige client_secret na troca do token (conferido no Google:
-    // sem ele volta "Missing required parameter: client_secret"),
-    // entao quem troca e um servidor nosso (auth-broker/, segredo
-    // so la). O app so recebe o codigo pra pessoa autorizar e,
-    // no fim, o id_token pra entrar no Firebase. Sem servidor
-    // configurado, Google fica em manutencao: e-mail e convidado
-    // funcionam, e quem ja esta logado continua logado.
+    // Google sem segredo no aparelho. Ordem na TV/projetor:
+    // 1) Credential Manager onde houver (conta Google no
+    // aparelho + pacotes TV/Segura cadastrados no Firebase
+    // com as fingerprints novas); 2) codigo/QR do broker, se
+    // configurado (o fluxo de codigo pra TVs exige
+    // client_secret na troca, entao quem troca e o servidor
+    // auth-broker/, segredo so la); 3) entrar pelo celular
+    // (QR local ja existente, D-pad, Voltar volta pro login).
+    // Broker publicado em 21/12/2026 e ligado no
+    // firebase-config.json: sem Credential Manager no
+    // projetor, o fallback e codigo/QR do broker; QR pelo
+    // celular so se o broker nao estiver configurado.
     boolean isGoogleDeviceUrl(String url) {
         try {
             java.net.URL u = new java.net.URL(url);
@@ -3088,6 +5891,10 @@ class HubFeatures {
     // seletor nativo do celular e pro broker da TV/PC: mesmo
     // caminho, mesma mescla de dados e perfil da conta.
     void firebaseSignInWithGoogleIdToken(final String googleIdToken) {
+        firebaseSignInWithGoogleIdToken(googleIdToken, loginAttempt);
+    }
+    void firebaseSignInWithGoogleIdToken(final String googleIdToken,
+            final int attempt) {
         a.net.execute(new Runnable() { public void run() {
             try {
                 JSONObject body = new JSONObject();
@@ -3101,14 +5908,20 @@ class HubFeatures {
                     + "accounts:signInWithIdp?key=" + a.enc(fbCfg("fb_api_key")),
                     "POST", body.toString(), "application/json", null);
                 JSONObject fo = new JSONObject(fr.body);
+                if (attempt != loginAttempt) return;
                 if (fr.code == 200 && !fo.optString("idToken").isEmpty()) {
                     firebaseSaveSession(fo, "google.com");
                     toast("Bem-vindo de volta!");
                     closeLoginModal();
                     firebaseSyncNow(true);
-                } else toast(firebaseError(fr));
+                } else {
+                    android.util.Log.w("LilHub", "login Google "
+                        + "no Firebase: " + firebaseErrorCode(fr));
+                    loginError(firebaseError(fr));
+                }
             } catch (Exception e) {
-                toast("Não consegui entrar com Google. Confira a internet e tente de novo.");
+                loginError("Não consegui entrar com Google. "
+                    + "Confira a internet e tente de novo.");
             }
             refreshSettings();
         }});
@@ -3119,7 +5932,77 @@ class HubFeatures {
     // codigo e sem segredo: o id_token vem direto pro Firebase
     // com o Client ID Web publico, entao o celular nao depende
     // do servidor de login. TV nao tem seletor: segue QR/broker.
+    // Traduz a falha do seletor do Google pra linguagem simples
+    // e registra tipo + mensagem no log (sem valor de config):
+    // sem isso, recusar por pacote/assinatura nao registrados
+    // no console (erro 28444) virava um generico sem pista.
+    String googleNativeErrorMessage(
+            androidx.credentials.exceptions.GetCredentialException e) {
+        String type = e.getClass().getSimpleName();
+        String msg = e.getMessage() == null ? "" : e.getMessage();
+        if (msg.length() > 240) msg = msg.substring(0, 240);
+        android.util.Log.w("LilHub", "login Google nativo falhou: "
+            + type + " " + msg);
+        if (e instanceof androidx.credentials.exceptions
+                .GetCredentialCancellationException)
+            return "Entrada com Google cancelada.";
+        if (e instanceof androidx.credentials.exceptions
+                .NoCredentialException)
+            return "Não achei uma conta Google pronta neste "
+                + "aparelho. Confira se sua conta Google está "
+                + "no celular ou entre com e-mail.";
+        if (e instanceof androidx.credentials.exceptions
+                .GetCredentialUnsupportedException)
+            return "Este aparelho não abre a lista de contas "
+                + "do Google. Entre com e-mail ou como convidado.";
+        if (e instanceof androidx.credentials.exceptions
+                .GetCredentialInterruptedException)
+            return "A entrada foi interrompida. "
+                + "Toque em Continuar com Google de novo.";
+        if (msg.contains("28444") || msg.contains("Developer console")
+                || e instanceof androidx.credentials.exceptions
+                    .GetCredentialProviderConfigurationException)
+            return "O Google recusou a entrada neste aparelho. "
+                + "Entre com e-mail ou como convidado por enquanto.";
+        if (msg.contains("12500") || msg.toLowerCase(Locale.ROOT)
+                .contains("network"))
+            return "Não consegui falar com o Google. "
+                + "Confira a internet e tente de novo.";
+        // Codigo numerico do Google, quando vem, ajuda a
+        // diagnosticar sem transformar a tela em termo tecnico.
+        java.util.regex.Matcher m = java.util.regex.Pattern
+            .compile("\\[(\\d{4,6})\\]").matcher(msg);
+        return "Não consegui abrir as contas do Google. "
+            + "Tente de novo ou entre com e-mail."
+            + (m.find() ? " (código " + m.group(1) + ")" : "");
+    }
     void firebaseGoogleNativeAuth(final String webClientId) {
+        firebaseGoogleNativeAuth(webClientId, null, ++loginAttempt);
+    }
+    void firebaseGoogleNativeAuth(final String webClientId,
+            final Runnable fallback, final int attempt) {
+        if (googleBusy) return;
+        googleAttempt = attempt;
+        setGoogleBusy(true);
+        loginInfo("Abrindo suas contas do Google…");
+        // Vigia: se o sistema nunca responder (provedor travado),
+        // o botao destrava e a tela avisa -- nunca fica mudo.
+        // Na TV o vigia e curto e cai pro fallback (QR/codigo);
+        // resposta atrasada de verdade ainda entra, se a pessoa
+        // nao tiver voltado pra tela de login no caminho.
+        final long watchdogMs = a.PHONE ? 120000 : 30000;
+        a.ui.postDelayed(new Runnable() { public void run() {
+            if (googleBusy && googleAttempt == attempt
+                    && attempt == loginAttempt) {
+                android.util.Log.w("LilHub",
+                    "login Google nativo sem resposta");
+                setGoogleBusy(false);
+                if (fallback != null) fallback.run();
+                else loginInfo("Se a lista de contas não abriu, "
+                    + "toque em Continuar com Google de novo ou "
+                    + "entre com e-mail.");
+            }
+        }}, watchdogMs);
         try {
             byte[] nonceBytes = new byte[16];
             new SecureRandom().nextBytes(nonceBytes);
@@ -3129,6 +6012,8 @@ class HubFeatures {
                 .GetGoogleIdOption option =
                 new com.google.android.libraries.identity.googleid
                     .GetGoogleIdOption.Builder()
+                    // false = mostrar todas as contas do aparelho
+                    // (botao de entrar), nao so as ja autorizadas.
                     .setFilterByAuthorizedAccounts(false)
                     .setServerClientId(webClientId)
                     .setAutoSelectEnabled(false)
@@ -3151,6 +6036,8 @@ class HubFeatures {
                     androidx.credentials.exceptions.GetCredentialException>() {
                     public void onResult(
                             androidx.credentials.GetCredentialResponse res) {
+                        setGoogleBusy(false);
+                        if (attempt != loginAttempt) return;
                         try {
                             androidx.credentials.Credential cred =
                                 res.getCredential();
@@ -3167,55 +6054,129 @@ class HubFeatures {
                                         .createFrom(cred.getData());
                                 String token = g.getIdToken();
                                 if (token == null || token.isEmpty()) {
-                                    toast("Não consegui entrar com Google. Tente de novo.");
+                                    android.util.Log.w("LilHub",
+                                        "login Google: token vazio");
+                                    loginError("Não consegui entrar "
+                                        + "com Google. Tente de novo "
+                                        + "ou entre com e-mail.");
                                     return;
                                 }
-                                toast("Entrando…");
-                                firebaseSignInWithGoogleIdToken(token);
+                                loginInfo("Entrando…");
+                                firebaseSignInWithGoogleIdToken(
+                                    token, attempt);
                             } else {
-                                toast("Não consegui entrar com Google. Tente de novo.");
+                                android.util.Log.w("LilHub",
+                                    "login Google: tipo inesperado "
+                                    + cred.getType());
+                                loginError("Não consegui entrar com "
+                                    + "Google. Tente de novo ou "
+                                    + "entre com e-mail.");
                             }
                         } catch (Throwable e) {
-                            toast("Não consegui entrar com Google. Tente de novo.");
+                            android.util.Log.w("LilHub",
+                                "login Google: falha ao ler conta", e);
+                            loginError("Não consegui entrar com "
+                                + "Google. Tente de novo ou entre "
+                                + "com e-mail.");
                         }
                     }
                     public void onError(androidx.credentials.exceptions
                             .GetCredentialException e) {
-                        if (e instanceof androidx.credentials.exceptions
-                                .GetCredentialCancellationException) {
-                            toast("Login cancelado.");
-                        } else if (e instanceof androidx.credentials
-                                .exceptions.NoCredentialException) {
-                            toast("Nenhuma conta Google neste aparelho. "
-                                + "Use e-mail ou entre como convidado.");
+                        setGoogleBusy(false);
+                        if (attempt != loginAttempt) return;
+                        boolean cancelled = e instanceof
+                            androidx.credentials.exceptions
+                            .GetCredentialCancellationException;
+                        String msg = googleNativeErrorMessage(e);
+                        // TV sem seletor/conta/provedor: fallback
+                        // QR/codigo em vez de beco sem saida.
+                        // Cancelamento da pessoa nao forca QR.
+                        if (fallback != null && !cancelled) {
+                            loginInfo(msg);
+                            fallback.run();
                         } else {
-                            toast("Não consegui abrir as contas do Google. "
-                                + "Confira a internet ou use e-mail/convidado.");
+                            loginError(msg);
                         }
                     }
                 });
         } catch (Throwable e) {
-            toast("Não consegui abrir as contas do Google. "
-                + "Use e-mail ou entre como convidado.");
+            setGoogleBusy(false);
+            android.util.Log.w("LilHub",
+                "login Google: falha ao abrir seletor", e);
+            if (fallback != null && attempt == loginAttempt)
+                fallback.run();
+            else
+                loginError("Não consegui abrir as contas do "
+                    + "Google. Entre com e-mail ou como convidado.");
         }
     }
+    // Fallback da TV quando nao ha Credential Manager: broker
+    // (codigo google.com/device + QR) se configurado; senao o
+    // QR de entrar pelo celular, que ja existe e funciona no
+    // D-pad (Cancelar focavel, Voltar volta pro login).
+    void googleTvFallback(final int attempt) {
+        if (attempt != loginAttempt) return;
+        String broker = fbCfg("fb_google_broker_url");
+        // Diagnostico sem valor de config: QR do celular aqui
+        // significa seletor nativo indisponivel/falho NESTE
+        // aparelho (tipo ja logado) + broker ausente.
+        android.util.Log.w("LilHub", "login Google TV: "
+            + "fallback broker="
+            + (GoogleFlow.brokerOk(broker) ? "configurado"
+                : "ausente"));
+        if (GoogleFlow.afterNativeError(false,
+                GoogleFlow.brokerOk(broker)) == GoogleFlow.BROKER) {
+            googleBrokerAuth(broker, attempt);
+            return;
+        }
+        toast("Neste aparelho o Google não abriu a lista de "
+            + "contas. Entre pelo celular pelo código da tela.");
+        startQrLogin();
+    }
     void firebaseGoogleAuth() {
-        if (!firebaseConfigured()) { toast("O login ainda não está liberado nesta versão."); return; }
+        if (!firebaseConfigured()) {
+            loginError("O login ainda não está liberado nesta versão.");
+            return;
+        }
         // Apaga qualquer copia antiga do segredo que tenha ficado
         // nas preferencias de versoes anteriores.
         a.prefs.edit().remove("fb_google_client_secret").apply();
+        final int attempt = ++loginAttempt;
+        String webClientId = fbCfg("fb_google_web_client_id");
+        boolean webIdOk = GoogleFlow.webClientIdOk(webClientId);
+        int flow = GoogleFlow.initial(a.PHONE, webIdOk,
+            GoogleFlow.brokerOk(fbCfg("fb_google_broker_url")));
         if (a.PHONE) {
-            String webClientId = fbCfg("fb_google_web_client_id");
-            if (!webClientId.isEmpty()) {
-                firebaseGoogleNativeAuth(webClientId);
-                return;
+            // Celular e seletor nativo, sem cair no fluxo de
+            // codigo da TV em silencio: config ausente ou fora
+            // do formato avisa na tela e no log (sem o valor).
+            if (webIdOk) {
+                firebaseGoogleNativeAuth(webClientId, null, attempt);
+            } else {
+                android.util.Log.w("LilHub", "login Google: "
+                    + "googleWebClientId ausente ou invalido "
+                    + "nesta build");
+                loginError("Entrar com Google ainda não está "
+                    + "liberado nesta versão. Entre com e-mail "
+                    + "ou como convidado.");
             }
-        }
-        final String broker = fbCfg("fb_google_broker_url");
-        if (broker.isEmpty() || !broker.startsWith("https://")) {
-            toast("Entrar com Google está em manutenção. Use e-mail ou entre como convidado.");
             return;
         }
+        // TV/projetor (HY320 inclusive): Credential Manager
+        // onde houver; sem seletor/conta, fallback QR/codigo.
+        if (flow == GoogleFlow.NATIVE) {
+            firebaseGoogleNativeAuth(webClientId,
+                new Runnable() { public void run() {
+                    googleTvFallback(attempt);
+                }}, attempt);
+        } else {
+            android.util.Log.w("LilHub", "login Google: "
+                + "googleWebClientId ausente ou invalido "
+                + "nesta build; usando fallback da TV");
+            googleTvFallback(attempt);
+        }
+    }
+    void googleBrokerAuth(final String broker, final int attempt) {
         final String base = broker.endsWith("/")
             ? broker.substring(0, broker.length() - 1) : broker;
         googleAuthCancel = false;
@@ -3250,7 +6211,10 @@ class HubFeatures {
                 while (System.currentTimeMillis() < deadline) {
                     for (int i = 0; i < interval && !googleAuthCancel; i++)
                         Thread.sleep(1000L);
-                    if (googleAuthCancel) return;
+                    // Voltar fechou o QR: nao entra atrasado.
+                    if (googleAuthCancel || attempt != loginAttempt
+                            || !"googleQr".equals(a.overlayKind))
+                        return;
                     JSONObject poll = new JSONObject();
                     poll.put("session", session);
                     Resp tr = http(base + "/device/poll", "POST",
@@ -3270,6 +6234,8 @@ class HubFeatures {
                             + "accounts:signInWithIdp?key=" + a.enc(fbCfg("fb_api_key")),
                             "POST", body.toString(), "application/json", null);
                         JSONObject fo = new JSONObject(fr.body);
+                        if (attempt != loginAttempt
+                                || googleAuthCancel) return;
                         if (fr.code == 200 && !fo.optString("idToken").isEmpty()) {
                             firebaseSaveSession(fo, "google.com");
                             toast("Bem-vindo de volta!");
@@ -3302,6 +6268,7 @@ class HubFeatures {
         }});
     }
     String firebaseIdToken() {
+        final String uidAtStart = currentUid();
         String token = fbDecrypt(a.prefs.getString("fb_id_token_enc", ""));
         if (!token.isEmpty()
                 && System.currentTimeMillis() < a.prefs.getLong("fb_token_expires_at", 0))
@@ -3317,19 +6284,20 @@ class HubFeatures {
         try {
             JSONObject o = new JSONObject(r.body);
             if (r.code == 200 && !o.optString("id_token").isEmpty()) {
+                if (!uidAtStart.equals(currentUid())) return "";
                 firebaseSaveSession(o, "");
                 return o.optString("id_token");
             }
         } catch (Exception ignored) {}
         if (r.code == 400 || r.code == 401) {
             // Sessao revogada/expirada de verdade (o servidor
-            // recusou, nao e falta de rede): limpa a sessao e
-            // volta pra tela de entrar, com aviso claro.
+            // recusou, nao e falta de rede): guarda os dados
+            // no cofre da conta, limpa a tela ativa e volta
+            // pra tela de entrar -- convidado/outra conta nao
+            // herdam nada desta conta.
             android.util.Log.w("LilHub", "sessao recusada code=" + r.code);
-            a.prefs.edit().remove("fb_uid")
-                .remove("fb_id_token_enc")
-                .remove("fb_refresh_token_enc")
-                .remove("fb_token_expires_at").apply();
+            if (uidAtStart.equals(currentUid()))
+                transitionToOwner("", false);
             a.ui.post(new Runnable() { public void run() {
                 if (showLoginGate())
                     toast("Sua sessão venceu. Precisa de internet "
@@ -3379,11 +6347,15 @@ class HubFeatures {
             if (onFail != null) a.ui.post(onFail);
             return;
         }
+        final long gen = accountGeneration;
+        final String uid = currentUid();
         synchronized (this) {
             if (fbSyncing) {
                 if (fbSyncPending == null) fbSyncPending = new SyncReq();
                 fbSyncPending.announce |= announce;
                 fbSyncPending.localWins |= localWins;
+                fbSyncPending.gen = gen;
+                fbSyncPending.uid = uid;
                 if (onOk != null) fbSyncPending.onOk.add(onOk);
                 if (onFail != null) fbSyncPending.onFail.add(onFail);
                 return;
@@ -3393,16 +6365,22 @@ class HubFeatures {
         if (announce) toast("Atualizando suas coisas…");
         a.net.execute(new Runnable() { public void run() {
             boolean ok = false;
-            try { ok = firebaseSyncBody(announce, localWins); }
-            catch (Exception ignored) {}
+            try {
+                ok = firebaseSyncBody(announce, localWins, gen, uid);
+            } catch (Exception ignored) {}
+            boolean current = stillCurrent(gen, uid);
+            // Tempo A: sync concluido de verdade = preparo
+            // confirmado pela conta (nao basta ter logado).
+            if (ok && current && firebaseLogged())
+                markGuestMigrationReady("conta");
             final Runnable cb = ok ? onOk : onFail;
-            if (cb != null) a.ui.post(cb);
+            if (cb != null && current) a.ui.post(cb);
             SyncReq next;
             synchronized (HubFeatures.this) {
                 next = fbSyncPending; fbSyncPending = null;
                 fbSyncing = false;
             }
-            if (next != null) {
+            if (next != null && stillCurrent(next.gen, next.uid)) {
                 final java.util.List<Runnable> oks = next.onOk;
                 final java.util.List<Runnable> fails = next.onFail;
                 firebaseSyncInternal(next.announce, next.localWins,
@@ -3413,9 +6391,12 @@ class HubFeatures {
             }
         }});
     }
-    boolean firebaseSyncBody(final boolean announce, final boolean localWins) {
+    boolean firebaseSyncBody(final boolean announce,
+            final boolean localWins, final long gen,
+            final String uid) {
             boolean success = false;
             try {
+                if (!stillCurrent(gen, uid)) return false;
                 String token = firebaseIdToken();
                 if (token.isEmpty()) {
                     long nowMs = System.currentTimeMillis();
@@ -3425,7 +6406,7 @@ class HubFeatures {
                     }
                     refreshSettings(); return false;
                 }
-                String uid = a.prefs.getString("fb_uid", "");
+                if (!stillCurrent(gen, uid)) return false;
                 String base = "users/" + a.enc(uid);
                 // Snapshot local ANTES de baixar: alteracao feita
                 // durante o download nao entra neste merge nem e
@@ -3482,11 +6463,15 @@ class HubFeatures {
                             "sync reparando generation com merge local");
                     }
                 }
+                if (!stillCurrent(gen, uid)) return false;
                 final JSONObject merged = remoteData == null ? local
                     : mergeData(local, remoteData,
                         !localWins && remoteAt > localAt);
                 if (!localWins)
                     a.ui.post(new Runnable() { public void run() {
+                        // Resposta atrasada nao aplica dado da
+                        // conta anterior na identidade nova.
+                        if (!stillCurrent(gen, uid)) return;
                         JSONObject nowLocal = exportAccountData();
                         applyData(mergeData(nowLocal, merged, false), false);
                     }});
@@ -3497,6 +6482,7 @@ class HubFeatures {
                 String generation = Long.toHexString(System.currentTimeMillis())
                     + Long.toHexString(new SecureRandom().nextLong());
                 for (int i = 0; i < chunks; i++) {
+                    if (!stillCurrent(gen, uid)) return false;
                     int from = i * chunkSize;
                     int to = Math.min(json.length(), from + chunkSize);
                     JSONObject fields = new JSONObject();
@@ -3526,10 +6512,12 @@ class HubFeatures {
                     "PATCH", metaDoc.toString(), "application/json", bearer(token));
                 if (mr.code == 200) {
                     success = true;
-                    a.prefs.edit().putLong("fb_sync_updated_at", now).apply();
-                    if (a.prefs.getLong("fb_data_changed_at", 0) > syncStartAt
-                            && a.prefs.getBoolean("fb_sync_auto", true))
-                        syncPendingAt = System.currentTimeMillis() + 3000;
+                    if (stillCurrent(gen, uid)) {
+                        a.prefs.edit().putLong("fb_sync_updated_at", now).apply();
+                        if (a.prefs.getLong("fb_data_changed_at", 0) > syncStartAt
+                                && a.prefs.getBoolean("fb_sync_auto", true))
+                            syncPendingAt = System.currentTimeMillis() + 3000;
+                    }
           if (announce) toast("Tudo atualizado");
                 } else if (announce) {
                     toast("Não consegui concluir agora. Tente de novo.");
@@ -3554,8 +6542,13 @@ class HubFeatures {
             return;
         }
         toast("Guardando suas coisas na conta…");
+        final long gen = accountGeneration;
+        final String uid = currentUid();
         firebaseSyncInternal(false, true, new Runnable() {
             public void run() {
+                // Trocaram de conta no caminho: nao limpa a
+                // identidade nova por causa do logout antigo.
+                if (!stillCurrent(gen, uid)) return;
                 clearAccountFromDevice();
                 if (announce)
                     toast("Você saiu. Suas coisas ficaram guardadas na conta.");
@@ -3573,39 +6566,14 @@ class HubFeatures {
         });
     }
     void clearAccountFromDevice() {
-        // Fica so o que e do aparelho/uso sem conta; addons,
-        // configuracoes, curtidas, playlists, perfis, historico
-        // e progressos saem. Downloads offline tambem.
-        Set<String> keep = new HashSet<>();
-        String[] ks = {"fb_login_opens", "fb_login_reminder_at",
-            "fb_login_reminder_off", "fb_sync_auto", "pluto_client_id",
-            "sc_client_id", "proxy_fail_at", "proxy_ok_at",
-            "epg_cache_at", "pluto_dead_cleaned_v280",
-            "guest_id"};
-        for (String k : ks) keep.add(k);
-        // Sem carimbar lilhub_key_at nem agendar sync com as
-        // remocoes do logout (senao os timestamps da conta
-        // ressuscitavam no aparelho limpo).
-        applyingRemote = true;
-        try {
-            SharedPreferences.Editor ed = a.prefs.edit();
-            for (String k : new ArrayList<>(a.prefs.getAll().keySet()))
-                if (!keep.contains(k)) ed.remove(k);
-            ed.apply();
-            keyAtCache = null;
-            a.taste = new Taste(a.prefs);
-        } finally { applyingRemote = false; }
+        // Sai da identidade: dados vao pro cofre dela (a nuvem
+        // ja foi guardada no logout), tela ativa fica zerada,
+        // fica so o que e do aparelho (Tempo A inclusive).
+        // Downloads offline saem, como sempre.
+        transitionToOwner("", false);
         try {
             if (a.player != null) { a.player.stop(); a.player.clearMediaItems(); }
         } catch (Exception ignored) {}
-        a.queue.clear(); a.qIndex = -1; a.setNowKind(""); a.nowItem = null;
-        a.likedIdCache = null;
-        a.tvAll = null;
-        // Caches em memoria com dado da conta nao sobrevivem
-        // ao logout (capa/avatar/fonte/clipe/busca).
-        try { a.clearAccountCaches(); } catch (Exception ignored) {}
-        lastKnownLists.clear();
-        epgProgrammes = null; epgChannelNames = null;
         deleteDir(new File(a.getExternalFilesDir(null), "filmes"));
         deleteDir(new File(a.getExternalFilesDir(null), "musicas"));
     }
@@ -3824,6 +6792,8 @@ class HubFeatures {
             toast("Configure o IP do projetor e o código de pareamento."); return;
         }
         toast("Sincronizando com o projetor…");
+        final long gen = accountGeneration;
+        final String uid = currentUid();
         a.net.execute(new Runnable() { public void run() {
             Resp g = http(base + "/sync?code=" + code, "GET", null, null, null);
             if (g.code != 200) {
@@ -3836,7 +6806,10 @@ class HubFeatures {
                 JSONObject merged = mergeData(exportData(false),
                     remote.optJSONObject("data"), true);
                 final JSONObject fMerged = merged;
-                a.ui.post(new Runnable() { public void run() { applyData(fMerged, false, APPLY_SERVER); }});
+                a.ui.post(new Runnable() { public void run() {
+                    if (stillCurrent(gen, uid))
+                        applyData(fMerged, false, APPLY_SERVER);
+                }});
                 JSONObject put = new JSONObject(); put.put("data", merged);
                 Resp p = http(base + "/sync?code=" + code, "POST",
                     put.toString(), "application/json", null);
@@ -4038,6 +7011,8 @@ class HubFeatures {
     }
     void importSpotifyLibrary() {
         toast("Importando biblioteca do Spotify…");
+        final long gen = accountGeneration;
+        final String uid = currentUid();
         a.net.execute(new Runnable() { public void run() {
             String token = spotifyToken();
             if (token.isEmpty()) { toast("Conecte o Spotify primeiro."); return; }
@@ -4064,7 +7039,9 @@ class HubFeatures {
                 if (!liked.isEmpty()) {
                     final List<String[]> fLiked = liked;
                     a.ui.post(new Runnable() { public void run() {
-                        a.matchAndSavePlaylist("Spotify · Curtidas", fLiked);
+                        if (stillCurrent(gen, uid))
+                            a.matchAndSavePlaylist("Spotify · Curtidas",
+                                tracksOf(fLiked), "Spotify", 0);
                     }});
                     imported++;
                 }
@@ -4101,7 +7078,9 @@ class HubFeatures {
                             final String fName = pname;
                             final List<String[]> fPairs = pairs;
                             a.ui.post(new Runnable() { public void run() {
-                                a.matchAndSavePlaylist(fName, fPairs);
+                                if (stillCurrent(gen, uid))
+                                    a.matchAndSavePlaylist(fName,
+                                    tracksOf(fPairs), "Spotify", 0);
                             }});
                             imported++;
                         }
@@ -4113,6 +7092,14 @@ class HubFeatures {
             } catch (Exception e) { toast("Importação do Spotify falhou."); }
             refreshSettings();
         }});
+    }
+    List<Bloco4Core.Track> tracksOf(List<String[]> pairs) {
+        List<Bloco4Core.Track> out = new ArrayList<>();
+        if (pairs != null) for (String[] pr : pairs)
+            out.add(new Bloco4Core.Track(
+                pr != null && pr.length > 0 ? pr[0] : "",
+                pr != null && pr.length > 1 ? pr[1] : "", ""));
+        return out;
     }
     String[] spotifyPair(JSONObject tr) {
         String artist = "";
@@ -4218,6 +7205,8 @@ class HubFeatures {
     }
     void importYoutubeLibrary() {
         toast("Importando biblioteca do YouTube…");
+        final long gen = accountGeneration;
+        final String uid = currentUid();
         a.net.execute(new Runnable() { public void run() {
             String token = youtubeToken();
             if (token.isEmpty()) { toast("Conecte o YouTube primeiro."); return; }
@@ -4230,7 +7219,9 @@ class HubFeatures {
                 if (!liked.isEmpty()) {
                     final List<MainActivity.Song> f = liked;
                     a.ui.post(new Runnable() { public void run() {
-                        a.saveImported("YouTube · Curtidos", f);
+                        if (stillCurrent(gen, uid))
+                            a.saveImported("YouTube · Curtidos", f,
+                                "YouTube", 0, 0, 0);
                     }});
                     imported++;
                 }
@@ -4251,7 +7242,9 @@ class HubFeatures {
                             final String fName = pname;
                             final List<MainActivity.Song> fSongs = songs;
                             a.ui.post(new Runnable() { public void run() {
-                                a.saveImported(fName, fSongs);
+                                if (stillCurrent(gen, uid))
+                                    a.saveImported(fName, fSongs,
+                                    "YouTube", 0, 0, 0);
                             }});
                             imported++;
                         }
@@ -4511,6 +7504,12 @@ class HubFeatures {
             o.put("image", image == null ? "" : image);
             o.put("state", state); o.put("pct", pct); o.put("size", size);
             o.put("at", System.currentTimeMillis());
+            o.put("profile", a.profilePart());
+            if (a.cineItem != null
+                    && title.startsWith(a.cineItem.title)) {
+                o.put("genres", a.nz(a.cineItem.extra));
+                o.put("ageRating", a.nz(a.cineItem.ageRating));
+            }
             kept.put(o); saveMovieIndex(kept);
         } catch (Exception ignored) {}
     }
@@ -4563,6 +7562,11 @@ class HubFeatures {
                         + nz(c.origin) + " bytes=" + done);
                     downloadingMovies.remove(title);
                     a.showDownloadDone(title, true);
+                    refreshSettings();
+                    return;
+                } catch (DownloadPaused paused) {
+                    downloadingMovies.remove(title);
+                    toast("Download pausado: " + title);
                     refreshSettings();
                     return;
                 } catch (Exception e) {
@@ -4674,6 +7678,16 @@ class HubFeatures {
             byte[] buf = new byte[131072]; int n; long done = 0; int lastPct = -1;
             boolean sniffed = false;
             while ((n = in.read(buf)) > 0) {
+                if (a.downloadPauseRequested(
+                        Bloco3Core.DL_MOVIE, title, title)) {
+                    a.pausedDownloadIds.remove(
+                        Bloco3Core.DL_MOVIE + "|" + title);
+                    saveMovieProgress(title, "", image,
+                        "paused",
+                        total > 0 ? (int) (done * 100 / total)
+                            : 0, done);
+                    throw new DownloadPaused();
+                }
                 if (!sniffed) {
                     sniffed = true;
                     String head = new String(buf, 0, Math.min(n, 64),
@@ -4717,6 +7731,12 @@ class HubFeatures {
             o.put("image", image == null ? "" : image);
             o.put("state", "done"); o.put("pct", 100);
             o.put("size", done); o.put("at", System.currentTimeMillis());
+            o.put("profile", a.profilePart());
+            if (a.cineItem != null
+                    && title.startsWith(a.cineItem.title)) {
+                o.put("genres", a.nz(a.cineItem.extra));
+                o.put("ageRating", a.nz(a.cineItem.ageRating));
+            }
             kept.put(o);
             saveMovieIndex(kept);
             return done;
@@ -4763,36 +7783,278 @@ class HubFeatures {
     }
 
     // ---------- backup exportar / importar (SAF) ----------
+    // Tempo A: consentimento explicito sobre addons/tokens.
+    // Padrao honesto: sem addons, sem links pessoais, sem
+    // tokens. Com: dito antes. O arquivo sai sempre cifrado
+    // com senha escolhida na hora (BackupCryptoCore); senha
+    // perdida = backup irrecuperavel, dito antes tambem.
+    // Importacao aceita o cifrado (pede a senha) e continua
+    // aceitando o backup antigo legivel v1/v2.
+    Boolean pendingExportSecrets = null;
+    char[] pendingExportPassword = null;
+    void clearPendingExport() {
+        pendingExportSecrets = null;
+        BackupCryptoCore.wipe(pendingExportPassword);
+        pendingExportPassword = null;
+    }
     void exportBackup() {
-        // Aviso ANTES de exportar com segredos: o arquivo vira
-        // a chave das contas da pessoa.
-        if (a.prefs.getBoolean("backup_include_secrets", false)) {
-            new AlertDialog.Builder(a,
-                    android.R.style.Theme_Material_Dialog_Alert)
-                .setTitle("Backup com tokens?")
-                .setMessage("Este arquivo vai conter seus tokens "
-                    + "(Real-Debrid, Jellyfin, Plex) e links de "
-                    + "addon em texto legível. Quem tiver o arquivo "
-                    + "usa suas contas. Guarde em lugar seguro e "
-                    + "não envie para ninguém.")
-                .setPositiveButton("Exportar assim mesmo",
-                    new DialogInterface.OnClickListener() {
-                        public void onClick(DialogInterface d, int w) {
-                            exportBackupNow();
-                        } })
-                .setNegativeButton("Cancelar", null).show();
-            return;
+        int addons = jsonArrayLen("addons_v2");
+        String msg = "O backup guarda perfis, curtidas, "
+            + "playlists, continuar assistindo e ajustes, num "
+            + "arquivo cifrado com uma senha que você escolhe "
+            + "na próxima tela.\n\n"
+            + "Sem addons e tokens: addons, links pessoais e "
+            + "tokens NÃO vão no arquivo e não voltam na "
+            + "importação.\n\n"
+            + "Com addons e tokens: vão cifrados dentro do "
+            + "arquivo"
+            + (addons > 0 ? " (" + addons + " addon(s))" : "")
+            + ". Quem tiver o arquivo E a senha usa suas "
+            + "contas. Guarde os dois em lugar seguro e não "
+            + "envie para ninguém.\n\n"
+            + "Se esquecer a senha, o backup não abre: ninguém "
+            + "consegue recuperar, nem o Lil Hub.\n\n"
+            + "Downloads offline não vão em nenhum dos dois.";
+        new AlertDialog.Builder(a,
+                android.R.style.Theme_Material_Dialog_Alert)
+            .setTitle("Guardar backup")
+            .setMessage(msg)
+            .setPositiveButton("Sem addons e tokens",
+                new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        askExportBackupPassword(false);
+                    } })
+            .setNeutralButton("Com addons e tokens",
+                new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        askExportBackupPassword(true);
+                    } })
+            .setNegativeButton("Cancelar", null).show();
+    }
+    // Campo de senha do backup: mascarado, foco alcancavel por
+    // toque e por D-pad (a ordem de foco e ligada na mao nos
+    // dialogos, campo -> campo -> botao).
+    EditText backupPasswordField(String hint) {
+        EditText et = new EditText(a);
+        et.setHint(hint);
+        et.setInputType(InputType.TYPE_CLASS_TEXT
+            | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        et.setTransformationMethod(
+            PasswordTransformationMethod.getInstance());
+        et.setSingleLine(true);
+        et.setFocusable(true);
+        et.setFocusableInTouchMode(true);
+        et.setAutofillHints(View.AUTOFILL_HINT_PASSWORD);
+        return et;
+    }
+    LinearLayout backupPasswordBox(EditText first,
+            EditText second) {
+        LinearLayout box = new LinearLayout(a);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int pad = (int) (24 * a.getResources()
+            .getDisplayMetrics().density);
+        box.setPadding(pad, pad / 2, pad, 0);
+        box.addView(first, new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT));
+        if (second != null) {
+            LinearLayout.LayoutParams lp =
+                new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT);
+            lp.topMargin = pad / 2;
+            box.addView(second, lp);
         }
-        exportBackupNow();
+        return box;
+    }
+    char[] fieldChars(EditText et) {
+        int len = et.getText().length();
+        char[] out = new char[len];
+        et.getText().getChars(0, len, out, 0);
+        return out;
+    }
+    // Senha da exportacao: minimo do BackupCryptoCore e
+    // confirmacao igual. Erro nao fecha o dialogo (o botao e
+    // religado depois do show) e nao guarda senha nenhuma.
+    void askExportBackupPassword(final boolean secrets) {
+        final EditText passEt = backupPasswordField(
+            "Senha do backup (mínimo "
+                + BackupCryptoCore.MIN_PASSWORD + " caracteres)");
+        final EditText againEt = backupPasswordField(
+            "Repita a senha");
+        passEt.setId(View.generateViewId());
+        againEt.setId(View.generateViewId());
+        passEt.setNextFocusDownId(againEt.getId());
+        againEt.setNextFocusDownId(android.R.id.button1);
+        passEt.setImeOptions(
+            android.view.inputmethod.EditorInfo.IME_ACTION_NEXT);
+        againEt.setImeOptions(
+            android.view.inputmethod.EditorInfo.IME_ACTION_DONE);
+        String msg = (secrets
+            ? "Este backup vai com addons e tokens cifrados. "
+                + "Quem tiver o arquivo e a senha usa suas "
+                + "contas.\n\n"
+            : "")
+            + "Guarde a senha em lugar seguro: sem ela o "
+            + "backup não abre e ninguém consegue recuperar.";
+        final AlertDialog dlg = new AlertDialog.Builder(a,
+                android.R.style.Theme_Material_Dialog_Alert)
+            .setTitle("Senha do backup")
+            .setMessage(msg)
+            .setView(backupPasswordBox(passEt, againEt))
+            .setPositiveButton("Continuar", null)
+            .setNegativeButton("Cancelar",
+                new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        clearPendingExport();
+                    } })
+            .create();
+        dlg.setOnCancelListener(
+            new DialogInterface.OnCancelListener() {
+                public void onCancel(DialogInterface d) {
+                    clearPendingExport();
+                } });
+        dlg.show();
+        final View.OnClickListener confirm =
+            new View.OnClickListener() {
+                public void onClick(View v) {
+                    char[] pass = fieldChars(passEt);
+                    char[] again = fieldChars(againEt);
+                    try {
+                        if (pass.length
+                                < BackupCryptoCore.MIN_PASSWORD) {
+                            toast("Senha precisa de pelo menos "
+                                + BackupCryptoCore.MIN_PASSWORD
+                                + " caracteres.");
+                            passEt.requestFocus();
+                            return;
+                        }
+                        if (!java.util.Arrays.equals(pass, again)) {
+                            toast("As senhas não são iguais. "
+                                + "Confira e tente de novo.");
+                            againEt.setText("");
+                            againEt.requestFocus();
+                            return;
+                        }
+                        clearPendingExport();
+                        pendingExportSecrets =
+                            Boolean.valueOf(secrets);
+                        pendingExportPassword =
+                            java.util.Arrays.copyOf(pass,
+                                pass.length);
+                    } finally {
+                        BackupCryptoCore.wipe(pass);
+                        BackupCryptoCore.wipe(again);
+                    }
+                    passEt.setText("");
+                    againEt.setText("");
+                    dlg.dismiss();
+                    exportBackupNow();
+                } };
+        dlg.getButton(DialogInterface.BUTTON_POSITIVE)
+            .setOnClickListener(confirm);
+        againEt.setOnEditorActionListener(
+            new TextView.OnEditorActionListener() {
+                public boolean onEditorAction(TextView v,
+                        int actionId, KeyEvent event) {
+                    if (actionId == android.view.inputmethod
+                            .EditorInfo.IME_ACTION_DONE) {
+                        confirm.onClick(v);
+                        return true;
+                    }
+                    return false;
+                } });
+        if (!a.PHONE) passEt.requestFocus();
     }
     void exportBackupNow() {
         try {
+            String name = "lilhub-backup-"
+                + new SimpleDateFormat("yyyy-MM-dd", Locale.US)
+                    .format(new java.util.Date()) + ".json";
             Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
             i.addCategory(Intent.CATEGORY_OPENABLE);
             i.setType("application/json");
-            i.putExtra(Intent.EXTRA_TITLE, "lilhub-backup.json");
+            i.putExtra(Intent.EXTRA_TITLE, name);
             a.startActivityForResult(i, REQ_EXPORT);
-        } catch (Exception e) { toast("Não consegui abrir o seletor de arquivos."); }
+        } catch (Exception e) {
+            clearPendingExport();
+            toast("Não consegui abrir o seletor de arquivos.");
+        }
+    }
+    // Senha da importacao cifrada. Erro de abertura (senha
+    // errada ou arquivo danificado, sem distinguir) volta para
+    // este dialogo com aviso generico; nada e aplicado antes
+    // de o envelope abrir e passar pela previa de sempre.
+    void askImportBackupPassword(final String text,
+            final boolean retry) {
+        final EditText passEt = backupPasswordField(
+            "Senha do backup");
+        passEt.setId(View.generateViewId());
+        passEt.setNextFocusDownId(android.R.id.button1);
+        passEt.setImeOptions(
+            android.view.inputmethod.EditorInfo.IME_ACTION_DONE);
+        final AlertDialog dlg = new AlertDialog.Builder(a,
+                android.R.style.Theme_Material_Dialog_Alert)
+            .setTitle("Backup cifrado")
+            .setMessage(retry
+                ? "Não consegui abrir este backup. Confira a "
+                    + "senha e tente de novo; se o arquivo "
+                    + "estiver danificado, ele não abre. Nada "
+                    + "foi importado."
+                : "Este backup está cifrado. Digite a senha "
+                    + "escolhida quando ele foi guardado.")
+            .setView(backupPasswordBox(passEt, null))
+            .setPositiveButton("Abrir backup", null)
+            .setNegativeButton("Cancelar", null)
+            .create();
+        dlg.show();
+        final View.OnClickListener open =
+            new View.OnClickListener() {
+                public void onClick(View v) {
+                    final char[] pass = fieldChars(passEt);
+                    if (pass.length == 0) {
+                        BackupCryptoCore.wipe(pass);
+                        toast("Digite a senha do backup.");
+                        passEt.requestFocus();
+                        return;
+                    }
+                    passEt.setText("");
+                    dlg.dismiss();
+                    toast("Abrindo backup…");
+                    a.net.execute(new Runnable() {
+                        public void run() {
+                            String inner;
+                            try {
+                                inner = BackupCryptoCore
+                                    .decrypt(text, pass);
+                            } finally {
+                                BackupCryptoCore.wipe(pass);
+                            }
+                            if (inner == null) {
+                                a.ui.post(new Runnable() {
+                                    public void run() {
+                                        askImportBackupPassword(
+                                            text, true);
+                                    } });
+                                return;
+                            }
+                            handleImportedBackupText(inner);
+                        } });
+                } };
+        dlg.getButton(DialogInterface.BUTTON_POSITIVE)
+            .setOnClickListener(open);
+        passEt.setOnEditorActionListener(
+            new TextView.OnEditorActionListener() {
+                public boolean onEditorAction(TextView v,
+                        int actionId, KeyEvent event) {
+                    if (actionId == android.view.inputmethod
+                            .EditorInfo.IME_ACTION_DONE) {
+                        open.onClick(v);
+                        return true;
+                    }
+                    return false;
+                } });
+        if (!a.PHONE) passEt.requestFocus();
     }
     void importBackup() {
         try {
@@ -4802,74 +8064,342 @@ class HubFeatures {
             a.startActivityForResult(i, REQ_IMPORT);
         } catch (Exception e) { toast("Não consegui abrir o seletor de arquivos."); }
     }
+    String displayName(Uri uri) {
+        Cursor c = null;
+        try {
+            c = a.getContentResolver().query(uri,
+                new String[]{OpenableColumns.DISPLAY_NAME},
+                null, null, null);
+            if (c != null && c.moveToFirst()) {
+                int idx = c.getColumnIndex(
+                    OpenableColumns.DISPLAY_NAME);
+                if (idx >= 0) return nz(c.getString(idx));
+            }
+        } catch (Exception ignored) {
+        } finally { if (c != null) c.close(); }
+        return "";
+    }
+    String readUriText(Uri uri, long maxBytes) throws Exception {
+        InputStream in = a.getContentResolver().openInputStream(uri);
+        if (in == null) throw new Exception("sem leitura");
+        try {
+            BufferedReader br = new BufferedReader(
+                new InputStreamReader(in, "UTF-8"));
+            StringBuilder sb = new StringBuilder();
+            char[] buf = new char[16384]; int n;
+            while ((n = br.read(buf)) > 0) {
+                if (sb.length() + n > maxBytes)
+                    throw new Exception("grande demais");
+                sb.append(buf, 0, n);
+            }
+            br.close();
+            return sb.toString();
+        } finally {
+            try { in.close(); } catch (Exception ignored) {}
+        }
+    }
+    String backupReportText(UpdateCore.BackupReport r) {
+        StringBuilder sb = new StringBuilder();
+        sb.append(r.applied).append(" item(ns) entram");
+        if (r.ignored() > 0) {
+            sb.append(", ").append(r.ignored())
+                .append(" ficam de fora");
+            java.util.List<String> parts = new ArrayList<>();
+            if (r.ignoredSecret > 0) parts.add(r.ignoredSecret
+                + " de addons/tokens sem permissão");
+            if (r.ignoredUnknown > 0) parts.add(r.ignoredUnknown
+                + " desconhecido(s)");
+            if (r.ignoredType > 0) parts.add(r.ignoredType
+                + " com formato errado");
+            if (r.ignoredTooBig > 0) parts.add(r.ignoredTooBig
+                + " grande(s) demais");
+            if (r.ignoredDevice > 0) parts.add(r.ignoredDevice
+                + " so do outro aparelho");
+            if (r.ignoredMalformed > 0) parts.add(
+                r.ignoredMalformed + " ilegível(is)");
+            sb.append(" (");
+            for (int i = 0; i < parts.size(); i++) {
+                if (i > 0) sb.append(", ");
+                sb.append(parts.get(i));
+            }
+            sb.append(")");
+        }
+        sb.append(".");
+        return sb.toString();
+    }
+    void applyImportedBackup(final JSONObject data,
+            final boolean withSecrets) {
+        // Zero itens uteis nunca substitui nada neste aparelho.
+        boolean effectiveSecrets = withSecrets
+            || a.prefs.getBoolean("backup_include_secrets", false);
+        if (previewImport(data, effectiveSecrets).applied == 0) {
+            toast("Nada foi importado: nenhum item do arquivo "
+                + "pode ser usado neste aparelho.");
+            return;
+        }
+        if (withSecrets)
+            a.prefs.edit().putBoolean(
+                "backup_include_secrets", true).apply();
+        UpdateCore.BackupReport report =
+            applyData(data, true, APPLY_IMPORT);
+        refreshSettings();
+        if (report.applied == 0) {
+            toast("Nada foi importado: nenhum item do arquivo "
+                + "pode ser usado neste aparelho.");
+            return;
+        }
+        new AlertDialog.Builder(a,
+                android.R.style.Theme_Material_Dialog_Alert)
+            .setTitle("Backup importado")
+            .setMessage(backupReportText(report)
+                + "\n\nConta e pareamento deste aparelho ficaram.")
+            .setPositiveButton("Fechar", null).show();
+    }
     boolean onActivityResult(int req, int result, Intent data) {
         if (req != REQ_EXPORT && req != REQ_IMPORT) return false;
         if (result != android.app.Activity.RESULT_OK || data == null
-                || data.getData() == null) return true;
+                || data.getData() == null) {
+            if (req == REQ_EXPORT) {
+                clearPendingExport();
+                toast("Backup não guardado: nada foi escolhido.");
+            }
+            return true;
+        }
         final Uri uri = data.getData();
         if (req == REQ_EXPORT) {
+            final boolean secrets = pendingExportSecrets != null
+                ? pendingExportSecrets.booleanValue()
+                : a.prefs.getBoolean("backup_include_secrets", false);
+            final char[] password = pendingExportPassword;
+            pendingExportSecrets = null;
+            pendingExportPassword = null;
+            if (password == null) {
+                toast("Backup não guardado: escolha a senha "
+                    + "de novo. Nada foi marcado como pronto.");
+                return true;
+            }
+            toast("Guardando backup cifrado…");
             a.net.execute(new Runnable() { public void run() {
                 try {
-                    boolean secrets = a.prefs.getBoolean("backup_include_secrets", false);
                     String json = exportBundle(secrets).toString(2);
-                    OutputStream os = a.getContentResolver().openOutputStream(uri, "wt");
-                    os.write(json.getBytes("UTF-8")); os.close();
-          toast("Backup exportado " + (secrets
-                        ? " (com tokens: guarde o arquivo com cuidado)" : ""));
-                } catch (Exception e) { toast("Exportar backup falhou."); }
+                    String envelope = BackupCryptoCore
+                        .encrypt(json, password);
+                    if (envelope == null)
+                        throw new Exception("cifra falhou");
+                    OutputStream os = a.getContentResolver()
+                        .openOutputStream(uri, "wt");
+                    if (os == null) throw new Exception("sem escrita");
+                    os.write(envelope.getBytes("UTF-8"));
+                    os.flush(); os.close();
+                    // Exportacao verificada quando o provedor
+                    // permite reler: reler, decifrar com a senha
+                    // escolhida e conferir o bundle de dentro.
+                    // Sem releitura, diz a verdade em vez de
+                    // fingir conferencia.
+                    boolean verified = false;
+                    String back = null;
+                    try {
+                        back = readUriText(uri, 32L * 1024 * 1024);
+                    } catch (Exception e) {
+                        back = null; // provedor nao deixou reler
+                    }
+                    if (back != null) {
+                        String inner = BackupCryptoCore
+                            .decrypt(back, password);
+                        UpdateCore.BackupInfo info = inner == null
+                            ? null
+                            : UpdateCore.parseBackup(inner);
+                        if (info == null || !info.valid) {
+                            toast("O arquivo guardado nao passou "
+                                + "na conferencia. Guarde de novo; "
+                                + "nada foi marcado como pronto.");
+                            return;
+                        }
+                        verified = info.checksumOk;
+                    }
+                    // Escrita cifrada fechada sem erro confirma o
+                    // preparo (Tempo A, como antes); conferencia
+                    // e bonus, nao condicao inventada.
+                    markGuestMigrationReady("backup");
+                    final String name = displayName(uri);
+                    final boolean wasVerified = verified;
+                    a.ui.post(new Runnable() { public void run() {
+                        String where = name.isEmpty() ? ""
+                            : " (" + name + ")";
+                        toast(wasVerified
+                            ? "Backup cifrado guardado e conferido"
+                                + where + ". Guarde a senha: sem "
+                                + "ela o backup não abre."
+                                + (secrets ? " Tem addons e "
+                                    + "tokens dentro." : "")
+                            : "Backup cifrado guardado" + where
+                                + ", mas não consegui reler para "
+                                + "conferir. Confira onde guardou "
+                                + "e guarde a senha.");
+                        refreshSettings();
+                    }});
+                } catch (Exception e) {
+                    toast("Guardar backup falhou. Nada foi marcado "
+                        + "como pronto.");
+                } finally {
+                    BackupCryptoCore.wipe(password);
+                }
             }});
         } else {
             a.net.execute(new Runnable() { public void run() {
                 try {
-                    InputStream in = a.getContentResolver().openInputStream(uri);
-                    BufferedReader br = new BufferedReader(
-                        new InputStreamReader(in, "UTF-8"));
-                    StringBuilder sb = new StringBuilder();
-                    char[] buf = new char[16384]; int n;
-                    while ((n = br.read(buf)) > 0) {
-                        if (sb.length() + n > 32 * 1024 * 1024)
-                            throw new Exception("backup grande demais");
-                        sb.append(buf, 0, n);
+                    final String text = readUriText(uri,
+                        32L * 1024 * 1024);
+                    if (BackupCryptoCore.isEncryptedBackup(text)) {
+                        a.ui.post(new Runnable() {
+                            public void run() {
+                                askImportBackupPassword(text, false);
+                            } });
+                        return;
                     }
-                    br.close();
-                    JSONObject root = new JSONObject(sb.toString());
-                    JSONObject dataObj = root.optJSONObject("data");
-                    if (dataObj == null) { toast("Arquivo não é um backup do Lil Hub."); return; }
-                    final JSONObject fData = dataObj;
-                    a.ui.post(new Runnable() { public void run() {
-                        new AlertDialog.Builder(a, android.R.style.Theme_Material_Dialog_Alert)
-                            .setTitle("Importar backup?")
-                            .setMessage("Substitui configurações, perfis, curtidas, "
-                                + "playlists e continuar pelos do arquivo. "
-                                + "Conta e pareamento deste aparelho ficam. "
-                                + (a.prefs.getBoolean(
-                                        "backup_include_secrets", false)
-                                    ? "Tokens do arquivo também entram "
-                                        + "(opção ligada nos Ajustes)."
-                                    : "Tokens do arquivo NÃO entram "
-                                        + "(ligue \"Incluir tokens no "
-                                        + "backup\" para importar)."))
-                            .setPositiveButton("Importar", new DialogInterface.OnClickListener() {
-                                public void onClick(DialogInterface d, int w) {
-                                    applyData(fData, true, APPLY_IMPORT);
-                  toast("Backup importado");
-                                    refreshSettings();
-                                }
-                            })
-                            .setNegativeButton("Cancelar", null).show();
-                    }});
-                } catch (Exception e) { toast("Importar backup falhou: arquivo inválido."); }
+                    // Legado legivel v1/v2: caminho de sempre.
+                    handleImportedBackupText(text);
+                } catch (Exception e) {
+                    toast("Importar backup falhou: arquivo inválido. "
+                        + "Nada foi alterado.");
+                }
             }});
         }
         return true;
     }
+    // Bundle legivel (legado v1/v2 ou ja decifrado do envelope):
+    // conferencia, previa e consentimento de sempre, com o
+    // isolamento de perfil/infantil do applyData. Roda em
+    // segundo plano e posta a previa na tela.
+    void handleImportedBackupText(final String text) {
+        try {
+            final UpdateCore.BackupInfo info =
+                UpdateCore.parseBackup(text);
+            if (!info.valid) {
+                toast("checksum".equals(info.error)
+                    ? "Este backup está danificado: a "
+                        + "conferência não bateu. Nada foi "
+                        + "importado."
+                    : "version".equals(info.error)
+                    ? "Este backup é de uma versão mais nova "
+                        + "do Lil Hub. Atualize o app antes "
+                        + "de importar."
+                    : "Arquivo não é um backup do Lil Hub. "
+                        + "Nada foi importado.");
+                return;
+            }
+            final JSONObject root = new JSONObject(text);
+            final JSONObject fData = root.optJSONObject("data");
+            if (fData == null) {
+                toast("Arquivo não é um backup do Lil Hub.");
+                return;
+            }
+            a.ui.post(new Runnable() { public void run() {
+                boolean toggle = a.prefs.getBoolean(
+                    "backup_include_secrets", false);
+                UpdateCore.BackupReport preview =
+                    previewImport(fData, toggle);
+                if (preview.applied == 0
+                        && !(info.includesSecrets && !toggle
+                            && previewImport(fData, true)
+                                .applied > 0)) {
+                    new AlertDialog.Builder(a,
+                        android.R.style
+                            .Theme_Material_Dialog_Alert)
+                        .setTitle("Nada para importar")
+                        .setMessage(backupReportText(preview)
+                            + "\n\nNada foi alterado neste "
+                            + "aparelho.")
+                        .setPositiveButton("Fechar", null)
+                        .show();
+                    return;
+                }
+                StringBuilder msg = new StringBuilder();
+                msg.append("Substitui perfis, curtidas, "
+                    + "playlists, continuar e ajustes pelos "
+                    + "do arquivo. Conta e pareamento deste "
+                    + "aparelho ficam.\n\n");
+                msg.append("Prévia: ")
+                    .append(backupReportText(preview))
+                    .append("\n");
+                if (info.version >= 2) {
+                    msg.append(info.checksumOk
+                        ? "Arquivo conferido.\n"
+                        : "Arquivo sem conferência.\n");
+                    if (!info.edition.isEmpty()
+                            && !info.edition.equals(
+                                editionName()))
+                        msg.append("Backup feito em outra "
+                            + "edição do app; alguns ajustes "
+                            + "podem não servir aqui.\n");
+                    Long movies = info.counts.get(
+                        "downloadsNotIncludedMovies");
+                    Long songs = info.counts.get(
+                        "downloadsNotIncludedSongs");
+                    long dl = (movies == null ? 0 : movies)
+                        + (songs == null ? 0 : songs);
+                    if (dl > 0)
+                        msg.append("Downloads offline não "
+                            + "vêm no backup e não voltam "
+                            + "com a importação.\n");
+                } else {
+                    msg.append("Backup antigo, sem "
+                        + "conferência de arquivo.\n");
+                }
+                if (info.includesSecrets && !toggle)
+                    msg.append("\nO arquivo tem addons e "
+                        + "tokens. Eles só entram se você "
+                        + "escolher importar com eles.");
+                else if (!info.includesSecrets)
+                    msg.append("\nEste backup não tem "
+                        + "addons nem tokens.");
+                AlertDialog.Builder builder =
+                    new AlertDialog.Builder(a,
+                        android.R.style
+                            .Theme_Material_Dialog_Alert)
+                    .setTitle("Importar backup?")
+                    .setMessage(msg.toString())
+                    .setPositiveButton(toggle
+                            || !info.includesSecrets
+                        ? "Importar" : "Importar sem eles",
+                        new DialogInterface.OnClickListener() {
+                            public void onClick(
+                                    DialogInterface d, int w) {
+                                applyImportedBackup(fData,
+                                    false);
+                            } })
+                    .setNegativeButton("Cancelar", null);
+                if (info.includesSecrets && !toggle)
+                    builder.setNeutralButton(
+                        "Importar com addons e tokens",
+                        new DialogInterface.OnClickListener() {
+                            public void onClick(
+                                    DialogInterface d, int w) {
+                                applyImportedBackup(fData,
+                                    true);
+                            } });
+                builder.show();
+            }});
+        } catch (Exception e) {
+            toast("Importar backup falhou: arquivo inválido. "
+                + "Nada foi alterado.");
+        }
+    }
 
     // ---------- EPG (grade de programacao + lembrete) ----------
+    // Bloco 4: grade XMLTV (padrao brasileiro, URL do usuario
+    // ou x-tvg-url da propria lista M3U) + timelines do Pluto
+    // quando a fonte traz. Canal sem programa casado mostra
+    // "Programacao indisponivel" e continua na lista/player.
+    // Infantil: so canal permitido e programa permitido.
     static final String EPG_DEFAULT =
         "https://epgshare01.online/epgshare01/epg_ripper_BR2.xml.gz";
     String epgUrl() {
         String u = a.prefs.getString("epg_url", "").trim();
-        return u.isEmpty() ? EPG_DEFAULT : u;
+        if (!u.isEmpty()) return u;
+        String auto = a.prefs.getString("epg_url_auto", "").trim();
+        if (Bloco4Core.validPublicHttpsUrl(auto)) return auto;
+        return EPG_DEFAULT;
     }
     File epgFile() { return new File(a.getFilesDir(), "epg.xml"); }
     void refreshEpg(final boolean announce) {
@@ -4897,29 +8427,22 @@ class HubFeatures {
                 if (epgFile().exists()) epgFile().delete();
                 tmp.renameTo(epgFile());
                 a.prefs.edit().putLong("epg_cache_at", System.currentTimeMillis()).apply();
-                epgProgrammes = null;
-        if (announce) toast("Grade de programação atualizada");
+                epgProgrammes = null; epgChannelNames = null;
+                if (announce) toast("Grade de programação atualizada");
             } catch (Exception e) {
-                if (announce) toast("Não consegui baixar a grade: " + e.getMessage());
+                if (announce) toast("Não consegui baixar a grade agora.");
             }
             refreshSettings();
         }});
     }
     String normChannel(String s) {
-        String n = a.normTitle(nz(s).replaceAll("@.*$", ""));
-        n = n.replaceAll("\\b(sao paulo|sp|rj|brasilia)\\b", " ");
-        n = n.replaceAll("\\b(hd|fhd|sd|4k|br|brasil hd)\\b", " ");
-        n = n.replaceAll("\\s+", " ").trim();
-        // Aliases iptv-org x EPG (ids nao casam crus: 0/409 no teste).
-        if (n.equals("rede globo") || n.startsWith("tv globo")) return "globo";
-        if (n.equals("sbt nacional")) return "sbt";
-        if (n.equals("record tv")) return "record";
-        if (n.equals("rede tv")) return "redetv";
-        return n;
+        return Bloco4Core.normChannelName(s);
     }
-    // Parse XMLTV leve com regex (arquivo ~200KB-2MB, cache em memoria).
+    // Parse XMLTV pelo Bloco4Core (atributos em qualquer
+    // ordem, desc/categoria/classificacao, entidades).
+    // Chamado fora da thread da tela (showEpg/card async).
     boolean loadEpg() {
-        if (epgProgrammes != null) return true;
+        if (epgProgrammes != null) return !epgProgrammes.isEmpty();
         File f = epgFile();
         if (!f.exists()) return false;
         try {
@@ -4929,121 +8452,189 @@ class HubFeatures {
             char[] buf = new char[16384]; int n;
             while ((n = br.read(buf)) > 0) sb.append(buf, 0, n);
             br.close();
-            String xml = sb.toString();
-            epgChannelNames = new HashMap<>();
-            java.util.regex.Matcher cm = java.util.regex.Pattern.compile(
-                "<channel id=\"([^\"]+)\">.*?<display-name[^>]*>([^<]+)</display-name>",
-                java.util.regex.Pattern.DOTALL).matcher(xml);
-            while (cm.find()) epgChannelNames.put(cm.group(1), cm.group(2).trim());
-            epgProgrammes = new ArrayList<>();
-            java.util.regex.Matcher pm = java.util.regex.Pattern.compile(
-                "<programme start=\"([^\"]+)\" stop=\"([^\"]+)\" channel=\"([^\"]+)\">"
-                + ".*?<title[^>]*>([^<]*)</title>",
-                java.util.regex.Pattern.DOTALL).matcher(xml);
-            long now = System.currentTimeMillis();
-            while (pm.find()) {
-                long start = parseXmltvDate(pm.group(1));
-                long stop = parseXmltvDate(pm.group(2));
-                if (stop < now - 3600000 || start > now + 48L * 3600000) continue;
-                JSONObject o = new JSONObject();
-                o.put("start", start); o.put("stop", stop);
-                o.put("channel", pm.group(3));
-                o.put("title", pm.group(4).trim());
-                epgProgrammes.add(o);
-            }
-            Collections.sort(epgProgrammes, new java.util.Comparator<JSONObject>() {
-                public int compare(JSONObject x, JSONObject y) {
-                    long d = x.optLong("start") - y.optLong("start");
-                    return d < 0 ? -1 : d > 0 ? 1 : 0;
-                }
-            });
+            Bloco4Core.EpgData data = Bloco4Core.parseXmltv(
+                sb.toString(), System.currentTimeMillis(),
+                3600000L, 48L * 3600000L);
+            epgChannelNames = data.channelNames;
+            epgProgrammes = data.progs;
             return !epgProgrammes.isEmpty();
         } catch (Exception e) {
-            android.util.Log.i("LilHub", "epg parse falhou: " + e.getMessage());
+            android.util.Log.i("LilHub", "epg parse falhou");
             return false;
         }
     }
-    long parseXmltvDate(String s) {
-        try {
-            String d = s.trim();
-            SimpleDateFormat f = new SimpleDateFormat("yyyyMMddHHmmss Z", Locale.US);
-            if (d.length() >= 20) return f.parse(d.substring(0, 14) + " " + d.substring(15)).getTime();
-            SimpleDateFormat f2 = new SimpleDateFormat("yyyyMMddHHmmss", Locale.US);
-            f2.setTimeZone(java.util.TimeZone.getTimeZone("America/Sao_Paulo"));
-            return f2.parse(d.substring(0, 14)).getTime();
-        } catch (Exception e) { return 0; }
-    }
-    // Agora/a seguir de um canal da grade (casa por tvg-id ou nome).
-    JSONObject[] epgNowNext(MainActivity.Item channel) {
-        if (!loadEpg() || channel == null) return null;
-        String wantId = nz(channel.id);
-        String wantName = normChannel(channel.title);
-        long now = System.currentTimeMillis();
-        JSONObject cur = null, next = null;
-        for (JSONObject o : epgProgrammes) {
-            String cid = o.optString("channel");
-            String cname = epgChannelNames == null ? "" : nz(epgChannelNames.get(cid));
-            boolean match = (!wantId.isEmpty() && wantId.equals(cid))
-                || normChannel(cname).equals(wantName)
-                || normChannel(cid.replace('.', ' ')).contains(wantName);
-            if (!match) continue;
-            long start = o.optLong("start"), stop = o.optLong("stop");
-            if (start <= now && stop > now) cur = o;
-            else if (start > now && (next == null || start < next.optLong("start"))) next = o;
-        }
-        if (cur == null && next == null) return null;
-        return new JSONObject[]{cur, next};
-    }
-    String fmtHour(long ms) {
-        return new SimpleDateFormat("HH:mm", Locale.getDefault())
-            .format(new java.util.Date(ms));
-    }
-    void showEpg() {
-        if (!epgFile().exists()
-                || System.currentTimeMillis() - a.prefs.getLong("epg_cache_at", 0)
-                    > 12L * 3600000) {
-            refreshEpg(true);
-            toast("Baixando a grade; abra de novo em instantes.");
+    // Garante a grade em segundo plano (sem travar a tela de
+    // TV): baixa se velha/ausente, carrega o cache em memoria
+    // e avisa a tela pra redesenhar os rotulos quando chegar.
+    void ensureEpgAsync(final Runnable done) {
+        if (epgProgrammes != null) {
+            if (done != null) a.ui.post(done);
             return;
         }
+        if (epgLoading) return;
+        epgLoading = true;
+        final long gen = accountGeneration;
+        a.net.execute(new Runnable() { public void run() {
+            try {
+                long at = a.prefs.getLong("epg_cache_at", 0);
+                if (!epgFile().exists()
+                        || System.currentTimeMillis() - at
+                            > 12L * 3600000L)
+                    refreshEpg(false);
+                // refreshEpg e assincrono; o cache atual (se
+                // houver) ja serve pros rotulos desta abertura.
+                loadEpg();
+            } catch (Exception ignored) {}
+            epgLoading = false;
+            if (done != null && gen == accountGeneration)
+                a.ui.post(done);
+        }});
+    }
+    // Programas do canal: Pluto usa as timelines da propria
+    // fonte; o resto casa na grade XMLTV por tvg-id/nome.
+    List<Bloco4Core.Prog> epgSchedule(MainActivity.Item channel,
+            int limit) {
+        if (channel == null) return new ArrayList<>();
+        long now = System.currentTimeMillis();
+        if ("pluto-tv".equals(channel.kind2)) {
+            List<Bloco4Core.Prog> tl = epgPluto.get(channel.id);
+            if (tl != null && !tl.isEmpty())
+                return Bloco4Core.scheduleFor(tl, channel.id,
+                    channel.title, now, limit);
+        }
+        if (epgProgrammes == null) return new ArrayList<>();
+        return Bloco4Core.scheduleFor(epgProgrammes, channel.id,
+            channel.title, now, limit);
+    }
+    Bloco4Core.Prog[] epgNowNext(MainActivity.Item channel) {
+        List<Bloco4Core.Prog> s = epgSchedule(channel, 2);
+        Bloco4Core.Prog cur = null, next = null;
+        long now = System.currentTimeMillis();
+        for (Bloco4Core.Prog p : s) {
+            if (p.isNow(now)) cur = p;
+            else if (next == null) next = p;
+        }
+        return new Bloco4Core.Prog[]{cur, next};
+    }
+    // Rotulo curto p/ card/player, so com a grade ja em
+    // memoria (nunca IO na thread da tela). "" = ainda nao
+    // carregou; com grade, sem casamento = fallback limpo.
+    String epgNowLabel(MainActivity.Item channel) {
+        if (channel == null) return "";
+        boolean pluto = "pluto-tv".equals(channel.kind2)
+            && epgPluto.containsKey(channel.id);
+        if (!pluto && epgProgrammes == null) return "";
+        Bloco4Core.Prog[] nn = epgNowNext(channel);
+        if (a.kidsActive()) {
+            if (nn[0] != null && !Bloco4Core.kidsProgrammeAllowed(
+                    channel.title, channel.extra, nn[0]))
+                nn[0] = null;
+            if (nn[1] != null && !Bloco4Core.kidsProgrammeAllowed(
+                    channel.title, channel.extra, nn[1]))
+                nn[1] = null;
+        }
+        return Bloco4Core.nowNextLabel(nn[0], nn[1], null);
+    }
+    String fmtHour(long ms) {
+        return Bloco4Core.fmtHour(ms, null);
+    }
+    void showEpg() {
+        final long gen = accountGeneration;
+        final String pid = a.profilePart();
         a.loadTvChannels(new MainActivity.Cb<List<MainActivity.Item>>() {
-            public void ok(final List<MainActivity.Item> chans) {
+            public void ok(final List<MainActivity.Item> chansIn) {
+                if (gen != accountGeneration
+                        || !pid.equals(a.profilePart())) return;
+                // Infantil: so canais permitidos na grade.
+                final List<MainActivity.Item> chans =
+                    a.kidsTvFilter(chansIn);
                 a.net.execute(new Runnable() { public void run() {
+                    long at = a.prefs.getLong("epg_cache_at", 0);
+                    if (!epgFile().exists()
+                            || System.currentTimeMillis() - at
+                                > 12L * 3600000L)
+                        refreshEpg(false);
+                    loadEpg();
                     final List<Object[]> rows = new ArrayList<>();
                     for (MainActivity.Item ch : chans) {
-                        JSONObject[] nn = epgNowNext(ch);
-                        if (nn != null) rows.add(new Object[]{ch, nn});
-                        if (rows.size() >= 80) break;
+                        List<Bloco4Core.Prog> sched =
+                            epgSchedule(ch, 4);
+                        if (a.kidsActive()) {
+                            List<Bloco4Core.Prog> kept =
+                                new ArrayList<>();
+                            for (Bloco4Core.Prog p : sched)
+                                if (Bloco4Core
+                                        .kidsProgrammeAllowed(
+                                            ch.title, ch.extra, p))
+                                    kept.add(p);
+                            sched = kept;
+                        }
+                        rows.add(new Object[]{ch, sched});
+                        if (rows.size() >= 120) break;
                     }
                     a.ui.post(new Runnable() { public void run() {
+                        if (gen != accountGeneration
+                                || !pid.equals(a.profilePart()))
+                            return;
                         LinearLayout page = a.col();
                         a.pad(page, 36, 24, 36, 24);
                         page.addView(a.tv("Grade de programação", 30,
                             MainActivity.TXT, true));
                         page.addView(a.tv(rows.isEmpty()
-                            ? "Nenhum canal casou com a grade ainda. Atualize a grade nos Ajustes."
+                            ? (a.kidsActive()
+                                ? "Nenhum canal infantil agora."
+                                : "Nenhum canal agora.")
                             : "Agora e a seguir · OK assiste · segurar cria lembrete do próximo",
                             14, MainActivity.MUT, false), a.lpM(-1, -2, 0, 8, 0, 20));
+                        long now = System.currentTimeMillis();
                         for (Object[] rowObj : rows) {
                             final MainActivity.Item ch = (MainActivity.Item) rowObj[0];
-                            JSONObject[] nn = (JSONObject[]) rowObj[1];
-                            final JSONObject cur = nn[0], next = nn[1];
+                            @SuppressWarnings("unchecked")
+                            final List<Bloco4Core.Prog> sched =
+                                (List<Bloco4Core.Prog>) rowObj[1];
+                            Bloco4Core.Prog cur = null, next = null;
+                            for (Bloco4Core.Prog p : sched) {
+                                if (p.isNow(now)) cur = p;
+                                else if (next == null) next = p;
+                            }
+                            final Bloco4Core.Prog fNext = next;
                             LinearLayout r = a.col();
                             a.pad(r, 22, 18, 22, 18);
                             a.focusable(r, MainActivity.CARD, 14);
                             r.addView(a.tv(ch.title, 19, MainActivity.TXT, true));
-                            if (cur != null) r.addView(a.tv("Agora · "
-                                + fmtHour(cur.optLong("start")) + "–"
-                                + fmtHour(cur.optLong("stop")) + " · "
-                                + cur.optString("title"),
-                                15, MainActivity.GREEN, false), a.lpM(-1, -2, 0, 6, 0, 0));
-                            if (next != null) r.addView(a.tv("A seguir · "
-                                + fmtHour(next.optLong("start")) + " · "
-                                + next.optString("title"),
-                                15, MainActivity.MUT, false), a.lpM(-1, -2, 0, 4, 0, 0));
+                            if (sched.isEmpty()) {
+                                r.addView(a.tv(Bloco4Core.EPG_FALLBACK,
+                                    15, MainActivity.MUT, false),
+                                    a.lpM(-1, -2, 0, 6, 0, 0));
+                            } else {
+                                for (Bloco4Core.Prog p : sched) {
+                                    boolean isCur = p.isNow(now);
+                                    String label = (isCur ? "Agora · "
+                                        : "A seguir · ")
+                                        + Bloco4Core.progLabel(p, null)
+                                        + (isCur ? " · "
+                                            + Bloco4Core.progressPercent(p, now)
+                                            + "%" : "");
+                                    r.addView(a.tv(label, 15,
+                                        isCur ? MainActivity.GREEN
+                                            : MainActivity.MUT, false),
+                                        a.lpM(-1, -2, 0, 6, 0, 0));
+                                    if (!p.desc.isEmpty() && isCur) {
+                                        TextView d = a.tv(p.desc, 13,
+                                            MainActivity.MUT, false);
+                                        d.setMaxLines(2);
+                                        d.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                                        r.addView(d, a.lpM(-1, -2, 0, 4, 0, 0));
+                                    }
+                                }
+                            }
                             r.setLayoutParams(a.lpM(-1, -2, 0, 0, 0, 12));
+                            r.setContentDescription(ch.title + ". "
+                                + Bloco4Core.nowNextLabel(cur, next, null));
                             r.setOnClickListener(new View.OnClickListener() {
                                 public void onClick(View v) {
+                                    if (!pid.equals(a.profilePart()))
+                                        return;
                                     a.closeOverlay();
                                     a.tvChannels = chans;
                                     a.tvIndex = chans.indexOf(ch);
@@ -5052,7 +8643,7 @@ class HubFeatures {
                             });
                             r.setOnLongClickListener(new View.OnLongClickListener() {
                                 public boolean onLongClick(View v) {
-                                    if (next != null) addReminder(ch.title, next);
+                                    if (fNext != null) addReminder(ch.title, fNext);
                                     else toast("Sem próximo programa na grade.");
                                     return true;
                                 }
@@ -5077,17 +8668,17 @@ class HubFeatures {
             }
         });
     }
-    void addReminder(String channel, JSONObject prog) {
+    void addReminder(String channel, Bloco4Core.Prog prog) {
         try {
             JSONArray arr = new JSONArray(a.prefs.getString("epg_reminders", "[]"));
             JSONObject o = new JSONObject();
             o.put("channel", channel);
-            o.put("title", prog.optString("title"));
-            o.put("start", prog.optLong("start"));
+            o.put("title", prog.title);
+            o.put("start", prog.start);
             arr.put(o);
             a.prefs.edit().putString("epg_reminders", arr.toString()).apply();
-            toast("Lembrete criado: " + prog.optString("title")
-                + " às " + fmtHour(prog.optLong("start")));
+            toast("Lembrete criado: " + prog.title
+                + " às " + fmtHour(prog.start));
         } catch (Exception ignored) {}
     }
     void reminderTick() {
@@ -5149,7 +8740,7 @@ class HubFeatures {
                 a.settingsFocusTag = "set_sleep"; a.showSettings();
             }}));
         final int[] fades = {0, 3, 6, 10};
-        a.addSettingsRow(page, action("set_crossfade", "Crossfade entre músicas",
+        a.addSettingsRow(page, action("set_crossfade_hub", "Crossfade entre músicas",
             a.prefs.getInt("crossfade_secs", 0) == 0 ? "Desligado"
                 : a.prefs.getInt("crossfade_secs", 0) + " segundos",
             "Suaviza a troca de faixa baixando e subindo o volume.",
@@ -5160,13 +8751,13 @@ class HubFeatures {
                     if (fades[i] == cur) next = fades[(i + 1) % fades.length];
                 a.prefs.edit().putInt("crossfade_secs", next).apply();
                 if (next == 0 && a.player != null) a.player.setVolume(1f);
-                a.settingsFocusTag = "set_crossfade"; a.showSettings();
+                a.settingsFocusTag = "set_crossfade_hub"; a.showSettings();
             }}));
-        a.addSettingsRow(page, action("set_eq", "Equalizador", eqPresetName(),
+        a.addSettingsRow(page, action("set_eq_hub", "Equalizador do aparelho", eqPresetName(),
             "Presets de som do aparelho (rock, pop, jazz…). OK troca.",
             new View.OnClickListener() { public void onClick(View v) {
                 cycleEqPreset();
-                a.settingsFocusTag = "set_eq"; a.showSettings();
+                a.settingsFocusTag = "set_eq_hub"; a.showSettings();
             }}));
         final int[] basses = {0, 1, 2, 3, 4, 5};
         a.addSettingsRow(page, action("set_bass", "Reforço de graves",
@@ -5219,9 +8810,10 @@ class HubFeatures {
             new View.OnClickListener() { public void onClick(View v) {
                 downloadCurrentMovie();
             }}));
-        a.addSettingsRow(page, action("set_movie_list", "Meus downloads de filmes",
-            movieIndex().length() + " filme(s)",
-            "Assistir e apagar downloads ficam em Ajustes → Backup e downloads.",
+        a.addSettingsRow(page, action("set_movie_list", "Meus downloads",
+            "Gerenciar (" + movieIndex().length()
+                + (movieIndex().length() == 1 ? " título)" : " títulos)"),
+            "Gerenciar arquivos salvos de filmes e séries em Ajustes → Backup e downloads.",
             new View.OnClickListener() { public void onClick(View v) {
                 a.settingsCategory = 10; a.settingsDetailOpen = true;
                 a.showSettings();
@@ -5232,7 +8824,7 @@ class HubFeatures {
         else backupPanel(page);
     }
     void accountPanel(LinearLayout page) {
-        page.addView(a.tv("Sua conta", 30, MainActivity.TXT, true));
+        a.settingsHeader(page, "Sua conta", null);
         boolean fbLogged = firebaseLogged();
         if (fbLogged) {
             page.addView(a.tv("Você está conectado como "
@@ -5256,9 +8848,15 @@ class HubFeatures {
                 "Sair", "Guarda tudo na conta e tira deste aparelho. "
                     + "Ao entrar de novo, volta tudo.",
                 new View.OnClickListener() { public void onClick(View v) {
-                    firebaseLogout(true, new Runnable() { public void run() {
-                        a.settingsFocusTag = "set_fb_login"; a.showSettings();
-                    }});
+                    a.kidsExitGuard(new Runnable() {
+                        public void run() {
+                            firebaseLogout(true, new Runnable() {
+                                public void run() {
+                                    a.settingsFocusTag =
+                                        "set_fb_login";
+                                    a.showSettings();
+                                }});
+                        }});
                 }}));
             return;
         }
@@ -5288,28 +8886,27 @@ class HubFeatures {
                     + "aparelho e voltam se entrar como convidado "
                     + "de novo.",
                 new View.OnClickListener() { public void onClick(View v) {
-                    exitGuest();
+                    a.kidsExitGuard(new Runnable() {
+                        public void run() { exitGuest(); }});
                 }}));
         }
     }
     void backupPanel(LinearLayout page) {
-        page.addView(a.tv("Backup e downloads", 30, MainActivity.TXT, true));
-        page.addView(a.tv("Exporte tudo para um arquivo, importe em outro aparelho "
-            + "e gerencie filmes baixados.",
-            15, MainActivity.MUT, false), a.lpM(-1, -2, 0, 8, 0, 22));
+        a.settingsHeader(page, "Backup e downloads",
+            "Exporte tudo para um arquivo, importe em outro aparelho e gerencie filmes baixados.");
+        a.settingsSection(page, "Cópia dos seus dados");
         a.addSettingsRow(page, action("set_backup_export", "Exportar backup",
-            "Exportar", "Configurações, addons, perfis, curtidas, playlists e continuar.",
+            "Exportar", "Arquivo cifrado com senha que você escolhe: perfis, curtidas, playlists e continuar. Addons e tokens só se você escolher na hora. Senha esquecida, backup perdido.",
             new View.OnClickListener() { public void onClick(View v) { exportBackup(); } }));
         a.addSettingsRow(page, a.toggleRow("set_backup_secrets",
-            "Incluir tokens no backup", "backup_include_secrets",
-            "Real-Debrid, Jellyfin, Plex e links de addon. Arquivo vira segredo: "
-            + "guarde com cuidado. Na conta do Lil Hub esses tokens "
+            "Permitir addons e tokens no backup", "backup_include_secrets",
+            "Sem isto, addons, links pessoais e tokens não entram nem saem no backup. Com isto, vão cifrados dentro do arquivo: "
+            + "quem tiver o arquivo e a senha usa suas contas. Na conta do Lil Hub esses tokens "
             + "também sincronizam entre seus aparelhos.", false));
         a.addSettingsRow(page, action("set_backup_import", "Importar backup",
-            "Importar", "Substitui os dados pelos do arquivo (conta/pareamento ficam).",
+            "Importar", "Aceita backup cifrado (pede a senha) e backup antigo. Substitui os dados pelos do arquivo (conta/pareamento ficam).",
             new View.OnClickListener() { public void onClick(View v) { importBackup(); } }));
-        page.addView(a.tv("Músicas baixadas", 24, MainActivity.TXT, true),
-            a.lpM(-1, -2, 0, 18, 0, 14));
+        a.settingsSection(page, "Músicas baixadas");
         JSONArray songs = a.musicDownloadIndex();
         if (songs.length() == 0) {
             a.addSettingsRow(page, a.settingsInfo("Nenhuma música baixada",
@@ -5318,6 +8915,13 @@ class HubFeatures {
         for (int i = 0; i < songs.length(); i++) {
             final JSONObject o = songs.optJSONObject(i);
             if (o == null) continue;
+            Bloco3Core.DlEntry de = new Bloco3Core.DlEntry();
+            de.kind = Bloco3Core.DL_MUSIC;
+            de.title = o.optString("title");
+            de.sub = o.optString("artist");
+            de.profile = o.optString("profile");
+            if (!Bloco3Core.downloadVisible(de,
+                    a.profilePart(), a.kidsActive())) continue;
             String st = o.optString("state", "done");
             String sub = st.equals("downloading")
                 ? "Baixando… " + o.optInt("pct") + "%"
@@ -5336,8 +8940,7 @@ class HubFeatures {
                 }
             });
         }
-        page.addView(a.tv("Filmes baixados", 24, MainActivity.TXT, true),
-            a.lpM(-1, -2, 0, 18, 0, 14));
+        a.settingsSection(page, "Filmes baixados");
         JSONArray idx = movieIndex();
         if (idx.length() == 0) {
             a.addSettingsRow(page, a.settingsInfo("Nenhum filme baixado",
@@ -5347,6 +8950,14 @@ class HubFeatures {
         for (int i = 0; i < idx.length(); i++) {
             final JSONObject o = idx.optJSONObject(i);
             if (o == null) continue;
+            Bloco3Core.DlEntry de = new Bloco3Core.DlEntry();
+            de.kind = Bloco3Core.DL_MOVIE;
+            de.title = o.optString("title");
+            de.profile = o.optString("profile");
+            de.genres = o.optString("genres");
+            de.ageRating = o.optString("ageRating");
+            if (!Bloco3Core.downloadVisible(de,
+                    a.profilePart(), a.kidsActive())) continue;
             final int fIdx = i;
             String mst = o.optString("state", "done");
             String msub = mst.equals("downloading")
@@ -5375,13 +8986,12 @@ class HubFeatures {
                 }
             });
         }
-        page.addView(a.tv("Assinatura do app", 24, MainActivity.TXT, true),
-            a.lpM(-1, -2, 0, 18, 0, 14));
-        a.addSettingsRow(page, a.settingsInfo("Assinatura própria preparada",
-            "Hoje o app ainda usa a assinatura pública antiga para atualizar por "
-            + "cima sem perder dados. Trocar para uma chave própria é mais seguro, "
-            + "mas exige desinstalar e reinstalar uma vez (exporte o backup antes). "
-            + "O passo a passo e os scripts estão em tools/signing no projeto; "
-            + "a troca só acontece quando você confirmar."));
+        a.settingsSection(page, "Assinatura do app");
+        a.addSettingsRow(page, a.settingsInfo("Troca de assinatura",
+            guestMigrationReady()
+                ? "Suas coisas já estão guardadas para a troca futura do app."
+                : "Numa versão futura o app troca de assinatura. Sem conta "
+                    + "nem backup, suas coisas podem apagar nessa troca. "
+                    + "Downloads offline precisam baixar de novo."));
     }
 }

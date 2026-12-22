@@ -2,21 +2,50 @@ name = "lil-hub-login"
 main = "worker.js"
 compatibility_date = "2025-01-01"
 
+# Client ID Desktop e publico (vai no app); o segredo dele nao.
+[vars]
+GOOGLE_DESKTOP_CLIENT_ID = "11257144583-hcrhrrv1sno02n8un6hs94tddjbc1r7l.apps.googleusercontent.com"
+
 # Segredos NUNCA aqui: use `wrangler secret put` (GOOGLE_CLIENT_ID,
-# GOOGLE_CLIENT_SECRET, BROKER_KEY com 32+ caracteres) ou o painel
-# da Cloudflare. Para desenvolvimento local, .dev.vars (fora do Git).
+# GOOGLE_CLIENT_SECRET, GOOGLE_DESKTOP_CLIENT_SECRET, BROKER_KEY
+# com 32+ caracteres) ou o painel da Cloudflare. Para
+# desenvolvimento local, .dev.vars (fora do Git).
 #
-# Rate limit oficial da Cloudflare (opcional, recomendado): o worker
-# ja tem contador por IP em memoria e consulta estes bindings se
-# existirem. Para ativar, descomente, ajuste e rode `wrangler deploy`:
+# Rate limit oficial da Cloudflare (Workers Rate Limiting API),
+# sintaxe atual do wrangler.toml: [[ratelimits]] com name,
+# namespace_id (string com inteiro positivo, unico na conta;
+# bindings com o mesmo namespace_id compartilham contadores) e
+# [ratelimits.simple] com limit/period (period so 10 ou 60).
+# Limites iguais aos do contador em memoria do worker.js, que
+# continua como reserva se o binding faltar ou falhar.
 #
-# [[ratelimits]]
-# name = "START_LIMITER"
-# simple = { limit = 10, period = 60 }
-#
-# [[ratelimits]]
-# name = "POLL_LIMITER"
-# simple = { limit = 90, period = 60 }
-#
-# Alternativa sem deploy: regra no painel (Security > WAF >
-# Rate limiting rules), passo a passo no README.md.
+# ATENCAO: isto so entra em producao num `wrangler deploy`
+# aprovado depois (com wrangler atualizado). Editar este
+# arquivo nao muda o Worker publicado. Se a conta ja usar os
+# namespace_id abaixo em outro Worker, troque os tres por
+# inteiros livres antes do deploy, senao os contadores se
+# misturam com os do outro Worker.
+
+[[ratelimits]]
+name = "START_LIMITER"
+namespace_id = "61001"
+
+  [ratelimits.simple]
+  limit = 10
+  period = 60
+
+[[ratelimits]]
+name = "POLL_LIMITER"
+namespace_id = "61002"
+
+  [ratelimits.simple]
+  limit = 90
+  period = 60
+
+[[ratelimits]]
+name = "DESKTOP_LIMITER"
+namespace_id = "61003"
+
+  [ratelimits.simple]
+  limit = 10
+  period = 60

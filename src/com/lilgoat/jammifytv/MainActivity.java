@@ -75,17 +75,53 @@ public class MainActivity extends Activity {
     static int BG = 0xFF050505, BG2 = 0xFF0B0B0B, CARD = 0xFF171717, CARD2 = 0xFF242424;
     static int TXT = 0xFFFFFFFF, MUT = 0xFFA7A7A7, GREEN = 0xFF1DB954, RED = 0xFFE50914;
     static int PINK = 0xFFEC4899, BORDO = 0xFF5B1220;
-    static int SKIN = 0; // 0 Aurora, 1 Preto AMOLED, 2 Grafite, 3 Noite violeta
+    static int SKIN = 0; // 0 Aurora, 1 Preto AMOLED, 2 Grafite,
+    // 3 Noite violeta, 4 Azul profundo, 5 Verde floresta;
+    // -1 = paleta infantil (precedencia do perfil kids)
     static final String[] SKIN_NAMES = {"Aurora", "Preto AMOLED",
-        "Grafite", "Noite violeta"};
+        "Grafite", "Noite violeta", "Azul profundo",
+        "Verde floresta"};
     static final String[] ACCENT_NAMES = {"Verde", "Azul", "Roxo",
-        "Rosa", "Laranja", "Turquesa"};
+        "Rosa", "Laranja", "Turquesa", "Amarelo", "Vermelho"};
     static final int[] ACCENT_COLORS = {0xFF1DB954, 0xFF2F7CF6,
-        0xFF8B5CF6, 0xFFEC4899, 0xFFF97316, 0xFF14B8A6};
+        0xFF8B5CF6, 0xFFEC4899, 0xFFF97316, 0xFF14B8A6,
+        0xFFFFC531, 0xFFEF4444};
+    // Tema do perfil ativo (Bloco 4): escolha propria do
+    // perfil ou seguir a conta (set_skin/set_accent, como
+    // sempre). Infantil manda: paleta viva solida do
+    // Bloco4Core, sem blur, anel de foco branco continua
+    // visivel sobre todos os fundos (contraste conferido).
+    Bloco4Core.ThemeChoice themeChoice() {
+        if (prefs == null || taste == null)
+            return new Bloco4Core.ThemeChoice();
+        return Bloco4Core.parseTheme(prefs.getString(
+            Bloco4Core.themeKey(profilePart()), ""),
+            profilePart());
+    }
+    void saveThemeChoice(Bloco4Core.ThemeChoice c) {
+        prefs.edit().putString(
+            Bloco4Core.themeKey(profilePart()),
+            Bloco4Core.formatTheme(c, profilePart())).apply();
+    }
     void loadSkin() {
-        int skin = prefs == null ? 0 : prefs.getInt("set_skin", 0);
-        int accent = prefs == null ? 0 : prefs.getInt("set_accent", 0);
-        applySkinTokens(skin, accent);
+        int acctSkin = prefs == null ? 0
+            : prefs.getInt("set_skin", 0);
+        int acctAccent = prefs == null ? 0
+            : prefs.getInt("set_accent", 0);
+        int[] r = Bloco4Core.resolveTheme(kidsActive(),
+            themeChoice(), acctSkin, acctAccent,
+            SKIN_NAMES.length, ACCENT_COLORS.length);
+        if (r[2] == 1) {
+            SKIN = -1;
+            BG = Bloco4Core.KIDS_BG; BG2 = Bloco4Core.KIDS_BG2;
+            CARD = Bloco4Core.KIDS_CARD;
+            CARD2 = Bloco4Core.KIDS_CARD2;
+            TXT = Bloco4Core.KIDS_TXT; MUT = Bloco4Core.KIDS_MUT;
+            GREEN = Bloco4Core.KIDS_ACCENT;
+            BORDO = 0xFF3B1450;
+            return;
+        }
+        applySkinTokens(r[0], r[1]);
     }
     void applySkinTokens(int skin, int accent) {
         SKIN = Math.max(0, Math.min(SKIN_NAMES.length - 1, skin));
@@ -105,6 +141,14 @@ public class MainActivity extends Activity {
             BG = 0xFF0D0716; BG2 = 0xFF130B22;
             CARD = 0xFF1C1230; CARD2 = 0xFF2A1B47;
             TXT = 0xFFF5F0FF; MUT = 0xFFB8A9D9; BORDO = 0xFF2E0F2A;
+        } else if (SKIN == 4) {   // Azul profundo
+            BG = 0xFF04101F; BG2 = 0xFF07182B;
+            CARD = 0xFF0D2338; CARD2 = 0xFF16324E;
+            TXT = 0xFFF0F7FF; MUT = 0xFFA9C2D9; BORDO = 0xFF2A0F1E;
+        } else if (SKIN == 5) {   // Verde floresta
+            BG = 0xFF04120B; BG2 = 0xFF071A10;
+            CARD = 0xFF0D2A1A; CARD2 = 0xFF163D27;
+            TXT = 0xFFF0FFF5; MUT = 0xFFA9D9BB; BORDO = 0xFF2E140F;
         } else {                  // Aurora (atual)
             BG = 0xFF050505; BG2 = 0xFF0B0B0B;
             CARD = 0xFF171717; CARD2 = 0xFF242424;
@@ -138,11 +182,13 @@ public class MainActivity extends Activity {
         else if (screen.equals("lilcine")) showLilCine();
         else if (screen.equals("tv")) showTv();
         else if (screen.equals("library")) showLibrary();
-        else if (screen.equals("community")) showCommunity();
         else if (screen.equals("radio")) showRadio();
         else if (screen.equals("mood")) showMood();
         else if (screen.equals("liked")) showLiked();
         else if (screen.equals("playlists")) showPlaylists();
+        else if (screen.equals("collections")) showCollections();
+        else if (screen.equals("stats")) showStats();
+        else if (screen.equals("downloads")) showDownloadsHub();
         else if (screen.startsWith("search")) showSearchMode(searchMode);
         if (expandedOpen && nowKind.equals("music")) showExpanded();
     }
@@ -155,6 +201,13 @@ public class MainActivity extends Activity {
     FrameLayout phoneMiniHost;
     TextView headerAvatar;
     FrameLayout headerAvatarWrap;
+    // Topo remontavel na troca de perfil: selo Infantil, cor
+    // do ponto e pilulas nascem do perfil ativo (antes o
+    // cabecalho era montado 1x no onCreate e o selo/tema do
+    // perfil anterior ficava com o avatar do novo).
+    LinearLayout headerRoot;
+    TextView headerKidsBadge;
+    TextView headerDot;
     LinearLayout bottomNav;
     final java.util.List<View> bottomNavItems = new ArrayList<>();
 
@@ -166,7 +219,60 @@ public class MainActivity extends Activity {
     // Imagens em pool proprio e curto: 12 decodes em paralelo no
     // HY320 (4 nucleos fracos, 1 GB) saturavam CPU e despejavam
     // upload de textura em rajada bem na hora de navegar.
-    final ExecutorService imgNet = Executors.newFixedThreadPool(4);
+    ExecutorService imgNet = Executors.newFixedThreadPool(4);
+    // Fluidez TV (20/12): ultima navegacao D-pad, p/ adiar
+    // pre-busca/deteccao enquanto a pessoa esta andando nas
+    // fileiras; loaders preguicosos de card (capa/localizacao
+    // so perto da tela/foco); cache das fileiras de poster p/
+    // cima/baixo nao varrer a arvore inteira a cada tecla.
+    volatile long lastNavAt = 0;
+    boolean lastNavRapid = false;
+    long lastFocusAnimAt = 0;
+    View ensurePendingView;
+    final java.util.WeakHashMap<View, Runnable> lazyCardLoaders =
+        new java.util.WeakHashMap<>();
+    final java.util.Set<ViewGroup> clipOffDone =
+        Collections.newSetFromMap(
+            new java.util.WeakHashMap<ViewGroup, Boolean>());
+    List<ViewGroup> posterRowsCache;
+    boolean clipDetectRetryQueued = false;
+    void runLazyCard(View card) {
+        if (card == null) return;
+        Runnable load = lazyCardLoaders.remove(card);
+        if (load != null) load.run();
+    }
+    // Foco chegou num card: carrega ele e os vizinhos da
+    // fileira (proximos passos ja prontos, sem carregar a
+    // fileira inteira nem as de baixo).
+    void runLazyAround(View focused) {
+        if (focused == null) return;
+        runLazyCard(focused);
+        android.view.ViewParent par = focused.getParent();
+        if (!(par instanceof ViewGroup)) return;
+        ViewGroup rowV = (ViewGroup) par;
+        int idx = rowV.indexOfChild(focused);
+        if (idx < 0) return;
+        for (int i = Math.max(0, idx - 1);
+                i <= Math.min(rowV.getChildCount() - 1, idx + 3); i++)
+            runLazyCard(rowV.getChildAt(i));
+    }
+    // Rolagem horizontal da fileira: carrega os cards que
+    // entraram (ou estao prestes a entrar) na tela.
+    void attachLazyRowScroll(final HorizontalScrollView hs,
+            final LinearLayout r) {
+        hs.setOnScrollChangeListener(
+            new View.OnScrollChangeListener() {
+                public void onScrollChange(View v, int x, int y,
+                        int ox, int oy) {
+                    if (PHONE) cineScrollBusyUntil =
+                        System.currentTimeMillis() + 800;
+                    int right = x + hs.getWidth() + s(700);
+                    for (int i = 0; i < r.getChildCount(); i++) {
+                        View c = r.getChildAt(i);
+                        if (c.getLeft() < right) runLazyCard(c);
+                    }
+                }});
+    }
     // Cache de capas dimensionado no onCreate (memoryClass/6,
     // teto 32 MB): com 8 MB fixos a capa saia do cache e era
     // decodificada de novo a cada volta na fileira.
@@ -174,6 +280,56 @@ public class MainActivity extends Activity {
         protected int sizeOf(String k, Bitmap b) { return b.getByteCount(); }
     };
     SharedPreferences prefs;
+    // Isolamento (21/12): geracao da conta/perfil visivel.
+    // Logout/troca/guest incrementa; callback assincrono de
+    // catalogo/fileira da conta anterior nao monta tela nova.
+    volatile int accountGen = 0;
+    // Catalogo Lil Cine: pool curto proprio (TV 3, celular 3)
+    // em vez de disputar o net(12) com play/busca/fontes;
+    // dedupe em voo + cache memoria curto por URL publica.
+    final ExecutorService cineNet = Executors.newFixedThreadPool(3);
+    // Escrita de cache em disco serializada (1 thread): poda
+    // LRU nao roda em paralelo nem compete com decode/play.
+    final ExecutorService diskNet =
+        Executors.newSingleThreadExecutor();
+    final java.util.Set<String> diskWritePending =
+        Collections.newSetFromMap(
+            new java.util.concurrent.ConcurrentHashMap<String, Boolean>());
+    final Map<String, Long> imgFailAt =
+        new java.util.concurrent.ConcurrentHashMap<>();
+    // JSON publico: dedupe em voo + cache memoria curto.
+    // URL com token/chave nunca entra (nem como chave).
+    final java.util.Map<String, java.util.List<Cb>> jsonWaiters =
+        new java.util.HashMap<>();
+    final java.util.Map<String, Object[]> jsonCache =
+        new java.util.HashMap<>();
+    boolean jsonCacheable(String url) {
+        if (url == null) return false;
+        String u = url.toLowerCase(Locale.ROOT);
+        return !u.contains("token") && !u.contains("api_key")
+            && !u.contains("apikey") && !u.contains("password")
+            && !u.contains("secret") && !u.contains("auth")
+            && !u.contains("jellyfin") && !u.contains("sig=")
+            && !u.contains("key=");
+    }
+    Object jsonCached(String key) {
+        synchronized (jsonCache) {
+            Object[] e = jsonCache.get(key);
+            if (e == null) return null;
+            if (System.currentTimeMillis() - (Long) e[1] > 300000) {
+                jsonCache.remove(key); return null;
+            }
+            return e[0];
+        }
+    }
+    void jsonStore(String key, Object val) {
+        if (val == null) return;
+        synchronized (jsonCache) {
+            if (jsonCache.size() >= 128) jsonCache.clear();
+            jsonCache.put(key, new Object[]{val,
+                System.currentTimeMillis()});
+        }
+    }
     ExoPlayer player;
     PoToken poToken;
     FrameLayout root, content, playerBarHost, overlayHost, miniPlayerHost, searchBarHost;
@@ -187,6 +343,13 @@ public class MainActivity extends Activity {
     LinearLayout sidebar, mainLayout, headerRight;
     Taste taste;
     HubFeatures hub;
+    // Editor de perfil (criar/editar estilo Netflix) e foto da
+    // galeria pendente: callback recebe o data URI e so grava
+    // ao Salvar; sem callback, aplica no perfil alvo capturado
+    // na abertura da galeria (nunca no ativo da hora da volta).
+    ProfileEditor profileEditor;
+    Cb<String> pendingAvatarPhotoCb;
+    String pendingAvatarTargetId;
     UpdateChecker updater;
     // Rolagem infinita sem repetir: tudo que o feed ja mostrou na
     // sessao fica aqui (id + titulo normalizado) e nunca volta.
@@ -194,8 +357,31 @@ public class MainActivity extends Activity {
     final java.util.Set<String> feedSeenVideos = new java.util.HashSet<>();
     final List<Song> feedSongsAll = new ArrayList<>();
     TextView headerClock, headerDate, headerTagline;
+    LinearLayout headerClockRow;
+    TextView homeGreetTitle;
+    // Fileira (hRow) do ultimo ensureFocusedVisible: mover
+    // dentro dela nao recentraliza a vertical de novo.
+    java.lang.ref.WeakReference<View> lastEnsureRow;
+    // "Quem esta assistindo?": dono/escopo para o qual o
+    // seletor ja apareceu NESTE processo (so memoria, nunca
+    // log/prefs). Abertura ou troca de conta rearma; voltar
+    // do segundo plano (onResume) nao mostra de novo.
+    String profilePickerShownFor = null;
+    long appOpenedAt = 0;
     View searchBarPill, cineHeroFrame, cineFirstPoster;
     View lastCineFocus;
+    // Foco D-pad por chave da obra (fileira+id): atualizacao
+    // assincrona/reconstrucao restaura o mesmo card, nao o topo.
+    final java.util.WeakHashMap<View, String> posterCardKeys =
+        new java.util.WeakHashMap<>();
+    String lastPosterKey = "";
+    int lastPosterCol = 0;
+    String posterKey(String rowTitle, Item it) {
+        String id = nz(it.imdbId).startsWith("tt") ? it.imdbId
+            : nz(it.id);
+        if (id.isEmpty()) id = PtMeta.norm(cineOrigTitle(it));
+        return nz(rowTitle) + "|" + nz(it.kind2) + "|" + id;
+    }
     Runnable cineLoadMoreHook;
     // Celular: geracao da tela do Lil Cine (invalida fileiras/
     // levas de cards de uma entrada anterior) e instante ate o
@@ -211,12 +397,50 @@ public class MainActivity extends Activity {
     boolean tvChromeVisible = true;
     int tvAutoZap = 0;
     long cineBufferingSince = 0;
+    // Tolerancia pos-seek do filme (PlayerGuardCore): seek
+    // arma a graca; buffering/erro transitorio dentro dela
+    // nao troca de fonte. Desarma ao tocar, trocar de fonte
+    // ou encerrar a sessao.
+    final PlayerGuardCore.SeekGuard cineSeekGuard =
+        new PlayerGuardCore.SeekGuard();
     final Runnable tvHideChrome = new Runnable() { public void run() {
         tvChromeVisible = false;
         for (View v : tvChrome) v.setVisibility(View.GONE);
     }};
     final List<Runnable> backStack = new ArrayList<>();
 
+    // Rolagem de foco em UM movimento (TV): o ScrollView
+    // nativo rolava o minimo pra encostar o item na borda e
+    // depois o ensureFocusedVisible ajustava de novo (dois
+    // tempos, titulo cortado no meio). Bloqueando a rolagem
+    // nativa de foco, quem rola e so o ensureFocusedVisible,
+    // direto pro destino final. Celular (toque) nao bloqueia.
+    static class FocusScrollView extends ScrollView {
+        final boolean blockFocusScroll;
+        FocusScrollView(android.content.Context c, boolean block) {
+            super(c); blockFocusScroll = block;
+        }
+        @Override public boolean requestChildRectangleOnScreen(
+                View child, android.graphics.Rect rect,
+                boolean immediate) {
+            if (blockFocusScroll) return false;
+            return super.requestChildRectangleOnScreen(
+                child, rect, immediate);
+        }
+    }
+    static class FocusHScrollView extends HorizontalScrollView {
+        final boolean blockFocusScroll;
+        FocusHScrollView(android.content.Context c, boolean block) {
+            super(c); blockFocusScroll = block;
+        }
+        @Override public boolean requestChildRectangleOnScreen(
+                View child, android.graphics.Rect rect,
+                boolean immediate) {
+            if (blockFocusScroll) return false;
+            return super.requestChildRectangleOnScreen(
+                child, rect, immediate);
+        }
+    }
     static class Song {
         String id = "", title = "", artist = "", album = "", albumId = "",
             artistId = "", image = "", enc = "", stream = "", source = "";
@@ -250,6 +474,18 @@ public class MainActivity extends Activity {
         // catalogo pra busca, ranking e casamento de fontes.
         String origTitle = "", origSyn = "", imdbId = "", ptDetailTitle = "";
         boolean ptReady = false;
+        // Titulo veio do Continuar salvo (pode ser romaji/ingles
+        // antigo): oficial PT-BR substitui e volta pro salvo.
+        boolean savedTitle = false;
+        long continuePos = 0, continueDur = 0, continueUpdatedAt = 0;
+        // Watch Next: card sugere o proximo episodio (play
+        // abre ele do inicio); nextKnown=false = proximo ainda
+        // nao resolvido na lista real do catalogo.
+        boolean watchNext = false, watchNextKnown = false;
+        // Classificacao etaria como veio do catalogo ("12",
+        // "PG-13"...), "" quando a fonte nao informa. So o
+        // perfil infantil usa; nunca inventada.
+        String ageRating = "";
         java.util.Map<String,String> headers; // Referer/UA do canal/fonte
         int seasonHint, episodeHint;
         double rating;
@@ -424,7 +660,12 @@ public class MainActivity extends Activity {
             updateKeepScreenOn();
             if (p) applyEq();
             if (p) { hideLoading();
-                if (nowKind.equals("cine")) cineStarted = true; }
+                if (nowKind.equals("cine")) {
+                    cineStarted = true;
+                    // Tocou depois do seek: graca cumprida,
+                    // erro/stall seguintes voltam a regra normal.
+                    cineSeekGuard.onPlaying();
+                } }
             if (p && nowKind.equals("music")) {
                 consecFail = 0; bufferingSince = 0;
                 freshRetryCount = 0; freshRetrySongId = "";
@@ -496,9 +737,19 @@ public class MainActivity extends Activity {
         }
         public void onPlayerError(androidx.media3.common.PlaybackException e) {
             android.util.Log.e("LilHub", "player error " + e.getErrorCodeName() + " fonte=" + curSource);
+            // Diagnostico: guarda so tipo + codigo, sanitizado
+            // (sem titulo, fonte ou endereco).
+            diagRecordError(nowKind.equals("cine") ? "filme"
+                : nowKind.equals("music") ? "musica"
+                : nowKind.equals("tv") ? "tv" : "outro",
+                e.getErrorCodeName());
             if (nowKind.equals("music") && clipActive) clipOnError();
             else if (nowKind.equals("music")) onStreamFailed();
-            else if (nowKind.equals("cine")) cineOnError();
+            else if (nowKind.equals("cine")) {
+                // Erro transitorio logo apos seek retenta a
+                // mesma fonte; o resto e failover como sempre.
+                if (!cineSeekRetry(e)) cineOnError();
+            }
             else if (nowKind.equals("tv")) {
                 hideLoading();
                 if (tvIndex >= 0 && tvIndex < tvChannels.size())
@@ -529,7 +780,8 @@ public class MainActivity extends Activity {
     // Na TV/projetor fraco fica o perfil antigo. O teto de
     // bytes tambem limita filme/clipe no celular (~64 MB).
     DefaultLoadControl hubLoadControl() {
-        int bufProfile = prefs.getInt("set_buffer", 0);
+        int bufProfile = Bloco2Core.weakBufferProfile(
+            prefs.getInt("set_buffer", 0), weakNet());
         int[] bufMs = bufProfile == 2 ? new int[]{30000, 90000, 2500, 5000}
             : bufProfile == 1 ? new int[]{20000, 60000, 1200, 2500}
             : new int[]{15000, 50000, 300, 900};
@@ -544,6 +796,7 @@ public class MainActivity extends Activity {
     }
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
+        appOpenedAt = System.currentTimeMillis();
         prefs = openPrefs();
         loadSkin();
         clipMode = prefs.getBoolean("set_clip_mode", false);
@@ -571,6 +824,7 @@ public class MainActivity extends Activity {
         }
         installCrashReporter();
         taste = new Taste(prefs);
+        loadSkin(); // tema do perfil/infantil ja na abertura
         android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
         boolean leanback = getPackageManager().hasSystemFeature(
             android.content.pm.PackageManager.FEATURE_LEANBACK);
@@ -580,6 +834,22 @@ public class MainActivity extends Activity {
         S = PHONE ? Math.min(dm.widthPixels, dm.heightPixels) / 840f
                   : dm.widthPixels / 1920f;
         if (S <= 0) S = 1f;
+        if (!PHONE) {
+            // Projetor/TV fraca: 2 decodes por vez deixam CPU
+            // pra thread da tela e pra GPU; 4 em paralelo
+            // saturavam os nucleos bem na hora de navegar.
+            // Celular mantem 4.
+            ExecutorService oldImgNet = imgNet;
+            imgNet = Executors.newFixedThreadPool(
+                weakNet() ? 1 : 2);
+            oldImgNet.shutdown();
+        }
+        if (PHONE && weakNet()) {
+            // Internet fraca: menos capas em paralelo.
+            ExecutorService oldImgNet = imgNet;
+            imgNet = Executors.newFixedThreadPool(2);
+            oldImgNet.shutdown();
+        }
         try {
             android.app.ActivityManager am = (android.app.ActivityManager)
                 getSystemService(ACTIVITY_SERVICE);
@@ -616,7 +886,9 @@ public class MainActivity extends Activity {
         // Filme dual: a faixa dublada em portugues vem primeiro.
         try {
             int qPref = prefs.getInt("set_quality", 0);
-            int maxH = qPref == 1 ? 2160 : qPref == 2 ? 1080 : qPref == 3 ? 720 : Integer.MAX_VALUE;
+            int maxH = Bloco2Core.weakMaxVideoHeight(
+                qPref == 1 ? 2160 : qPref == 2 ? 1080
+                    : qPref == 3 ? 720 : 2160, weakNet());
             player.setTrackSelectionParameters(player.getTrackSelectionParameters()
                 .buildUpon().setPreferredAudioLanguages("pt", "por", "pt-BR")
                 .setMaxVideoSize(Integer.MAX_VALUE, maxH).build());
@@ -643,11 +915,13 @@ public class MainActivity extends Activity {
                         refreshPlayerBar(); } }); }
                 public void onShuffle() { ui.post(new Runnable() {
                     public void run() {
+                        if (toggleShuffleRemote()) return;
                         shuffle = !shuffle; saveQueueState();
                         if (shuffle) smartShuffleUpcoming();
                         refreshPlayerBar(); } }); }
                 public void onRepeat() { ui.post(new Runnable() {
                     public void run() {
+                        if (cycleRepeatRemote()) return;
                         repeat = (repeat + 1) % 3; saveQueueState();
                         refreshPlayerBar(); } }); }
                 public void onLike() { ui.post(new Runnable() {
@@ -656,7 +930,7 @@ public class MainActivity extends Activity {
                         if (x != null) toggleLike(x);
                         refreshPlayerBar(); } }); }
                 public void onSeek(final long pos) { ui.post(new Runnable() {
-                    public void run() { player.seekTo(pos); } }); }
+                    public void run() { musicSeekTo(pos); } }); }
             };
             if (android.os.Build.VERSION.SDK_INT >= 33) {
                 try { requestPermissions(new String[]{
@@ -674,7 +948,8 @@ public class MainActivity extends Activity {
         mainLayout.setBackground(PHONE ? auroraBg() : grad(SKIN == 1 ? 0xFF000000 : BG2, BG, 0));
         // Altura AUTOMATICA: com altura fixa as pilulas de navegacao
         // eram cortadas (so aparecia o contorno, sem texto).
-        mainLayout.addView(buildHeader(), new LinearLayout.LayoutParams(-1, -2));
+        headerRoot = buildHeader();
+        mainLayout.addView(headerRoot, new LinearLayout.LayoutParams(-1, -2));
         // Player EM CIMA (pedido dele, nao embaixo): fica entre o
         // cabecalho e o conteudo, sem cobrir nada; seta pra cima do
         // conteudo chega no play e pra baixo volta pro item onde estava.
@@ -682,9 +957,12 @@ public class MainActivity extends Activity {
         // Transparente: o fundo da tela/skin atravessa, sem
         // faixa preta lateral atras do player/busca (foto 19/12).
         playerBarHost.setBackgroundColor(0x00000000);
-        playerBarHost.setClipChildren(true); playerBarHost.setClipToPadding(true);
+        // Sem clip: anel de foco/escala do bloco titulo nao
+        // corta na borda inferior da barra.
+        playerBarHost.setClipChildren(false);
+        playerBarHost.setClipToPadding(false);
         playerBarHost.setVisibility(View.GONE);
-        mainLayout.addView(playerBarHost, new LinearLayout.LayoutParams(-1, s(118)));
+        mainLayout.addView(playerBarHost, new LinearLayout.LayoutParams(-1, s(136)));
         // Onde ficava a barra do player (menus com mini player no
         // canto) entra a BUSCA daquele menu, larga e obvia.
         searchBarHost = new FrameLayout(this);
@@ -712,17 +990,49 @@ public class MainActivity extends Activity {
         root.addView(mainLayout, new FrameLayout.LayoutParams(-1, -1));
         overlayHost = new FrameLayout(this);
         overlayHost.setVisibility(View.GONE);
+        // Isolamento de toque (par do bloqueio de foco de
+        // setBehindFocusBlocked): overlay em tela cheia consome
+        // TODO toque, inclusive em area vazia. Sem clickable, o
+        // ACTION_DOWN nao consumido era oferecido pra camada de
+        // tras -- no Orb expandido, tocar/arrastar fora dos
+        // botoes clicava na aba de navegacao e rolava o
+        // conteudo atras do player. Filhos continuam recebendo
+        // primeiro; o que ninguem consome morre aqui. Sem foco:
+        // D-pad segue so nos itens do overlay.
+        overlayHost.setClickable(true);
+        overlayHost.setFocusable(false);
+        overlayHost.setSoundEffectsEnabled(false);
         root.addView(overlayHost, new FrameLayout.LayoutParams(-1, -1));
         buildLoadingHost();
         setContentView(root);
         root.getViewTreeObserver().addOnGlobalFocusChangeListener(
             new android.view.ViewTreeObserver.OnGlobalFocusChangeListener() {
                 public void onGlobalFocusChanged(View oldF, View newF) {
+                    if (!PHONE && newF != null) {
+                        long nowNav = System.currentTimeMillis();
+                        lastNavRapid = nowNav - lastNavAt < 220;
+                        lastNavAt = nowNav;
+                        runLazyAround(newF);
+                    }
                     if (newF != null && isDescendant(newF, content)) {
                         lastContentFocus = newF;
                         if (screen.equals("lilcine")
-                                && "poster_card".equals(newF.getTag()))
+                                && ("poster_card".equals(newF.getTag())
+                                    || "poster_play".equals(
+                                        newF.getTag()))) {
                             lastCineFocus = newF;
+                            String pk = posterCardKeys.get(newF);
+                            if (pk != null) lastPosterKey = pk;
+                            View cardV = "poster_card".equals(
+                                    newF.getTag()) ? newF
+                                : (View) newF.getParent();
+                            if (cardV != null
+                                    && cardV.getParent()
+                                        instanceof ViewGroup)
+                                lastPosterCol = ((ViewGroup)
+                                    cardV.getParent())
+                                    .indexOfChild(cardV);
+                        }
                     }
                     if (newF != null) ensureFocusedVisible(newF);
                     if (newF != null && cineControls != null && isDescendant(newF, cineControls))
@@ -784,6 +1094,18 @@ public class MainActivity extends Activity {
         showLastCrashIfAny();
         hub.init();
         if (loginGate) hub.showLoginGate();
+        else {
+            // Identidade reconciliada: saudacao com o nome
+            // certo e seletor de perfil se houver >1.
+            refreshGreetingViews();
+            ui.post(new Runnable() { public void run() {
+                maybeShowProfilePicker();
+            }});
+        }
+        // Tempo A: aviso de preparo do convidado antes do
+        // atualizador (ele mesmo adia se houver reproducao,
+        // overlay ou portao de login).
+        hub.maybeShowGuestMigrationNotice();
         // Nova versao: confere em segundo plano (sem travar a
         // abertura) e avisa no maximo 1x/dia. Atualizar baixa
         // dentro do app e chama o instalador do sistema, sem
@@ -850,6 +1172,7 @@ public class MainActivity extends Activity {
         activityResumed = false;
         if (nowKind.equals("music") && currentSong() != null) saveQueueState();
         if (nowKind.equals("cine")) cineSaveProgress();
+        try { statsFlush(); } catch (Exception ignored) {}
         // Logado: guarda o estado na conta ao sair do app.
         if (hub != null) hub.firebaseSyncUpload();
     }
@@ -991,6 +1314,10 @@ public class MainActivity extends Activity {
     }
 
     final Runnable tick = new Runnable() { public void run() {
+        // Agenda o proximo tick ANTES do corpo: excecao em
+        // qualquer trecho nao mata relogio/poll/heartbeat pra
+        // sempre (tela congelada sem atualizacao).
+        ui.postDelayed(this, 1000);
         if (hub != null) hub.tick();
         // Servico da musica morreu (sistema/OEM) com a musica
         // tocando: tenta religar o foreground a cada 15s em vez
@@ -1017,13 +1344,26 @@ public class MainActivity extends Activity {
         if (uiVisible) updateClock();
         updateKeepScreenOn();
         boolean playing = player != null && player.isPlaying();
+        statsTick(playing);
         if (playing && loadingHost != null
                 && loadingHost.getVisibility() == View.VISIBLE)
             hideLoading();
-        if (uiVisible && playing && (playerBarHost.getChildCount() > 0
+        // Seguidor: player local parado, mas barra/mini
+        // acompanham a sessao remota (posicao extrapolada) e
+        // o icone play/pause segue o playing remoto mesmo
+        // entre polls. Atualizacao in-place com guardas.
+        boolean followerUiNow = uiVisible && followerUi();
+        boolean followerPlayingUi = followerUiNow && uiPlaying();
+        if (uiVisible && (playing || followerPlayingUi)
+                && (playerBarHost.getChildCount() > 0
                 || (miniPlayerHost != null && miniPlayerHost.getChildCount() > 0)
                 || (phoneMiniHost != null && phoneMiniHost.getChildCount() > 0)))
             refreshProgress();
+        if (followerUiNow
+                && followerPlayingUi != lastFollowerUiPlaying) {
+            lastFollowerUiPlaying = followerPlayingUi;
+            refreshPlayerBar();
+        }
         if (uiVisible && expandedOpen) refreshExpanded();
         // Corte no meio (ex.: teto de 1 MiB numa fonte local):
         // buffering longo com musica ja andando troca de fonte
@@ -1037,7 +1377,9 @@ public class MainActivity extends Activity {
                 && player != null && musicWantPlay
                 && player.getPlayWhenReady()
                 && player.getPlaybackState() == Player.STATE_BUFFERING) {
-            long stallLimit = player.getCurrentPosition() > 3000 ? 7000 : 12000;
+            long stallLimit = Bloco2Core.weakStallMs(
+                player.getCurrentPosition() > 3000 ? 7000 : 12000,
+                weakNet());
             if (!hasNetwork()) {
                 // Sem rede nao adianta trocar de fonte: espera a
                 // rede voltar (o callback retoma na hora) sem
@@ -1066,21 +1408,42 @@ public class MainActivity extends Activity {
                 && player.getPlayWhenReady()
                 && player.getPlaybackState() == Player.STATE_BUFFERING) {
             if (cineBufferingSince == 0) cineBufferingSince = System.currentTimeMillis();
-            else if (nowKind.equals("cine")
-                    && System.currentTimeMillis() - cineBufferingSince
-                        > (cineEffectivePos() > 10000 ? 4500 : 7000)
-                    && cineAutoQualityStep("stall")) {
-                // Qualidade caiu um degrau: da tempo da nova
-                // qualidade carregar antes do watchdog trocar a fonte.
-                cineBufferingSince = System.currentTimeMillis();
+            else if (nowKind.equals("cine")) {
+                // Pos-seek, buffering/reconexao ganha a janela
+                // de graca do SeekGuard antes de degrau de
+                // qualidade ou troca de fonte; fora de seek, os
+                // tempos sao os de sempre. Feedback e so a
+                // pilula discreta de carregando (showLoading).
+                long nowMs = System.currentTimeMillis();
+                int decision = cineSeekGuard.onBuffering(nowMs,
+                    cineBufferingSince,
+                    Bloco2Core.weakStallMs(
+                        cineEffectivePos() > 10000 ? 4500 : 7000,
+                        weakNet()),
+                    Bloco2Core.weakStallMs(
+                        cineEffectivePos() <= 10000 ? 9000 : 12000,
+                        weakNet()));
+                if (decision == PlayerGuardCore.QUALITY
+                        && cineAutoQualityStep("stall")) {
+                    // Qualidade caiu um degrau: da tempo da nova
+                    // qualidade carregar antes do watchdog trocar
+                    // a fonte.
+                    cineBufferingSince = nowMs;
+                } else if (decision == PlayerGuardCore.FAILOVER) {
+                    cineBufferingSince = 0;
+                    // Posicao do seek preservada na proxima fonte.
+                    if (cineSeekGuard.armed())
+                        cinePendingSeek = Math.max(cinePendingSeek,
+                            cineSeekGuard.targetMs());
+                    android.util.Log.i("LilHub", "stall cine, proxima fonte");
+                    cineOnError();
+                }
             }
             else if (System.currentTimeMillis() - cineBufferingSince
-                    > (nowKind.equals("cine") && cineEffectivePos() <= 10000
-                        ? 9000 : 12000)) {
+                    > Bloco2Core.weakStallMs(12000, weakNet())) {
                 cineBufferingSince = 0;
-                android.util.Log.i("LilHub", "stall " + nowKind + ", proxima fonte/canal");
-                if (nowKind.equals("cine")) cineOnError();
-                else if (tvAutoZap < 5) { tvAutoZap++; tvZap(1); }
+                android.util.Log.i("LilHub", "stall tv, proximo canal");
+                if (tvAutoZap < 5) { tvAutoZap++; tvZap(1); }
             }
         } else cineBufferingSince = 0;
         // Fila infinita: vigia a reposicao a cada segundo enquanto
@@ -1097,7 +1460,6 @@ public class MainActivity extends Activity {
         if (nowKind.equals("music") && !queue.isEmpty()
                 && queue.size() - qIndex <= QUEUE_AHEAD_TARGET)
             ensureRelated();
-        ui.postDelayed(this, 1000);
     }};
 
     GradientDrawable round(int color, float r) {
@@ -1226,17 +1588,37 @@ public class MainActivity extends Activity {
                 data.length, o);
         } catch (Throwable e) { return null; }
     }
-    // Logout: nenhum cache em memoria com dado da conta fica.
+    // Logout/troca de conta/guest: nenhum cache em memoria nem
+    // tela visivel com dado da conta anterior fica. O nucleo
+    // (HubFeatures) apaga prefs/fila e chama isto; aqui sai a
+    // UI/memoria da MainActivity (perfil, addons em memoria,
+    // historico/busca, Continuar/destaque, fila/player).
+    // Nao chama closeOverlay(): ele salvaria progresso do
+    // filme da conta anterior por cima das prefs ja limpas.
     void clearAccountCaches() {
+        accountGen++;
         try { avatarBmpCache.clear(); } catch (Exception ignored) {}
         try { imgCache.evictAll(); } catch (Exception ignored) {}
+        try { synchronized (imgWait) { imgWait.clear(); } }
+        catch (Exception ignored) {}
+        try { imgFailAt.clear(); } catch (Exception ignored) {}
         try { searchCache.clear(); } catch (Exception ignored) {}
+        try { synchronized (searchInflight) {
+            searchInflight.clear(); } } catch (Exception ignored) {}
         try { candCache.clear(); candCacheAt.clear(); }
         catch (Exception ignored) {}
         try { clipSrcCache.clear(); clipLinkCache.clear(); }
         catch (Exception ignored) {}
-        try { lyricCache.clear(); } catch (Exception ignored) {}
-        try { suggestCache.clear(); } catch (Exception ignored) {}
+        try { clipDetectQueue.clear(); clipDetectQueued.clear();
+            clipDetectWaiters.clear(); clipDetectCooldown.clear();
+            clipProbeFailed.clear(); clipIconViews.clear();
+            clipSrcWaiters.clear(); } catch (Exception ignored) {}
+        try { lyricCache.clear(); lyricTimes = new ArrayList<>();
+            lyricLines = new ArrayList<>();
+            plainLines = new ArrayList<>(); lyricIdx = -1; }
+        catch (Exception ignored) {}
+        try { suggestCache.clear(); searchQueries.clear(); }
+        catch (Exception ignored) {}
         try { albumSearchCache.clear(); albumSearchCacheAt.clear(); }
         catch (Exception ignored) {}
         try { relatedArtistsCache.clear(); }
@@ -1246,6 +1628,20 @@ public class MainActivity extends Activity {
         catch (Exception ignored) {}
         try { cineProbeCache.clear(); } catch (Exception ignored) {}
         try { cineAvailCache.clear(); } catch (Exception ignored) {}
+        try { addonManifestMem.clear(); } catch (Exception ignored) {}
+        try { synchronized (jsonWaiters) {
+            jsonWaiters.clear(); jsonCache.clear(); } }
+        catch (Exception ignored) {}
+        try { cineCatStates.clear(); } catch (Exception ignored) {}
+        try { feedSeenSongs.clear(); feedSeenVideos.clear();
+            feedSongsAll.clear(); sessionPlayed.clear();
+            musicHomeSeen.clear(); preShuffleOrder.clear(); }
+        catch (Exception ignored) {}
+        try { cineHeroItems = new ArrayList<>(); cineHeroIdx = 0; }
+        catch (Exception ignored) {}
+        try { tvChannels = new ArrayList<>(); tvIndex = -1;
+            tvAll = null; } catch (Exception ignored) {}
+        try { likedIdCache = null; } catch (Exception ignored) {}
         // Cache em disco de busca (termo da pessoa) tambem sai.
         try {
             for (String kind : new String[]{"search",
@@ -1256,6 +1652,125 @@ public class MainActivity extends Activity {
                     f.delete();
             }
         } catch (Exception ignored) {}
+        clearVisibleAccountUi(false);
+    }
+    // Limpa o que esta na tela (sem salvar nada): player/fila,
+    // overlay expandido/detalhe, conteudo, mini/barra, avatar
+    // do topo, foco e pilha de voltar da conta anterior.
+    // redraw=true remonta a tela atual ja com o perfil novo
+    // (troca de perfil); false deixa vazio pro portao de login
+    // cobrir (logout/guest) ate o login remontar a home.
+    void clearVisibleAccountUi(boolean redraw) {
+        try { cancelFade(); } catch (Exception ignored) {}
+        musicWantPlay = false; resolving = false;
+        pendingAdvance = false; fetchingRelated = false;
+        svcStoppedByUser = true; lastSvcKey = "";
+        try { if (player != null) { player.pause();
+            player.stop(); player.clearMediaItems(); } }
+        catch (Exception ignored) {}
+        queue = new ArrayList<>(); qIndex = -1;
+        shuffle = false; repeat = 0; queueRestored = false;
+        queueContextSeed = null; queueOrderedContext = false;
+        radioContinuation = ""; radioChainSeedId = "";
+        clearMusicResume(); loadedSongId = "";
+        remoteOptReset();
+        setNowKind(""); nowItem = null;
+        clipActive = false; clipResolving = false;
+        clipSongId = ""; clipVideoId = "";
+        cinePlayerOpen = false; expandedOpen = false;
+        orbPlayerOpen = false; tvAppleOpen = false;
+        orbOriginScreen = "";
+        expandedRoot = null; orbRoot = null; orbSheet = null;
+        hideLoading();
+        boolean gate = hub != null && hub.loginGateActive
+            && hub.loginRequired();
+        if (!gate && overlayHost != null) {
+            overlayKind = "";
+            overlayHost.setVisibility(View.GONE);
+            overlayHost.removeAllViews();
+        }
+        backStack.clear();
+        lastContentFocus = null; lastCineFocus = null;
+        focusBeforeOverlay = null; cineFirstPoster = null;
+        posterRowsCache = null; lazyCardLoaders.clear();
+        miniBuiltKind = ""; miniPaletteSongId = "";
+        if (playerBarHost != null) {
+            playerBarHost.removeAllViews();
+            playerBarHost.setVisibility(View.GONE);
+        }
+        if (miniPlayerHost != null) {
+            miniPlayerHost.removeAllViews();
+            miniPlayerHost.setVisibility(View.GONE);
+        }
+        if (phoneMiniHost != null) {
+            phoneMiniHost.removeAllViews();
+            phoneMiniHost.setVisibility(View.GONE);
+        }
+        barTitle = null; barSub = null; barPlay = null;
+        barTime = null; barSeek = null; barCover = null;
+        barHeart = null; barDevices = null;
+        miniTitle = null; miniSub = null; miniPlay = null;
+        miniHeart = null; miniSeek = null; miniCover = null;
+        miniDevicesBtn = null; miniDevicesIcon = null;
+        // Topo + hero do perfil novo, sincrono, antes de
+        // qualquer redesenho (ver refreshHeaderForProfile).
+        refreshHeaderForProfile();
+        updateMusicService();
+        if (redraw) {
+            if ("settings".equals(screen)) showSettings();
+            else redrawCurrentScreen();
+        } else if (content != null) {
+            content.removeAllViews();
+            screen = "home";
+        }
+    }
+    // Hook publico p/ o nucleo chamar em qualquer troca de
+    // conta/perfil/guest que nao passe pela UI daqui.
+    void onAccountChangedUi(boolean redraw) {
+        accountGen++;
+        clearVisibleAccountUi(redraw);
+    }
+    // Troca de perfil pela UI: salva o progresso do perfil
+    // antigo (filme/musica) ANTES, depois limpa a tela/fila
+    // dele e remonta ja no perfil novo. Addons sao da conta
+    // (nucleo), nao apaga armazenamento aqui.
+    // Antes de trocar: progresso fica no perfil antigo.
+    void beforeProfileSwitchUi() {
+        try { statsFlush(); } catch (Exception ignored) {}
+        statsCache = null; statsCacheProfile = "";
+        statsLastPlayKey = "";
+        try { if (nowKind.equals("cine")) cineSaveProgress(); }
+        catch (Exception ignored) {}
+        try { if (nowKind.equals("music")
+                && currentSong() != null) saveQueueState(); }
+        catch (Exception ignored) {}
+        // Connect: libera a sessao do perfil antigo e limpa
+        // lider/otimista/dialogo antes de trocar o profileId.
+        try { if (hub != null) hub.onProfileSwitching(); }
+        catch (Exception ignored) {}
+    }
+    void onProfileSwitchedUi() {
+        accountGen++;
+        applySkinLive(); // tema do perfil novo (kids manda)
+        String scr = screen;
+        clearVisibleAccountUi(false);
+        screen = scr;
+        fillHeaderAvatar();
+        // Fila salva DO perfil novo (pausada), nao a do antigo.
+        try { restoreQueueState(); } catch (Exception ignored) {}
+        refreshPlayerBar();
+        if ("settings".equals(scr)) showSettings();
+        else redrawCurrentScreen();
+        // Foco D-pad recuperavel apos remontar a tela.
+        if (!PHONE) ui.post(new Runnable() { public void run() {
+            View cur = getCurrentFocus();
+            if (cur != null && cur.isShown()) return;
+            View first = content == null ? null
+                : firstFocusable(content);
+            if (first != null) first.requestFocus();
+            else if (barPlay != null && barPlay.isShown())
+                barPlay.requestFocus();
+        }});
     }
     Bitmap avatarBitmap(String avatar) {
         if (avatar == null || avatar.isEmpty()) return null;
@@ -1328,79 +1843,72 @@ public class MainActivity extends Activity {
             GREEN, taste.profileAvatar(), 64, 20),
             new FrameLayout.LayoutParams(-1, -1));
     }
-    void showAvatarPicker() {
-        final String id = taste.profileId();
-        LinearLayout box = col();
-        pad(box, 36, 28, 36, 28);
-        box.addView(tv("Foto de " + taste.profileName(), 22, TXT, true));
-        box.addView(tv("Fotos prontas do Lil Hub ou uma foto sua. "
-            + "Fica igual no celular, projetor e PC.",
-            14, MUT, false), lpM(-1, -2, 0, 8, 0, 20));
-        final AlertDialog[] dlg = new AlertDialog[1];
-        for (int r = 0; r < 2; r++) {
-            LinearLayout rowL = row();
-            rowL.setGravity(Gravity.CENTER);
-            for (int c = 0; c < 3; c++) {
-                final String[] pr = AVATAR_PRESETS[r * 3 + c];
-                LinearLayout cell = col();
-                cell.setGravity(Gravity.CENTER_HORIZONTAL);
-                pad(cell, 14, 14, 14, 14);
-                focusable(cell, CARD2, 22);
-                cell.addView(avatarView(pr[1], CARD2,
-                    "preset:" + pr[0], 120, 20), lp(s(120), s(120)));
-                TextView lb = tv(pr[1], 14, TXT, true);
-                lb.setGravity(Gravity.CENTER);
-                cell.addView(lb, lpM(-1, -2, 0, 10, 0, 0));
-                cell.setLayoutParams(lpM(0, -2, 8, 0, 8, 12));
-                ((LinearLayout.LayoutParams) cell.getLayoutParams()).weight = 1;
-                cell.setOnClickListener(new View.OnClickListener() {
-                    public void onClick(View v) {
-                        taste.setProfileAvatar(id, "preset:" + pr[0]);
-                        if (dlg[0] != null) dlg[0].dismiss();
-                        toast("Foto do perfil: " + pr[1]);
-                        fillHeaderAvatar(); showSettings();
-                    }});
-                rowL.addView(cell);
-            }
-            box.addView(rowL);
-        }
-        TextView gal = tv("{user}  Escolher foto da galeria", 16, Color.BLACK, true);
-        gal.setGravity(Gravity.CENTER);
-        pad(gal, 28, 16, 28, 16);
-        gal.setBackground(round(GREEN, 40));
-        focusable(gal, GREEN, 40);
-        gal.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) {
-                if (dlg[0] != null) dlg[0].dismiss();
-                pickAvatarFromGallery();
-            }});
-        box.addView(gal, lpM(-1, -2, 0, 14, 0, 12));
-        TextView rem = tv("Voltar pra inicial", 15, TXT, true);
-        rem.setGravity(Gravity.CENTER);
-        pad(rem, 28, 14, 28, 14);
-        focusable(rem, CARD2, 40);
-        rem.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) {
-                taste.setProfileAvatar(id, "");
-                if (dlg[0] != null) dlg[0].dismiss();
-                fillHeaderAvatar(); showSettings();
-            }});
-        box.addView(rem, lpM(-1, -2, 0, 0, 0, 4));
-        ScrollView sv = new ScrollView(this);
-        sv.addView(box, new ViewGroup.LayoutParams(-1, -2));
-        dlg[0] = new AlertDialog.Builder(this,
-            android.R.style.Theme_Material_Dialog_Alert)
-            .setView(sv).create();
-        dlg[0].show();
-        focusDialogFirst(dlg[0], 0);
+    // Troca de perfil/conta: topo inteiro remonta SINCRONO
+    // do perfil novo (selo Infantil, cor do ponto, pilulas
+    // da TV, avatar) antes de redesenhar a tela -- nunca
+    // selo Infantil com avatar adulto nem o contrario. O
+    // destaque (hero) do perfil anterior e invalidado na
+    // mesma hora: titulo adulto nao vaza pro infantil
+    // enquanto o destaque novo carrega.
+    void refreshHeaderForProfile() {
+        invalidateHeroCache();
+        if (mainLayout == null || headerRoot == null) return;
+        int at = mainLayout.indexOfChild(headerRoot);
+        if (at < 0) return;
+        LinearLayout fresh = buildHeader();
+        mainLayout.removeViewAt(at);
+        mainLayout.addView(fresh, at,
+            new LinearLayout.LayoutParams(-1, -2));
+        headerRoot = fresh;
+        sidebarSig = "";
+        bottomNavSig = "";
+        updateSidebarActive();
+        updateBottomNav();
+        if (headerTagline != null)
+            headerTagline.setVisibility("home".equals(screen)
+                ? View.VISIBLE : View.GONE);
     }
-    void pickAvatarFromGallery() {
+    void invalidateHeroCache() {
+        if (Bloco3Core.heroCacheValid(cineHeroProfile,
+                profilePart()) && !kidsActive()) return;
+        if (Bloco3Core.heroCacheValid(cineHeroProfile,
+                profilePart())) {
+            // Mesmo perfil infantil: so fica o permitido.
+            cineHeroItems = new ArrayList<>(
+                kidsFilter(cineHeroItems));
+            if (cineHeroIdx >= cineHeroItems.size())
+                cineHeroIdx = 0;
+            return;
+        }
+        cineHeroItems = new ArrayList<>();
+        cineHeroTaste = new ArrayList<>();
+        cineHeroIdx = 0;
+        cineHeroDay = "";
+        cineHeroProfile = "";
+        heroLoading = false;
+        if (ui != null) ui.removeCallbacks(cineHeroRotate);
+    }
+    ProfileEditor profileEditor() {
+        if (profileEditor == null) profileEditor = new ProfileEditor(this);
+        return profileEditor;
+    }
+    // Foto/edicao do perfil ativo abre o mesmo modal polido de
+    // criar/editar (nome, avatar, cor, galeria), sem trocar ativo.
+    void showAvatarPicker() {
+        profileEditor().open(taste.profileId(), "set_acct_avatar");
+    }
+    void pickAvatarFromGallery() { pickAvatarFromGallery(null); }
+    void pickAvatarFromGallery(Cb<String> cb) {
+        pendingAvatarPhotoCb = cb;
+        pendingAvatarTargetId = taste.profileId();
         try {
             Intent it = new Intent(Intent.ACTION_GET_CONTENT);
             it.setType("image/*");
             it.addCategory(Intent.CATEGORY_OPENABLE);
             startActivityForResult(it, 4711);
         } catch (Throwable e) {
+            pendingAvatarPhotoCb = null;
+            pendingAvatarTargetId = null;
             toast("Este aparelho não tem galeria pra escolher foto. "
                 + "Use uma foto pronta ou escolha pelo celular/PC.");
         }
@@ -1437,7 +1945,11 @@ public class MainActivity extends Activity {
     }
     void onAvatarPicked(int res, Intent data) {
         if (res != RESULT_OK || data == null
-                || data.getData() == null) return;
+                || data.getData() == null) {
+            pendingAvatarPhotoCb = null;
+            pendingAvatarTargetId = null;
+            return;
+        }
         final Uri uri = data.getData();
         net.execute(new Runnable() { public void run() {
             String value = "";
@@ -1497,10 +2009,23 @@ public class MainActivity extends Activity {
             final String v = value;
             ui.post(new Runnable() { public void run() {
                 if (v.isEmpty()) {
+                    pendingAvatarPhotoCb = null;
+                    pendingAvatarTargetId = null;
                     toast("Não consegui ler essa foto. Tente outra.");
                     return;
                 }
-                taste.setProfileAvatar(taste.profileId(), v);
+                Cb<String> cb = pendingAvatarPhotoCb;
+                String target = pendingAvatarTargetId;
+                pendingAvatarPhotoCb = null;
+                pendingAvatarTargetId = null;
+                if (cb != null) {
+                    // Editor aberto: foto entra no rascunho e so
+                    // grava ao Salvar (Voltar descarta).
+                    cb.ok(v);
+                    return;
+                }
+                taste.setProfileAvatar(
+                    target == null ? taste.profileId() : target, v);
                 toast("Foto do perfil atualizada");
                 fillHeaderAvatar();
                 if ("settings".equals(screen)) showSettings();
@@ -1554,7 +2079,56 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(w, h);
         p.setMargins(s(l), s(t), s(r), s(b)); return p;
     }
+    // Sem clip em nenhum ancestral ate o container de
+    // rolagem/casca: anel de foco e escala nao cortam.
+    // Roda 1x por container (cache fraco), no 1o foco --
+    // nao um post por card na montagem da tela.
+    void ensureClipOff(View v) {
+        android.view.ViewParent par = v.getParent();
+        while (par instanceof ViewGroup) {
+            if (par instanceof ScrollView
+                    || par instanceof HorizontalScrollView
+                    || par == content || par == mainLayout
+                    || par == root || par == overlayHost
+                    || par == playerBarHost
+                    || par == miniPlayerHost
+                    || par == searchBarHost
+                    || par == cineHeroFrame) break;
+            ViewGroup g = (ViewGroup) par;
+            if (clipOffDone.contains(g)) break;
+            clipOffDone.add(g);
+            g.setClipChildren(false);
+            g.setClipToPadding(false);
+            par = par.getParent();
+        }
+    }
+    // Escala de foco com teto de expansao (px de desenho por
+    // lado): view larga (linha de ajustes, hero) com 1.03 fixo
+    // expandia 25px+ e engolia vizinhos/texto; card/botao
+    // pequeno mantem o pop. Anel fica dentro dos bounds.
+    float focusScaleCapped(View v, float desired,
+                           float maxExpandDesign) {
+        int w = v == null ? 0 : v.getWidth();
+        int h = v == null ? 0 : v.getHeight();
+        if (w <= 0 || h <= 0) return desired;
+        float maxDimDesign = Math.max(w, h) / S;
+        float cap = 1f + (2f * maxExpandDesign) / maxDimDesign;
+        return Math.max(1.004f, Math.min(desired, cap));
+    }
     void focusable(final View v, final int baseColor, final float radius) {
+        focusable(v, baseColor, radius, false);
+    }
+    // Botao primario claro (Continuar/Assistir verde, chip
+    // verde): anel branco sozinho some sobre o preenchimento
+    // claro e o fundo preset nao clareia. Contorno duplo
+    // branco+preto, dentro dos bounds com inset/respiro,
+    // distingue focado de nao focado de longe sem redesenhar.
+    void focusableLight(final View v, final int baseColor,
+                        final float radius) {
+        focusable(v, baseColor, radius, true);
+    }
+    void focusable(final View v, final int baseColor,
+                   final float radius, final boolean strongRing) {
         if (PHONE) {
             // Touch: sem anel de foco/escala; feedback e o estado
             // pressionado (fundo clareia ao tocar).
@@ -1595,23 +2169,10 @@ public class MainActivity extends Activity {
         v.setFocusable(true); v.setClickable(true);
         final android.graphics.drawable.Drawable presetBg = v.getBackground();
         if (presetBg == null) v.setBackground(round(baseColor, radius));
-        v.post(new Runnable() { public void run() {
-            // Sem clip em NENHUM ancestral: so o pai direto nao bastava
-            // e o anel branco de foco saia cortado nas fileiras.
-            android.view.ViewParent par = v.getParent();
-            while (par instanceof ViewGroup) {
-                // Para nos containers de rolagem e nas cascas da tela:
-                // desligar o clip ate a raiz fazia o conteudo rolar POR
-                // CIMA do cabecalho/player (player atras dos filmes).
-                if (par instanceof ScrollView || par instanceof HorizontalScrollView
-                        || par == content || par == mainLayout || par == root
-                        || par == overlayHost || par == playerBarHost || par == miniPlayerHost
-                        || par == searchBarHost || par == cineHeroFrame) break;
-                ((ViewGroup) par).setClipChildren(false);
-                ((ViewGroup) par).setClipToPadding(false);
-                par = par.getParent();
-            }
-        }});
+        // Clip dos ancestrais desligado so no 1o foco (ver
+        // ensureClipOff): antes cada card enfileirava um post
+        // na thread da tela e centenas rodavam de uma vez na
+        // abertura da tela, bem na hora de navegar.
         final android.graphics.drawable.Drawable bgOff = presetBg != null ? presetBg : round(baseColor, radius);
         int bgOn = baseColor == 0 ? CARD2 : lighten(baseColor);
         final android.graphics.drawable.Drawable bgFoc = presetBg != null
@@ -1619,30 +2180,62 @@ public class MainActivity extends Activity {
         // Anel no FOREGROUND, por cima de capa/imagem do card:
         // como fundo, a imagem cobria o anel inteiro e o seletor
         // sumia (destaque da home, capa do player, posters).
-        final android.graphics.drawable.Drawable ring =
-            roundStroke(0x00000000, radius, Color.WHITE, 6);
+        // Anel com inset de 1: nao cola/corta na borda do
+        // componente nem na capa; raio acompanha o inset.
+        final android.graphics.drawable.Drawable ring = strongRing
+            ? new android.graphics.drawable.LayerDrawable(
+                new android.graphics.drawable.Drawable[]{
+                    new android.graphics.drawable.InsetDrawable(
+                        roundStroke(0x00000000,
+                            Math.max(0, radius - 1),
+                            Color.WHITE, 3), s(1)),
+                    new android.graphics.drawable.InsetDrawable(
+                        roundStroke(0x00000000,
+                            Math.max(0, radius - 5),
+                            Color.BLACK, 5), s(5))})
+            : new android.graphics.drawable.InsetDrawable(
+                roundStroke(0x00000000, Math.max(0, radius - 1),
+                    Color.WHITE, 6), s(1));
+        // Respiro minimo borda-texto em botao/chip de texto
+        // (padding ja existente mas apertado): anel de 6 nao
+        // encosta nas letras nem corta acento/descendente.
+        if (v instanceof TextView
+                && (v.getPaddingLeft() > 0
+                    || v.getPaddingTop() > 0)) {
+            v.setPadding(Math.max(v.getPaddingLeft(), s(16)),
+                Math.max(v.getPaddingTop(), s(9)),
+                Math.max(v.getPaddingRight(), s(16)),
+                Math.max(v.getPaddingBottom(), s(9)));
+        }
         v.setBackground(bgOff);
         v.setOnFocusChangeListener(new View.OnFocusChangeListener() {
             public void onFocusChange(View x, boolean f) {
                 // NUNCA bringToFront aqui: em LinearLayout ele move o filho
                 // pro fim da fila e a tela inteira pula de lugar.
+                if (f) ensureClipOff(x);
                 x.setBackground(f ? bgFoc : bgOff);
                 x.setForeground(f ? ring : null);
-                x.setElevation(f ? s(12) : 0);
-                // Escala animada suave (pedido dele 19/12: foco
-                // visivel com animacao ao mover, no app inteiro).
-                // No player os botoes tem pop proprio maior; aqui
-                // o crescimento e discreto pra nao estourar borda.
+                // Sem elevacao/sombra no foco: sombra e um passo
+                // de desenho a mais a cada tecla no projetor
+                // fraco; anel branco grosso + fundo claro +
+                // escala ja mostram o seletor de longe (e ele
+                // continua diferente do estado ativado).
+                // Escala animada curta (pedido dele 19/12: foco
+                // visivel com animacao; 20/12: fluidez no
+                // projetor). Segurando o D-pad, a animacao
+                // encurta pra nao ficar atras da tecla.
                 boolean inPlayer = expandedRoot != null
                     && isDescendant(x, expandedRoot);
-                float sc = f ? (inPlayer ? 1.04f : 1.03f) : 1f;
+                float sc = f ? focusScaleCapped(x,
+                    inPlayer ? 1.04f : 1.03f, 5f) : 1f;
+                long now = System.currentTimeMillis();
+                boolean rapid = now - lastFocusAnimAt < 160;
+                lastFocusAnimAt = now;
                 x.animate().cancel();
                 x.animate().scaleX(sc).scaleY(sc)
-                    .setDuration(f ? 180 : 140)
-                    .setInterpolator(f
-                        ? new android.view.animation
-                            .OvershootInterpolator(1.3f)
-                        : new android.view.animation
+                    .setDuration(rapid ? 60 : (f ? 120 : 90))
+                    .setInterpolator(
+                        new android.view.animation
                             .DecelerateInterpolator())
                     .start();
             }
@@ -1673,12 +2266,25 @@ public class MainActivity extends Activity {
         }
         return null;
     }
+    // Um movimento so ate o destino (a rolagem nativa de
+    // foco esta bloqueada nos FocusScrollView da TV):
+    // toque unico desliza suave; segurando/repetindo o
+    // D-pad, snap direto pro destino final -- animar cada
+    // repeticao redesenhava a tela 1080p sem parar no
+    // HY320 e o seletor ficava atras da tecla.
+    void scrollOneMovement(ScrollView sv, int want) {
+        if (lastNavRapid) sv.scrollTo(0, want);
+        else sv.smoothScrollTo(0, want);
+    }
     void ensureFocusedVisible(final View v) {
         if (PHONE) return;
-        // Item focado sempre visivel COM o titulo da fileira:
-        // margem de cima grande o bastante pro titulo nao sair
-        // cortado (foto dele 17/12: voltando pra cima as letras
-        // do titulo sumiam e o foco nao ficava igual).
+        // Item focado sempre visivel COM o titulo da secao:
+        // em fileira, o bloco titulo+fileira centraliza na
+        // area de conteudo (que ja fica abaixo da barra
+        // superior/player/busca, entao o cabecalho da secao
+        // nunca some atras da barra -- era o corte na
+        // Musica, onde a margem fixa antiga de 44 nao
+        // cobria titulo+respiro da fileira).
         View cur = v;
         ScrollView sv = null;
         HorizontalScrollView hsv = null;
@@ -1692,42 +2298,78 @@ public class MainActivity extends Activity {
         final ScrollView target = sv;
         final HorizontalScrollView htarget = hsv;
         if (target == null && htarget == null) return;
+        // A mesma troca de foco chamava isto 2x (listener
+        // global + posterNav/linha da fila): um post so.
+        if (ensurePendingView == v) return;
+        ensurePendingView = v;
         v.post(new Runnable() { public void run() {
-            if (!v.isAttachedToWindow() || !v.isFocused()
+            if (ensurePendingView == v) ensurePendingView = null;
+            View focusNow = getCurrentFocus();
+            boolean still = v.isFocused()
+                || (focusNow != null && isDescendant(focusNow, v));
+            if (!v.isAttachedToWindow() || !still
                     || v.getWidth() == 0 || v.getHeight() == 0
                     || !v.isLaidOut()) return;
             int[] loc = new int[2]; v.getLocationOnScreen(loc);
-            boolean poster = "poster_card".equals(v.getTag());
+            boolean poster = "poster_card".equals(v.getTag())
+                || "poster_play".equals(v.getTag());
             if (target != null) {
                 int[] sloc = new int[2];
                 target.getLocationOnScreen(sloc);
                 int top = loc[1] - sloc[1] + target.getScrollY();
+                int bottom = top + v.getHeight();
                 View child = target.getChildAt(0);
-                if (top >= 0 && (child == null
-                        || top <= child.getHeight())) {
-                    int viewH = target.getHeight();
-                    int marginTop = poster ? s(176) : s(44);
-                    int want = -1;
-                    if (top < target.getScrollY() + marginTop)
-                        want = Math.max(0, top - marginTop);
-                    else if (top + v.getHeight()
-                            > target.getScrollY() + viewH - s(24)) {
-                        // Descendo: tenta deixar titulo+card na
-                        // tela; se nao couber, alinha pelo rodape.
-                        int byTitle = Math.max(0, top - marginTop);
-                        int byBottom = top + v.getHeight()
-                            - viewH + s(48);
-                        want = byTitle + viewH
-                            >= top + v.getHeight() + s(24)
-                            ? byTitle : byBottom;
+                int maxScroll = child == null ? 0 : Math.max(0,
+                    child.getHeight() - target.getHeight());
+                if (top >= -s(400)
+                        && (child == null
+                            || top <= child.getHeight())) {
+                    if (htarget != null) {
+                        // Bloco = titulo da secao (irmao
+                        // anterior da fileira, quando e um
+                        // cabecalho baixo) + fileira focada.
+                        int blockTop = top - s(12);
+                        android.view.ViewParent hp =
+                            htarget.getParent();
+                        if (hp instanceof ViewGroup) {
+                            ViewGroup parent = (ViewGroup) hp;
+                            int idx = parent.indexOfChild(htarget);
+                            if (idx > 0) {
+                                View prev = parent.getChildAt(idx - 1);
+                                if (prev.getHeight() > 0
+                                        && prev.getHeight() <= s(130)) {
+                                    int[] ploc = new int[2];
+                                    prev.getLocationOnScreen(ploc);
+                                    int prevTop = ploc[1] - sloc[1]
+                                        + target.getScrollY();
+                                    if (prevTop < blockTop
+                                            && blockTop - prevTop
+                                                <= s(260))
+                                        blockTop = prevTop - s(8);
+                                }
+                            }
+                        }
+                        boolean sameRow = lastEnsureRow != null
+                            && lastEnsureRow.get() == htarget;
+                        lastEnsureRow =
+                            new java.lang.ref.WeakReference<View>(
+                                htarget);
+                        int want = rowScrollWant(
+                            target.getScrollY(), target.getHeight(),
+                            blockTop, bottom + s(20), maxScroll,
+                            sameRow);
+                        if (want >= 0)
+                            scrollOneMovement(target, want);
+                    } else {
+                        lastEnsureRow = null;
+                        int want = revealScrollWant(
+                            target.getScrollY(), target.getHeight(),
+                            top, bottom,
+                            poster ? s(176) : s(44), s(24),
+                            maxScroll);
+                        if (want >= 0)
+                            scrollOneMovement(target, want);
                     }
-                    if (want >= 0
-                            && Math.abs(want - target.getScrollY()) > 2)
-                        // Snap instantaneo de fileira: animar a
-                        // rolagem redesenhava a tela 1080p inteira
-                        // por ~15 frames seguidos no HY320 e cada
-                        // frame estourava o orcamento (engasgo).
-                        target.scrollTo(0, want);
                 }
             }
             if (htarget != null) {
@@ -1743,8 +2385,13 @@ public class MainActivity extends Activity {
                             > htarget.getScrollX() + viewW - s(72))
                         want = left + v.getWidth() - viewW + s(72);
                     if (want >= 0
-                            && Math.abs(want - htarget.getScrollX()) > 2)
-                        htarget.smoothScrollTo(want, 0);
+                            && Math.abs(want - htarget.getScrollX()) > 2) {
+                        // Mesmo movimento unico na horizontal:
+                        // suave no toque, snap repetindo.
+                        if (lastNavRapid)
+                            htarget.scrollTo(want, 0);
+                        else htarget.smoothScrollTo(want, 0);
+                    }
                 }
             }
         }});
@@ -1803,7 +2450,11 @@ public class MainActivity extends Activity {
     boolean profileSubScreen() {
         return screen.equals("liked") || screen.equals("playlists")
             || screen.equals("mood") || screen.equals("recent")
-            || screen.equals("localplaylist");
+            || screen.equals("localplaylist")
+            || screen.equals("collections")
+            || screen.equals("collection")
+            || screen.equals("stats")
+            || screen.equals("downloads");
     }
     boolean isNavActive(String dest) {
         return dest.equals(screen)
@@ -1816,18 +2467,27 @@ public class MainActivity extends Activity {
             || (dest.equals("library") && (screen.equals("liked")
                 || screen.equals("playlists") || screen.equals("recent")));
     }
+    String sidebarSig = "";
     void updateSidebarActive() {
         if (sidebar == null) return;
+        // Troca de aba sem mudanca de ativo/cor nao realoca
+        // os fundos da sidebar inteira.
+        String sig = screen + "|" + navFromProfile + "|" + SKIN + "|" + GREEN + "|" + TXT + "|" + CARD + "|" + kidsActive();
+        if (sig.equals(sidebarSig)) return;
+        sidebarSig = sig;
         for (int i = 0; i < sidebar.getChildCount(); i++) {
             View c = sidebar.getChildAt(i);
             Object tag = c.getTag();
             if (tag instanceof String && c instanceof TextView) {
                 boolean active = isNavActive((String) tag);
                 TextView tvv = (TextView) c;
-                tvv.setTextColor(active ? Color.BLACK : TXT);
+                int tc = active ? Color.BLACK : TXT;
+                if (tvv.getCurrentTextColor() != tc)
+                    tvv.setTextColor(tc);
                 if (!c.isFocused())
-                    c.setBackground(roundStroke(active ? GREEN : CARD, 40,
-                        active ? GREEN : CARD2, 2));
+                    c.setBackground(roundStroke(
+                        active ? kidsAccent() : CARD, 40,
+                        active ? kidsAccent() : CARD2, 2));
             }
         }
     }
@@ -1847,6 +2507,53 @@ public class MainActivity extends Activity {
         headerDate.setText(dias[c.get(java.util.Calendar.DAY_OF_WEEK) - 1] + ", "
             + c.get(java.util.Calendar.DAY_OF_MONTH) + " de "
             + meses[c.get(java.util.Calendar.MONTH)]);
+    }
+    // Atualizacao in-place: setText/setProgress iguais
+    // disparam requestLayout/invalidate a toa no tick de 1s
+    // e no poll do Connect. So escreve quando muda.
+    void setTextIfChanged(TextView v, String text) {
+        if (v == null) return;
+        CharSequence cur = v.getText();
+        if (text == null) text = "";
+        if (cur == null || !text.equals(cur.toString()))
+            v.setText(text);
+    }
+    void setSeekIfChanged(SeekBar sb, int max, int progress) {
+        if (sb == null) return;
+        if (max > 0 && sb.getMax() != max) sb.setMax(max);
+        if (sb.getProgress() != progress) sb.setProgress(progress);
+    }
+    // HUD do volume remoto: pilula no topo atualizada na
+    // hora a cada tecla fisica (otimista), sem fila de
+    // toast e sem roubar foco/toque. Some sozinha.
+    TextView remoteVolumeHud;
+    final Runnable hideRemoteVolumeHud = new Runnable() {
+        public void run() {
+            if (remoteVolumeHud != null)
+                remoteVolumeHud.setVisibility(View.GONE);
+        }};
+    void showRemoteVolumeHud(String text) {
+        try {
+            if (root == null) { toast(text); return; }
+            if (remoteVolumeHud == null) {
+                remoteVolumeHud = tv("", 15, TXT, true);
+                remoteVolumeHud.setGravity(Gravity.CENTER);
+                pad(remoteVolumeHud, 36, 16, 36, 16);
+                remoteVolumeHud.setBackground(glassDark(44));
+                remoteVolumeHud.setClickable(false);
+                remoteVolumeHud.setFocusable(false);
+                FrameLayout.LayoutParams hp =
+                    new FrameLayout.LayoutParams(-2, -2,
+                        Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+                hp.setMargins(0, s(56), 0, 0);
+                root.addView(remoteVolumeHud, hp);
+            }
+            setTextIfChanged(remoteVolumeHud, text);
+            remoteVolumeHud.setVisibility(View.VISIBLE);
+            remoteVolumeHud.bringToFront();
+            ui.removeCallbacks(hideRemoteVolumeHud);
+            ui.postDelayed(hideRemoteVolumeHud, 1400);
+        } catch (Exception ignored) {}
     }
   void toast(String m) {
         // Toast e so texto: nenhum glyph/token de icone.
@@ -2235,13 +2942,23 @@ public class MainActivity extends Activity {
     String httpGet(String url) throws Exception {
         // Redirect manual seguro (NetGuard): sem rebaixar
         // https com credencial, sem levar Authorization/Cookie
-        // pra outro host.
+        // pra outro host. ATENCAO: openFollowing devolve a
+        // conexao JA conectada (ele chama getResponseCode pra
+        // seguir redirect), entao todo header tem que ir no
+        // mapa da chamada. setRequestProperty depois daqui
+        // lanca "Cannot set request property after connection
+        // is made" e derrubava TODOS os addons/Archive/busca
+        // em <1s (logcat 21/12/2026).
+        java.util.Map<String,String> h = new HashMap<>();
+        h.put("Accept-Encoding", "gzip");
         HttpURLConnection c = NetGuard.openFollowing(url, "GET",
-            null, null, null,
+            h, null, null,
             "Mozilla/5.0 (X11; Linux x86_64) LilHub/1.0",
             "application/json,text/plain,*/*", 5000, 8000);
         try {
-            c.setRequestProperty("Accept-Encoding", "gzip");
+            int code = c.getResponseCode();
+            if (code >= 400)
+                throw new java.io.IOException("HTTP " + code);
             InputStream in = c.getInputStream();
             if ("gzip".equalsIgnoreCase(c.getContentEncoding()))
                 in = new java.util.zip.GZIPInputStream(in);
@@ -2284,11 +3001,62 @@ public class MainActivity extends Activity {
             r.close(); return sb.toString();
         } finally { c.disconnect(); }
     }
+    // Motivo real do erro HTTP sem vazar URL/token no log:
+    // classe + mensagem com qualquer URL mascarada.
+    String httpErr(Exception e) {
+        String m = e == null ? "" : String.valueOf(e.getMessage());
+        m = m.replaceAll("https?://\\S+", "[url]");
+        return (e == null ? "?" : e.getClass().getSimpleName())
+            + (m.isEmpty() || m.equals("null") ? "" : ": " + m);
+    }
     void getJson(final String url, final Cb<JSONObject> cb) {
+        getJsonErr(url, cb, null);
+    }
+    // Idem, entregando o motivo real (HTTP/classe) no errCb:
+    // sem isso o catch dos addons mascarava excecao local
+    // como "ERRO/timeout" e ninguem via a causa.
+    void getJsonErr(final String url, final Cb<JSONObject> cb,
+                    final Cb<String> errCb) {
+        final String key = jsonCacheable(url) ? "obj|" + url : null;
+        if (key != null) {
+            Object hit = jsonCached(key);
+            if (hit instanceof JSONObject) {
+                final JSONObject o = (JSONObject) hit;
+                ui.post(new Runnable() { public void run() {
+                    safeCb(cb, o); } });
+                return;
+            }
+            synchronized (jsonWaiters) {
+                java.util.List<Cb> w = jsonWaiters.get(key);
+                if (w != null) { w.add(cb); return; }
+                w = new ArrayList<>(); w.add(cb);
+                jsonWaiters.put(key, w);
+            }
+        }
         net.execute(new Runnable() { public void run() {
-            try { final JSONObject o = new JSONObject(httpGet(url));
-                ui.post(new Runnable() { public void run() { safeCb(cb, o); } });
-            } catch (Exception e) { ui.post(new Runnable() { public void run() { safeCb(cb, null); } }); }
+            JSONObject result = null;
+            String why = null;
+            try { result = new JSONObject(httpGet(url)); }
+            catch (Exception e) {
+                why = httpErr(e);
+                android.util.Log.i("LilHub", "http falhou host="
+                    + NetGuard.hostOfUrl(url) + " motivo=" + why);
+            }
+            final JSONObject o = result;
+            final String fWhy = why;
+            if (key != null) jsonStore(key, o);
+            final java.util.List<Cb> waiters;
+            if (key != null) {
+                synchronized (jsonWaiters) {
+                    waiters = jsonWaiters.remove(key);
+                }
+            } else waiters = null;
+            ui.post(new Runnable() { public void run() {
+                if (fWhy != null && errCb != null) errCb.ok(fWhy);
+                if (waiters == null) safeCb(cb, o);
+                else for (Cb w : waiters)
+                    safeCb((Cb<JSONObject>) w, o);
+            }});
         }});
     }
     void safeCb(Cb<JSONObject> cb, JSONObject o) {
@@ -2304,10 +3072,42 @@ public class MainActivity extends Activity {
         }
     }
     void getJsonArr(final String url, final Cb<JSONArray> cb) {
+        final String key = jsonCacheable(url) ? "arr|" + url : null;
+        if (key != null) {
+            Object hit = jsonCached(key);
+            if (hit instanceof JSONArray) {
+                final JSONArray a = (JSONArray) hit;
+                ui.post(new Runnable() { public void run() {
+                    safeCbArr(cb, a); } });
+                return;
+            }
+            synchronized (jsonWaiters) {
+                java.util.List<Cb> w = jsonWaiters.get(key);
+                if (w != null) { w.add(cb); return; }
+                w = new ArrayList<>(); w.add(cb);
+                jsonWaiters.put(key, w);
+            }
+        }
         net.execute(new Runnable() { public void run() {
-            try { final JSONArray a = new JSONArray(httpGet(url));
-                ui.post(new Runnable() { public void run() { safeCbArr(cb, a); } });
-            } catch (Exception e) { ui.post(new Runnable() { public void run() { safeCbArr(cb, null); } }); }
+            JSONArray result = null;
+            try { result = new JSONArray(httpGet(url)); }
+            catch (Exception e) {
+                android.util.Log.i("LilHub", "http falhou host="
+                    + NetGuard.hostOfUrl(url) + " motivo=" + httpErr(e));
+            }
+            final JSONArray a = result;
+            if (key != null) jsonStore(key, a);
+            final java.util.List<Cb> waiters;
+            if (key != null) {
+                synchronized (jsonWaiters) {
+                    waiters = jsonWaiters.remove(key);
+                }
+            } else waiters = null;
+            ui.post(new Runnable() { public void run() {
+                if (waiters == null) safeCbArr(cb, a);
+                else for (Cb w : waiters)
+                    safeCbArr((Cb<JSONArray>) w, a);
+            }});
         }});
     }
 
@@ -2588,23 +3388,48 @@ public class MainActivity extends Activity {
             final byte[] data) {
         if (data == null || data.length == 0
                 || data.length > 16 * 1024 * 1024) return;
-        net.execute(new Runnable() { public void run() {
+        final String pendKey = kind + "|" + key;
+        synchronized (diskWritePending) {
+            if (!diskWritePending.add(pendKey)) return;
+        }
+        // Fila serial de disco: escrita/poda nao compete com
+        // rede nem com o play nas 12 threads do net.
+        diskNet.execute(new Runnable() { public void run() {
             try {
                 java.io.File f = diskCacheFile(kind, key);
-                if (f == null) return;
+                if (f == null) {
+                    synchronized (diskWritePending) {
+                        diskWritePending.remove(pendKey);
+                    }
+                    return;
+                }
                 java.io.File tmp = new java.io.File(
                     f.getParentFile(), f.getName() + "."
                         + System.nanoTime() + ".tmp");
                 java.io.FileOutputStream out =
                     new java.io.FileOutputStream(tmp);
                 out.write(data); out.close();
-                if (!tmp.renameTo(f)) { tmp.delete(); return; }
+                if (!tmp.renameTo(f)) { tmp.delete();
+                    synchronized (diskWritePending) {
+                        diskWritePending.remove(pendKey);
+                    }
+                    return; }
                 // Poda: teto ~80 MB por tipo, apaga os mais antigos.
                 java.io.File[] all = f.getParentFile().listFiles();
-                if (all == null) return;
+                if (all == null) {
+                    synchronized (diskWritePending) {
+                        diskWritePending.remove(pendKey);
+                    }
+                    return;
+                }
                 long total = 0;
                 for (java.io.File x : all) total += x.length();
-                if (total <= 80L * 1024 * 1024) return;
+                if (total <= 80L * 1024 * 1024) {
+                    synchronized (diskWritePending) {
+                        diskWritePending.remove(pendKey);
+                    }
+                    return;
+                }
                 java.util.Arrays.sort(all,
                     new Comparator<java.io.File>() {
                         public int compare(java.io.File a,
@@ -2617,6 +3442,9 @@ public class MainActivity extends Activity {
                     total -= x.length(); x.delete();
                 }
             } catch (Exception ignored) {}
+            synchronized (diskWritePending) {
+                diskWritePending.remove(pendKey);
+            }
         }});
     }
     Bitmap decodeImgBytes(byte[] data, int bucket) {
@@ -2656,19 +3484,49 @@ public class MainActivity extends Activity {
     // baixar a mesma capa varias vezes em paralelo.
     final java.util.Map<String, java.util.List<java.lang.ref.WeakReference<ImageView>>> imgWait =
         new java.util.HashMap<>();
-    void loadImg(final ImageView iv, final String url, final int targetW) {
+    void loadImg(final ImageView iv, final String url, int targetWIn) {
+        // Internet fraca: miniatura menor (menos bytes e
+        // decode em lista longa), sem fingir resolucao.
+        final int targetW = Bloco2Core.weakImageTarget(
+            targetWIn, weakNet());
         if (url == null || url.isEmpty()) { iv.setImageDrawable(null); return; }
         final String u0 = NetGuard.upgradePublicHttp(url);
         final List<String> cands = targetW >= 384
             ? coverCandidates(u0) : java.util.Collections.singletonList(u0);
         final String u = cands.get(0);
+        // 224 cobre card de 210-220 mesmo com a escala de
+        // foco (1,03x): 23% menos pixels/textura que 256.
         final int bucket = targetW <= 128 ? 128 : targetW <= 192 ? 192
-            : targetW <= 256 ? 256 : targetW <= 384 ? 384
+            : targetW <= 224 ? 224 : targetW <= 256 ? 256
+            : targetW <= 384 ? 384
             : targetW <= 512 ? 512 : targetW <= 768 ? 768 : 1024;
         final String key = u + "@" + bucket;
         Bitmap cached = imgCache.get(key);
+        boolean sameKey = key.equals(iv.getTag());
         iv.setTag(key);
-        if (cached != null) { iv.setImageBitmap(cached); return; }
+        if (cached == null && !sameKey) {
+            // View reaproveitada nao mostra capa da obra anterior
+            // enquanto a nova carrega: placeholder mesmo tamanho.
+            iv.setImageDrawable(null);
+            iv.setBackground(round(CARD2, 8));
+        }
+        if (cached == null) {
+            synchronized (imgFailAt) {
+                Long failAt = imgFailAt.get(key);
+                if (failAt != null
+                        && System.currentTimeMillis() - failAt
+                            < 120000)
+                    return; // capa quebrada: nao martela 2 min
+            }
+        }
+        if (cached != null) {
+            if (sameKey && iv.getDrawable() != null) return;
+            iv.setImageBitmap(cached);
+            // Fundo placeholder embaixo da capa e overdraw a
+            // cada redesenho da fileira; capa cobre o card.
+            iv.setBackground(null);
+            return;
+        }
         synchronized (imgWait) {
             java.util.List<java.lang.ref.WeakReference<ImageView>> w = imgWait.get(key);
             if (w != null) { w.add(new java.lang.ref.WeakReference<ImageView>(iv)); return; }
@@ -2705,13 +3563,24 @@ public class MainActivity extends Activity {
                 }
             }
             final Bitmap fb = bmp;
-            if (fb != null) try { imgCache.put(key, fb); } catch (Throwable ignored) {}
+            if (fb != null) {
+                try { imgCache.put(key, fb); } catch (Throwable ignored) {}
+                synchronized (imgFailAt) { imgFailAt.remove(key); }
+            } else {
+                synchronized (imgFailAt) {
+                    if (imgFailAt.size() >= 256) imgFailAt.clear();
+                    imgFailAt.put(key, System.currentTimeMillis());
+                }
+            }
             final java.util.List<java.lang.ref.WeakReference<ImageView>> waiters;
             synchronized (imgWait) { waiters = imgWait.remove(key); }
             if (fb != null && waiters != null) ui.post(new Runnable() { public void run() {
                 for (java.lang.ref.WeakReference<ImageView> r : waiters) {
                     ImageView v = r.get();
-                    if (v != null && key.equals(v.getTag())) v.setImageBitmap(fb);
+                    if (v != null && key.equals(v.getTag())) {
+                        v.setImageBitmap(fb);
+                        v.setBackground(null);
+                    }
                 }
             }});
         }});
@@ -2892,7 +3761,13 @@ public class MainActivity extends Activity {
     final Map<String, List<Cb<List<Song>>>> searchInflight =
         new HashMap<>();
     void searchSongs(final String q, final int n,
-                     final Cb<List<Song>> cb) {
+                     final Cb<List<Song>> cbIn) {
+        // Infantil: toda busca de musica (home, busca, radio
+        // por busca) passa pelo filtro antes de chegar na UI.
+        final Cb<List<Song>> cb = new Cb<List<Song>>() {
+            public void ok(List<Song> songs) {
+                cbIn.ok(kidsSongFilter(songs));
+            }};
         final String key = q.toLowerCase(Locale.ROOT) + "|" + n;
         if (searchCache.containsKey(key)) {
             cb.ok(searchCache.get(key)); return;
@@ -3243,6 +4118,7 @@ public class MainActivity extends Activity {
         return !(fail > ok && System.currentTimeMillis() - fail < 10 * 60 * 1000L);
     }
     void warmInvidious() {
+        if (weakNet()) return; // sem pre-busca no fraco
         // Pre-conexao: DNS+TLS+keep-alive quentes antes do clique.
         long now = System.currentTimeMillis();
         if (now - lastWarmAt < 60000) return;
@@ -3408,7 +4284,8 @@ public class MainActivity extends Activity {
         List<Song> out = new ArrayList<>();
         if (!nowKind.equals("music") || queue.isEmpty() || qIndex < 0)
             return out;
-        int n = meteredNet() ? 1 : 3;
+        int n = Bloco2Core.weakPreloadCount(
+            meteredNet() ? 1 : 3, weakNet());
         // Repetir esta: a proxima e ela mesma, ja em cache.
         if (repeat == 2) return out;
         for (int i = qIndex + 1; i < queue.size() && out.size() < n; i++) {
@@ -4185,7 +5062,8 @@ public class MainActivity extends Activity {
     List<Cand> pickAudio(JSONArray fmts, String typeKey, String label, String ua) {
         List<Cand> out = new ArrayList<>();
         if (fmts == null) return out;
-        int aq = prefs == null ? 0 : prefs.getInt("set_audio_quality", 0);
+        int aq = Bloco2Core.weakAudioPref(prefs == null ? 0
+            : prefs.getInt("set_audio_quality", 0), weakNet());
         int[] pref = aq == 2 ? new int[]{251, 140, 250, 139, 249}
             : aq == 1 ? new int[]{140, 139, 251, 250, 249}
             : new int[]{140, 251, 139, 250, 249};
@@ -4204,7 +5082,8 @@ public class MainActivity extends Activity {
         // vem estrangulada/cortada: nao usar como primaria.
         List<Cand> out = new ArrayList<>();
         for (String base : INVIDIOUS) {
-            int aq2 = prefs == null ? 0 : prefs.getInt("set_audio_quality", 0);
+            int aq2 = Bloco2Core.weakAudioPref(prefs == null ? 0
+            : prefs.getInt("set_audio_quality", 0), weakNet());
             for (int itag : aq2 == 2 ? new int[]{251, 140} : new int[]{140, 251}) {
                 out.add(new Cand(base + "/latest_version?id=" + enc(videoId)
                     + "&itag=" + itag + "&local=true", "invidious-proxy/" + itag));
@@ -4681,10 +5560,29 @@ public class MainActivity extends Activity {
         // Frase ao lado do logo so na tela inicial (pedido dele).
         if (headerTagline != null)
             headerTagline.setVisibility(scr.equals("home") ? View.VISIBLE : View.GONE);
-        // Home: data/hora no canto direito, como antes. Nos outros
-        // menus, o canto e do mini player e o relogio fica no meio.
+        // Inicio/Musica (TV): sem mini player no canto e
+        // data/hora a direita. Nos outros menus, o canto e
+        // do mini player e o relogio fica no meio, como
+        // antes. Celular nao muda (sem relogio no topo).
+        if (!PHONE && headerClockRow != null) {
+            boolean clockRight = scr.equals("music");
+            LinearLayout.LayoutParams clp =
+                (LinearLayout.LayoutParams)
+                    headerClockRow.getLayoutParams();
+            if (clp != null) {
+                clp.width = clockRight ? 0 : -2;
+                clp.weight = clockRight ? 1f : 0f;
+                clp.rightMargin = clockRight ? 0 : s(20);
+                headerClockRow.setLayoutParams(clp);
+            }
+            headerClockRow.setGravity(clockRight
+                ? Gravity.RIGHT | Gravity.CENTER_VERTICAL
+                : Gravity.CENTER);
+        }
         if (headerRight != null)
-            headerRight.setVisibility(scr.equals("home") ? View.GONE : View.VISIBLE);
+            headerRight.setVisibility(scr.equals("home")
+                || (!PHONE && scr.equals("music"))
+                ? View.GONE : View.VISIBLE);
         content.removeAllViews();
         content.addView(v, new FrameLayout.LayoutParams(-1, -1));
         // Transicao suave entre menus (TV e celular), so
@@ -4707,6 +5605,62 @@ public class MainActivity extends Activity {
         focusFirstContent();
     }
     void pushBack(Runnable r) { backStack.add(r); }
+    // Zona do foco p/ o Voltar em 2 etapas: barra superior
+    // (pilulas, mini player, barra do player, busca do
+    // menu) x conteudo da aba.
+    boolean focusInTopBar() {
+        View f = getCurrentFocus();
+        if (f == null) return false;
+        return (sidebar != null && isDescendant(f, sidebar))
+            || (miniPlayerHost != null
+                && isDescendant(f, miniPlayerHost))
+            || (playerBarHost != null
+                && isDescendant(f, playerBarHost))
+            || (searchBarHost != null
+                && isDescendant(f, searchBarHost));
+    }
+    boolean focusInContent() {
+        View f = getCurrentFocus();
+        return f != null && content != null
+            && isDescendant(f, content);
+    }
+    ScrollView firstScrollView(View v) {
+        if (v instanceof ScrollView) return (ScrollView) v;
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                ScrollView r = firstScrollView(g.getChildAt(i));
+                if (r != null) return r;
+            }
+        }
+        return null;
+    }
+    void focusSidebarDest(final String dest) {
+        // Post: depois do focusFirstContent da tela nova,
+        // senao ele rouba o foco de volta pro conteudo.
+        ui.post(new Runnable() { public void run() {
+            if (sidebar != null) {
+                for (int i = 0; i < sidebar.getChildCount(); i++) {
+                    View c = sidebar.getChildAt(i);
+                    if (dest.equals(c.getTag())) {
+                        c.requestFocus();
+                        return;
+                    }
+                }
+            }
+            focusFirstContent();
+        }});
+    }
+    // 1o Voltar na aba: sobe o conteudo ao topo (direto,
+    // sem animacao longa no projetor) e foca a pilula da
+    // aba atual na barra superior.
+    void backToTabTop() {
+        ScrollView sv = content == null ? null
+            : firstScrollView(content);
+        if (sv != null) sv.scrollTo(0, 0);
+        lastEnsureRow = null;
+        focusSidebarDest(screen);
+    }
     @Override public void onBackPressed() {
         // Login obrigatorio: Voltar nao pula a tela de entrar.
         // No QR/Google, Voltar volta pro formulario de login.
@@ -4740,6 +5694,9 @@ public class MainActivity extends Activity {
                     || overlayKind.equals("info")) {
                 closePanelToExpanded(); return;
             }
+            if (overlayKind.equals("profileEditor")) {
+                profileEditor().cancel(); return;
+            }
             if (overlayKind.equals("settingsMenu")) {
                 closeSettingsMenu(); return;
             }
@@ -4765,6 +5722,27 @@ public class MainActivity extends Activity {
             if (toDetail && cineItem != null) showJamDetail(cineItem);
             return;
         }
+        // Abas principais (TV): Voltar em 2 etapas --
+        // conteudo -> topo/pilula da aba -> Inicio (ja no
+        // Inicio na barra: confirmacao, nunca fecha direto).
+        // Precedencia acima ja tratou portao, player de
+        // filme (2 Voltar pra sair), dialogo/menu/painel e
+        // seletor de perfil (1 Voltar fecha/mantem). A
+        // decisao pura devolve 0 p/ teclado de busca,
+        // detalhe de Ajustes, sub-tela com pilha e celular:
+        // esses seguem a regra antiga logo abaixo.
+        int backStep = backTabDecision(PHONE, screen,
+            focusInTopBar(), focusInContent(),
+            !backStack.isEmpty(),
+            screen.equals("settings") && settingsDetailOpen,
+            screen.startsWith("search") && kbHidden);
+        if (backStep == 1) { backToTabTop(); return; }
+        if (backStep == 2) {
+            showHome();
+            focusSidebarDest("home");
+            return;
+        }
+        if (backStep == 3) { confirmExit(); return; }
         // Na busca com teclado escondido, Voltar traz o teclado antes
         // de sair da tela.
         if (screen.startsWith("search") && kbHidden) { showKeyboard(true); return; }
@@ -4872,6 +5850,17 @@ public class MainActivity extends Activity {
             clipRoot = null; clipCover = null;
         }
         updateKeepScreenOn();
+        // Fechar o Orb volta pra aba de origem: com o toque
+        // isolado a tela de tras nao muda, e esta restauracao
+        // e a segunda trava. Navegacao intencional a partir do
+        // player (album/artista, go) fecha antes e navega
+        // depois, entao nao e desfeita aqui.
+        if (PHONE && orbPlayerOpen && !orbOriginScreen.isEmpty()) {
+            screen = PlayerGuardCore.screenOnClose(
+                orbOriginScreen, screen);
+            updateBottomNav();
+        }
+        orbOriginScreen = "";
         overlayKind = "";
         overlayHost.setVisibility(View.GONE); overlayHost.removeAllViews(); expandedOpen = false;
         expandedRoot = null;
@@ -4939,7 +5928,7 @@ public class MainActivity extends Activity {
         }
     }
     ScrollView scrollPage(LinearLayout inner) {
-        ScrollView sv = new ScrollView(this);
+        ScrollView sv = new FocusScrollView(this, !PHONE);
         sv.setVerticalScrollBarEnabled(false);
         sv.setClipChildren(true); sv.setClipToPadding(true);
         if (!PHONE) sv.setBackgroundColor(BG);
@@ -4962,13 +5951,32 @@ public class MainActivity extends Activity {
         LinearLayout left = row();
         left.setGravity(Gravity.CENTER_VERTICAL);
         left.addView(tv("LIL HUB", 30, TXT, true));
-        left.addView(tv("{dot}", 16, GREEN, true), lpM(-2, -2, 6, -8, 0, 0));
+        headerDot = tv("{dot}", 16, kidsAccent(), true);
+        left.addView(headerDot, lpM(-2, -2, 6, -8, 0, 0));
+        // Selo Infantil tambem na TV: quem esta no projetor
+        // ve de longe que o perfil e o infantil.
+        headerKidsBadge = null;
+        if (!Bloco3Core.headerBadge(kidsActive()).isEmpty()) {
+            headerKidsBadge = tv(
+                Bloco3Core.headerBadge(kidsActive()),
+                14, Color.BLACK, true);
+            pad(headerKidsBadge, 18, 7, 18, 7);
+            headerKidsBadge.setBackground(round(KIDS_ACCENT, 40));
+            headerKidsBadge.setContentDescription(
+                "Perfil infantil ativo");
+            left.addView(headerKidsBadge, lpM(-2, -2, 14, 0, 0, 0));
+        }
         headerTagline = tv("M\u00fasica, cinema e TV num lugar s\u00f3", 14, MUT, false);
         left.addView(headerTagline, lpM(-2, -2, 26, 4, 0, 0));
         top.addView(left, lpM(0, -2, 0, 0, 0, 0));
         ((LinearLayout.LayoutParams) left.getLayoutParams()).weight = 1;
-        // Meio: data e hora bem minimalistas, numa linha so
-        LinearLayout clockRow = row();
+        // Meio: data e hora bem minimalistas, numa linha so.
+        // Na aba Musica (TV) o relogio vai pra direita --
+        // la o canto esta livre (player completo embaixo do
+        // cabecalho, sem mini player). Nas outras abas fica
+        // como estava: meio, com mini player a direita;
+        // Inicio mantem o relogio a direita (sem mini).
+        LinearLayout clockRow = row(); headerClockRow = clockRow;
         clockRow.setGravity(Gravity.CENTER);
         headerClock = tv("", 21, TXT, true);
         clockRow.addView(headerClock);
@@ -4992,7 +6000,7 @@ public class MainActivity extends Activity {
         String[][] items = {
             {"In\u00edcio", "home"}, {"M\u00fasica", "music"}, {"Buscar", "search"},
             {"Lil Cine", "lilcine"}, {"TV ao vivo", "tv"},
-            {"Comunidade", "community"}, {"Biblioteca", "library"},
+            {"Biblioteca", "library"},
             {"R\u00e1dio", "radio"}, {"Ajustes", "settings"}};
         for (final String[] it : items) sidebar.addView(sideItem(it[0], it[1]));
         head.addView(sidebar);
@@ -5006,7 +6014,19 @@ public class MainActivity extends Activity {
         LinearLayout top = row();
         top.setGravity(Gravity.CENTER_VERTICAL);
         top.addView(tv("LIL HUB", 27, TXT, true));
-        top.addView(tv("{dot}", 14, GREEN, true), lpM(-2, -2, 6, -8, 0, 0));
+        headerDot = tv("{dot}", 14, kidsAccent(), true);
+        top.addView(headerDot, lpM(-2, -2, 6, -8, 0, 0));
+        headerKidsBadge = null;
+        if (!Bloco3Core.headerBadge(kidsActive()).isEmpty()) {
+            headerKidsBadge = tv(
+                Bloco3Core.headerBadge(kidsActive()),
+                13, Color.BLACK, true);
+            pad(headerKidsBadge, 18, 7, 18, 7);
+            headerKidsBadge.setBackground(round(KIDS_ACCENT, 40));
+            headerKidsBadge.setContentDescription(
+                "Perfil infantil ativo");
+            top.addView(headerKidsBadge, lpM(-2, -2, 14, 0, 0, 0));
+        }
         headerTagline = tv("", 1, MUT, false);
         headerTagline.setVisibility(View.GONE);
         LinearLayout spacer = col();
@@ -5072,19 +6092,24 @@ public class MainActivity extends Activity {
         }
         return nav;
     }
+    String bottomNavSig = "";
     void updateBottomNav() {
         if (!PHONE) return;
+        String sig = screen + "|" + navFromProfile + "|" + SKIN + "|" + GREEN + "|" + MUT
+            + "|" + kidsActive();
+        if (sig.equals(bottomNavSig)) return;
+        bottomNavSig = sig;
         for (View b : bottomNavItems) {
             String dest = (String) b.getTag();
             boolean active = dest.equals("profile")
                 ? (screen.equals("settings") || screen.equals("library")
-                    || screen.equals("community") || screen.equals("radio")
+                    || screen.equals("radio")
                     || (navFromProfile && profileSubScreen()))
                 : isNavActive(dest);
             LinearLayout colB = (LinearLayout) b;
-            ((PlayerIcon) colB.getChildAt(0)).setColor(active ? GREEN : MUT);
+            ((PlayerIcon) colB.getChildAt(0)).setColor(active ? kidsAccent() : MUT);
             ((TextView) colB.getChildAt(1)).setTextColor(active ? TXT : MUT);
-            colB.setBackground(active ? roundStroke(skinAlpha(GREEN, 0x33), 36, skinAlpha(GREEN, 0x55), 2)
+            colB.setBackground(active ? roundStroke(skinAlpha(kidsAccent(), 0x33), 36, skinAlpha(kidsAccent(), 0x55), 2)
                 : round(0x00000000, 36));
         }
     }
@@ -5097,15 +6122,24 @@ public class MainActivity extends Activity {
         focusable(v, CARD, 40);
         // Pilula ativa verde com texto preto tambem ao focar/desfocar
         // (o listener generico apagava o estado ativo).
+        final int navAccent = kidsAccent();
+        final android.graphics.drawable.Drawable[] navBg = {
+            roundStroke(navAccent, 40, Color.WHITE, 5),
+            roundStroke(CARD2, 40, Color.WHITE, 5),
+            roundStroke(navAccent, 40, navAccent, 2),
+            roundStroke(CARD, 40, CARD2, 2)};
         v.setOnFocusChangeListener(new View.OnFocusChangeListener() {
             public void onFocusChange(View x, boolean f) {
+                if (f) ensureClipOff(x);
                 boolean active = isNavActive(dest);
-                x.setScaleX(f ? 1.025f : 1f); x.setScaleY(f ? 1.025f : 1f);
+                float scSide = f ? focusScaleCapped(x, 1.025f, 4f)
+                    : 1f;
+                x.setScaleX(scSide); x.setScaleY(scSide);
                 ((TextView) x).setTextColor(active ? Color.BLACK : TXT);
-                x.setBackground(f
-                    ? roundStroke(active ? GREEN : CARD2, 40, Color.WHITE, 5)
-                    : roundStroke(active ? GREEN : CARD, 40,
-                        active ? GREEN : CARD2, 2));
+                // Fundos prontos: nada de alocar drawable novo
+                // a cada tecla no menu.
+                x.setBackground(navBg[f ? (active ? 0 : 1)
+                    : (active ? 2 : 3)]);
             }
         });
         v.setOnClickListener(new View.OnClickListener() { public void onClick(View x) { go(dest); } });
@@ -5117,13 +6151,11 @@ public class MainActivity extends Activity {
                 || dest.equals("mood") || dest.equals("recent")
                 || dest.equals("localplaylist")) {
             if (screen.equals("settings") || screen.equals("library")
-                    || screen.equals("community")
                     || screen.equals("radio"))
                 navFromProfile = true;
             else if (!profileSubScreen()) navFromProfile = false;
         } else if (dest.equals("profile") || dest.equals("settings")
-                || dest.equals("library") || dest.equals("community")
-                || dest.equals("radio"))
+                || dest.equals("library") || dest.equals("radio"))
             navFromProfile = true;
         else navFromProfile = false;
         backStack.clear(); closeOverlay();
@@ -5133,7 +6165,6 @@ public class MainActivity extends Activity {
         else if (dest.equals("lilcine")) showLilCine();
         else if (dest.equals("tv")) showTv();
         else if (dest.equals("youtube")) openYouTube();
-        else if (dest.equals("community")) showCommunity();
         else if (dest.equals("library")) showLibrary();
         else if (dest.equals("playlists")) showPlaylists();
         else if (dest.equals("liked")) showLiked();
@@ -5141,6 +6172,23 @@ public class MainActivity extends Activity {
             { settingsDetailOpen = false; showSettings(); }
         else if (dest.equals("mood")) showMood();
         else if (dest.equals("radio")) showRadio();
+        else if (dest.equals("history")) {
+            pushBack(new Runnable() { public void run() {
+                showHome(); } });
+            renderUnifiedHistory(null);
+        } else if (dest.equals("collections")
+                || dest.equals("stats")
+                || dest.equals("downloads")) {
+            pushBack(new Runnable() { public void run() {
+                showLibrary(); } });
+            if (dest.equals("collections")) showCollections();
+            else if (dest.equals("stats")) showStats();
+            else showDownloadsHub();
+        } else if (dest.equals("homeedit")) {
+            pushBack(new Runnable() { public void run() {
+                showHome(); } });
+            renderHomeEditor(null);
+        }
     }
     void openYouTube() {
         String[] pkgs = {"com.google.android.youtube.tv", "com.teamsmart.videomanager.tv",
@@ -5267,9 +6315,10 @@ public class MainActivity extends Activity {
         LinearLayout r = row();
         r.setGravity(Gravity.CENTER_VERTICAL);
         View bar = new View(this);
-        bar.setBackground(round(GREEN, 4));
-        r.addView(bar, lp(s(8), s(34)));
-        TextView v = tv(t, 27, TXT, true);
+        bar.setBackground(round(kidsAccent(), 6));
+        r.addView(bar, lp(s(kidsActive() ? 12 : 8),
+            s(kidsActive() ? 40 : 34)));
+        TextView v = tv(t, kidsActive() ? 30 : 27, TXT, true);
         v.setMaxLines(1); v.setEllipsize(android.text.TextUtils.TruncateAt.END);
         r.addView(v, lpM(0, -2, 16, 0, 0, 0));
         ((LinearLayout.LayoutParams) v.getLayoutParams()).weight = 1;
@@ -5282,16 +6331,24 @@ public class MainActivity extends Activity {
         return v;
     }
     HorizontalScrollView hRow(LinearLayout inner) {
-        HorizontalScrollView hs = new HorizontalScrollView(this);
+        HorizontalScrollView hs = new FocusHScrollView(this, !PHONE);
         hs.setClipChildren(false); hs.setClipToPadding(false);
         inner.setClipChildren(false); inner.setClipToPadding(false);
-        inner.setPadding(s(6), s(12), s(6), s(12));
+        inner.setPadding(s(10), s(12), s(10), s(12));
         hs.setHorizontalScrollBarEnabled(false);
         hs.addView(inner, new ViewGroup.LayoutParams(-2, -2));
         return hs;
     }
     View songCard(final Song x, final List<Song> ctx) { return songCard(x, ctx, MODE_RADIO); }
     View songCard(final Song x, final List<Song> ctx, final int mode) {
+        return songCard(x, ctx, mode, false);
+    }
+    // deferImg (TV, card longe na fileira): capa e deteccao
+    // de clipe so quando o foco/rolagem chegar perto -- antes
+    // TODOS os cards de TODAS as fileiras baixavam capa e
+    // enfileiravam deteccao (2 buscas de rede cada) na abertura.
+    View songCard(final Song x, final List<Song> ctx, final int mode,
+            final boolean deferImg) {
         LinearLayout c = col();
         pad(c, 16, 16, 16, 16);
         focusable(c, CARD, PHONE ? 26 : 18);
@@ -5304,21 +6361,28 @@ public class MainActivity extends Activity {
         // musica tem clipe de verdade; ver deteccao em segundo plano).
         FrameLayout coverWrap = new FrameLayout(this);
         coverWrap.addView(iv, new FrameLayout.LayoutParams(-1, -1));
-        TextView clipBadge = clipIconView(x);
+        TextView clipBadge = clipIconView(x, deferImg);
         FrameLayout.LayoutParams badgeLp = new FrameLayout.LayoutParams(-2, -2);
         badgeLp.gravity = Gravity.BOTTOM | Gravity.END;
         badgeLp.setMargins(0, 0, s(8), s(8));
         coverWrap.addView(clipBadge, badgeLp);
         int cardW = PHONE ? 252 : 210;
         c.addView(coverWrap, lp(s(cardW), s(cardW)));
-        loadImg(iv, PHONE ? x.image : img300(x.image), s(cardW));
+        final ImageView fIv = iv;
+        final int fCardW = cardW;
+        Runnable loadCover = new Runnable() { public void run() {
+            loadImg(fIv, PHONE ? x.image : img300(x.image), s(fCardW));
+            if (deferImg) enqueueClipDetect(x, false);
+        }};
+        if (deferImg) lazyCardLoaders.put(c, loadCover);
+        else loadCover.run();
         TextView t = tv(songTitle(x), 16, TXT, true);
         t.setMaxLines(1); t.setEllipsize(android.text.TextUtils.TruncateAt.END);
         c.addView(t, lpM(s(cardW), -2, 0, 12, 0, 2));
         TextView a = tv(songArtist(x), 13, MUT, false);
         a.setMaxLines(1); a.setEllipsize(android.text.TextUtils.TruncateAt.END);
         c.addView(a, lp(s(cardW), -2));
-        c.setLayoutParams(lpM(-2, -2, 0, 0, 18, 8));
+        c.setLayoutParams(lpM(-2, -2, 0, 0, 18, 12));
         c.setOnClickListener(new View.OnClickListener() { public void onClick(View v) {
             playQueueFromList(ctx, ctx.indexOf(x), mode);
         }});
@@ -5328,6 +6392,10 @@ public class MainActivity extends Activity {
         return c;
     }
     View albumCard(final Item it, final boolean playlist) {
+        return albumCard(it, playlist, false);
+    }
+    View albumCard(final Item it, final boolean playlist,
+            final boolean deferImg) {
         LinearLayout c = col();
         pad(c, 16, 16, 16, 16);
         focusable(c, CARD, PHONE ? 26 : 18);
@@ -5337,14 +6405,19 @@ public class MainActivity extends Activity {
         iv.setBackground(round(CARD2, 10));
         if (PHONE) clipRound(iv, 18);
         c.addView(iv, lp(s(210), s(210)));
-        loadImg(iv, img300(it.image), s(210));
+        final ImageView fIv = iv;
+        Runnable loadCover = new Runnable() { public void run() {
+            loadImg(fIv, img300(it.image), s(210));
+        }};
+        if (deferImg) lazyCardLoaders.put(c, loadCover);
+        else loadCover.run();
         TextView t = tv(it.title, 16, TXT, true);
         t.setMaxLines(1); t.setEllipsize(android.text.TextUtils.TruncateAt.END);
         c.addView(t, lpM(s(210), -2, 0, 12, 0, 2));
         TextView a = tv(it.sub, 13, MUT, false);
         a.setMaxLines(1); a.setEllipsize(android.text.TextUtils.TruncateAt.END);
         c.addView(a, lp(s(210), -2));
-        c.setLayoutParams(lpM(-2, -2, 0, 0, 18, 8));
+        c.setLayoutParams(lpM(-2, -2, 0, 0, 18, 12));
         c.setOnClickListener(new View.OnClickListener() { public void onClick(View v) {
             if (playlist) showPlaylist(it); else showAlbum(it);
         }});
@@ -5366,6 +6439,399 @@ public class MainActivity extends Activity {
     }
     String profilePart() {
         return taste == null ? "padrao" : taste.profileId();
+    }
+
+    // ---------- perfil infantil + PIN local ----------
+    // Flag no perfil (Taste, sincroniza); PIN so neste aparelho
+    // e nesta identidade (hash PBKDF2, chave kids_pin_* fora do
+    // sync/backup; cofre por identidade isola conta/convidado).
+    boolean kidsActive() {
+        return taste != null && taste.activeKids();
+    }
+    boolean kidsAllowed(Item it) {
+        if (!kidsActive() || it == null) return true;
+        return KidsProfileCore.allowed(it.kind2, it.title,
+            it.extra, it.ageRating);
+    }
+    List<Item> kidsFilter(List<Item> items) {
+        if (!kidsActive() || items == null) return items;
+        List<Item> out = new ArrayList<>();
+        for (Item it : items) if (kidsAllowed(it)) out.add(it);
+        return out;
+    }
+    // Musica no infantil: mesmo lado seguro do Lil Cine.
+    // Explicito com sinal bloqueia sempre; sem sinal
+    // infantil/familia conhecido nao entra (metadado musical
+    // raramente traz classificacao estruturada).
+    boolean kidsSongAllowed(Song x) {
+        if (!kidsActive() || x == null) return true;
+        return KidsProfileCore.musicAllowed(songTitle(x),
+            songArtist(x), x.album);
+    }
+    List<Song> kidsSongFilter(List<Song> songs) {
+        if (!kidsActive() || songs == null) return songs;
+        List<Song> out = new ArrayList<>();
+        for (Song x : songs) if (kidsSongAllowed(x)) out.add(x);
+        return out;
+    }
+    // TV ao vivo no infantil: so canal com sinal infantil
+    // conhecido (Bloco2Core), em lista, busca, grade e play.
+    List<Item> kidsTvFilter(List<Item> chans) {
+        if (!kidsActive() || chans == null) return chans;
+        List<Item> out = new ArrayList<>();
+        for (Item it : chans)
+            if (Bloco2Core.tvKidsAllowed(it.title, it.extra))
+                out.add(it);
+        return out;
+    }
+    // Tema infantil: cores vivas solidas (sem blur), cantos
+    // bem arredondados. Usado em header/cards/atalhos quando
+    // o perfil kids esta ativo, celular e TV.
+    static final int KIDS_ACCENT = 0xFFFFC531;
+    static final int KIDS_PINK = 0xFFFF5D8F;
+    static final int KIDS_BLUE = 0xFF38BDF8;
+    static final int KIDS_PURPLE = 0xFF8B5CF6;
+    static final int KIDS_CARD = 0xFF2A1B4A;
+    int kidsAccent() { return kidsActive() ? KIDS_ACCENT : GREEN; }
+    android.graphics.drawable.Drawable kidsCardBg(int base,
+            float radius) {
+        if (!kidsActive()) return round(base, radius);
+        return grad(KIDS_PURPLE, KIDS_CARD, radius);
+    }
+    boolean kidsPinSet(String profileId) {
+        return profileId != null && !profileId.isEmpty()
+            && !prefs.getString("kids_pin_" + profileId, "")
+                .isEmpty();
+    }
+    // Guarda PIN novo + codigo de recuperacao novo (hashes).
+    // Devolve o codigo em texto pra mostrar UMA vez; quem chama
+    // nao guarda nem registra o codigo em log.
+    String kidsPinStore(String profileId, String pin) {
+        String code = KidsProfileCore.newRecoveryCode();
+        prefs.edit()
+            .putString("kids_pin_" + profileId,
+                KidsProfileCore.hashSecret(pin,
+                    KidsProfileCore.newSalt(),
+                    KidsProfileCore.PIN_ITERATIONS))
+            .putString("kids_pin_rec_" + profileId,
+                KidsProfileCore.hashSecret(code,
+                    KidsProfileCore.newSalt(),
+                    KidsProfileCore.PIN_ITERATIONS))
+            .putString("kids_pin_try_" + profileId,
+                KidsProfileCore.afterSuccess())
+            .apply();
+        return code;
+    }
+    android.widget.EditText kidsPinField(String hint) {
+        android.widget.EditText et = new android.widget.EditText(this);
+        et.setHint(hint);
+        et.setInputType(android.text.InputType.TYPE_CLASS_NUMBER
+            | android.text.InputType
+                .TYPE_NUMBER_VARIATION_PASSWORD);
+        et.setTransformationMethod(
+            android.text.method.PasswordTransformationMethod
+                .getInstance());
+        et.setSingleLine(true);
+        et.setFilters(new android.text.InputFilter[]{
+            new android.text.InputFilter.LengthFilter(8)});
+        return et;
+    }
+    /**
+     * Pede o PIN do perfil (sair do infantil, editar a
+     * restricao, apagar). Sem PIN neste aparelho (flag veio do
+     * sync de outro aparelho): libera e avisa, porque travar
+     * sem PIN conhecido prenderia a familia fora; definir o PIN
+     * neste aparelho fecha a trava. Erros contam e travam.
+     */
+    void kidsPinPrompt(final String profileId, String title,
+            final Cb<Boolean> cb) {
+        if (!kidsPinSet(profileId)) {
+            toast("Este perfil infantil ainda não tem PIN "
+                + "neste aparelho. Defina em Editar perfil.");
+            cb.ok(true);
+            return;
+        }
+        final String tryKey = "kids_pin_try_" + profileId;
+        long now = System.currentTimeMillis();
+        String tries = prefs.getString(tryKey, "");
+        if (KidsProfileCore.locked(tries, now)) {
+            long min = Math.max(1, (KidsProfileCore
+                .lockRemainingMs(tries, now) + 59999) / 60000);
+            toast("PIN travado por muitas tentativas. "
+                + "Tente em " + min + " min.");
+            cb.ok(false);
+            return;
+        }
+        final android.widget.EditText et =
+            kidsPinField("PIN do perfil infantil");
+        android.app.AlertDialog dlg =
+            new android.app.AlertDialog.Builder(this,
+                android.R.style.Theme_Material_Dialog_Alert)
+            .setTitle(title)
+            .setMessage("Digite o PIN de 4 a 6 dígitos definido "
+                + "para este perfil neste aparelho.")
+            .setView(et)
+            .setPositiveButton("Confirmar",
+                new android.content.DialogInterface
+                    .OnClickListener() {
+                    public void onClick(
+                            android.content.DialogInterface d,
+                            int w) {
+                        String pin = et.getText().toString()
+                            .trim();
+                        boolean ok = KidsProfileCore
+                            .verifySecret(pin, prefs.getString(
+                                "kids_pin_" + profileId, ""));
+                        if (ok) {
+                            prefs.edit().putString(tryKey,
+                                KidsProfileCore.afterSuccess())
+                                .apply();
+                            cb.ok(true);
+                        } else {
+                            String next = KidsProfileCore
+                                .afterFail(prefs.getString(
+                                    tryKey, ""),
+                                    System.currentTimeMillis());
+                            prefs.edit().putString(tryKey, next)
+                                .apply();
+                            toast(KidsProfileCore.locked(next,
+                                    System.currentTimeMillis())
+                                ? "PIN incorreto. Travado por "
+                                    + "5 minutos."
+                                : "PIN incorreto.");
+                            cb.ok(false);
+                        }
+                    }})
+            .setNeutralButton("Esqueci o PIN",
+                new android.content.DialogInterface
+                    .OnClickListener() {
+                    public void onClick(
+                            android.content.DialogInterface d,
+                            int w) {
+                        kidsRecoveryPrompt(profileId, cb);
+                    }})
+            .setNegativeButton("Cancelar",
+                new android.content.DialogInterface
+                    .OnClickListener() {
+                    public void onClick(
+                            android.content.DialogInterface d,
+                            int w) { cb.ok(false); }})
+            .show();
+        if (!PHONE) {
+            et.requestFocus();
+            ui.post(new Runnable() { public void run() {
+                if (dlg.isShowing()) et.requestFocus();
+            }});
+        }
+    }
+    // Recuperacao sem vazar: codigo de 8 digitos mostrado uma
+    // vez na criacao do PIN. Acertar troca o PIN (e o codigo);
+    // errar conta na mesma trava do PIN.
+    void kidsRecoveryPrompt(final String profileId,
+            final Cb<Boolean> cb) {
+        final android.widget.EditText et =
+            kidsPinField("Código de recuperação (8 dígitos)");
+        android.app.AlertDialog dlg =
+            new android.app.AlertDialog.Builder(this,
+                android.R.style.Theme_Material_Dialog_Alert)
+            .setTitle("Recuperar o PIN")
+            .setMessage("Digite o código de recuperação guardado "
+                + "quando o PIN foi criado. Depois você define "
+                + "um PIN novo.")
+            .setView(et)
+            .setPositiveButton("Confirmar",
+                new android.content.DialogInterface
+                    .OnClickListener() {
+                    public void onClick(
+                            android.content.DialogInterface d,
+                            int w) {
+                        String code = KidsProfileCore
+                            .normalizeRecovery(
+                                et.getText().toString());
+                        boolean ok = KidsProfileCore
+                            .validRecoveryFormat(code)
+                            && KidsProfileCore.verifySecret(code,
+                                prefs.getString(
+                                    "kids_pin_rec_" + profileId,
+                                    ""));
+                        if (!ok) {
+                            String tryKey =
+                                "kids_pin_try_" + profileId;
+                            prefs.edit().putString(tryKey,
+                                KidsProfileCore.afterFail(
+                                    prefs.getString(tryKey, ""),
+                                    System.currentTimeMillis()))
+                                .apply();
+                            toast("Código incorreto.");
+                            cb.ok(false);
+                            return;
+                        }
+                        kidsPinSetPrompt(profileId, cb);
+                    }})
+            .setNegativeButton("Cancelar",
+                new android.content.DialogInterface
+                    .OnClickListener() {
+                    public void onClick(
+                            android.content.DialogInterface d,
+                            int w) { cb.ok(false); }})
+            .show();
+        if (!PHONE) {
+            et.requestFocus();
+            ui.post(new Runnable() { public void run() {
+                if (dlg.isShowing()) et.requestFocus();
+            }});
+        }
+    }
+    /** Define PIN novo (criacao/troca/recuperacao) com confirmacao. */
+    void kidsPinSetPrompt(final String profileId,
+            final Cb<Boolean> cb) {
+        LinearLayout box = col();
+        final android.widget.EditText et1 =
+            kidsPinField("PIN novo (4 a 6 dígitos)");
+        final android.widget.EditText et2 =
+            kidsPinField("Repita o PIN");
+        box.addView(et1);
+        box.addView(et2);
+        android.app.AlertDialog dlg =
+            new android.app.AlertDialog.Builder(this,
+                android.R.style.Theme_Material_Dialog_Alert)
+            .setTitle("PIN do perfil infantil")
+            .setMessage("O PIN fica só neste aparelho e é pedido "
+                + "para sair do perfil infantil ou mudar a "
+                + "restrição.")
+            .setView(box)
+            .setPositiveButton("Salvar PIN",
+                new android.content.DialogInterface
+                    .OnClickListener() {
+                    public void onClick(
+                            android.content.DialogInterface d,
+                            int w) {
+                        String pin = et1.getText().toString()
+                            .trim();
+                        if (!KidsProfileCore
+                                .validPinFormat(pin)) {
+                            toast("O PIN precisa ter de 4 a 6 "
+                                + "dígitos.");
+                            cb.ok(false);
+                            return;
+                        }
+                        if (!pin.equals(et2.getText().toString()
+                                .trim())) {
+                            toast("Os PINs não conferem.");
+                            cb.ok(false);
+                            return;
+                        }
+                        String code = kidsPinStore(profileId, pin);
+                        kidsRecoveryShow(code, cb);
+                    }})
+            .setNegativeButton("Cancelar",
+                new android.content.DialogInterface
+                    .OnClickListener() {
+                    public void onClick(
+                            android.content.DialogInterface d,
+                            int w) { cb.ok(false); }})
+            .show();
+        if (!PHONE) {
+            et1.requestFocus();
+            ui.post(new Runnable() { public void run() {
+                if (dlg.isShowing()) et1.requestFocus();
+            }});
+        }
+    }
+    void kidsRecoveryShow(String code, final Cb<Boolean> cb) {
+        android.app.AlertDialog dlg =
+            new android.app.AlertDialog.Builder(this,
+                android.R.style.Theme_Material_Dialog_Alert)
+            .setTitle("Guarde o código de recuperação")
+            .setMessage("Código: "
+                + KidsProfileCore.formatRecovery(code)
+                + "\n\nEle aparece só agora e serve para trocar "
+                + "o PIN se você esquecer. Guarde fora do "
+                + "alcance da criança.")
+            .setPositiveButton("Guardei",
+                new android.content.DialogInterface
+                    .OnClickListener() {
+                    public void onClick(
+                            android.content.DialogInterface d,
+                            int w) { cb.ok(true); }})
+            .show();
+        focusDialogFirst(dlg,
+            android.content.DialogInterface.BUTTON_POSITIVE);
+    }
+    /**
+     * Trava de saida: qualquer acao que tire a crianca do
+     * perfil infantil (trocar de perfil, sair/trocar de conta)
+     * passa pelo PIN antes. Fora do infantil, roda direto.
+     */
+    void kidsExitGuard(final Runnable action) {
+        if (!kidsActive()) { action.run(); return; }
+        kidsPinPrompt(taste.profileId(),
+            "Sair do perfil infantil",
+            new Cb<Boolean>() { public void ok(Boolean v) {
+                if (v) action.run();
+            }});
+    }
+
+    // ---------- legenda avancada por perfil ----------
+    // Chave do perfil: sub_size_<profileId> etc. Sem valor do
+    // perfil ainda, o global antigo e o ponto de partida; a
+    // primeira mudanca grava so na chave do perfil.
+    String subKey(String base) { return base + "_" + profilePart(); }
+    float subSize() {
+        String k = subKey("sub_size");
+        float v = prefs.contains(k) ? prefs.getFloat(k, 24f)
+            : prefs.getFloat("sub_size", 24f);
+        return SubtitleStyleCore.clampSize(v);
+    }
+    int subColor() {
+        String k = subKey("sub_color");
+        int v = prefs.contains(k)
+            ? prefs.getInt(k, SubtitleStyleCore.DEFAULT_COLOR)
+            : prefs.getInt("sub_color",
+                SubtitleStyleCore.DEFAULT_COLOR);
+        return SubtitleStyleCore.clampColor(v);
+    }
+    int subBg() {
+        String k = subKey("sub_bg");
+        if (prefs.contains(k))
+            return SubtitleStyleCore.clampBg(prefs.getInt(k, 0));
+        // Legado global: 1 era caixa escura, 2 era sombra.
+        int old = prefs.getInt("sub_bg", 0);
+        return old == 1 ? 3 : old == 2 ? 2 : 0;
+    }
+    int subPos() {
+        String k = subKey("sub_pos");
+        int v = prefs.contains(k) ? prefs.getInt(k, 0)
+            : prefs.getInt("sub_pos", 0);
+        return SubtitleStyleCore.clampPos(v);
+    }
+    long subOffsetPref() {
+        String k = subKey("sub_offset");
+        long v = prefs.contains(k) ? prefs.getLong(k, 0)
+            : prefs.getLong("sub_offset", 0);
+        return SubtitleStyleCore.clampOffset(v);
+    }
+    int subDefaultMode() {
+        String k = subKey("set_sub_default");
+        int v = prefs.contains(k) ? prefs.getInt(k, 0)
+            : prefs.getInt("set_sub_default", 0);
+        return v < 0 || v > 2 ? 0 : v;
+    }
+    void subRestoreDefaults() {
+        prefs.edit()
+            .putFloat(subKey("sub_size"),
+                SubtitleStyleCore.DEFAULT_SIZE)
+            .putInt(subKey("sub_color"),
+                SubtitleStyleCore.DEFAULT_COLOR)
+            .putInt(subKey("sub_bg"),
+                SubtitleStyleCore.DEFAULT_BG)
+            .putInt(subKey("sub_pos"),
+                SubtitleStyleCore.DEFAULT_POS)
+            .putLong(subKey("sub_offset"),
+                SubtitleStyleCore.DEFAULT_OFFSET_MS)
+            .apply();
+        subOffset = 0;
+        cineApplySubStyle();
     }
     int daySeed(String salt) {
         return (dayKey() + "|" + profilePart() + "|" + nz(salt)).hashCode();
@@ -5529,7 +6995,8 @@ public class MainActivity extends Activity {
         addSongRow(page, title, "", songsIn);
     }
     void addSongRow(LinearLayout page, String title, String sub,
-                    final List<Song> songsIn) {
+                    List<Song> songsIn) {
+        songsIn = kidsSongFilter(songsIn);
         if (songsIn == null || songsIn.isEmpty()) return;
         boolean recent = title != null
             && title.startsWith("Ouvido recentemente");
@@ -5560,8 +7027,12 @@ public class MainActivity extends Activity {
         page.addView(PHONE && screen.equals("music")
             ? musicSectionTitle(title, sub) : sectionTitle(title));
         LinearLayout r = row();
-        for (Song x : songs) r.addView(songCard(x, songs));
-        page.addView(hRow(r));
+        for (int i = 0; i < songs.size(); i++)
+            r.addView(songCard(songs.get(i), songs, MODE_RADIO,
+                !PHONE && i >= 7));
+        HorizontalScrollView hs = hRow(r);
+        if (!PHONE) attachLazyRowScroll(hs, r);
+        page.addView(hs);
     }
     // Home de Música personalizada (celular e TV): fileiras
     // geradas do gosto, renovando todo dia. Começo frio (sem
@@ -5600,11 +7071,11 @@ public class MainActivity extends Activity {
         List<Song> seedPool = new ArrayList<>();
         java.util.Set<String> seedSeen = new HashSet<>();
         for (Song x : likedSongs())
-            if (seedSeen.add(nz(x.id))
+            if (kidsSongAllowed(x) && seedSeen.add(nz(x.id))
                     && !artistMuchSkipped(songArtist(x)))
                 seedPool.add(x);
         for (Song x : historySongs())
-            if (seedSeen.add(nz(x.id))
+            if (kidsSongAllowed(x) && seedSeen.add(nz(x.id))
                     && !artistMuchSkipped(songArtist(x)))
                 seedPool.add(x);
         if (!seedPool.isEmpty()) {
@@ -5763,6 +7234,7 @@ public class MainActivity extends Activity {
     // featOut.
     List<List<Song>> musicTopPanel(List<Song> songsIn,
             Song[] featOut) {
+        songsIn = kidsSongFilter(songsIn);
         List<Song> sorted = sortByTaste(songsIn);
         java.util.Set<String> yesterday = musicTopYesterday();
         Song feat = null;
@@ -5804,6 +7276,10 @@ public class MainActivity extends Activity {
     // semeado pelo artista/estilo do dia; sem gosto, Brasil em
     // alta como sempre. {busca, selo, título do painel, subtítulo}
     String[] musicFeatSpec() {
+        if (kidsActive())
+            return new String[]{"musicas infantis desenho animado",
+                "PARA CRIANÇAS", "Músicas infantis",
+                "Desenhos, cantigas e favoritos da família"};
         if (taste != null && taste.enabled() && taste.hasTaste()) {
             List<String> seeds = new ArrayList<>();
             for (String a : taste.topArtists(3))
@@ -5830,6 +7306,22 @@ public class MainActivity extends Activity {
     // gosto formado; descem pra cá, em ordem que gira por dia.
     List<String[]> musicExploreRows() {
         List<String[]> rows = new ArrayList<>();
+        if (kidsActive()) {
+            String[][] titles = {
+                {"Desenhos animados", "12"},
+                {"Cantigas e roda", "1"},
+                {"Mundo Bita e amigos", "3"},
+                {"Galinha Pintadinha", "4"},
+                {"Filmes da família", "11"},
+                {"Hora de dormir", "16"}};
+            String[] qs = KidsProfileCore.kidsMusicQueries();
+            for (String[] t : titles) {
+                int at = Integer.parseInt(t[1]);
+                if (at < qs.length)
+                    rows.add(new String[]{t[0], qs[at]});
+            }
+            return rows;
+        }
         if (musicHasTasteHome())
             rows.add(new String[]{"Top Songs Brasil",
                 "hits brasil oficial"});
@@ -5881,8 +7373,12 @@ public class MainActivity extends Activity {
         page.addView(PHONE && screen.equals("music")
             ? musicSectionTitle(title, "") : sectionTitle(title));
         LinearLayout r = row();
-        for (Item it : items) r.addView(albumCard(it, playlist));
-        page.addView(hRow(r));
+        for (int i = 0; i < items.size(); i++)
+            r.addView(albumCard(items.get(i), playlist,
+                !PHONE && i >= 7));
+        HorizontalScrollView hs = hRow(r);
+        if (!PHONE) attachLazyRowScroll(hs, r);
+        page.addView(hs);
     }
     Item parseItem(JSONObject o, String subFallback) {
         Item it = new Item();
@@ -6049,7 +7545,18 @@ public class MainActivity extends Activity {
             body.addView(loadSlot);
         }
         final List<String[]> queries = new ArrayList<>(); // {busca, motivo}
-        if (taste != null && taste.enabled()) {
+        if (kidsActive()) {
+            String[][] kq = {
+                {"musicas infantis desenho animado", "Desenhos"},
+                {"Mundo Bita infantil", "Mundo Bita"},
+                {"Galinha Pintadinha infantil", "Galinha Pintadinha"},
+                {"cantigas de roda infantil", "Cantigas"},
+                {"Disney Pixar musicas dublado infantil", "Filmes da família"},
+                {"Patrulha Canina musicas infantil", "Patrulha Canina"},
+                {"musicas ninar infantil", "Hora de dormir"},
+                {"Patati Patata infantil", "Patati Patatá"}};
+            queries.addAll(java.util.Arrays.asList(kq));
+        } else if (taste != null && taste.enabled()) {
             List<String[]> personal = new ArrayList<>();
             for (String a : taste.topArtists(4))
                 if (!artistMuchSkipped(a))
@@ -6074,10 +7581,12 @@ public class MainActivity extends Activity {
             {"forro piseiro hits oficial", "Pra explorar: forró"},
             {"lofi chill oficial", "Pra relaxar"},
             {"anos 2000 hits oficial", "Clássicos pra redescobrir"}};
-        List<String[]> exploreRows = new ArrayList<>(
-            java.util.Arrays.asList(explore));
-        dailyShuffle(exploreRows, "music-feed-explore");
-        queries.addAll(exploreRows);
+        if (!kidsActive()) {
+            List<String[]> exploreRows = new ArrayList<>(
+                java.util.Arrays.asList(explore));
+            dailyShuffle(exploreRows, "music-feed-explore");
+            queries.addAll(exploreRows);
+        }
         final int[] page = {0};
         final boolean[] loading = {false};
         final boolean[] waitQueued = {false};
@@ -6300,8 +7809,7 @@ public class MainActivity extends Activity {
         final TextView t = tv(it.title, 15, TXT, true);
         t.setMaxLines(1); t.setEllipsize(android.text.TextUtils.TruncateAt.END);
         c.addView(t, lpM(-1, -2, 4, 10, 0, 2));
-        localizeCineItem(it, false, new Runnable() { public void run() {
-            t.setText(it.title); }});
+        bindCineTitle(t, it);
         TextView sub = tv(it.sub, 12, MUT, false);
         sub.setMaxLines(1); sub.setEllipsize(android.text.TextUtils.TruncateAt.END);
         c.addView(sub, lpM(-1, -2, 4, 0, 0, 0));
@@ -6430,7 +7938,24 @@ public class MainActivity extends Activity {
         body.addView(loadSlot);
         // {titulo, tipo, genero EN ou "search:termo" ou ""}
         final List<String[]> topics = new ArrayList<>();
-        if (taste != null && taste.enabled()) {
+        if (kidsActive()) {
+            // Variedade infantil de verdade: varias colecoes/
+            // generos/buscas, nao um unico "em alta" filtrado.
+            String[][] kidsTopics = {
+                {"Filmes para a família", "movie", "Family"},
+                {"Desenhos e animação", "movie", "Animation"},
+                {"Séries infantis", "series", "Animation"},
+                {"Aventura em família", "movie", "Adventure"},
+                {"Fantasia para crianças", "movie", "Fantasy"},
+                {"Comédia leve", "movie", "Comedy"},
+                {"Disney e Pixar", "movie", "search:disney pixar"},
+                {"Heróis para a família", "movie", "search:superhero family"},
+                {"Animais e natureza", "movie", "search:animals family"},
+                {"Musicais da família", "movie", "Musical"},
+                {"Séries de aventura", "series", "Adventure"},
+                {"Séries de fantasia", "series", "Fantasy"}};
+            topics.addAll(java.util.Arrays.asList(kidsTopics));
+        } else if (taste != null && taste.enabled()) {
             for (String g : taste.topVideoGenres(3)) {
                 String en = genreEn(g);
                 if (en != null) {
@@ -6493,10 +8018,12 @@ public class MainActivity extends Activity {
             {"Terror em série", "series", "Horror"},
             {"Aventura em família", "movie", "Adventure"},
             {"Romance de época", "movie", "search:period romance"}};
-        List<String[]> explore = new ArrayList<>(
-            java.util.Arrays.asList(all));
-        dailyShuffle(explore, "cine-descobrir");
-        topics.addAll(explore);
+        if (!kidsActive()) {
+            List<String[]> explore = new ArrayList<>(
+                java.util.Arrays.asList(all));
+            dailyShuffle(explore, "cine-descobrir");
+            topics.addAll(explore);
+        }
         final java.util.Map<String, Integer> skips = new java.util.HashMap<>();
         final int[] next = {0};
         final int[] inFlight = {0};
@@ -6624,7 +8151,46 @@ public class MainActivity extends Activity {
                 final String fUrl = url;
                 // Busca e parse fora da UI (celular não trava
                 // rolando); na UI só dedupe e montar a fileira.
-                net.execute(new Runnable() { public void run() {
+                // Pool curto de catalogo (3), nao o net do play.
+                final boolean kidsTopic = kidsActive();
+                cineNet.execute(new Runnable() { public void run() {
+                    if (kidsTopic) {
+                        // Descobrir infantil: mesma agregacao
+                        // densa do cineRow, filtro intacto.
+                        List<Item> seed = fEffSpec.startsWith(
+                                "search:")
+                            ? fetchCineCatalogPage(type,
+                                fEffSpec, 0)
+                            : new ArrayList<Item>();
+                        List<Item> agg = kidsAggregatedRow(type,
+                            fEffSpec.startsWith("search:")
+                                ? null : fEffSpec,
+                            seed, postersPerRow);
+                        final List<Item> rankedKids =
+                            cineRankForFeed(agg,
+                                "descobrir-" + title);
+                        ui.post(new Runnable() { public void run() {
+                            inFlight[0]--;
+                            if (!screen.equals("lilcine")
+                                    || (PHONE
+                                        && gen != cinePhoneGen)
+                                    || !kidsActive()) {
+                                levaDone[0].run();
+                                return;
+                            }
+                            List<Item> fresh = kidsFilter(
+                                feedFresh(rankedKids,
+                                    postersPerRow));
+                            if (Bloco3Core.kidsRowShouldShow(
+                                    fresh.size(), false)) {
+                                addPosterRow(slot, title, fresh);
+                                levaRendered[0]++;
+                                totalRendered[0]++;
+                            }
+                            levaDone[0].run();
+                        }});
+                        return;
+                    }
                     List<Item> parsed = new ArrayList<>();
                     try {
                         JSONObject o = new JSONObject(httpGet(fUrl));
@@ -6709,11 +8275,17 @@ public class MainActivity extends Activity {
         LinearLayout page = col();
         if (PHONE) pad(page, 36, 14, 36, 64); else pad(page, 64, 10, 64, 56);
         if (PHONE) {
-            page.addView(tv(greeting() + ",", 20, MUT, false));
-            page.addView(tv(taste.profileName(), 42, TXT, true),
-                lpM(-2, -2, 0, 2, 0, 4));
-            page.addView(tv("Música, cinema e TV num lugar só, sem login.",
-                15, MUT, false), lpM(-1, -2, 0, 0, 0, 20));
+            LinearLayout greetBox = col();
+            homeGreetTitle = tv(greetingLine(), 34, TXT, true);
+            homeGreetTitle.setMaxLines(1);
+            homeGreetTitle.setEllipsize(
+                android.text.TextUtils.TruncateAt.END);
+            greetBox.addView(homeGreetTitle, lpM(-1, s(84), 0, 0, 0, 2));
+            TextView greetSub = tv("O que vamos assistir hoje?",
+                15, MUT, false);
+            greetSub.setMaxLines(1);
+            greetBox.addView(greetSub, lpM(-1, s(34), 0, 0, 0, 0));
+            page.addView(greetBox, lpM(-1, s(132), 0, 0, 0, 20));
             LinearLayout sp = row();
             sp.setGravity(Gravity.CENTER_VERTICAL);
             sp.setBackground(glass(44));
@@ -6745,6 +8317,23 @@ public class MainActivity extends Activity {
             }
             page.addView(hRow(chips), lpM(-1, -2, 0, 0, 0, 22));
         }
+        if (!PHONE) {
+            // Saudacao na tela inicial da TV: faixa do dia +
+            // nome do perfil ativo (so conta/perfil nomeado)
+            // + frase curta. Altura fixa: com ou sem nome o
+            // layout nao pula no HY320.
+            LinearLayout greetBox = col();
+            homeGreetTitle = tv(greetingLine(), 36, TXT, true);
+            homeGreetTitle.setMaxLines(1);
+            homeGreetTitle.setEllipsize(
+                android.text.TextUtils.TruncateAt.END);
+            greetBox.addView(homeGreetTitle, lpM(-1, s(88), 0, 0, 0, 0));
+            TextView greetSub = tv("O que vamos assistir hoje?",
+                16, MUT, false);
+            greetSub.setMaxLines(1);
+            greetBox.addView(greetSub, lpM(-1, s(38), 0, 0, 0, 0));
+            page.addView(greetBox, lpM(-1, s(134), 0, 6, 0, 18));
+        }
         LinearLayout grid = PHONE ? col() : row();
         // Destaque Lil Cine (esquerda, grande)
         final FrameLayout heroSlot = new HeroFrame(true);
@@ -6765,8 +8354,8 @@ public class MainActivity extends Activity {
         LinearLayout heroTxt = col();
         heroTxt.setGravity(Gravity.BOTTOM);
         pad(heroTxt, 44, 36, 44, 40);
-        heroTxt.addView(tv("DESTAQUE DO LIL CINE", 15, GREEN, true));
-        homeHeroTitle = tv("Carregando destaque…", 40, TXT, true);
+        heroTxt.addView(tv(kidsActive() ? "DESTAQUE INFANTIL" : "DESTAQUE DO LIL CINE", 15, kidsAccent(), true));
+        homeHeroTitle = tv(kidsActive() ? "Perfil infantil" : "Carregando destaque…", 40, TXT, true);
         homeHeroTitle.setLines(2);
         homeHeroTitle.setEllipsize(
             android.text.TextUtils.TruncateAt.END);
@@ -6781,6 +8370,7 @@ public class MainActivity extends Activity {
         heroTxt.addView(homeHeroDots, lpM(-1, s(30), 0, 8, 0, 0));
         heroSlot.addView(heroTxt, new FrameLayout.LayoutParams(-1, -1));
         focusable(heroSlot, BG2, 24);
+        heroSlot.setContentDescription("Destaque do Lil Cine");
         heroSlot.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) { go("lilcine"); } });
         if (PHONE) grid.addView(heroSlot, lpM(-1, s(520), 0, 0, 0, 20));
@@ -6800,10 +8390,16 @@ public class MainActivity extends Activity {
         right.addView(r1);
         LinearLayout r2 = row();
         r2.setLayoutParams(lpM(-1, -2, 0, 22, 0, 0));
-        r2.addView(hubCard("Rádio", "Estações do Brasil e do mundo", 0xFF166534, BG2, "radio"),
+        // Infantil: radio/biblioteca de adulto fora dos
+        // atalhos; historico/busca filtrados entram no lugar.
+        r2.addView(kidsActive()
+            ? hubCard("Histórico", "Filmes, músicas e canais", 0xFF166534, BG2, "history")
+            : hubCard("Rádio", "Estações do Brasil e do mundo", 0xFF166534, BG2, "radio"),
             lpM(0, s(215), 0, 0, 22, 0));
         ((LinearLayout.LayoutParams) r2.getChildAt(0).getLayoutParams()).weight = 1;
-        r2.addView(hubCard("Biblioteca", "Curtidas · playlists · histórico", 0xFF581C87, 0xFF2E1065, "library"),
+        r2.addView(kidsActive()
+            ? hubCard("Buscar", "Filme, música ou canal", 0xFF581C87, 0xFF2E1065, "search")
+            : hubCard("Biblioteca", "Curtidas · playlists · histórico", 0xFF581C87, 0xFF2E1065, "library"),
             lpM(0, s(215), 0, 0, 0, 0));
         ((LinearLayout.LayoutParams) r2.getChildAt(1).getLayoutParams()).weight = 1;
         right.addView(r2);
@@ -6812,11 +8408,11 @@ public class MainActivity extends Activity {
             grid.addView(right, lpM(0, s(452), 0, 0, 0, 0));
             ((LinearLayout.LayoutParams) right.getLayoutParams()).weight = 1.35f;
         }
-        page.addView(grid);
-        // Tela inicial limpa (pedido dele 17/12): so o destaque e
-        // os menus. Continuar assistindo fica no Lil Cine e
-        // continuar ouvindo fica em Musica, sem baguncar o inicio.
-        ScrollView sv = new ScrollView(this);
+        // Home por perfil (Bloco 2): padrao e a tela limpa de
+        // sempre (destaque + atalhos); fileiras extras so
+        // aparecem se a pessoa mostrar no editor.
+        addHomeSections(page, heroSlot, right, grid);
+        ScrollView sv = new FocusScrollView(this, !PHONE);
         if (!PHONE) sv.setBackgroundColor(BG);
         sv.setFillViewport(true);
         sv.setClipChildren(true); sv.setClipToPadding(true);
@@ -6826,11 +8422,1128 @@ public class MainActivity extends Activity {
         // existe, mostra o atual na hora e segue a mesma
         // rotacao; se nao, carrega a lista compartilhada.
         ui.removeCallbacks(cineHeroRotate);
-        if (heroNeedsLoad()) loadJamHero();
-        if (!cineHeroItems.isEmpty()) {
+        // Destaque oculto neste perfil: nem carrega backdrop.
+        boolean heroVisible = Bloco2Core.visibleSections(
+            homeLayout(), kidsActive()).contains("hero");
+        if (heroVisible && heroNeedsLoad()) loadJamHero();
+        if (heroVisible && Bloco3Core.heroCacheValid(
+                cineHeroProfile, profilePart())
+                && !cineHeroItems.isEmpty()) {
             renderHomeHero();
             ui.postDelayed(cineHeroRotate, 9000);
         }
+    }
+
+    // ---------- Bloco 2: home por perfil, historico,
+    // busca universal e internet fraca ----------
+    // Regras puras em Bloco2Core. Persistencia local por
+    // identidade (cofre do AccountScope) + profileId na
+    // chave: outro perfil, outra conta e convidado nao
+    // herdam layout nem historico deste perfil.
+    boolean weakNet() {
+        return prefs != null
+            && prefs.getBoolean("set_weak_net", false);
+    }
+    void setWeakNet(boolean on) {
+        prefs.edit().putBoolean("set_weak_net", on).apply();
+        // Teto adaptativo vale ja no que esta tocando;
+        // clipe re-resolve na qualidade nova no proximo play.
+        cineApplyQualityCap();
+        clipSrcCache.clear();
+        toast(on ? "Internet fraca ligada: qualidade leve "
+                + "quando a fonte oferece"
+            : "Internet fraca desligada");
+    }
+    Bloco2Core.HomeLayout homeLayout() {
+        return Bloco2Core.parseLayout(prefs.getString(
+            Bloco2Core.homeLayoutKey(profilePart()), ""));
+    }
+    void saveHomeLayout(Bloco2Core.HomeLayout layout) {
+        prefs.edit().putString(
+            Bloco2Core.homeLayoutKey(profilePart()),
+            Bloco2Core.formatLayout(layout)).apply();
+    }
+    void restoreHomeLayout() {
+        prefs.edit().remove(
+            Bloco2Core.homeLayoutKey(profilePart())).apply();
+    }
+    View weakNetBadge() {
+        TextView b = tv("Internet fraca ligada · qualidade "
+            + "leve quando a fonte oferece", 13, MUT, true);
+        pad(b, 22, 10, 22, 10);
+        b.setBackground(round(CARD, 40));
+        b.setContentDescription("Modo internet fraca ligado");
+        return b;
+    }
+    void openPinDest(String dest) {
+        if ("history".equals(dest)) {
+            pushBack(new Runnable() { public void run() {
+                showHome(); } });
+            renderUnifiedHistory(null);
+        } else if ("search".equals(dest)) go("search");
+        else if ("settings".equals(dest)) go("settings");
+        else go(dest);
+    }
+    // Monta as secoes da home na ordem do perfil. Destaque e
+    // atalhos juntos e vizinhos = grade de sempre (lado a
+    // lado na TV, empilhada no celular; atalhos antes do
+    // destaque troca os lados). Separados por outra secao ou
+    // um oculto, cada um ocupa a largura toda na sua vez.
+    void addHomeSections(LinearLayout page,
+            final FrameLayout heroSlot, LinearLayout right,
+            LinearLayout grid) {
+        if (weakNet()) {
+            LinearLayout badgeRow = row();
+            badgeRow.addView(weakNetBadge());
+            page.addView(badgeRow, lpM(-1, -2, 0, 0, 0, 18));
+        }
+        Bloco2Core.HomeLayout layout = homeLayout();
+        List<String> visible = Bloco2Core.visibleSections(
+            layout, kidsActive());
+        boolean heroVis = visible.contains("hero");
+        boolean atalhosVis = visible.contains("atalhos");
+        boolean neighbours = heroVis && atalhosVis
+            && Math.abs(visible.indexOf("hero")
+                - visible.indexOf("atalhos")) == 1;
+        boolean gridDone = false;
+        for (String id : visible) {
+            if (id.equals("hero") || id.equals("atalhos")) {
+                if (neighbours) {
+                    if (gridDone) continue;
+                    gridDone = true;
+                    boolean atalhosFirst = visible.indexOf(
+                        "atalhos") < visible.indexOf("hero");
+                    if (atalhosFirst
+                            && grid.getChildAt(0) == heroSlot) {
+                        grid.removeAllViews();
+                        if (PHONE) {
+                            grid.addView(right,
+                                lpM(-1, s(452), 0, 0, 0, 20));
+                            grid.addView(heroSlot,
+                                lpM(-1, s(520), 0, 0, 0, 0));
+                        } else {
+                            grid.addView(right,
+                                lpM(0, s(452), 0, 0, 22, 0));
+                            ((LinearLayout.LayoutParams)
+                                right.getLayoutParams())
+                                .weight = 1.35f;
+                            grid.addView(heroSlot,
+                                lpM(0, s(452), 0, 0, 0, 0));
+                            ((LinearLayout.LayoutParams)
+                                heroSlot.getLayoutParams())
+                                .weight = 1.15f;
+                        }
+                    }
+                    page.addView(grid, lpM(-1, -2, 0, 0, 0, 8));
+                } else if (id.equals("hero")) {
+                    grid.removeView(heroSlot);
+                    page.addView(heroSlot, lpM(-1,
+                        s(PHONE ? 520 : 452), 0, 0, 0, 20));
+                } else {
+                    grid.removeView(right);
+                    page.addView(right,
+                        lpM(-1, s(452), 0, 0, 0, 20));
+                }
+                continue;
+            }
+            addHomeSection(page, id, layout);
+        }
+        // Editor acessivel da propria home (e dos Ajustes).
+        TextView edit = tv("Personalizar início", 15, TXT, true);
+        edit.setTag("home_edit");
+        pad(edit, 28, 14, 28, 14);
+        focusable(edit, CARD, 40);
+        edit.setContentDescription(
+            "Personalizar início deste perfil");
+        edit.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                pushBack(new Runnable() { public void run() {
+                    showHome(); } });
+                renderHomeEditor(null);
+            }});
+        LinearLayout editRow = row();
+        editRow.addView(edit);
+        page.addView(editRow, lpM(-1, -2, 0, 26, 0, 0));
+    }
+    void addHomeSection(LinearLayout page, String id,
+            Bloco2Core.HomeLayout layout) {
+        if (id.equals("fixos")) {
+            List<String> pins = Bloco2Core.visiblePins(
+                layout, kidsActive());
+            if (pins.isEmpty()) return;
+            page.addView(sectionTitle("Atalhos fixados"));
+            LinearLayout r = row();
+            for (final String pin : pins) {
+                TextView c = tv(
+                    Bloco2Core.pinLabel(pin), 17, TXT, true);
+                c.setGravity(Gravity.CENTER);
+                pad(c, 34, 24, 34, 24);
+                focusable(c, kidsActive() ? KIDS_PURPLE : CARD,
+                    kidsActive() ? 32 : 20);
+                if (kidsActive())
+                    c.setBackground(grad(KIDS_PURPLE,
+                        KIDS_CARD, 32));
+                c.setContentDescription(
+                    Bloco2Core.pinLabel(pin));
+                c.setOnClickListener(
+                    new View.OnClickListener() {
+                    public void onClick(View v) {
+                        openPinDest(pin); } });
+                r.addView(c, lpM(-2, -2, 0, 0, 16, 12));
+            }
+            page.addView(hRow(r));
+        } else if (id.equals("continuar")) {
+            List<Item> cont = cineContinueItems();
+            if (cont.isEmpty()) return;
+            page.addView(sectionTitle("Continuar assistindo"));
+            LinearLayout r = row();
+            int n = Math.min(cont.size(),
+                weakNet() ? 8 : 12);
+            for (int i = 0; i < n; i++) {
+                View card = feedPosterCard(cont.get(i));
+                card.setLayoutParams(
+                    lpM(s(236), -2, 0, 0, 16, 12));
+                r.addView(card);
+            }
+            HorizontalScrollView hs = hRow(r);
+            if (!PHONE) attachLazyRowScroll(hs, r);
+            page.addView(hs);
+        } else if (id.equals("recentes")) {
+            List<Song> recent = historySongs();
+            if (!recent.isEmpty())
+                addSongRow(page, "Ouvido recentemente",
+                    recent.size() > 14
+                        ? new ArrayList<>(recent.subList(0, 14))
+                        : recent);
+        } else if (id.equals("tvfav")) {
+            final LinearLayout slot = col();
+            page.addView(slot);
+            final int gen = accountGen;
+            final String pid = profilePart();
+            loadTvChannels(new Cb<List<Item>>() {
+                public void ok(List<Item> all) {
+                    if (!screen.equals("home")
+                            || gen != accountGen
+                            || !pid.equals(profilePart()))
+                        return;
+                    List<Item> favs = tvFavChannels(all);
+                    if (kidsActive()) {
+                        List<Item> kept = new ArrayList<>();
+                        for (Item it : favs)
+                            if (Bloco2Core.tvKidsAllowed(
+                                    it.title, it.extra))
+                                kept.add(it);
+                        favs = kept;
+                    }
+                    if (favs.isEmpty()) return;
+                    if (favs.size() > 8)
+                        favs = new ArrayList<>(
+                            favs.subList(0, 8));
+                    slot.addView(sectionTitle(
+                        "Canais favoritos"));
+                    addChannelGrid(slot, favs,
+                        PHONE ? 2 : 4);
+                }});
+        } else if (id.equals("historico")) {
+            page.addView(sectionTitle("Histórico"));
+            TextView c = tv("Filmes, séries, músicas e "
+                + "TV ao vivo deste perfil", 16, TXT, true);
+            pad(c, 30, 24, 30, 24);
+            focusable(c, CARD, 20);
+            c.setContentDescription("Abrir histórico");
+            c.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    openPinDest("history"); } });
+            page.addView(c, lpM(-1, -2, 0, 0, 0, 12));
+        } else if (id.equals("busca")) {
+            page.addView(sectionTitle("Busca rápida"));
+            TextView c = tv("{search}  Filme, série, "
+                + "música ou canal…", 16, MUT, false);
+            pad(c, 30, 22, 30, 22);
+            focusable(c, CARD2, 44);
+            c.setContentDescription("Buscar em tudo");
+            c.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) { go("search"); } });
+            page.addView(c, lpM(-1, -2, 0, 0, 0, 12));
+        }
+    }
+    View bloco2Button(String label, String tag, boolean primary,
+            View.OnClickListener click) {
+        TextView b = tv(label, 15,
+            primary ? Color.BLACK : TXT, true);
+        b.setTag(tag);
+        b.setGravity(Gravity.CENTER);
+        b.setSingleLine(true);
+        pad(b, 26, 13, 26, 13);
+        if (primary) b.setBackground(round(
+            kidsActive() ? KIDS_ACCENT : GREEN, 40));
+        focusable(b, primary
+            ? (kidsActive() ? KIDS_ACCENT : GREEN) : CARD, 40);
+        b.setContentDescription(label);
+        b.setOnClickListener(click);
+        return b;
+    }
+    void focusBloco2Tag(final LinearLayout page,
+            final String tag) {
+        if (tag == null) return;
+        ui.post(new Runnable() { public void run() {
+            View f = page.findViewWithTag(tag);
+            if (f != null) {
+                f.requestFocus();
+                ensureFocusedVisible(f);
+            }
+        }});
+    }
+    void confirmBloco2(String title, String body,
+            final Runnable yes) {
+        new AlertDialog.Builder(this,
+                android.R.style.Theme_Material_Dialog_Alert)
+            .setTitle(title).setMessage(body)
+            .setPositiveButton("Confirmar",
+                new android.content.DialogInterface
+                    .OnClickListener() {
+                public void onClick(
+                        android.content.DialogInterface d,
+                        int w) { yes.run(); } })
+            .setNegativeButton("Cancelar", null).show();
+    }
+    // Editor da home: subir/descer (toque e D-pad, foco fica
+    // no botao da secao movida), mostrar/ocultar, fixar
+    // atalhos e restaurar o padrao. Vale so neste perfil.
+    void renderHomeEditor(final String focusTag) {
+        final Bloco2Core.HomeLayout layout = homeLayout();
+        LinearLayout page = col();
+        page.addView(tv("Personalizar início", 34, TXT, true));
+        page.addView(tv("Ordem, blocos e atalhos do perfil "
+            + taste.profileName()
+            + ". Outro perfil não muda junto.",
+            15, MUT, false), lpM(-1, -2, 0, 6, 0, 8));
+        if (weakNet()) page.addView(weakNetBadge(),
+            lpM(-2, -2, 0, 8, 0, 8));
+        page.addView(sectionTitle("Blocos do início"));
+        for (int i = 0; i < layout.order.size(); i++) {
+            final String id = layout.order.get(i);
+            final int at = i;
+            boolean vis = !layout.hidden.contains(id);
+            LinearLayout r = row();
+            r.setGravity(Gravity.CENTER_VERTICAL);
+            pad(r, 24, 18, 24, 18);
+            r.setBackground(PHONE ? glass(20) : round(CARD, 18));
+            LinearLayout texts = col();
+            texts.addView(tv(Bloco2Core.sectionLabel(id),
+                18, TXT, true));
+            texts.addView(tv(vis ? "Visível" : "Oculto",
+                13, vis ? GREEN : MUT, true),
+                lpM(-2, -2, 0, 4, 0, 0));
+            r.addView(texts, lpM(0, -2, 0, 0, 16, 0));
+            ((LinearLayout.LayoutParams)
+                texts.getLayoutParams()).weight = 1;
+            r.addView(bloco2Button("Subir",
+                "homeed_" + id + "_up", false,
+                new View.OnClickListener() {
+                public void onClick(View v) {
+                    Bloco2Core.HomeLayout l = homeLayout();
+                    if (Bloco2Core.moveSection(l, id, -1) < 0) {
+                        toast("Já está no topo");
+                        return;
+                    }
+                    saveHomeLayout(l);
+                    renderHomeEditor("homeed_" + id + "_up");
+                }}), lpM(-2, -2, 0, 0, 10, 0));
+            r.addView(bloco2Button("Descer",
+                "homeed_" + id + "_down", false,
+                new View.OnClickListener() {
+                public void onClick(View v) {
+                    Bloco2Core.HomeLayout l = homeLayout();
+                    if (Bloco2Core.moveSection(l, id, 1) < 0) {
+                        toast("Já está no fim");
+                        return;
+                    }
+                    saveHomeLayout(l);
+                    renderHomeEditor(
+                        "homeed_" + id + "_down");
+                }}), lpM(-2, -2, 0, 0, 10, 0));
+            r.addView(bloco2Button(vis ? "Ocultar" : "Mostrar",
+                "homeed_" + id + "_vis", vis,
+                new View.OnClickListener() {
+                public void onClick(View v) {
+                    Bloco2Core.HomeLayout l = homeLayout();
+                    boolean nowVis = Bloco2Core
+                        .toggleSection(l, id);
+                    saveHomeLayout(l);
+                    toast(Bloco2Core.sectionLabel(id)
+                        + (nowVis ? " visível" : " oculto"));
+                    renderHomeEditor("homeed_" + id + "_vis");
+                }}));
+            page.addView(r, lpM(-1, -2, 0, 0, 0, 12));
+        }
+        page.addView(sectionTitle("Atalhos fixados"));
+        page.addView(tv("Até " + Bloco2Core.MAX_PINS
+            + " atalhos na fileira Atalhos fixados.",
+            14, MUT, false), lpM(-1, -2, 0, 0, 0, 14));
+        LinearLayout pinRow = row();
+        int pinInRow = 0;
+        for (final String pin : Bloco2Core.PIN_IDS) {
+            if (kidsActive()
+                    && !Bloco2Core.pinKidsAllowed(pin))
+                continue;
+            boolean fixed = layout.pins.contains(pin);
+            View b = bloco2Button(
+                Bloco2Core.pinLabel(pin)
+                    + (fixed ? " · fixado" : ""),
+                "homeed_pin_" + pin, fixed,
+                new View.OnClickListener() {
+                public void onClick(View v) {
+                    Bloco2Core.HomeLayout l = homeLayout();
+                    boolean was = l.pins.contains(pin);
+                    boolean now = Bloco2Core.togglePin(l, pin);
+                    if (!was && !now) {
+                        toast("Limite de "
+                            + Bloco2Core.MAX_PINS
+                            + " atalhos fixados");
+                        return;
+                    }
+                    saveHomeLayout(l);
+                    renderHomeEditor("homeed_pin_" + pin);
+                }});
+            pinRow.addView(b, lpM(-2, -2, 0, 0, 12, 12));
+            if (++pinInRow >= (PHONE ? 2 : 4)) {
+                page.addView(pinRow);
+                pinRow = row();
+                pinInRow = 0;
+            }
+        }
+        if (pinInRow > 0) page.addView(pinRow);
+        LinearLayout actions = row();
+        actions.addView(bloco2Button("Restaurar padrão",
+            "homeed_restore", false,
+            new View.OnClickListener() {
+            public void onClick(View v) {
+                confirmBloco2("Restaurar padrão?",
+                    "A ordem, os blocos visíveis e os "
+                    + "atalhos fixados deste perfil voltam "
+                    + "ao padrão. Nada de outro perfil muda.",
+                    new Runnable() { public void run() {
+                        restoreHomeLayout();
+                        toast("Início restaurado ao padrão");
+                        renderHomeEditor("homeed_restore");
+                    }});
+            }}), lpM(-2, -2, 0, 0, 12, 0));
+        actions.addView(bloco2Button("Ver o início",
+            "homeed_home", true,
+            new View.OnClickListener() {
+            public void onClick(View v) { showHome(); }}));
+        page.addView(actions, lpM(-1, -2, 0, 24, 0, 0));
+        setContent(scrollPage(page), "homeedit");
+        focusBloco2Tag(page, focusTag);
+    }
+
+    // ---------- historico unificado ----------
+    String histCat = "tudo";
+    String histQuery = "";
+    // Entradas cruas com dono: Continuar (jam_continue, dono
+    // no campo profile; sem dono nao entra), musicas
+    // (history_<pid>) e TV (tv_history_<pid>, sem URL nem
+    // cabecalho guardado). O filtro/isolation e do core.
+    List<Bloco2Core.HistoryEntry> unifiedHistoryEntries(
+            final Map<String, Item> cineByKey,
+            final Map<String, Song> songByKey) {
+        List<Bloco2Core.HistoryEntry> out = new ArrayList<>();
+        String pid = profilePart();
+        JSONArray cont = cineContinueArr();
+        for (int i = 0; i < cont.length(); i++) {
+            JSONObject o = cont.optJSONObject(i);
+            if (o == null || !pid.equals(o.optString("profile")))
+                continue;
+            String type = o.optString("type");
+            boolean series = type.contains("series");
+            Bloco2Core.HistoryEntry e =
+                new Bloco2Core.HistoryEntry(
+                    series ? Bloco2Core.CAT_SERIE
+                        : Bloco2Core.CAT_FILME,
+                    cineContinueKey(o), o.optString("title"),
+                    series ? "T" + Math.max(1, o.optInt("season", 1))
+                        + ":E" + Math.max(1, o.optInt("episode", 1))
+                        : "Filme",
+                    pid, o.optLong("updatedAt"));
+            e.image = o.optString("image");
+            e.kind = type;
+            e.genres = o.optString("extra");
+            e.ageRating = o.optString("ageRating");
+            out.add(e);
+            if (cineByKey != null) {
+                Item it = new Item();
+                it.id = o.optString("id");
+                it.kind2 = type;
+                it.imdbId = o.optString("imdbId");
+                it.title = o.optString("title");
+                it.image = o.optString("image");
+                it.backdrop = o.optString("backdrop");
+                it.seasonHint = o.optInt("season");
+                it.episodeHint = o.optInt("episode");
+                it.continuePos = o.optLong("pos");
+                it.continueDur = o.optLong("dur");
+                it.continueUpdatedAt = o.optLong("updatedAt");
+                it.savedTitle = true;
+                it.watchNext = o.optBoolean("watchNext");
+                it.watchNextKnown = o.optBoolean("nextKnown");
+                it.ageRating = o.optString("ageRating");
+                it.extra = o.optString("extra");
+                it.extra2 = o.optString("extra2");
+                it.origTitle = o.optString("origTitle", it.title);
+                it.origSyn = o.optString("origSyn");
+                ptPrepare(it);
+                cineByKey.put(e.key(), it);
+            }
+        }
+        JSONObject atMap = new JSONObject();
+        try {
+            atMap = new JSONObject(prefs.getString(
+                Bloco2Core.historyAtKey(pid), "{}"));
+        } catch (Exception ignored) {}
+        for (Song x : historySongs()) {
+            Bloco2Core.HistoryEntry e =
+                new Bloco2Core.HistoryEntry(
+                    Bloco2Core.CAT_MUSICA, nz(x.id),
+                    songTitle(x), songArtist(x), pid,
+                    atMap.optLong(nz(x.id), 0));
+            e.image = x.image;
+            out.add(e);
+            if (songByKey != null) songByKey.put(e.key(), x);
+        }
+        try {
+            JSONArray tv = new JSONArray(prefs.getString(
+                Bloco2Core.tvHistoryKey(pid), "[]"));
+            for (int i = 0; i < tv.length(); i++) {
+                JSONObject o = tv.optJSONObject(i);
+                if (o == null) continue;
+                String title = o.optString("title");
+                if (title.isEmpty()) continue;
+                Bloco2Core.HistoryEntry e =
+                    new Bloco2Core.HistoryEntry(
+                        Bloco2Core.CAT_TV, norm(title), title,
+                        o.optString("sub"), pid,
+                        o.optLong("at"));
+                e.image = o.optString("image");
+                out.add(e);
+            }
+        } catch (Exception ignored) {}
+        return out;
+    }
+    void recordTvHistory(Item it) {
+        if (it == null || nz(it.title).isEmpty()) return;
+        if (kidsActive() && !Bloco2Core.tvKidsAllowed(
+                it.title, it.extra)) return;
+        String pid = profilePart();
+        try {
+            JSONArray old = new JSONArray(prefs.getString(
+                Bloco2Core.tvHistoryKey(pid), "[]"));
+            JSONArray next = new JSONArray();
+            JSONObject entry = new JSONObject();
+            entry.put("title", it.title);
+            entry.put("sub", nz(it.extra));
+            entry.put("image", nz(it.image));
+            entry.put("at", System.currentTimeMillis());
+            next.put(entry);
+            for (int i = 0; i < old.length()
+                    && next.length() < 30; i++) {
+                JSONObject o = old.optJSONObject(i);
+                if (o == null || norm(o.optString("title"))
+                        .equals(norm(it.title))) continue;
+                next.put(o);
+            }
+            prefs.edit().putString(
+                Bloco2Core.tvHistoryKey(pid),
+                next.toString()).apply();
+        } catch (Exception ignored) {}
+    }
+    void removeHistoryEntry(Bloco2Core.HistoryEntry e) {
+        String pid = profilePart();
+        if (Bloco2Core.CAT_MUSICA.equals(e.cat)) {
+            List<Song> kept = new ArrayList<>();
+            for (Song x : loadSongList(songListKey("history")))
+                if (!nz(x.id).equals(e.id)) kept.add(x);
+            saveSongList(songListKey("history"), kept);
+            try {
+                JSONObject at = new JSONObject(prefs.getString(
+                    Bloco2Core.historyAtKey(pid), "{}"));
+                at.remove(e.id);
+                prefs.edit().putString(
+                    Bloco2Core.historyAtKey(pid),
+                    at.toString()).apply();
+            } catch (Exception ignored) {}
+        } else if (Bloco2Core.CAT_TV.equals(e.cat)) {
+            try {
+                JSONArray old = new JSONArray(prefs.getString(
+                    Bloco2Core.tvHistoryKey(pid), "[]"));
+                JSONArray next = new JSONArray();
+                for (int i = 0; i < old.length(); i++) {
+                    JSONObject o = old.optJSONObject(i);
+                    if (o != null && !norm(
+                            o.optString("title")).equals(e.id))
+                        next.put(o);
+                }
+                prefs.edit().putString(
+                    Bloco2Core.tvHistoryKey(pid),
+                    next.toString()).apply();
+            } catch (Exception ignored) {}
+        } else {
+            JSONArray old = cineContinueArr();
+            JSONArray next = new JSONArray();
+            for (int i = 0; i < old.length(); i++) {
+                JSONObject o = old.optJSONObject(i);
+                if (o == null) continue;
+                boolean mine = pid.equals(
+                    o.optString("profile"))
+                    && cineContinueKey(o).equals(e.id);
+                if (!mine) next.put(o);
+            }
+            prefs.edit().putString("jam_continue",
+                next.toString()).apply();
+        }
+    }
+    void clearHistoryCat(String cat) {
+        String pid = profilePart();
+        boolean all = "tudo".equals(cat);
+        if (all || Bloco2Core.CAT_MUSICA.equals(cat)) {
+            saveSongList(songListKey("history"),
+                new ArrayList<Song>());
+            prefs.edit().remove(
+                Bloco2Core.historyAtKey(pid)).apply();
+        }
+        if (all || Bloco2Core.CAT_TV.equals(cat))
+            prefs.edit().putString(
+                Bloco2Core.tvHistoryKey(pid), "[]").apply();
+        if (all || Bloco2Core.CAT_FILME.equals(cat)
+                || Bloco2Core.CAT_SERIE.equals(cat)) {
+            JSONArray old = cineContinueArr();
+            JSONArray next = new JSONArray();
+            for (int i = 0; i < old.length(); i++) {
+                JSONObject o = old.optJSONObject(i);
+                if (o == null) continue;
+                boolean mine = pid.equals(
+                    o.optString("profile"));
+                boolean series = o.optString("type")
+                    .contains("series");
+                boolean inCat = all
+                    || (series && Bloco2Core.CAT_SERIE
+                        .equals(cat))
+                    || (!series && Bloco2Core.CAT_FILME
+                        .equals(cat));
+                if (!(mine && inCat)) next.put(o);
+            }
+            prefs.edit().putString("jam_continue",
+                next.toString()).apply();
+        }
+    }
+    void openHistoryEntry(Bloco2Core.HistoryEntry e,
+            Map<String, Item> cineByKey,
+            Map<String, Song> songByKey) {
+        if (Bloco2Core.CAT_MUSICA.equals(e.cat)) {
+            Song x = songByKey.get(e.key());
+            if (x != null) {
+                List<Song> one = new ArrayList<>();
+                one.add(x);
+                playQueueFromList(one, 0, MODE_RADIO);
+            }
+            return;
+        }
+        if (Bloco2Core.CAT_TV.equals(e.cat)) {
+            if (kidsActive() && !Bloco2Core.tvKidsAllowed(
+                    e.title, e.sub)) {
+                toast("Este canal não está disponível no "
+                    + "perfil infantil.");
+                return;
+            }
+            final String want = norm(e.title);
+            final int gen = accountGen;
+            final String pid = profilePart();
+            toast("Procurando o canal…");
+            loadTvChannels(new Cb<List<Item>>() {
+                public void ok(List<Item> all) {
+                    if (gen != accountGen
+                            || !pid.equals(profilePart()))
+                        return;
+                    for (int i = 0; i < all.size(); i++) {
+                        if (norm(all.get(i).title)
+                                .equals(want)) {
+                            tvChannels = all;
+                            tvIndex = i;
+                            playTvChannel();
+                            return;
+                        }
+                    }
+                    toast("Canal não encontrado agora.");
+                    go("tv");
+                }});
+            return;
+        }
+        Item it = cineByKey.get(e.key());
+        if (it != null) {
+            if (!kidsAllowed(it)) {
+                toast("Este título não está disponível no "
+                    + "perfil infantil.");
+                return;
+            }
+            showJamDetail(it);
+        }
+    }
+    void renderUnifiedHistory(final String focusTag) {
+        final Map<String, Item> cineByKey = new HashMap<>();
+        final Map<String, Song> songByKey = new HashMap<>();
+        List<Bloco2Core.HistoryEntry> all =
+            unifiedHistoryEntries(cineByKey, songByKey);
+        final List<Bloco2Core.HistoryEntry> shown =
+            Bloco2Core.filterHistory(all, profilePart(),
+                histCat, histQuery, kidsActive());
+        LinearLayout page = col();
+        page.addView(tv("Histórico", 34, TXT, true));
+        page.addView(tv("Só do perfil "
+            + taste.profileName()
+            + (kidsActive()
+                ? " · só conteúdo infantil" : ""),
+            15, MUT, false), lpM(-1, -2, 0, 6, 0, 16));
+        // Busca rapida: campo no celular, dialogo no D-pad.
+        if (PHONE) {
+            final android.widget.EditText input =
+                new android.widget.EditText(this);
+            input.setHint("Buscar no histórico");
+            input.setText(histQuery);
+            input.setSelection(input.getText().length());
+            input.setSingleLine(true);
+            input.setTextColor(TXT);
+            input.setHintTextColor(MUT);
+            input.setBackground(glass(44));
+            pad(input, 30, 18, 30, 18);
+            input.setTag("hist_search");
+            input.addTextChangedListener(
+                new android.text.TextWatcher() {
+                public void beforeTextChanged(CharSequence c,
+                        int a, int b, int d) {}
+                public void onTextChanged(CharSequence c,
+                        int a, int b, int d) {}
+                public void afterTextChanged(
+                        android.text.Editable e) {
+                    String q = e.toString();
+                    if (q.equals(histQuery)) return;
+                    histQuery = q;
+                    ui.removeCallbacks(histSearchDeb);
+                    histSearchDeb = new Runnable() {
+                        public void run() {
+                            if (screen.equals("history"))
+                                renderUnifiedHistory(
+                                    "hist_search");
+                        }};
+                    ui.postDelayed(histSearchDeb, 350);
+                }});
+            page.addView(input, lpM(-1, -2, 0, 0, 0, 16));
+        } else {
+            TextView search = tv(histQuery.isEmpty()
+                ? "{search}  Buscar no histórico"
+                : "{search}  " + histQuery, 16,
+                histQuery.isEmpty() ? MUT : TXT, false);
+            search.setTag("hist_search");
+            pad(search, 30, 18, 30, 18);
+            focusable(search, CARD2, 44);
+            search.setContentDescription(
+                "Buscar no histórico");
+            search.setOnClickListener(
+                new View.OnClickListener() {
+                public void onClick(View v) {
+                    textInputDialog("Buscar no histórico",
+                        histQuery, new Cb<String>() {
+                        public void ok(String val) {
+                            histQuery = val.trim();
+                            renderUnifiedHistory(
+                                "hist_search");
+                        }});
+                }});
+            page.addView(search, lpM(-1, -2, 0, 0, 0, 16));
+        }
+        LinearLayout chips = row();
+        String[] cats = {"tudo", Bloco2Core.CAT_FILME,
+            Bloco2Core.CAT_SERIE, Bloco2Core.CAT_MUSICA,
+            Bloco2Core.CAT_TV};
+        for (final String cat : cats) {
+            int count = Bloco2Core.historyCount(all,
+                profilePart(), cat, kidsActive());
+            boolean active = histCat.equals(cat);
+            TextView chip = tv(Bloco2Core.historyCatLabel(cat)
+                + " · " + count, 15,
+                active ? Color.BLACK : TXT, true);
+            chip.setTag("hist_cat_" + cat);
+            pad(chip, 26, 12, 26, 12);
+            if (active) chip.setBackground(round(
+                kidsActive() ? KIDS_ACCENT : GREEN, 40));
+            focusable(chip, active
+                ? (kidsActive() ? KIDS_ACCENT : GREEN)
+                : CARD, 40);
+            chip.setContentDescription(
+                Bloco2Core.historyCatLabel(cat));
+            chip.setOnClickListener(
+                new View.OnClickListener() {
+                public void onClick(View v) {
+                    histCat = cat;
+                    renderUnifiedHistory("hist_cat_" + cat);
+                }});
+            chips.addView(chip, lpM(-2, -2, 0, 0, 12, 0));
+        }
+        page.addView(hRow(chips), lpM(-1, -2, 0, 0, 0, 10));
+        if (!shown.isEmpty()) {
+            LinearLayout clearRow = row();
+            final String clearCat = histCat;
+            clearRow.addView(bloco2Button(
+                "tudo".equals(clearCat)
+                    ? "Limpar histórico"
+                    : "Limpar "
+                        + Bloco2Core.historyCatLabel(clearCat),
+                "hist_clear", false,
+                new View.OnClickListener() {
+                public void onClick(View v) {
+                    confirmBloco2("Limpar histórico?",
+                        "Apaga "
+                        + ("tudo".equals(clearCat)
+                            ? "filmes, séries, músicas e "
+                                + "canais"
+                            : Bloco2Core.historyCatLabel(
+                                clearCat).toLowerCase(
+                                    Locale.ROOT))
+                        + " do perfil " + taste.profileName()
+                        + ". Outro perfil não muda.",
+                        new Runnable() { public void run() {
+                            clearHistoryCat(clearCat);
+                            toast("Histórico limpo");
+                            renderUnifiedHistory(
+                                "hist_cat_" + clearCat);
+                        }});
+                }}));
+            page.addView(clearRow, lpM(-1, -2, 0, 8, 0, 16));
+        }
+        if (shown.isEmpty()) {
+            page.addView(loadingRow(histQuery.isEmpty()
+                ? "Nada por aqui ainda neste perfil."
+                : "Nada no histórico para “"
+                    + histQuery + "”."));
+        }
+        for (final Bloco2Core.HistoryEntry e : shown) {
+            LinearLayout r = row();
+            r.setGravity(Gravity.CENTER_VERTICAL);
+            pad(r, 18, 14, 18, 14);
+            focusable(r, CARD, 18);
+            ImageView iv = new ImageView(this);
+            iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            iv.setBackground(round(CARD2, 10));
+            if (PHONE) clipRound(iv, 14);
+            r.addView(iv, lp(s(84), s(84)));
+            if (!nz(e.image).isEmpty())
+                loadImg(iv, e.image, s(168));
+            LinearLayout texts = col();
+            texts.addView(tv(e.title, 17, TXT, true));
+            String sub = Bloco2Core.historyCatLabel(e.cat)
+                + (nz(e.sub).isEmpty() ? "" : " · " + e.sub);
+            TextView st = tv(sub, 13, MUT, false);
+            st.setMaxLines(1);
+            st.setEllipsize(
+                android.text.TextUtils.TruncateAt.END);
+            texts.addView(st, lpM(-1, -2, 0, 4, 0, 0));
+            r.addView(texts, lpM(0, -2, 18, 0, 14, 0));
+            ((LinearLayout.LayoutParams)
+                texts.getLayoutParams()).weight = 1;
+            r.setContentDescription(e.title);
+            r.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    openHistoryEntry(e, cineByKey, songByKey);
+                }});
+            r.addView(bloco2Button("Remover",
+                "hist_rm_" + e.key(), false,
+                new View.OnClickListener() {
+                public void onClick(View v) {
+                    confirmBloco2("Remover do histórico?",
+                        "“" + e.title + "” sai do histórico "
+                        + "deste perfil.",
+                        new Runnable() { public void run() {
+                            removeHistoryEntry(e);
+                            toast("Removido do histórico");
+                            renderUnifiedHistory(
+                                "hist_cat_" + histCat);
+                        }});
+                }}));
+            page.addView(r, lpM(-1, -2, 0, 0, 0, 12));
+        }
+        setContent(scrollPage(page), "history");
+        focusBloco2Tag(page, focusTag);
+    }
+    Runnable histSearchDeb;
+
+    // ---------- busca universal ----------
+    int universalGen = 0;
+    boolean universalAlive(int gen, String q, String pid) {
+        return gen == universalGen
+            && q.equals(searchQuery.trim())
+            && "all".equals(searchMode)
+            && pid.equals(profilePart())
+            && screen.startsWith("search");
+    }
+    void showUniversalEmpty() {
+        searchResults.removeAllViews();
+        searchResults.addView(firstSectionTitle(
+            "Buscar em tudo"));
+        searchResults.addView(tv(kidsActive()
+            ? "Filmes, séries, músicas e canais infantis "
+                + "num lugar só."
+            : "Filmes, séries, músicas e canais num lugar só.",
+            15, MUT, false), lpM(-2, -2, 4, 0, 0, 18));
+        String[] ideas = kidsActive()
+            ? new String[]{"Animação infantil",
+                "Cantigas de roda", "Patrulha Canina",
+                "Desenho infantil"}
+            : new String[]{"Filme de ação", "Dorama",
+                "Trap brasileiro", "Canal de notícias"};
+        LinearLayout grid = col();
+        for (int i = 0; i < ideas.length; i += 2) {
+            LinearLayout r = row();
+            for (int j = i; j < Math.min(i + 2,
+                    ideas.length); j++) {
+                final String idea = ideas[j];
+                TextView c = tv(idea, 18, TXT, true);
+                pad(c, 24, 24, 24, 24);
+                c.setGravity(Gravity.BOTTOM | Gravity.START);
+                if (PHONE) c.setBackground(glass(20));
+                focusable(c, CARD2, 20);
+                c.setContentDescription("Buscar " + idea);
+                c.setOnClickListener(
+                    new View.OnClickListener() {
+                    public void onClick(View v) {
+                        searchQuery = idea;
+                        updateSearchField();
+                        focusSearchResults = true;
+                        submitSearch();
+                    }});
+                r.addView(c, lpM(0, s(120), 0, 0, 16, 16));
+                ((LinearLayout.LayoutParams)
+                    c.getLayoutParams()).weight = 1;
+            }
+            grid.addView(r);
+        }
+        searchResults.addView(grid);
+        if (weakNet())
+            searchResults.addView(weakNetBadge(),
+                lpM(-2, -2, 4, 10, 0, 0));
+    }
+    // Filmes, series, musicas e TV ao vivo agrupados, cada
+    // categoria chegando no seu tempo (slot reservado na
+    // ordem da tela). Reusa cache/busca de cada menu:
+    // cineCacheGet + catalogo, searchSongs (cache/dedupe) e
+    // loadTvChannels (cache). Geracao + perfil + termo
+    // cancelam resposta velha; infantil filtra no core em
+    // todas as categorias antes de montar card.
+    void runUniversalSearch() {
+        final String q = searchQuery.trim();
+        final int gen = ++universalGen;
+        final String pid = profilePart();
+        final boolean kids = kidsActive();
+        final int perCat = Bloco2Core.weakSearchPerCat(
+            weakNet());
+        searchResults.removeAllViews();
+        if (searchNorm(q).length() < 2) {
+            searchResults.addView(loadingRow(
+                "Digite pelo menos 2 letras…"));
+            return;
+        }
+        if (weakNet())
+            searchResults.addView(weakNetBadge(),
+                lpM(-2, -2, 0, 0, 0, 10));
+        final Map<String, LinearLayout> slots = new HashMap<>();
+        for (String cat : Bloco2Core.SEARCH_CATS) {
+            LinearLayout slot = col();
+            slot.addView(sectionTitle(
+                Bloco2Core.searchCatLabel(cat)));
+            slot.addView(loadingRow("Buscando "
+                + Bloco2Core.searchCatLabel(cat)
+                    .toLowerCase(Locale.ROOT) + "…"));
+            slots.put(cat, slot);
+            searchResults.addView(slot);
+        }
+        final int[] pending = {4};
+        final boolean[] anyShown = {false};
+        final Runnable[] finishOne = new Runnable[1];
+        finishOne[0] = new Runnable() { public void run() {
+            if (!universalAlive(gen, q, pid)) return;
+            if (--pending[0] > 0) return;
+            if (!anyShown[0])
+                searchResults.addView(loadingRow(
+                    "Nada encontrado para “" + q
+                    + "” em filmes, séries, músicas "
+                    + "ou canais."), 0);
+        }};
+        // Filmes e series: mesmo cache/chave da busca Lil
+        // Cine por titulo, ranking dela, teto por categoria.
+        for (final String type : new String[]{
+                "movie", "series"}) {
+            final String cat = type.equals("movie")
+                ? Bloco2Core.CAT_FILME : Bloco2Core.CAT_SERIE;
+            final String cacheKey = type + "|q:"
+                + searchNorm(q);
+            cineCacheGet(cacheKey, new Cb<List<Item>>() {
+                public void ok(List<Item> hit) {
+                    if (!universalAlive(gen, q, pid)) return;
+                    if (hit != null && !hit.isEmpty()) {
+                        renderUniversalCine(slots.get(cat),
+                            cat, hit, kids, perCat, anyShown);
+                        finishOne[0].run();
+                        return;
+                    }
+                    fetchCineCatalog(
+                        "https://v3-cinemeta.strem.io/catalog/"
+                            + type + "/top/search="
+                            + enc(searchNorm(q)) + ".json",
+                        type, new Cb<List<Item>>() {
+                        public void ok(List<Item> items) {
+                            if (!universalAlive(gen, q, pid))
+                                return;
+                            List<Item> ranked = rankCineItems(
+                                items, q, 24, false);
+                            if (!ranked.isEmpty())
+                                cineCachePut(cacheKey, ranked);
+                            renderUniversalCine(
+                                slots.get(cat), cat, ranked,
+                                kids, perCat, anyShown);
+                            finishOne[0].run();
+                        }});
+                }});
+        }
+        // Musicas: searchSongs ja filtra infantil, tem cache
+        // memoria/disco e dedupe em voo.
+        searchSongs(q, weakNet() ? 12 : 20,
+            new Cb<List<Song>>() {
+            public void ok(List<Song> songs) {
+                if (!universalAlive(gen, q, pid)) return;
+                LinearLayout slot = slots.get(
+                    Bloco2Core.CAT_MUSICA);
+                List<Bloco2Core.SearchHit> hits =
+                    new ArrayList<>();
+                Map<String, Song> byId = new HashMap<>();
+                if (songs != null) for (Song x : songs) {
+                    Bloco2Core.SearchHit h =
+                        new Bloco2Core.SearchHit(
+                            Bloco2Core.CAT_MUSICA, nz(x.id),
+                            songTitle(x), songArtist(x));
+                    hits.add(h);
+                    byId.put(nz(x.id), x);
+                }
+                List<Bloco2Core.SearchHit> kept =
+                    Bloco2Core.groupSearch(hits, kids, perCat)
+                        .get(Bloco2Core.CAT_MUSICA);
+                slot.removeAllViews();
+                slot.addView(sectionTitle("Músicas"));
+                if (kept.isEmpty()) {
+                    slot.addView(loadingRow(
+                        "Nada em músicas (ou a fonte "
+                        + "não respondeu)."));
+                } else {
+                    anyShown[0] = true;
+                    List<Song> ctx = new ArrayList<>();
+                    for (Bloco2Core.SearchHit h : kept) {
+                        Song x = byId.get(h.id);
+                        if (x != null) ctx.add(x);
+                    }
+                    for (int i = 0; i < ctx.size(); i++)
+                        slot.addView(songRowCompact(
+                            ctx.get(i), ctx, i + 1),
+                            lpM(-1, -2, 0, 0, 0, 8));
+                    universalFocusFirst(slot);
+                }
+                finishOne[0].run();
+            }});
+        // TV ao vivo: lista em cache, filtro local por nome/
+        // categoria; infantil so canal com sinal infantil.
+        loadTvChannels(new Cb<List<Item>>() {
+            public void ok(List<Item> all) {
+                if (!universalAlive(gen, q, pid)) return;
+                LinearLayout slot = slots.get(
+                    Bloco2Core.CAT_TV);
+                String nq = norm(q);
+                List<Bloco2Core.SearchHit> hits =
+                    new ArrayList<>();
+                Map<String, Item> byTitle = new HashMap<>();
+                if (all != null) for (Item it : all) {
+                    if (!norm(it.title).contains(nq)
+                            && !norm(nz(it.extra))
+                                .contains(nq)) continue;
+                    Bloco2Core.SearchHit h =
+                        new Bloco2Core.SearchHit(
+                            Bloco2Core.CAT_TV, norm(it.title),
+                            it.title, nz(it.extra));
+                    hits.add(h);
+                    if (!byTitle.containsKey(h.id))
+                        byTitle.put(h.id, it);
+                }
+                List<Bloco2Core.SearchHit> kept =
+                    Bloco2Core.groupSearch(hits, kids, perCat)
+                        .get(Bloco2Core.CAT_TV);
+                slot.removeAllViews();
+                slot.addView(sectionTitle("TV ao vivo"));
+                if (kept.isEmpty()) {
+                    slot.addView(loadingRow(kids
+                        ? "Nenhum canal infantil assim."
+                        : "Nenhum canal assim."));
+                } else {
+                    anyShown[0] = true;
+                    List<Item> chans = new ArrayList<>();
+                    for (Bloco2Core.SearchHit h : kept) {
+                        Item it = byTitle.get(h.id);
+                        if (it != null) chans.add(it);
+                    }
+                    addChannelGrid(slot, chans,
+                        PHONE ? 2 : 3);
+                    universalFocusFirst(slot);
+                }
+                finishOne[0].run();
+            }});
+    }
+    void renderUniversalCine(LinearLayout slot, String cat,
+            List<Item> items, boolean kids, int perCat,
+            boolean[] anyShown) {
+        List<Bloco2Core.SearchHit> hits = new ArrayList<>();
+        Map<String, Item> byId = new HashMap<>();
+        if (items != null) for (Item it : items) {
+            Bloco2Core.SearchHit h = new Bloco2Core.SearchHit(
+                cat, nz(it.id), it.title, nz(it.extra));
+            h.kind = nz(it.kind2);
+            h.genres = nz(it.extra);
+            h.ageRating = nz(it.ageRating);
+            hits.add(h);
+            byId.put(nz(it.id), it);
+        }
+        List<Bloco2Core.SearchHit> kept =
+            Bloco2Core.groupSearch(hits, kids, perCat).get(cat);
+        slot.removeAllViews();
+        slot.addView(sectionTitle(
+            Bloco2Core.searchCatLabel(cat)));
+        if (kept.isEmpty()) {
+            slot.addView(loadingRow("Nada em "
+                + Bloco2Core.searchCatLabel(cat)
+                    .toLowerCase(Locale.ROOT)
+                + (kids ? " infantil" : "")
+                + " (ou a fonte não respondeu)."));
+            return;
+        }
+        anyShown[0] = true;
+        List<Item> shown = new ArrayList<>();
+        for (Bloco2Core.SearchHit h : kept) {
+            Item it = byId.get(h.id);
+            if (it != null) shown.add(it);
+        }
+        addPosterGrid(slot, shown);
+        universalFocusFirst(slot);
+    }
+    void universalFocusFirst(final LinearLayout slot) {
+        if (!focusSearchResults) return;
+        focusSearchResults = false;
+        ui.post(new Runnable() { public void run() {
+            View f = firstFocusable(slot);
+            if (f != null) f.requestFocus();
+        }});
     }
 
     // ---------- MÚSICA (grade editorial) ----------
@@ -6838,9 +9551,17 @@ public class MainActivity extends Activity {
                         int tint, final Runnable action) {
         LinearLayout c = col();
         pad(c, 26, 24, 26, 24);
-        // Vidro tingido pela capa, igual ao resto do menu (os
-        // blocos roxo/verde/azul/marrom destoavam do fundo).
-        registerMusicTint(c, 30);
+        if (kidsActive()) {
+            // Atalho infantil: cor viva solida por tipo, canto
+            // bem redondo, sem vidro/blur.
+            int[] kc = {KIDS_PINK, KIDS_BLUE, KIDS_PURPLE,
+                0xFF22C55E};
+            c.setBackground(round(kc[Math.abs(title.hashCode())
+                % kc.length], 36));
+        } else {
+            // Vidro tingido pela capa, igual ao resto do menu.
+            registerMusicTint(c, 30);
+        }
         c.setContentDescription(title);
         FrameLayout chip = new FrameLayout(this);
         chip.setBackground(round(orbWithAlpha(Color.WHITE, 26), 24));
@@ -6875,31 +9596,14 @@ public class MainActivity extends Activity {
     }
     void showDownloadedSongs() {
         pushBack(new Runnable() { public void run() { showMusic(); } });
-        LinearLayout page = col(); pad(page, 36, 28, 36, 64);
-        List<Song> out = new ArrayList<>();
-        JSONArray idx = musicDownloadIndex();
-        for (int i = 0; i < idx.length(); i++) {
-            JSONObject o = idx.optJSONObject(i);
-            if (o == null || !"done".equals(o.optString("state"))) continue;
-            Song x = Song.fromJson(o);
-            if (isDownloaded(x)) out.add(x);
-        }
-        page.addView(tv("Baixadas", 34, TXT, true));
-        page.addView(tv(out.size() + " músicas neste aparelho", 14, MUT, false),
-            lpM(-2, -2, 0, 4, 0, 18));
-        LinearLayout body = col(); page.addView(body);
-        if (out.isEmpty()) body.addView(tv(
-            "Nenhuma música baixada. No menu da música, Baixar para ouvir offline.",
-            16, MUT, false));
-        else showTrackList(body, out, MODE_ORDERED);
-        setContent(scrollPage(page), "downloads");
+        showDownloadsHub();
     }
     // Tela inicial de Musica do celular combinando com o player:
     // hero tingido pela capa atual derretendo no fundo, vidro,
     // atalhos grandes, destaque com capa em alta e fileiras.
     void showMusicPhone() {
         musicHomeTint.clear();
-        ScrollView sv = new ScrollView(this);
+        ScrollView sv = new FocusScrollView(this, !PHONE);
         sv.setFillViewport(true);
         sv.setVerticalScrollBarEnabled(false);
         LinearLayout wrap = col();
@@ -6910,10 +9614,11 @@ public class MainActivity extends Activity {
         // so traz saudacao, tocando agora e busca em vidro.
         LinearLayout hero = col();
         pad(hero, 40, 22, 40, 4);
-        musicHomeEyebrow = tv("MÚSICA", 13, musicHomeAccent(), true);
+        musicHomeEyebrow = tv(kidsActive() ? "MÚSICA INFANTIL" : "MÚSICA",
+            13, kidsActive() ? KIDS_ACCENT : musicHomeAccent(), true);
         musicHomeEyebrow.setLetterSpacing(0.22f);
         hero.addView(musicHomeEyebrow);
-        TextView greet = tv(greeting() + ", " + taste.profileName(), 36, TXT, true);
+        TextView greet = tv(greetingLine(), 36, TXT, true);
         greet.setMaxLines(2);
         hero.addView(greet, lpM(-1, -2, 0, 8, 0, 4));
         final Song cur = currentSong();
@@ -6944,7 +9649,7 @@ public class MainActivity extends Activity {
             now.addView(nt, lpM(0, -2, 18, 0, 8, 0));
             ((LinearLayout.LayoutParams) nt.getLayoutParams()).weight = 1;
             PlayerIcon nplay = new PlayerIcon(this,
-                player.isPlaying() ? "pause" : "play", TXT);
+                uiPlaying() ? "pause" : "play", TXT);
             now.addView(nplay, lp(s(44), s(44)));
             orbPressable(now, new Runnable() { public void run() {
                 openNowPlaying();
@@ -6960,20 +9665,27 @@ public class MainActivity extends Activity {
         registerMusicTint(search, 40);
         hero.addView(search, lpM(-1, -2, 0, 20, 0, 6));
         LinearLayout chips = row();
-        String[] chipLabels = {"Pra você", "Trap", "R&B", "Brasil", "Playlists"};
+        String[] chipLabels = kidsActive()
+            ? new String[]{"Pra você", "Desenhos", "Cantigas",
+                "Dormir", "Playlists"}
+            : new String[]{"Pra você", "Trap", "R&B", "Brasil", "Playlists"};
         for (int ci = 0; ci < chipLabels.length; ci++) {
             final int cIdx = ci;
             TextView chip = tv(chipLabels[ci], 15,
                 ci == 0 ? Color.BLACK : TXT, true);
             pad(chip, 28, 13, 28, 13);
-            if (ci == 0) chip.setBackground(round(GREEN, 40));
+            if (ci == 0) chip.setBackground(round(kidsAccent(), 40));
             else registerMusicTint(chip, 40);
             chip.setContentDescription(chipLabels[ci]);
             orbPressable(chip, new Runnable() { public void run() {
                 if (cIdx == 4) { go("playlists"); return; }
                 if (cIdx == 0) { sv.smoothScrollTo(0, 0); return; }
-                searchQueries.put("music", cIdx == 1 ? "trap brasileiro"
-                    : cIdx == 2 ? "R&B" : "hits brasil");
+                searchQueries.put("music", kidsActive()
+                    ? (cIdx == 1 ? "musicas desenho animado infantil"
+                        : cIdx == 2 ? "cantigas de roda infantil"
+                        : "musicas ninar infantil")
+                    : (cIdx == 1 ? "trap brasileiro"
+                        : cIdx == 2 ? "R&B" : "hits brasil"));
                 pushBack(new Runnable() { public void run() { showMusic(); } });
                 showSearchMode("music");
             }});
@@ -7139,6 +9851,7 @@ public class MainActivity extends Activity {
         final LinearLayout commSlot = col();
         body.addView(commSlot);
         attachInfiniteMusic(sv, body);
+        if (kidsActive()) return;
         getJsonArr(INVIDIOUS[0] + "/api/v1/search?q=" + enc("playlist hits brasil")
             + "&type=playlist&region=BR", new Cb<JSONArray>() {
             public void ok(JSONArray a) {
@@ -7167,7 +9880,7 @@ public class MainActivity extends Activity {
         if (!PHONE) hero.setBackgroundColor(BG);
         if (PHONE) pad(hero, 36, 18, 36, 8); else pad(hero, 64, 18, 64, 8);
         hero.addView(tv("MÚSICA", 15, GREEN, true));
-        hero.addView(tv(greeting() + ", " + taste.profileName(), 40, TXT, true));
+        hero.addView(tv(greetingLine(), 40, TXT, true));
         LinearLayout musicSearchRow = row();
         musicSearchRow.setLayoutParams(lpM(-2, -2, 0, 18, 0, 4));
         musicSearchRow.addView(searchPill("{search}  Buscar música, álbum ou artista", "music",
@@ -7223,7 +9936,7 @@ public class MainActivity extends Activity {
             }
             hero.addView(hRow(chips), lpM(-1, -2, 0, 16, 0, 4));
         }
-        ScrollView sv = new ScrollView(this);
+        ScrollView sv = new FocusScrollView(this, !PHONE);
         if (!PHONE) sv.setBackgroundColor(BG2);
         sv.setFillViewport(true);
         sv.addView(wrap, new ViewGroup.LayoutParams(-1, -2));
@@ -7319,9 +10032,286 @@ public class MainActivity extends Activity {
                 }
             });
     }
+    // [pure-tvux-begin] Decisoes puras (sem Android) desta
+    // frente: saudacao, seletor de perfil, Voltar em 2
+    // etapas e destino da rolagem. Harness em /tmp extrai
+    // este bloco verbatim e testa as regras.
+    static String greetingAt(int hour) {
+        int h = ((hour % 24) + 24) % 24;
+        return h >= 5 && h < 12 ? "Bom dia"
+            : h >= 12 && h < 18 ? "Boa tarde" : "Boa noite";
+    }
+    // Nome da saudacao: so perfil nomeado da CONTA atual.
+    // Convidado/deslogado/perfil generico ("Perfil 1",
+    // "Convidado") nao mostram nome -- nunca vaza nome de
+    // conta/perfil anterior.
+    static String greetingNameFor(boolean accountIdentity,
+            String profileName) {
+        if (!accountIdentity || profileName == null) return "";
+        String name = profileName.trim();
+        if (name.isEmpty() || name.equalsIgnoreCase("Perfil")
+                || name.equalsIgnoreCase("Convidado")
+                || name.matches("(?i)Perfil \\d+")) return "";
+        return name;
+    }
+    // "Quem esta assistindo?": so com sessao/escopo valido
+    // (conta ou convidado) E mais de 1 perfil criado nesse
+    // escopo, e uma vez por escopo neste processo. 0/1
+    // perfil ou convidado sem perfis entra direto.
+    static boolean shouldShowProfilePicker(
+            boolean sessionScopeValid, int profileCount,
+            boolean alreadyShownForScope) {
+        return sessionScopeValid && profileCount > 1
+            && !alreadyShownForScope;
+    }
+    static boolean isMainTabScreen(String scr) {
+        return "home".equals(scr) || "music".equals(scr)
+            || "lilcine".equals(scr) || "tv".equals(scr)
+            || "library".equals(scr) || "radio".equals(scr)
+            || "settings".equals(scr);
+    }
+    // Voltar nas abas principais (TV): 0 = regra antiga
+    // (teclado de busca, detalhe de Ajustes, pilha de
+    // sub-tela, sub-tela sem pilha, celular), 1 = sobe ao
+    // topo e foca a pilula da aba atual, 2 = volta pro
+    // Inicio, 3 = ja no Inicio na barra: confirmacao de
+    // saida (nunca fecha direto). Player/dialogo/menu e
+    // portao de login tem precedencia ANTES disto, no
+    // onBackPressed/onKeyDown existentes. Busca fica fora
+    // (teclado com Voltar seguro, regra antiga).
+    static int backTabDecision(boolean phone, String scr,
+            boolean focusTop, boolean focusContent,
+            boolean hasBackStack, boolean settingsDetail,
+            boolean searchKbHidden) {
+        if (phone || searchKbHidden || settingsDetail
+                || hasBackStack) return 0;
+        if (!isMainTabScreen(scr)) return 0;
+        if ("home".equals(scr)) return focusTop ? 3 : 1;
+        return focusTop ? 2 : 1;
+    }
+    // Destino vertical da fileira focada: centraliza o
+    // bloco titulo+fileira num movimento so. -1 = nao
+    // rola (ja visivel/centrado, mesma fileira, topo ou
+    // fim naturais). Bloco mais alto que a tela alinha
+    // pelo titulo (nunca corta o cabecalho da secao).
+    static int rowScrollWant(int scrollY, int viewH,
+            int blockTop, int blockBottom, int maxScroll,
+            boolean sameRow) {
+        if (viewH <= 0 || blockBottom <= blockTop) return -1;
+        boolean fullyVisible = blockTop >= scrollY
+            && blockBottom <= scrollY + viewH;
+        if (fullyVisible && (sameRow || scrollY <= 0
+                || scrollY >= maxScroll)) return -1;
+        int blockH = blockBottom - blockTop;
+        int want;
+        if (fullyVisible) {
+            int centerOff = (blockTop + blockBottom) / 2
+                - (scrollY + viewH / 2);
+            if (Math.abs(centerOff) <= viewH / 6) return -1;
+            want = blockTop - (viewH - blockH) / 2;
+        } else if (blockH >= viewH) {
+            want = blockTop;
+        } else {
+            want = blockTop - (viewH - blockH) / 2;
+        }
+        if (want < 0) want = 0;
+        if (want > maxScroll) want = Math.max(0, maxScroll);
+        return Math.abs(want - scrollY) <= 2 ? -1 : want;
+    }
+    // Fora de fileira (listas de Ajustes/busca/fila):
+    // revela com respiro, um movimento so, sem centralizar
+    // cada linha. -1 = ja visivel com respiro.
+    static int revealScrollWant(int scrollY, int viewH,
+            int top, int bottom, int marginTop,
+            int marginBottom, int maxScroll) {
+        if (viewH <= 0) return -1;
+        int want;
+        if (top < scrollY + marginTop) {
+            want = top - marginTop;
+        } else if (bottom > scrollY + viewH - marginBottom) {
+            int byTop = top - marginTop;
+            int byBottom = bottom - viewH + marginBottom;
+            want = byTop + viewH >= bottom + marginBottom
+                ? byTop : byBottom;
+        } else return -1;
+        if (want < 0) want = 0;
+        if (want > maxScroll) want = Math.max(0, maxScroll);
+        return Math.abs(want - scrollY) <= 2 ? -1 : want;
+    }
+    // [pure-tvux-end]
     String greeting() {
-        int h = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY);
-        return h >= 5 && h < 12 ? "Bom dia" : h >= 12 && h < 18 ? "Boa tarde" : "Boa noite";
+        return greetingAt(java.util.Calendar.getInstance()
+            .get(java.util.Calendar.HOUR_OF_DAY));
+    }
+    // Identidade de conta conferida contra o dono dos dados
+    // ativos: sessao nova com dado ainda da anterior (antes
+    // da reconciliacao) nao mostra nome nenhum.
+    boolean accountIdentityCurrent() {
+        if (hub == null || taste == null) return false;
+        try {
+            String uid = prefs.getString("fb_uid", "");
+            return !uid.isEmpty() && hub.firebaseLogged()
+                && ("uid:" + uid).equals(hub.currentOwner());
+        } catch (Exception e) { return false; }
+    }
+    String greetingName() {
+        return greetingNameFor(accountIdentityCurrent(),
+            taste == null ? "" : taste.profileName());
+    }
+    String greetingLine() {
+        String name = greetingName();
+        return greeting() + (name.isEmpty() ? "" : ", " + name);
+    }
+    void refreshGreetingViews() {
+        if (homeGreetTitle != null
+                && homeGreetTitle.isAttachedToWindow())
+            setTextIfChanged(homeGreetTitle, greetingLine());
+    }
+    // ---------- Quem esta assistindo? ----------
+    // Gatilho: abertura do processo (onCreate, incluindo o
+    // sync inicial que traz perfis da conta em ate 60s) ou
+    // troca de conta/login/convidado (closeLoginModal).
+    // NUNCA a cada retorno do segundo plano. So aparece
+    // com >1 perfil criado no escopo atual (conta ou
+    // convidado); 0/1 perfil entra direto, como antes.
+    // Perfis vem do namespace da identidade ativa (cofre
+    // por conta/convidado): nao vaza perfil de outra conta.
+    boolean profilePickerScopeValid() {
+        if (hub == null || taste == null) return false;
+        if (accountIdentityCurrent()) return true;
+        try {
+            return hub.guestActive()
+                && hub.currentOwner().startsWith("guest:");
+        } catch (Exception e) { return false; }
+    }
+    void maybeShowProfilePicker() { maybeShowProfilePicker(0); }
+    void maybeShowProfilePickerAfterSync() {
+        refreshGreetingViews();
+        if (appOpenedAt > 0
+                && System.currentTimeMillis() - appOpenedAt < 60000
+                && "home".equals(screen))
+            maybeShowProfilePicker(0);
+    }
+    void maybeShowProfilePicker(final int retry) {
+        if (hub == null || taste == null || isFinishing())
+            return;
+        final String owner = hub.currentOwner();
+        if (!shouldShowProfilePicker(profilePickerScopeValid(),
+                taste.profiles().size(),
+                owner.equals(profilePickerShownFor)))
+            return;
+        boolean busy = cinePlayerOpen || expandedOpen
+            || (overlayHost != null
+                && overlayHost.getVisibility() == View.VISIBLE)
+            || (hub.loginGateActive && hub.loginRequired());
+        if (busy) {
+            // Login/dialogo/player na frente: espera e tenta
+            // de novo nesta abertura, sem empilhar modal.
+            if (retry < 6) ui.postDelayed(new Runnable() {
+                public void run() {
+                    maybeShowProfilePicker(retry + 1);
+                }}, 2000);
+            return;
+        }
+        profilePickerShownFor = owner;
+        showProfilePicker();
+    }
+    void showProfilePicker() {
+        final java.util.List<String[]> profs = taste.profiles();
+        FrameLayout fr = new FrameLayout(this);
+        fr.setBackgroundColor(0xD9000000);
+        // Toque fora / Voltar: mantem o perfil atual e entra
+        // (nao trava, nao fecha o app).
+        fr.setClickable(true);
+        fr.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { closeOverlay(); }
+        });
+        LinearLayout panel = col();
+        panel.setBackground(round(CARD, 28));
+        panel.setClickable(true);
+        pad(panel, PHONE ? 36 : 56, PHONE ? 32 : 44,
+            PHONE ? 36 : 56, PHONE ? 28 : 40);
+        TextView title = tv("Quem está assistindo?",
+            PHONE ? 30 : 38, TXT, true);
+        title.setGravity(Gravity.CENTER);
+        panel.addView(title, lpM(-1, -2, 0, 0, 0, 8));
+        TextView sub = tv(PHONE
+            ? "Escolha seu perfil pra continuar."
+            : "Escolha seu perfil pra continuar. "
+                + "Voltar mantém o perfil atual.",
+            15, MUT, false);
+        sub.setGravity(Gravity.CENTER);
+        panel.addView(sub, lpM(-1, -2, 0, 0, 0, 26));
+        LinearLayout cards = row();
+        cards.setGravity(Gravity.CENTER);
+        View activeCard = null;
+        for (final String[] prof : profs) {
+            final boolean active = prof[0].equals(taste.profileId());
+            int colorIdx = 0;
+            try { colorIdx = Integer.parseInt(prof[2]); }
+            catch (Exception ignored) {}
+            if (colorIdx < 0
+                    || colorIdx >= Taste.PROFILE_COLORS.length)
+                colorIdx = 0;
+            String avatar = prof.length > 3 ? prof[3] : "";
+            LinearLayout card = col();
+            card.setGravity(Gravity.CENTER_HORIZONTAL);
+            pad(card, 22, 22, 22, 18);
+            focusable(card, CARD2, 24);
+            int avSize = PHONE ? 118 : 148;
+            card.addView(avatarView(prof[1],
+                Taste.PROFILE_COLORS[colorIdx], avatar,
+                avSize, 34), lp(s(avSize), s(avSize)));
+            TextView nm = tv(prof[1], 18, TXT, true);
+            nm.setGravity(Gravity.CENTER);
+            nm.setMaxLines(1);
+            nm.setEllipsize(
+                android.text.TextUtils.TruncateAt.END);
+            card.addView(nm, lpM(s(PHONE ? 150 : 190), -2, 0, 14, 0, 2));
+            boolean kidsProf = prof.length > 4
+                && "1".equals(prof[4]);
+            TextView st = tv((active ? "Ativo agora" : "Usar este")
+                + (kidsProf ? " · Infantil" : ""),
+                13, active ? GREEN : MUT, active);
+            st.setGravity(Gravity.CENTER);
+            card.addView(st, lpM(-1, -2, 0, 0, 0, 0));
+            card.setContentDescription("Perfil " + prof[1]
+                + (kidsProf ? ", infantil" : "")
+                + (active ? ", ativo agora" : ""));
+            card.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    if (prof[0].equals(taste.profileId())) {
+                        closeOverlay();
+                        return;
+                    }
+                    // Sair do perfil infantil pede o PIN;
+                    // entrar nele nao. Troca pelo mecanismo
+                    // existente (progresso, Connect e fila do
+                    // perfil antigo sao liberados antes).
+                    kidsExitGuard(new Runnable() {
+                        public void run() {
+                            beforeProfileSwitchUi();
+                            taste.setProfile(prof[0]);
+                            onProfileSwitchedUi();
+                            toast("Perfil: "
+                                + taste.profileName());
+                        }});
+                }});
+            if (active) activeCard = card;
+            cards.addView(card, lpM(-2, -2, 0, 0, 18, 0));
+        }
+        panel.addView(hRow(cards), lpM(-1, -2, 0, 0, 0, 0));
+        FrameLayout.LayoutParams mp = new FrameLayout.LayoutParams(
+            PHONE ? -1 : s(1280), -2);
+        if (PHONE) mp.setMargins(s(28), 0, s(28), 0);
+        mp.gravity = Gravity.CENTER;
+        fr.addView(panel, mp);
+        overlayKind = "profilePicker";
+        showOverlay(fr);
+        final View focusCard = activeCard;
+        if (focusCard != null) ui.post(new Runnable() {
+            public void run() { focusCard.requestFocus(); }
+        });
     }
     View songRowCompact(final Song x, final List<Song> ctx, int num) { return songRowCompact(x, ctx, num, MODE_RADIO); }
     View songRowCompact(final Song x, final List<Song> ctx, int num, final int mode) {
@@ -7384,8 +10374,40 @@ public class MainActivity extends Activity {
         for (Song x : list) a.put(x.toJson());
         prefs.edit().putString(key, a.toString()).apply();
     }
-    List<Song> likedSongs() { return loadSongList("liked"); }
-    List<Song> historySongs() { return loadSongList("history"); }
+    // Curtidas/historico POR PERFIL (liked_<pid>/history_<pid>):
+    // antes eram globais da conta e o perfil infantil herdava
+    // artistas/musicas do adulto no mini-player, recentes e
+    // "O que aprendeu". Legado global so migra pro primeiro
+    // perfil NAO infantil que abrir (dono gravado); infantil
+    // nunca herda legado. Sync: chaves por perfil via
+    // HubFeatures.applyAllowType + uniao por chave.
+    String songListKey(String base) {
+        return base + "_" + profilePart();
+    }
+    List<Song> profileSongList(String base) {
+        String key = songListKey(base);
+        if (!prefs.contains(key)) {
+            String owner = prefs.getString(
+                base + "_legacy_owner", "");
+            if (!kidsActive() && (owner.isEmpty()
+                    || owner.equals(profilePart()))) {
+                List<Song> legacy = loadSongList(base);
+                if (!legacy.isEmpty()) {
+                    saveSongList(key, legacy);
+                    prefs.edit().putString(
+                        base + "_legacy_owner",
+                        profilePart()).apply();
+                    return kidsSongFilter(legacy);
+                }
+            }
+            return new ArrayList<>();
+        }
+        return kidsSongFilter(loadSongList(key));
+    }
+    List<Song> likedSongs() { return profileSongList("liked"); }
+    List<Song> historySongs() {
+        return profileSongList("history");
+    }
     // Cache de ids curtidos: isLiked era chamado por candidata na
     // pontuacao da fila e parseava o JSON inteiro a cada chamada.
     volatile java.util.Set<String> likedIdCache = null;
@@ -7401,11 +10423,13 @@ public class MainActivity extends Activity {
         return likedIdCache.contains(x.id);
     }
     void toggleLike(Song x) {
+        if (!kidsSongAllowed(x)) return;
         List<Song> l = likedSongs();
         boolean found = false;
         for (int i = 0; i < l.size(); i++) if (l.get(i).id.equals(x.id)) { l.remove(i); found = true; break; }
         if (!found) l.add(0, x);
-        saveSongList("liked", l); likedIdCache = null;
+        saveSongList(songListKey("liked"), l);
+        likedIdCache = null;
         if (taste != null) taste.recordSong(x.id, songTitle(x), songArtist(x), x.album,
             found ? -2.0 : 3.0, found ? "unlike" : "like");
     toast(found ? "Removida das curtidas" : "Adicionada às curtidas ");
@@ -7413,14 +10437,38 @@ public class MainActivity extends Activity {
     }
     void addHistory(Song x) {
         if (suppressHistoryOnce) { suppressHistoryOnce = false; return; }
+        if (!kidsSongAllowed(x)) return;
         List<Song> h = historySongs();
         for (int i = h.size() - 1; i >= 0; i--) if (h.get(i).id.equals(x.id)) h.remove(i);
         h.add(0, x);
         while (h.size() > 30) h.remove(h.size() - 1);
-        saveSongList("history", h);
+        saveSongList(songListKey("history"), h);
+        // Data por faixa p/ historico unificado ordenar;
+        // poda junto com a lista (so ids que ficaram).
+        try {
+            JSONObject at = new JSONObject(prefs.getString(
+                Bloco2Core.historyAtKey(profilePart()), "{}"));
+            at.put(nz(x.id), System.currentTimeMillis());
+            java.util.Set<String> keep = new HashSet<>();
+            for (Song y : h) keep.add(nz(y.id));
+            JSONArray names = at.names();
+            if (names != null) for (int i = 0;
+                    i < names.length(); i++) {
+                String k = names.optString(i);
+                if (!keep.contains(k)) at.remove(k);
+            }
+            prefs.edit().putString(
+                Bloco2Core.historyAtKey(profilePart()),
+                at.toString()).apply();
+        } catch (Exception ignored) {}
         if (taste != null) taste.recordSong(x.id, songTitle(x), songArtist(x), x.album, 1.0, "play");
     }
-    Map<String, List<Song>> localPlaylists() {
+    // Leitura crua do armazenamento, sem filtro infantil.
+    // localPlaylists() filtra para exibicao no perfil infantil;
+    // salvar a partir da visao filtrada apagaria as faixas
+    // adultas escondidas, entao savePlaylists() recoloca as
+    // faixas bloqueadas que ja estavam guardadas.
+    Map<String, List<Song>> localPlaylistsRaw() {
         Map<String, List<Song>> out = new LinkedHashMap<>();
         try {
             JSONObject o = new JSONObject(prefs.getString("playlists", "{}"));
@@ -7434,8 +10482,27 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) {}
         return out;
     }
+    Map<String, List<Song>> localPlaylists() {
+        Map<String, List<Song>> out = new LinkedHashMap<>();
+        for (Map.Entry<String, List<Song>> e
+                : localPlaylistsRaw().entrySet())
+            out.put(e.getKey(), kidsSongFilter(e.getValue()));
+        return out;
+    }
     void savePlaylists(Map<String, List<Song>> m) {
         try {
+            if (kidsActive()) {
+                Map<String, List<Song>> raw = localPlaylistsRaw();
+                for (Map.Entry<String, List<Song>> e : m.entrySet()) {
+                    List<Song> kept = raw.get(e.getKey());
+                    if (kept == null) continue;
+                    java.util.Set<String> ids = new java.util.HashSet<>();
+                    for (Song x : e.getValue()) ids.add(nz(x.id));
+                    for (Song x : kept)
+                        if (!kidsSongAllowed(x) && ids.add(nz(x.id)))
+                            e.getValue().add(x);
+                }
+            }
             JSONObject o = new JSONObject();
             for (Map.Entry<String, List<Song>> e : m.entrySet()) {
                 JSONArray a = new JSONArray();
@@ -7453,12 +10520,13 @@ public class MainActivity extends Activity {
         }
         final String[] opts = {"Tocar a seguir", "Adicionar à fila",
             "Ver fila", isLiked(x) ? "Remover das curtidas" : "Curtir",
-            "Adicionar a playlist", "Rádio desta música",
+            "Adicionar a playlist", "Adicionar à coleção",
+            "Rádio desta música",
             "Rádio do artista", "Ver álbum", "Ver artista",
             isDownloaded(x) ? "Baixada (remover download)" : "Baixar para ouvir offline",
             "Compartilhar"};
         final String[] kinds = {"next", "plus", "queue", "heartFill",
-            "plus", "radio", "user", "disc", "user",
+            "plus", "library", "radio", "user", "disc", "user",
             isDownloaded(x) ? "check" : "download", "share"};
         showIconMenu(songTitle(x) + " — " + songArtist(x), kinds, opts,
             new IconMenuClick() {
@@ -7468,12 +10536,14 @@ public class MainActivity extends Activity {
                     else if (w == 2) showQueue();
                     else if (w == 3) toggleLike(x);
                     else if (w == 4) addToPlaylistDialog(x);
-                    else if (w == 5) startSongRadio(x);
-                    else if (w == 6) startArtistRadio(songArtist(x));
-                    else if (w == 7) openSongAlbum(x);
-                    else if (w == 8) openSongArtist(x);
-                    else if (w == 9) { if (isDownloaded(x)) removeDownload(x); else downloadSong(x); }
-                    else if (w == 10) shareSong(x);
+                    else if (w == 5) addToCollectionDialog(
+                        collItemFromSong(x));
+                    else if (w == 6) startSongRadio(x);
+                    else if (w == 7) startArtistRadio(songArtist(x));
+                    else if (w == 8) openSongAlbum(x);
+                    else if (w == 9) openSongArtist(x);
+                    else if (w == 10) { if (isDownloaded(x)) removeDownload(x); else downloadSong(x); }
+                    else if (w == 11) shareSong(x);
                 }
             });
     }
@@ -7565,6 +10635,22 @@ public class MainActivity extends Activity {
     // ficam) e a fila renasce parecida com a escolhida.
     void jumpToQueue(int idx) {
         if (idx < 0 || idx >= queue.size() || idx == qIndex) return;
+        JSONObject rp = remotePayload();
+        try { rp.put("index", idx);
+            rp.put("song", queue.get(idx).toJson());
+            rp.put("songId", nz(queue.get(idx).id));
+            rp.put("playing", true); } catch (Exception ignored) {}
+        if (remoteCmd("jumpQueue", rp)) {
+            qIndex = idx;
+            queueContextSeed = currentSong();
+            remoteOptPlaying = true; remoteOptHasPlaying = true;
+            remoteOptPlayAt = System.currentTimeMillis();
+            musicWantPlay = true; setNowKind("music");
+            remoteOptSeek(0);
+            refreshPlayerBar(); refreshUpNext();
+            if (expandedOpen) showExpanded();
+            return;
+        }
         qIndex = idx;
         queueContextSeed = currentSong();
         for (int i = queue.size() - 1; i > qIndex; i--) {
@@ -7624,13 +10710,13 @@ public class MainActivity extends Activity {
             }});
     }
     void shareSong(Song x) {
-        String txt = songTitle(x) + " — " + songArtist(x)
-            + ("yt".equals(x.source) && x.id != null && x.id.length() == 11
-                ? "\nhttps://www.youtube.com/watch?v=" + x.id : "");
-        Intent i = new Intent(Intent.ACTION_SEND);
-        i.setType("text/plain"); i.putExtra(Intent.EXTRA_TEXT, txt);
-        try { startActivity(Intent.createChooser(i, "Compartilhar música")); }
-        catch (Exception e) { toast(txt); }
+        // So titulo/artista + link publico do YouTube quando
+        // o id e de video; URL de fonte nunca viaja.
+        shareTextIntent(Bloco3Core.shareText(songTitle(x),
+            songArtist(x),
+            "yt".equals(x.source)
+                ? Bloco3Core.youtubeLink(x.id) : ""),
+            "Compartilhar música");
     }
     // ---------- fila manual ----------
     Song queueCopy(Song x, boolean manual, String reason) {
@@ -7645,6 +10731,18 @@ public class MainActivity extends Activity {
         }
     }
     void playNextInQueue(Song x) {
+        JSONObject rp = remotePayload();
+        try { rp.put("song", x.toJson());
+            rp.put("songId", nz(x.id)); } catch (Exception ignored) {}
+        if (remoteCmd("queuePlayNext", rp)) {
+            for (int i = queue.size() - 1; i > qIndex; i--)
+                if (queue.get(i).id.equals(x.id)) queue.remove(i);
+            queue.add(Math.min(qIndex + 1, queue.size()),
+                queueCopy(x, true, "Você colocou a seguir"));
+            refreshPlayerBar(); refreshUpNext();
+            toast("A seguir: " + songTitle(x));
+            return;
+        }
         if (queue.isEmpty() || currentSong() == null) { ensureQueueStarted(x); return; }
         // Remove duplicata futura da mesma faixa (manual vence).
         for (int i = queue.size() - 1; i > qIndex; i--)
@@ -7654,6 +10752,23 @@ public class MainActivity extends Activity {
         toast("A seguir: " + songTitle(x));
     }
     void addToQueue(Song x) {
+        JSONObject rp = remotePayload();
+        try { rp.put("song", x.toJson());
+            rp.put("songId", nz(x.id)); } catch (Exception ignored) {}
+        if (remoteCmd("queueAdd", rp)) {
+            for (int i = qIndex + 1; i < queue.size(); i++)
+                if (queue.get(i).id.equals(x.id)
+                        && queue.get(i).manualQueue) {
+                    toast("Já está na sua fila."); return; }
+            int at = queue.size();
+            for (int i = qIndex + 1; i < queue.size(); i++)
+                if (!queue.get(i).manualQueue) { at = i; break; }
+            queue.add(at, queueCopy(x, true,
+                "Você adicionou à fila"));
+            refreshPlayerBar(); refreshUpNext();
+            toast("Adicionada à fila: " + songTitle(x));
+            return;
+        }
         if (queue.isEmpty() || currentSong() == null) { ensureQueueStarted(x); return; }
         for (int i = qIndex + 1; i < queue.size(); i++)
             if (queue.get(i).id.equals(x.id) && queue.get(i).manualQueue) {
@@ -7669,6 +10784,16 @@ public class MainActivity extends Activity {
     }
     void removeFromQueue(int idx) {
         if (idx <= qIndex || idx >= queue.size()) return;
+        JSONObject rp = remotePayload();
+        try { rp.put("index", idx);
+            rp.put("songId", nz(queue.get(idx).id)); }
+        catch (Exception ignored) {}
+        if (remoteCmd("queueRemove", rp)) {
+            Song goneR = queue.remove(idx);
+            refreshPlayerBar(); refreshUpNext();
+            toast("Removida da fila: " + songTitle(goneR));
+            return;
+        }
         Song gone = queue.remove(idx);
         saveQueueState(); refreshPlayerBar(); refreshUpNext();
         toast("Removida da fila: " + songTitle(gone));
@@ -7677,10 +10802,27 @@ public class MainActivity extends Activity {
     void moveInQueue(int idx, int dir) {
         int to = idx + dir;
         if (idx <= qIndex || to <= qIndex || idx >= queue.size() || to >= queue.size()) return;
+        JSONObject rp = remotePayload();
+        try { rp.put("index", idx); rp.put("to", to);
+            rp.put("dir", dir);
+            rp.put("songId", nz(queue.get(idx).id)); }
+        catch (Exception ignored) {}
+        if (remoteCmd("queueMove", rp)) {
+            Song xr = queue.remove(idx); queue.add(to, xr);
+            refreshPlayerBar(); refreshUpNext();
+            return;
+        }
         Song x = queue.remove(idx); queue.add(to, x);
         saveQueueState(); refreshPlayerBar(); refreshUpNext();
     }
     void clearUpcomingQueue() {
+        if (remoteCmd("queueClear", remotePayload())) {
+            while (queue.size() > qIndex + 1)
+                queue.remove(queue.size() - 1);
+            refreshPlayerBar(); refreshUpNext();
+            toast("Fila limpa.");
+            return;
+        }
         while (queue.size() > qIndex + 1) queue.remove(queue.size() - 1);
         saveQueueState(); refreshPlayerBar(); refreshUpNext();
         toast("Fila limpa.");
@@ -7699,6 +10841,16 @@ public class MainActivity extends Activity {
             }});
     }
     void smartShuffleUpcoming() {
+        JSONObject rp = remotePayload();
+        try { rp.put("shuffle", true); } catch (Exception ignored) {}
+        if (remoteCmd("queueShuffle", rp)) {
+            shuffle = true;
+            refreshPlayerBar(); refreshUpNext();
+            if (orbPlayerOpen) updateOrbControls();
+            if (tvAppleOpen) tvRefreshToggles();
+            toast("Aleatório inteligente ligado");
+            return;
+        }
         if (queue.size() - qIndex <= 2) { toast("Poucas músicas na fila para embaralhar."); return; }
         List<Song> manual = new ArrayList<>(), auto = new ArrayList<>();
         for (int i = qIndex + 1; i < queue.size(); i++)
@@ -7736,13 +10888,32 @@ public class MainActivity extends Activity {
                     && cur.id.equals(loadedSongId)
                     && player.getCurrentPosition() > 0)
                 pos = Math.max(0, player.getCurrentPosition());
-            prefs.edit().putString("queue_state", a.toString())
+            long nowMs = System.currentTimeMillis();
+            String pid = taste == null ? "" : nz(taste.profileId());
+            SharedPreferences.Editor ed = prefs.edit()
+                .putString("queue_state", a.toString())
                 .putInt("queue_index", qIndex - from)
                 .putLong("queue_pos", pos)
                 .putString("queue_song_id", cur == null ? "" : cur.id)
-                .putLong("queue_updated_at", System.currentTimeMillis())
+                .putLong("queue_updated_at", nowMs)
                 .putBoolean("queue_shuffle", shuffle)
-                .putInt("queue_repeat", repeat).apply();
+                .putInt("queue_repeat", repeat)
+                // Dono do legado: outro perfil nao restaura
+                // esta fila como se fosse dele.
+                .putString("queue_profile_id", pid);
+            // Copia por perfil: e esta que isola A de B no
+            // aparelho e no sync da conta.
+            if (!pid.isEmpty()) {
+                ed.putString("queue_state_" + pid, a.toString())
+                    .putInt("queue_index_" + pid, qIndex - from)
+                    .putLong("queue_pos_" + pid, pos)
+                    .putString("queue_song_id_" + pid,
+                        cur == null ? "" : cur.id)
+                    .putLong("queue_updated_at_" + pid, nowMs)
+                    .putBoolean("queue_shuffle_" + pid, shuffle)
+                    .putInt("queue_repeat_" + pid, repeat);
+            }
+            ed.apply();
         } catch (Exception ignored) {}
     }
     // Motivo gravado por autoplay antigo/novo: proxima automatica
@@ -7758,12 +10929,49 @@ public class MainActivity extends Activity {
         for (String a : auto) if (r.startsWith(a)) return true;
         return false;
     }
+    // Fila salva pertence ao perfil ativo? Legado sem dono
+    // (versao antiga) vale; com dono diferente, nao.
+    boolean savedQueueIsMine() {
+        String pid = taste == null ? "" : nz(taste.profileId());
+        if (!pid.isEmpty()
+                && prefs.contains("queue_state_" + pid))
+            return true;
+        String owner = prefs.getString("queue_profile_id", "");
+        return owner.isEmpty() || owner.equals(pid);
+    }
+    long savedQueueUpdatedAt(String pid) {
+        if (pid != null && !pid.isEmpty()
+                && prefs.contains("queue_updated_at_" + pid))
+            return prefs.getLong("queue_updated_at_" + pid, 0);
+        String owner = prefs.getString("queue_profile_id", "");
+        if (!owner.isEmpty() && !owner.equals(pid)) return 0;
+        return prefs.getLong("queue_updated_at", 0);
+    }
     void restoreQueueState() {
         try {
-            List<Song> saved = loadSongList("queue_state");
+            String pid = taste == null ? "" : nz(taste.profileId());
+            String suffix = !pid.isEmpty()
+                    && prefs.contains("queue_state_" + pid)
+                ? "_" + pid : "";
+            if (suffix.isEmpty() && !savedQueueIsMine()) return;
+            List<Song> saved = loadSongList("queue_state" + suffix);
             if (saved.isEmpty()) return;
-            queue = saved;
-            qIndex = Math.max(0, Math.min(prefs.getInt("queue_index", 0), queue.size() - 1));
+            if (kidsActive()) {
+                // Fila salva de antes da restricao (ou de outro
+                // contexto) nao ressuscita no mini-player.
+                int curAt = Math.max(0, Math.min(
+                    prefs.getInt("queue_index" + suffix, 0),
+                    saved.size() - 1));
+                Song curSaved = saved.get(curAt);
+                saved = kidsSongFilter(saved);
+                if (saved.isEmpty()) return;
+                queue = saved;
+                qIndex = Math.max(0, queue.indexOf(curSaved));
+            } else {
+                queue = saved;
+            }
+            if (!kidsActive())
+                qIndex = Math.max(0, Math.min(prefs.getInt("queue_index" + suffix, 0), queue.size() - 1));
             for (int i = queue.size() - 1; i > qIndex; i--) {
                 Song x = queue.get(i);
                 if (!x.manualQueue && !x.contextQueue
@@ -7776,12 +10984,12 @@ public class MainActivity extends Activity {
                 if (queue.get(i).contextQueue) {
                     queueOrderedContext = true; break;
                 }
-            shuffle = prefs.getBoolean("queue_shuffle", false);
-            repeat = prefs.getInt("queue_repeat", 0);
+            shuffle = prefs.getBoolean("queue_shuffle" + suffix, false);
+            repeat = prefs.getInt("queue_repeat" + suffix, 0);
             Song cur = currentSong();
             if (cur != null && cur.id.equals(
-                    prefs.getString("queue_song_id", "")))
-                setMusicResume(prefs.getLong("queue_pos", 0), cur.id);
+                    prefs.getString("queue_song_id" + suffix, "")))
+                setMusicResume(prefs.getLong("queue_pos" + suffix, 0), cur.id);
             else setMusicResume(0, "");
             setNowKind("music"); queueRestored = true;
         } catch (Exception ignored) {}
@@ -7821,7 +11029,11 @@ public class MainActivity extends Activity {
             new View.OnClickListener() { public void onClick(View v) { smartShuffleUpcoming(); showQueue(); }}));
         actions.addView(ctrlBtn(repeat == 2 ? "{repeat} Repetir esta" : repeat == 1 ? "{repeat} Repetir fila" : "{repeat} Repetir",
             15, repeat > 0 ? GREEN : TXT, new View.OnClickListener() {
-                public void onClick(View v) { repeat = (repeat + 1) % 3; saveQueueState(); showQueue(); }}),
+                public void onClick(View v) {
+                    if (!cycleRepeatRemote()) {
+                        repeat = (repeat + 1) % 3; saveQueueState();
+                    }
+                    showQueue(); }}),
             lpM(-2, -2, 12, 0, 0, 0));
         actions.addView(ctrlBtn("{plus} Salvar como playlist", 15, TXT,
             new View.OnClickListener() { public void onClick(View v) { saveQueueAsPlaylist(); }}),
@@ -7874,7 +11086,7 @@ public class MainActivity extends Activity {
             list.addView(r, lpM(-1, -2, 0, 0, 0, 9));
         }
         page.addView(list);
-        ScrollView sv = new ScrollView(this);
+        ScrollView sv = new FocusScrollView(this, !PHONE);
         sv.setFillViewport(true);
         sv.addView(page, new ViewGroup.LayoutParams(-1, -2));
         fr.addView(sv, new FrameLayout.LayoutParams(-1, -1));
@@ -7920,6 +11132,7 @@ public class MainActivity extends Activity {
                 JSONObject o = x.toJson();
                 o.put("state", state); o.put("pct", pct);
                 o.put("size", size); o.put("at", System.currentTimeMillis());
+                o.put("profile", profilePart());
                 kept.put(o);
             }
             prefs.edit().putString("music_downloads", kept.toString()).apply();
@@ -8004,6 +11217,28 @@ public class MainActivity extends Activity {
                     byte[] buf = new byte[65536]; int n; long total = 0; int lastPct = -1;
                     boolean sniffed = false, badType = false;
                     while ((n = in.read(buf)) > 0) {
+                        if (downloadPauseRequested(
+                                Bloco3Core.DL_MUSIC, x.id,
+                                songTitle(x))) {
+                            // Pausa real: para a transferencia
+                            // e guarda estado/percentual.
+                            pausedDownloadIds.remove(
+                                Bloco3Core.DL_MUSIC + "|" + x.id);
+                            saveMusicDownload(x, "paused",
+                                len > 0 ? (int) (total * 100
+                                    / len) : 0, total);
+                            out.close(); in.close();
+                            tmp.delete();
+                            downloadingIds.remove(nz(x.id));
+                            ui.post(new Runnable() {
+                                public void run() {
+                                    toast("Download pausado: "
+                                        + songTitle(x));
+                                    if ("downloads".equals(screen))
+                                        showDownloadsHub();
+                                }});
+                            return;
+                        }
                         if (!sniffed) {
                             sniffed = true;
                             int i0 = 0;
@@ -8118,44 +11353,355 @@ public class MainActivity extends Activity {
     int settingsCategory = 0;
     boolean settingsDetailOpen = false;
     String settingsFocusTag = null;
-    View settingsValueRow(String tag, String label, String value, String sub,
-            View.OnClickListener click) {
-        LinearLayout r = col();
-        r.setTag(tag);
-        pad(r, 24, 18, 24, 18);
-        focusable(r, CARD, 16);
-        LinearLayout top = row();
-        top.setGravity(Gravity.CENTER_VERTICAL);
-        TextView name = tv(label, 17, TXT, true);
-        name.setMaxLines(4);
-        name.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        top.addView(name, lpM(0, -2, 0, 0, 18, 0));
-        ((LinearLayout.LayoutParams) name.getLayoutParams()).weight = 1;
-        TextView val = tv(value, 15, GREEN, true);
-        val.setGravity(Gravity.RIGHT);
-        val.setMaxLines(4);
-        val.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        top.addView(val, lpM(PHONE ? s(250) : s(360), -2, 0, 0, 0, 0));
-        r.addView(top);
-        if (sub != null && !sub.isEmpty()) {
-            TextView d = tv(sub, 13, MUT, false);
-            d.setLineSpacing(0, 1.15f);
-            r.addView(d, lpM(-1, -2, 0, 7, 0, 2));
-        }
-        if (click != null) r.setOnClickListener(click);
+    // Linhas dentro de um cartao de grupo (Lil Cine) nascem
+    // planas, separadas por divisoria, sem cartao dentro de
+    // cartao. Quem abre o grupo liga e desliga ao redor das
+    // linhas dele (inclusive as que o HubFeatures adiciona).
+    boolean settingsFlatRows = false;
+
+    // ---------- estilo dos Ajustes (referencias 21/12) ----------
+    // Fundo solido #111018, cartoes #1B1926 com borda sutil,
+    // acento violeta, chip de icone, pill a direita e
+    // interruptor violeta/cinza. Sem blur. Perfil infantil
+    // tem precedencia: paleta viva dele no lugar desta.
+    int setBg() { return kidsActive() ? BG : SettingsStyleCore.BG; }
+    int setCard() { return kidsActive() ? CARD : SettingsStyleCore.CARD; }
+    int setChip() { return kidsActive() ? CARD2 : SettingsStyleCore.CHIP; }
+    int setBorder() {
+        return kidsActive() ? skinAlpha(TXT, 0x40)
+            : SettingsStyleCore.BORDER;
+    }
+    int setAccent() {
+        return kidsActive() ? KIDS_ACCENT : SettingsStyleCore.ACCENT;
+    }
+    int setMut() { return kidsActive() ? MUT : SettingsStyleCore.MUT; }
+    GradientDrawable settingsCardBg(float radius) {
+        return roundStroke(setCard(), radius, setBorder(), 1.5f);
+    }
+    FrameLayout settingsIconChip(String icon, float size) {
+        FrameLayout chip = new FrameLayout(this);
+        chip.setBackground(round(setChip(), 18));
+        chip.setClickable(false); chip.setFocusable(false);
+        float iconSize = size * 0.62f;
+        chip.addView(new PlayerIcon(this, icon, setAccent()),
+            new FrameLayout.LayoutParams(s(iconSize), s(iconSize),
+                Gravity.CENTER));
+        chip.setLayoutParams(lp(s(size), s(size)));
+        return chip;
+    }
+    TextView settingsPill(String value) {
+        TextView pill = tv(value, 14,
+            kidsActive() ? TXT : SettingsStyleCore.ACCENT_LIGHT, true);
+        pill.setGravity(Gravity.CENTER);
+        pill.setMaxLines(2);
+        pill.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        pill.setMaxWidth(s(PHONE ? 300 : 400));
+        pad(pill, 22, 11, 22, 11);
+        pill.setBackground(roundStroke(
+            skinAlpha(setAccent(), 0x2E), 40,
+            skinAlpha(setAccent(), 0x66), 1.5f));
+        pill.setClickable(false); pill.setFocusable(false);
+        return pill;
+    }
+    TextView settingsPillFilled(String value) {
+        TextView pill = tv(value, 14, Color.WHITE, true);
+        pill.setGravity(Gravity.CENTER);
+        pill.setMaxLines(1);
+        pill.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        pill.setMaxWidth(s(PHONE ? 300 : 400));
+        pad(pill, 24, 12, 24, 12);
+        pill.setBackground(round(setAccent(), 40));
+        pill.setClickable(false); pill.setFocusable(false);
+        return pill;
+    }
+    // Interruptor visual (a linha inteira e o alvo de
+    // toque/D-pad; ele nao rouba foco nem clique).
+    FrameLayout settingsSwitch(boolean on) {
+        FrameLayout track = new FrameLayout(this);
+        track.setBackground(round(on ? setAccent()
+            : (kidsActive() ? CARD2
+                : SettingsStyleCore.SWITCH_OFF), 999));
+        track.setClickable(false); track.setFocusable(false);
+        View knob = new View(this);
+        knob.setBackground(round(on ? Color.WHITE : 0xFF9A94AD, 999));
+        FrameLayout.LayoutParams kp = new FrameLayout.LayoutParams(
+            s(42), s(42), Gravity.CENTER_VERTICAL
+                | (on ? Gravity.RIGHT : Gravity.LEFT));
+        kp.setMargins(s(6), 0, s(6), 0);
+        track.addView(knob, kp);
+        track.setLayoutParams(lp(s(SettingsStyleCore.SWITCH_W),
+            s(SettingsStyleCore.SWITCH_H)));
+        return track;
+    }
+    View settingsToggleRight(String value) {
+        LinearLayout r = row();
+        r.setGravity(Gravity.CENTER_VERTICAL);
+        r.setClickable(false); r.setFocusable(false);
+        TextView state = tv(value, 14, setMut(), true);
+        state.setSingleLine(true);
+        r.addView(state, lpM(-2, -2, 0, 0, 14, 0));
+        r.addView(settingsSwitch(SettingsStyleCore.toggleOn(value)));
         return r;
     }
-    View settingsInfo(String title, String body) {
-        LinearLayout r = col();
-        pad(r, 24, 18, 24, 18);
-        r.setBackground(PHONE ? glass(22) : round(CARD, 16));
-        r.addView(tv(title, 16, TXT, true));
-        if (body != null && !body.isEmpty()) {
-            TextView b = tv(body, 13, MUT, false);
-            b.setLineSpacing(0, 1.15f);
-            r.addView(b, lpM(-1, -2, 0, 7, 0, 2));
+    String settingsIconFor(String tag, String label) {
+        String t = (tag == null ? "" : tag) + " "
+            + (label == null ? "" : label.toLowerCase(Locale.ROOT));
+        if (t.contains("stats") || t.contains("estat")) return "bars";
+        if (t.contains("collection") || t.contains("cole")) return "library";
+        if (t.contains("download") || t.contains("baixar")) return "download";
+        if (t.contains("taste") || t.contains("recomend")) return "star";
+        if (t.contains("clear") || t.contains("apagar")
+                || t.contains("limpar")) return "history";
+        if (t.contains("sub") || t.contains("legenda")) return "subs";
+        if (t.contains("karaoke") || t.contains("letra")) return "lyrics";
+        if (t.contains("crossfade")) return "shuffle";
+        if (t.contains("eq") || t.contains("equaliz")
+                || t.contains("bass") || t.contains("grave")) return "eq";
+        if (t.contains("clip") || t.contains("videoclipe")) return "clip";
+        if (t.contains("audio_quality") || t.contains("qualidade do áudio")
+                || t.contains("decoder")) return "audio";
+        if (t.contains("battery") || t.contains("segundo plano")) return "moon";
+        if (t.contains("notif")) return "bell";
+        if (t.contains("sleep")) return "moon";
+        if (t.contains("radio") || t.contains("rádio")) return "radio";
+        if (t.contains("weak") || t.contains("internet fraca")) return "radioTower";
+        if (t.contains("buffer")) return "speed";
+        if (t.contains("speed") || t.contains("velocidade")) return "speed";
+        if (t.contains("auto_source") || t.contains("próxima fonte")) return "repeat";
+        if (t.contains("auto_episode") || t.contains("próximo episódio")) return "next";
+        if (t.contains("skip") || t.contains("pular")) return "fwd";
+        if (t.contains("ctrl_hide") || t.contains("esconder")) return "hide";
+        if (t.contains("quality") || t.contains("qualidade")) return "gear";
+        if (t.contains("default_mode") || t.contains("modo padrão")) return "language";
+        if (t.contains("pluto") || t.contains("tv") || t.contains("canal")
+                || t.contains("epg") || t.contains("grade")) return "tv";
+        if (t.contains("addon") || t.contains("puzzle")) return "puzzle";
+        if (t.contains("resolver") || t.contains("token")
+                || t.contains("chave") || t.contains("key")) return "key";
+        if (t.contains("backup") || t.contains("export")
+                || t.contains("import")) return "save";
+        if (t.contains("history") || t.contains("histórico")) return "history";
+        if (t.contains("home") || t.contains("início")
+                || t.contains("boot")) return "home";
+        if (t.contains("update") || t.contains("atualiza")) return "download";
+        if (t.contains("theme") || t.contains("skin")
+                || t.contains("accent") || t.contains("cor")) return "star";
+        if (t.contains("cover") || t.contains("capa")
+                || t.contains("music") || t.contains("música")) return "note";
+        if (t.contains("fb_") || t.contains("conta")
+                || t.contains("perfil") || t.contains("guest")) return "user";
+        if (t.contains("movie") || t.contains("filme")
+                || t.contains("cine")) return "film";
+        if (t.contains("player")) return "play";
+        if (t.contains("diag")) return "gear";
+        return "gear";
+    }
+    // Topo de uma linha: chip + titulo/subtitulo (peso 1, sem
+    // sobrepor a direita) + area da direita.
+    LinearLayout settingsRowTop(String icon, String label,
+            String sub, View right) {
+        LinearLayout top = row();
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        top.addView(settingsIconChip(icon,
+            SettingsStyleCore.ICON_CHIP));
+        LinearLayout texts = col();
+        TextView name = tv(label, 17, TXT, true);
+        name.setMaxLines(2);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        texts.addView(name);
+        if (sub != null && !sub.isEmpty()) {
+            TextView d = tv(sub, 13, setMut(), false);
+            d.setLineSpacing(0, 1.15f);
+            d.setMaxLines(4);
+            d.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            texts.addView(d, lpM(-1, -2, 0, 5, 0, 0));
         }
-        return r;
+        top.addView(texts, lpM(0, -2,
+            SettingsStyleCore.TEXT_GAP, 0,
+            right == null ? 0 : SettingsStyleCore.RIGHT_GAP, 0));
+        ((LinearLayout.LayoutParams) texts.getLayoutParams()).weight = 1;
+        if (right != null) top.addView(right);
+        return top;
+    }
+    View settingsCustomRow(String tag, String icon, String label,
+            String sub, View right, View.OnClickListener click) {
+        LinearLayout top = settingsRowTop(icon, label, sub, right);
+        top.setTag(tag);
+        top.setId(View.generateViewId());
+        top.setMinimumHeight(s(PHONE ? 118 : 106));
+        if (settingsFlatRows) {
+            pad(top, 4, 16, 4, 16);
+            top.setBackground(round(0x00000000, 14));
+            if (click != null) focusable(top, 0x00000000, 14);
+        } else {
+            pad(top, SettingsStyleCore.ROW_PAD_X, 18,
+                SettingsStyleCore.ROW_PAD_X, 18);
+            top.setBackground(settingsCardBg(
+                SettingsStyleCore.CARD_RADIUS));
+            if (click != null)
+                focusable(top, setCard(),
+                    SettingsStyleCore.CARD_RADIUS);
+        }
+        top.setContentDescription(label
+            + (sub == null || sub.isEmpty() ? "" : ". " + sub));
+        if (click != null) top.setOnClickListener(click);
+        return top;
+    }
+    View settingsValueRow(String tag, String label, String value, String sub,
+            View.OnClickListener click) {
+        View right;
+        if (value == null || value.isEmpty()
+                || value.equals("{chevronRight}")) {
+            right = new PlayerIcon(this, "chevronRight", setMut());
+            right.setLayoutParams(lp(s(44), s(44)));
+            right.setClickable(false); right.setFocusable(false);
+        } else if (SettingsStyleCore.isToggleValue(value)) {
+            right = settingsToggleRight(value);
+        } else {
+            right = settingsPill(value);
+        }
+        View row = settingsCustomRow(tag,
+            settingsIconFor(tag, label), label, sub, right, click);
+        row.setContentDescription(label + ": " + value
+            + (sub == null || sub.isEmpty() ? "" : ". " + sub));
+        return row;
+    }
+    View settingsInfo(String title, String body) {
+        return settingsCustomRow(null,
+            settingsIconFor(null, title), title, body, null, null);
+    }
+    void settingsHeader(LinearLayout page, String title, String sub) {
+        TextView t = tv(title, 32, TXT, true);
+        t.setMaxLines(2);
+        t.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        page.addView(t);
+        if (sub != null && !sub.isEmpty()) {
+            TextView d = tv(sub, 15, setMut(), false);
+            d.setLineSpacing(0, 1.15f);
+            page.addView(d, lpM(-1, -2, 0, 8, 0, 22));
+        } else {
+            page.addView(new View(this), lpM(-1, s(22), 0, 0, 0, 0));
+        }
+    }
+    void settingsSection(LinearLayout page, String label) {
+        LinearLayout r = row();
+        r.setGravity(Gravity.CENTER_VERTICAL);
+        TextView t = tv(label.toUpperCase(Locale.ROOT), 13,
+            kidsActive() ? setAccent() : setMut(), true);
+        t.setLetterSpacing(0.08f);
+        t.setSingleLine(true);
+        t.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        r.addView(t, lpM(-2, -2, 4, 0, 0, 0));
+        View line = new View(this);
+        line.setBackground(round(setBorder(), 2));
+        r.addView(line, lpM(0, s(2), 16, 0, 4, 0));
+        ((LinearLayout.LayoutParams) line.getLayoutParams()).weight = 1;
+        page.addView(r, lpM(-1, -2, 0, 26, 0, 14));
+    }
+    // Cartao de grupo com cabecalho; devolve o corpo onde as
+    // linhas planas entram (settingsFlatRows ligado ao redor).
+    LinearLayout settingsGroupCard(LinearLayout page, String icon,
+            String title) {
+        LinearLayout card = col();
+        pad(card, 22, 20, 22, 10);
+        card.setBackground(settingsCardBg(
+            SettingsStyleCore.GROUP_RADIUS));
+        LinearLayout head = row();
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        head.addView(settingsIconChip(icon, 64));
+        TextView t = tv(title, 19, TXT, true);
+        t.setMaxLines(1);
+        t.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        head.addView(t, lpM(0, -2, 16, 0, 0, 0));
+        ((LinearLayout.LayoutParams) t.getLayoutParams()).weight = 1;
+        card.addView(head, lpM(-1, -2, 0, 0, 0, 6));
+        LinearLayout body = col();
+        card.addView(body);
+        page.addView(card, lpM(-1, -2, 0, 0, 0, 14));
+        return body;
+    }
+    TextView settingsSmallButton(String label, String tag,
+            boolean selected, View.OnClickListener click) {
+        TextView b = tv(label, 14,
+            selected ? Color.WHITE : TXT, true);
+        b.setTag(tag);
+        b.setId(View.generateViewId());
+        b.setGravity(Gravity.CENTER);
+        b.setSingleLine(true);
+        b.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        b.setMinWidth(s(92));
+        b.setMinHeight(s(64));
+        pad(b, 22, 14, 22, 14);
+        b.setBackground(selected ? round(setAccent(), 40)
+            : roundStroke(setChip(), 40, setBorder(), 1.5f));
+        focusable(b, selected ? setAccent() : setChip(), 40);
+        b.setContentDescription(label);
+        b.setOnClickListener(click);
+        return b;
+    }
+    // Linha com - / + embaixo a direita (tamanho da legenda,
+    // crossfade): botoes sao o alvo D-pad/toque, a area do
+    // titulo continua clicavel no toque.
+    View settingsStepperRow(String tag, String icon, String label,
+            String sub, String value,
+            View.OnClickListener minus, View.OnClickListener plus,
+            View.OnClickListener mainClick) {
+        LinearLayout card = col();
+        card.setTag(tag);
+        pad(card, settingsFlatRows ? 4 : SettingsStyleCore.ROW_PAD_X,
+            18, settingsFlatRows ? 4 : SettingsStyleCore.ROW_PAD_X, 18);
+        card.setBackground(settingsFlatRows
+            ? round(0x00000000, 14)
+            : settingsCardBg(SettingsStyleCore.CARD_RADIUS));
+        card.addView(settingsRowTop(icon, label, sub,
+            settingsPill(value)));
+        LinearLayout controls = row();
+        controls.setGravity(Gravity.RIGHT | Gravity.CENTER_VERTICAL);
+        controls.addView(settingsSmallButton("-", tag + "_minus",
+            false, minus));
+        controls.addView(settingsSmallButton("+", tag + "_plus",
+            false, plus), lpM(-2, -2, 12, 0, 0, 0));
+        card.addView(controls, lpM(-1, -2, 0, 14, 0, 0));
+        card.setContentDescription(label + ": " + value);
+        if (mainClick != null) {
+            card.setClickable(true);
+            card.setFocusable(false);
+            card.setOnClickListener(mainClick);
+        }
+        return card;
+    }
+    // Linha com chips de escolha embaixo (qualidade, sincronia):
+    // chip selecionado violeta, os outros no chip escuro.
+    View settingsChipsRow(String tag, String icon, String label,
+            String sub, String value, String[] chips, int selected,
+            final Cb<Integer> pick) {
+        LinearLayout card = col();
+        card.setTag(tag);
+        pad(card, settingsFlatRows ? 4 : SettingsStyleCore.ROW_PAD_X,
+            18, settingsFlatRows ? 4 : SettingsStyleCore.ROW_PAD_X, 18);
+        card.setBackground(settingsFlatRows
+            ? round(0x00000000, 14)
+            : settingsCardBg(SettingsStyleCore.CARD_RADIUS));
+        card.addView(settingsRowTop(icon, label, sub,
+            value == null || value.isEmpty()
+                ? null : settingsPill(value)));
+        LinearLayout controls = row();
+        controls.setGravity(Gravity.RIGHT | Gravity.CENTER_VERTICAL);
+        for (int i = 0; i < chips.length; i++) {
+            final int idx = i;
+            controls.addView(settingsSmallButton(chips[i],
+                tag + "_chip" + i, i == selected,
+                new View.OnClickListener() {
+                    public void onClick(View v) { pick.ok(idx); }
+                }), lpM(-2, -2, i == 0 ? 0 : 12, 0, 0, 0));
+        }
+        // Chips demais pra largura: rolam na horizontal em vez
+        // de sobrepor (toque e D-pad alcançam todos).
+        card.addView(PHONE && chips.length > 3
+            ? hRow(controls) : controls, lpM(-1, -2, 0, 14, 0, 0));
+        card.setContentDescription(label
+            + (value == null ? "" : ": " + value));
+        return card;
     }
     View settingsRow(final String label, final String prefKey, final boolean secret,
             final String dialogTitle) {
@@ -8241,6 +11787,15 @@ public class MainActivity extends Activity {
         return settingsValueRow(null, label, "{chevronRight}", sub, click);
     }
     void addSettingsRow(LinearLayout page, View row) {
+        if (settingsFlatRows) {
+            if (page.getChildCount() > 0) {
+                View divider = new View(this);
+                divider.setBackground(round(setBorder(), 2));
+                page.addView(divider, lpM(-1, s(2), 0, 2, 0, 2));
+            }
+            page.addView(row, lpM(-1, -2, 0, 0, 0, 0));
+            return;
+        }
         page.addView(row, lpM(-1, -2, 0, 0, 0, 12));
     }
     // Linha que alterna entre opcoes ao apertar OK (persistida).
@@ -8273,15 +11828,47 @@ public class MainActivity extends Activity {
     TextView addonBadge(String t, int bg, int fg) {
         TextView b = tv(t, 12, fg, true);
         pad(b, 16, 7, 16, 7);
-        b.setBackground(round(bg, 40));
+        b.setBackground(roundStroke(bg, 40, setBorder(), 1.5f));
         b.setSingleLine(true);
+        b.setClickable(false); b.setFocusable(false);
         return b;
+    }
+    // Acoes/selos em fileiras de ate 3: nunca estouram a
+    // largura do cartao nem se sobrepoem no celular/TV.
+    void settingsActionRows(LinearLayout card, LinearLayout acts) {
+        LinearLayout cur = null;
+        int inRow = 0;
+        float used = 0;
+        float maxW = PHONE ? 620f : 920f;
+        while (acts.getChildCount() > 0) {
+            View child = acts.getChildAt(0);
+            acts.removeViewAt(0);
+            child.measure(View.MeasureSpec.makeMeasureSpec(0,
+                    View.MeasureSpec.UNSPECIFIED),
+                View.MeasureSpec.makeMeasureSpec(0,
+                    View.MeasureSpec.UNSPECIFIED));
+            float childW = S > 0 ? child.getMeasuredWidth() / S : 200f;
+            if (cur == null || inRow >= 3
+                    || (inRow > 0 && used + 12 + childW > maxW)) {
+                cur = row();
+                cur.setGravity(Gravity.CENTER_VERTICAL);
+                card.addView(cur, lpM(-1, -2, 0, 14, 0, 0));
+                inRow = 0; used = 0;
+            }
+            cur.addView(child, lpM(-2, -2, inRow == 0 ? 0 : 12, 0, 0, 0));
+            used += (inRow == 0 ? 0 : 12) + childW;
+            inRow++;
+        }
     }
     TextView addonAction(String label, int color, String tag,
             View.OnClickListener click) {
         TextView b = tv(label, 14, color, true);
-        pad(b, 24, 12, 24, 12);
-        focusable(b, CARD, 40);
+        b.setSingleLine(true);
+        b.setMinHeight(s(64));
+        b.setGravity(Gravity.CENTER);
+        pad(b, 24, 14, 24, 14);
+        b.setBackground(roundStroke(setChip(), 40, setBorder(), 1.5f));
+        focusable(b, setChip(), 40);
         if (tag != null) b.setTag(tag);
         final View.OnClickListener inner = click;
         b.setOnClickListener(new View.OnClickListener() {
@@ -8404,22 +11991,20 @@ public class MainActivity extends Activity {
         return b.toString();
     }
     void addonsSettingsPage(LinearLayout page) {
-        page.addView(tv("Addons", 30, TXT, true));
-        page.addView(tv("Fontes de filmes e séries do Lil Cine. Quem está mais acima é procurado primeiro.",
-            15, MUT, false), lpM(-1, -2, 0, 8, 0, 22));
+        settingsHeader(page, "Addons",
+            "Fontes de filmes e séries do Lil Cine. Quem está mais acima é procurado primeiro.");
         // Instalar no topo, igual ao Nuvio.
         addSettingsRow(page, settingsValueRow("set_addon_add",
-            "+  Instalar addon", "Colar link",
+            "Instalar addon", "Colar link",
             "Cole o link do addon. O app confere antes de instalar.",
             new View.OnClickListener() { public void onClick(View v) {
                 addonInstallDialog(false);
             }}));
         // Addons de link pessoal: nao da pra embutir (login/conta
         // da pessoa). Pegar o link no site e colar aqui.
-        page.addView(tv("Addons de link pessoal", 19, TXT, true),
-            lpM(-1, -2, 4, 22, 0, 6));
+        settingsSection(page, "Addons de link pessoal");
         page.addView(tv("Esses precisam do seu link pessoal: pegue no site, cole aqui e pronto. Seu link fica só na sua conta.",
-            14, MUT, false), lpM(-1, -2, 4, 0, 0, 14));
+            14, setMut(), false), lpM(-1, -2, 4, 0, 0, 14));
         final String[][] personalAddons = {
             {"FrostStream", "Filmes e séries dublados PT-BR",
                 "https://froststream.cc", "1"},
@@ -8447,10 +12032,23 @@ public class MainActivity extends Activity {
             }
             LinearLayout card = col();
             pad(card, 22, 16, 22, 16);
-            card.setBackground(PHONE ? glass(20) : round(CARD, 18));
-            card.addView(tv(pa[0] + (installed ? "  ·  instalado" : ""),
-                17, TXT, true));
-            card.addView(tv(pa[1], 13, MUT, false), lpM(-1, -2, 0, 3, 0, 12));
+            card.setBackground(settingsCardBg(18));
+            LinearLayout paTop = row();
+            paTop.setGravity(Gravity.CENTER_VERTICAL);
+            paTop.addView(settingsIconChip("puzzle", 64));
+            LinearLayout paTexts = col();
+            TextView paName = tv(pa[0], 17, TXT, true);
+            paName.setMaxLines(1);
+            paName.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            paTexts.addView(paName);
+            TextView paSub = tv(pa[1], 13, setMut(), false);
+            paSub.setMaxLines(2);
+            paSub.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            paTexts.addView(paSub, lpM(-1, -2, 0, 4, 0, 0));
+            paTop.addView(paTexts, lpM(0, -2, 18, 0, 16, 0));
+            ((LinearLayout.LayoutParams) paTexts.getLayoutParams()).weight = 1;
+            if (installed) paTop.addView(settingsPill("Instalado"));
+            card.addView(paTop, lpM(-1, -2, 0, 0, 0, 14));
             LinearLayout acts = row();
             if (!pa[2].isEmpty())
                 acts.addView(addonAction("Pegar meu link", TXT,
@@ -8470,7 +12068,7 @@ public class MainActivity extends Activity {
                     public void onClick(View v) {
                         addonPersonalDialog(pa[0], pa[3].equals("1"));
                     }}), lpM(-2, -2, pa[2].isEmpty() ? 0 : 12, 0, 0, 0));
-            card.addView(PHONE ? hRow(acts) : acts);
+            settingsActionRows(card, acts);
             addSettingsRow(page, card);
         }
 
@@ -8483,11 +12081,9 @@ public class MainActivity extends Activity {
             if (o != null && !o.optBoolean("builtin", false))
                 visible.add(i);
         }
-        TextView head = tv("Seus addons  ·  " + visible.size(),
-            19, TXT, true);
-        page.addView(head, lpM(-1, -2, 4, 22, 0, 6));
+        settingsSection(page, "Seus addons · " + visible.size());
         page.addView(tv("Só os que você adicionou. As fontes que já vêm no app entram sozinhas e não aparecem aqui.",
-            14, MUT, false), lpM(-1, -2, 4, 0, 0, 14));
+            14, setMut(), false), lpM(-1, -2, 4, 0, 0, 14));
         if (visible.isEmpty())
             addSettingsRow(page, settingsInfo("Nenhum addon seu ainda",
                 "Cole um link pessoal acima ou instale um addon pelo link."));
@@ -8505,22 +12101,22 @@ public class MainActivity extends Activity {
 
             LinearLayout card = col();
             pad(card, 22, 18, 22, 18);
-            card.setBackground(PHONE ? glass(20) : round(CARD, 18));
+            card.setBackground(settingsCardBg(18));
             LinearLayout top = row();
             top.setGravity(Gravity.CENTER_VERTICAL);
             String logo = o.optString("logo");
             if (!logo.isEmpty() && logo.startsWith("http")) {
                 ImageView iv = new ImageView(this);
                 iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
-                iv.setBackground(round(CARD2, 16));
+                iv.setBackground(round(setChip(), 16));
                 top.addView(iv, lpM(s(76), s(76), 0, 0, 20, 0));
                 loadImg(iv, logo, 160);
             } else {
                 TextView av = tv(aname.isEmpty() ? "A"
                     : aname.substring(0, 1).toUpperCase(Locale.ROOT),
-                    24, enabled ? 0xFF062B16 : MUT, true);
+                    24, enabled ? Color.WHITE : setMut(), true);
                 av.setGravity(Gravity.CENTER);
-                av.setBackground(round(enabled ? GREEN : CARD2, 18));
+                av.setBackground(round(enabled ? setAccent() : setChip(), 18));
                 top.addView(av, lpM(s(76), s(76), 0, 0, 20, 0));
             }
             LinearLayout mid = col();
@@ -8530,17 +12126,20 @@ public class MainActivity extends Activity {
             nm.setMaxLines(2);
             nm.setEllipsize(android.text.TextUtils.TruncateAt.END);
             mid.addView(nm);
-            TextView hs = tv(host, 13, MUT, false);
+            TextView hs = tv(host, 13, setMut(), false);
             hs.setMaxLines(1);
             hs.setEllipsize(android.text.TextUtils.TruncateAt.END);
             mid.addView(hs, lpM(-1, -2, 0, 4, 0, 0));
             top.addView(mid, lpM(0, -2, 0, 0, 16, 0));
             ((LinearLayout.LayoutParams) mid.getLayoutParams()).weight = 1;
             TextView sw = tv(enabled ? "{dot}  Ativo" : "{circle}  Desativado",
-                15, enabled ? 0xFF062B16 : MUT, true);
-            pad(sw, 26, 13, 26, 13);
-            sw.setBackground(round(enabled ? GREEN : CARD2, 40));
-            focusable(sw, enabled ? GREEN : CARD2, 40);
+                15, enabled ? Color.WHITE : setMut(), true);
+            sw.setSingleLine(true);
+            sw.setMinHeight(s(64));
+            sw.setGravity(Gravity.CENTER);
+            pad(sw, 26, 14, 26, 14);
+            sw.setBackground(round(enabled ? setAccent() : setChip(), 40));
+            focusable(sw, enabled ? setAccent() : setChip(), 40);
             sw.setTag("set_addon" + idx);
             sw.setOnClickListener(new View.OnClickListener() {
                 public void onClick(View v) {
@@ -8560,31 +12159,29 @@ public class MainActivity extends Activity {
             LinearLayout badges = row();
             boolean anyBadge = false;
             if (dubbedOnly) {
-                badges.addView(addonBadge("{language} Só dublados", 0xFF123B22, GREEN),
+                badges.addView(addonBadge("{language} Só dublados", skinAlpha(setAccent(), 0x2E), kidsActive() ? TXT : SettingsStyleCore.ACCENT_LIGHT),
                     lpM(-2, -2, anyBadge ? 10 : 0, 0, 0, 0));
                 anyBadge = true;
             }
             int cats = o.optInt("catalogs", -1);
             if (cats > 0) {
                 badges.addView(addonBadge(cats + (cats == 1
-                    ? " catálogo" : " catálogos"), CARD2, TXT),
+                    ? " catálogo" : " catálogos"), setChip(), TXT),
                     lpM(-2, -2, anyBadge ? 10 : 0, 0, 0, 0));
                 anyBadge = true;
             }
             String types = addonTypesPlain(o.optString("types"));
             if (!types.isEmpty()) {
-                badges.addView(addonBadge(types, CARD2, TXT),
+                badges.addView(addonBadge(types, setChip(), TXT),
                     lpM(-2, -2, anyBadge ? 10 : 0, 0, 0, 0));
                 anyBadge = true;
             }
             if (!enabled) {
-                badges.addView(addonBadge("Desativado", CARD2, MUT),
+                badges.addView(addonBadge("Desativado", setChip(), setMut()),
                     lpM(-2, -2, anyBadge ? 10 : 0, 0, 0, 0));
                 anyBadge = true;
             }
-            if (anyBadge)
-                card.addView(PHONE ? hRow(badges) : badges,
-                    lpM(-1, -2, 0, 16, 0, 0));
+            if (anyBadge) settingsActionRows(card, badges);
 
             LinearLayout acts = row();
             acts.addView(addonAction("{repeat} Atualizar", TXT,
@@ -8677,7 +12274,7 @@ public class MainActivity extends Activity {
                             .setNegativeButton("Cancelar", null).show(),
                             android.content.DialogInterface.BUTTON_NEGATIVE);
                     }}), lpM(-2, -2, 12, 0, 0, 0));
-            card.addView(PHONE ? hRow(acts) : acts, lpM(-1, -2, 0, 16, 0, 0));
+            settingsActionRows(card, acts);
             addSettingsRow(page, card);
         }
         addSettingsRow(page, settingsInfo("Fontes do app",
@@ -8685,122 +12282,494 @@ public class MainActivity extends Activity {
             + "PT-BR primeiro. Aqui você só gerencia os seus addons."));
     }
 
+    // ---------- diagnostico (Ajustes > Diagnostico) ----------
+    // So estados, nunca segredo: sem token, e-mail, UID, URL
+    // ou IP na tela/copia/compartilhamento (DiagCore mascara
+    // de novo na saida). Toque no celular, D-pad no HY320:
+    // linhas sao as mesmas settingsValueRow de sempre.
+    void diagRecordError(String kind, String code) {
+        try {
+            String when = new java.text.SimpleDateFormat(
+                "dd/MM HH:mm", Locale.US)
+                .format(new java.util.Date());
+            List<String> cur = diagErrors();
+            List<String> next = DiagCore.pushError(cur,
+                DiagCore.errorLine(when, kind, code));
+            JSONArray a = new JSONArray();
+            for (String e : next) a.put(e);
+            prefs.edit().putString("diag_errors", a.toString())
+                .apply();
+        } catch (Exception ignored) {}
+    }
+    List<String> diagErrors() {
+        List<String> out = new ArrayList<>();
+        try {
+            JSONArray a = new JSONArray(
+                prefs.getString("diag_errors", "[]"));
+            for (int i = 0; i < a.length()
+                    && out.size() < DiagCore.MAX_ERRORS; i++) {
+                String e = DiagCore.sanitize(a.optString(i));
+                if (!e.isEmpty()) out.add(e);
+            }
+        } catch (Exception ignored) {}
+        return out;
+    }
+    String diagNetworkLabel() {
+        try {
+            android.net.ConnectivityManager cm =
+                (android.net.ConnectivityManager)
+                getSystemService(CONNECTIVITY_SERVICE);
+            if (cm == null) return "desconhecida";
+            android.net.Network n = cm.getActiveNetwork();
+            if (n == null) return "sem rede";
+            android.net.NetworkCapabilities cap =
+                cm.getNetworkCapabilities(n);
+            if (cap == null) return "sem rede";
+            String transport =
+                cap.hasTransport(android.net.NetworkCapabilities
+                    .TRANSPORT_WIFI) ? "Wi-Fi"
+                : cap.hasTransport(android.net
+                    .NetworkCapabilities.TRANSPORT_ETHERNET)
+                    ? "cabo (Ethernet)"
+                : cap.hasTransport(android.net
+                    .NetworkCapabilities.TRANSPORT_CELLULAR)
+                    ? "dados móveis" : "outra";
+            boolean internet = cap.hasCapability(
+                android.net.NetworkCapabilities
+                    .NET_CAPABILITY_INTERNET);
+            boolean validated = cap.hasCapability(
+                android.net.NetworkCapabilities
+                    .NET_CAPABILITY_VALIDATED);
+            return transport + (internet
+                ? (validated ? ", com internet"
+                    : ", internet não confirmada")
+                : ", sem internet");
+        } catch (Exception e) {
+            return hasNetwork() ? "conectada" : "sem rede";
+        }
+    }
+    long diagDirBytes(java.io.File dir, int depth) {
+        if (dir == null || depth > 4) return 0;
+        long total = 0;
+        try {
+            java.io.File[] fs = dir.listFiles();
+            if (fs == null) return dir.isFile() ? dir.length() : 0;
+            for (java.io.File f : fs) {
+                total += f.isDirectory()
+                    ? diagDirBytes(f, depth + 1) : f.length();
+                if (total > 4L * 1024 * 1024 * 1024) break;
+            }
+        } catch (Exception ignored) {}
+        return total;
+    }
+    // Caches temporarios seguros: capas, buscas, catalogo/
+    // canais, titulos PT e cache de reproducao. Downloads
+    // (filmes/musicas offline), sessao, perfil, continuar e
+    // backup ficam fora da lista de proposito.
+    java.io.File[] diagCacheDirs() {
+        String[] kinds = {"img", "search", "cinesearch",
+            "tvchannels", "epnames1", "ptmeta2", "pttitle1",
+            "media-cache"};
+        java.io.File[] dirs = new java.io.File[kinds.length + 1];
+        for (int i = 0; i < kinds.length; i++)
+            dirs[i] = new java.io.File(getCacheDir(), kinds[i]);
+        dirs[kinds.length] =
+            new java.io.File(getFilesDir(), "music-cache");
+        return dirs;
+    }
+    long diagCacheBytes() {
+        long total = 0;
+        for (java.io.File d : diagCacheDirs())
+            total += diagDirBytes(d, 0);
+        return total;
+    }
+    long diagFreeBytes() {
+        try {
+            android.os.StatFs st = new android.os.StatFs(
+                getFilesDir().getAbsolutePath());
+            return st.getAvailableBytes();
+        } catch (Exception e) { return -1; }
+    }
+    List<String> diagLines() {
+        List<String> lines = new ArrayList<>();
+        lines.add("Versão: Lil Hub v" + appVersionName()
+            + (PHONE ? " (celular)" : " (TV/projetor)")
+            + (Edition.SECURE_ONLY ? ", edição Segura" : ""));
+        lines.add("Aparelho: " + android.os.Build.MANUFACTURER
+            + " " + android.os.Build.MODEL
+            + ", Android " + android.os.Build.VERSION.RELEASE);
+        lines.add("Rede: " + diagNetworkLabel());
+        String account;
+        if (hub != null && hub.firebaseLogged()) {
+            String provider = prefs.getString("fb_provider", "");
+            account = "logado"
+                + (provider.isEmpty() ? ""
+                    : " (" + provider + ")");
+        } else if (hub != null && hub.guestActive()) {
+            account = "convidado neste aparelho";
+        } else {
+            account = "sem sessão";
+        }
+        lines.add("Conta: " + account);
+        lines.add("Perfil ativo: " + taste.profileName()
+            + (kidsActive() ? " (infantil)" : ""));
+        String connect;
+        if (hub == null || !hub.connectOn()) {
+            connect = hub != null && hub.guestActive()
+                ? "desligado para convidado"
+                : "desligado ou sem conta";
+        } else {
+            String follower = hub.connectFollowerStatusLabel();
+            ConnectCore.Session sess = hub.connectSession();
+            if (!follower.isEmpty()) connect = follower;
+            else if (sess != null && hub.musicDeviceId()
+                    .equals(sess.activeDeviceId))
+                connect = "ligado, este aparelho é o ativo";
+            else if (sess != null
+                    && !sess.activeDeviceId.isEmpty())
+                connect = "ligado, outro aparelho ativo";
+            else connect = "ligado, sem sessão ativa agora";
+        }
+        lines.add("Connect: " + connect);
+        // Broker de login Google: so importa na TV (celular usa
+        // o seletor nativo). Estado, nunca o endereco.
+        if (!PHONE) {
+            boolean broker = hub != null
+                && GoogleFlow.brokerOk(
+                    hub.fbCfg("fb_google_broker_url"));
+            lines.add("Login Google (broker): "
+                + (broker ? "configurado" : "não configurado"));
+        }
+        lines.add("Caches temporários: "
+            + DiagCore.fmtBytes(diagCacheBytes()));
+        lines.add("Espaço livre no aparelho: "
+            + DiagCore.fmtBytes(diagFreeBytes()));
+        List<String> errors = diagErrors();
+        if (errors.isEmpty()) {
+            lines.add("Erros de reprodução recentes: nenhum");
+        } else {
+            lines.add("Erros de reprodução recentes:");
+            for (String e : errors) lines.add("- " + e);
+        }
+        String crash = prefs.getString("last_crash_saved", "");
+        if (crash != null && !crash.trim().isEmpty()) {
+            String first = crash.split("\n")[0];
+            lines.add("Último fechamento inesperado: "
+                + DiagCore.sanitize(first));
+        }
+        return lines;
+    }
+    String diagSummaryText() {
+        return DiagCore.summary("Diagnóstico do Lil Hub",
+            diagLines());
+    }
+    void diagPanel(LinearLayout page) {
+        settingsHeader(page, "Diagnóstico",
+            "Estado do aparelho, da conta e dos caches, sem mostrar senha, token ou e-mail. Serve para entender um problema e compartilhar o resumo com segurança.");
+        StringBuilder body = new StringBuilder();
+        for (String line : diagLines()) {
+            if (body.length() > 0) body.append("\n");
+            body.append(DiagCore.sanitize(line));
+        }
+        addSettingsRow(page, settingsInfo("Estado agora",
+            body.toString()));
+        addSettingsRow(page, settingsValueRow("set_diag_refresh",
+            "Atualizar diagnóstico", "Atualizar",
+            "Confere rede, conta, Connect e caches de novo.",
+            new View.OnClickListener() { public void onClick(View v) {
+                settingsFocusTag = "set_diag_refresh";
+                showSettings();
+            }}));
+        addSettingsRow(page, settingsValueRow("set_diag_copy",
+            "Copiar resumo", "Copiar",
+            "Resumo sanitizado, sem token, e-mail ou endereço "
+                + "de fonte.",
+            new View.OnClickListener() { public void onClick(View v) {
+                try {
+                    android.content.ClipboardManager cm =
+                        (android.content.ClipboardManager)
+                        getSystemService(CLIPBOARD_SERVICE);
+                    cm.setPrimaryClip(android.content.ClipData
+                        .newPlainText("Diagnóstico do Lil Hub",
+                            diagSummaryText()));
+                    toast("Resumo copiado");
+                } catch (Exception e) {
+                    toast("Não consegui copiar agora.");
+                }
+            }}));
+        addSettingsRow(page, settingsValueRow("set_diag_share",
+            "Compartilhar resumo", "Compartilhar",
+            "Envia o mesmo resumo sanitizado para outro app.",
+            new View.OnClickListener() { public void onClick(View v) {
+                try {
+                    android.content.Intent send =
+                        new android.content.Intent(
+                            android.content.Intent.ACTION_SEND);
+                    send.setType("text/plain");
+                    send.putExtra(
+                        android.content.Intent.EXTRA_SUBJECT,
+                        "Diagnóstico do Lil Hub");
+                    send.putExtra(
+                        android.content.Intent.EXTRA_TEXT,
+                        diagSummaryText());
+                    startActivity(android.content.Intent
+                        .createChooser(send,
+                            "Compartilhar diagnóstico"));
+                } catch (Exception e) {
+                    toast("Nenhum app para compartilhar aqui. "
+                        + "Use Copiar resumo.");
+                }
+            }}));
+        addSettingsRow(page, settingsValueRow("set_diag_clear",
+            "Limpar caches temporários",
+            DiagCore.fmtBytes(diagCacheBytes()),
+            "Capas, buscas, catálogo/canais, títulos e cache de "
+                + "reprodução. Não apaga downloads, sessão, "
+                + "perfil, continuar assistindo nem backup.",
+            new View.OnClickListener() { public void onClick(View v) {
+                diagClearCachesConfirm();
+            }}));
+    }
+    void diagClearCachesConfirm() {
+        android.app.AlertDialog dlg =
+            new android.app.AlertDialog.Builder(this,
+                android.R.style.Theme_Material_Dialog_Alert)
+            .setTitle("Limpar caches temporários?")
+            .setMessage("Apaga capas, resultados de busca, "
+                + "catálogo/canais guardados, títulos traduzidos "
+                + "e o cache de reprodução de filme e música ("
+                + DiagCore.fmtBytes(diagCacheBytes()) + ").\n\n"
+                + "Não apaga: filmes e músicas baixados, sua "
+                + "sessão, perfis, continuar assistindo, "
+                + "favoritos nem backup. O app baixa o que "
+                + "precisar de novo.")
+            .setPositiveButton("Limpar",
+                new android.content.DialogInterface
+                    .OnClickListener() {
+                    public void onClick(
+                            android.content.DialogInterface d,
+                            int w) { diagClearCaches(); }})
+            .setNegativeButton("Cancelar", null).show();
+        focusDialogFirst(dlg,
+            android.content.DialogInterface.BUTTON_NEGATIVE);
+    }
+    void diagClearCaches() {
+        // Cache de reproducao em uso nao e apagado por baixo
+        // do player: tocando filme/musica, ele fica e o resto
+        // limpa. Os demais sao arquivos temporarios seguros.
+        final boolean cinePlaying = "cine".equals(nowKind)
+            && cinePlayerOpen;
+        final boolean musicPlaying = "music".equals(nowKind)
+            && musicWantPlay;
+        toast("Limpando caches…");
+        net.execute(new Runnable() { public void run() {
+            long freed = 0;
+            for (java.io.File dir : diagCacheDirs()) {
+                String name = dir.getName();
+                if (cinePlaying && name.equals("media-cache"))
+                    continue;
+                if (musicPlaying && name.equals("music-cache"))
+                    continue;
+                // Cache de reproducao (SimpleCache) limpa pela
+                // API dele, mantendo indice/instancia validos;
+                // os demais sao arquivos temporarios.
+                androidx.media3.datasource.cache.SimpleCache sc =
+                    name.equals("media-cache") ? mediaCache
+                    : name.equals("music-cache") ? musicCache
+                    : null;
+                if (sc != null) {
+                    try {
+                        freed += sc.getCacheSpace();
+                        for (String key : new ArrayList<>(
+                                sc.getKeys()))
+                            sc.removeResource(key);
+                    } catch (Exception ignored) {}
+                } else {
+                    freed += diagDeleteDir(dir);
+                }
+            }
+            final long f = freed;
+            ui.post(new Runnable() { public void run() {
+                toast("Caches limpos: " + DiagCore.fmtBytes(f)
+                    + (cinePlaying || musicPlaying
+                        ? " (reprodução atual mantida)" : ""));
+                settingsFocusTag = "set_diag_clear";
+                if ("settings".equals(screen)) showSettings();
+            }});
+        }});
+    }
+    long diagDeleteDir(java.io.File dir) {
+        if (dir == null || !dir.exists()) return 0;
+        long freed = 0;
+        java.io.File[] fs = dir.listFiles();
+        if (fs != null) for (java.io.File f : fs) {
+            if (f.isDirectory()) freed += diagDeleteDir(f);
+            else {
+                long len = f.length();
+                if (f.delete()) freed += len;
+            }
+        }
+        return freed;
+    }
+
+    // Previa ao vivo da legenda: ceu/montanhas desenhados com
+    // Canvas (gradiente solido leve, sem imagem nem blur) e a
+    // frase no tamanho/cor/fundo/posicao reais do perfil.
+    View settingsSubtitlePreview() {
+        final float size = subSize();
+        final int color = subColor();
+        final int bg = subBg();
+        final int pos = subPos();
+        View v = new View(this) {
+            @Override protected void onDraw(android.graphics.Canvas c) {
+                super.onDraw(c);
+                int w = getWidth(), h = getHeight();
+                if (w <= 0 || h <= 0) return;
+                android.graphics.Path clip = new android.graphics.Path();
+                clip.addRoundRect(new android.graphics.RectF(0, 0, w, h),
+                    s(20), s(20), android.graphics.Path.Direction.CW);
+                c.save();
+                c.clipPath(clip);
+                android.graphics.Paint paint =
+                    new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+                paint.setShader(new android.graphics.LinearGradient(
+                    0, 0, 0, h, 0xFF0B2239, 0xFF16406B,
+                    android.graphics.Shader.TileMode.CLAMP));
+                c.drawRect(0, 0, w, h, paint);
+                paint.setShader(null);
+                // Estrelas fixas (deterministicas, sem custo).
+                paint.setColor(0xCCFFFFFF);
+                for (int i = 0; i < 64; i++) {
+                    float x = ((i * 137.5f) % 100f) / 100f * w;
+                    float y = ((i * 89.3f) % 55f) / 100f * h;
+                    float r = s(i % 7 == 0 ? 3.2f : 1.8f);
+                    c.drawCircle(x, y, r, paint);
+                }
+                // Montanhas em duas camadas solidas.
+                paint.setColor(0xFF102A44);
+                android.graphics.Path far = new android.graphics.Path();
+                far.moveTo(0, h * 0.78f);
+                far.lineTo(w * 0.22f, h * 0.58f);
+                far.lineTo(w * 0.45f, h * 0.74f);
+                far.lineTo(w * 0.68f, h * 0.60f);
+                far.lineTo(w, h * 0.76f);
+                far.lineTo(w, h); far.lineTo(0, h); far.close();
+                c.drawPath(far, paint);
+                paint.setColor(0xFF0A1B2E);
+                android.graphics.Path near = new android.graphics.Path();
+                near.moveTo(0, h * 0.90f);
+                near.lineTo(w * 0.30f, h * 0.72f);
+                near.lineTo(w * 0.58f, h * 0.88f);
+                near.lineTo(w * 0.82f, h * 0.74f);
+                near.lineTo(w, h * 0.86f);
+                near.lineTo(w, h); near.lineTo(0, h); near.close();
+                c.drawPath(near, paint);
+                // Frase com o estilo real do perfil.
+                String phrase = "\"O que vamos assistir hoje?\"";
+                android.graphics.Paint text =
+                    new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+                text.setTypeface(Typeface.DEFAULT_BOLD);
+                text.setColor(color);
+                text.setTextAlign(android.graphics.Paint.Align.CENTER);
+                float textSize = s(40)
+                    * SettingsStyleCore.subtitlePreviewScale(size);
+                text.setTextSize(textSize);
+                float maxW = w - s(72);
+                float measured = text.measureText(phrase);
+                if (measured > maxW && measured > 0)
+                    text.setTextSize(textSize * maxW / measured);
+                android.graphics.Paint.FontMetrics fm =
+                    text.getFontMetrics();
+                float centerY = h * SettingsStyleCore
+                    .subtitlePreviewCenterY(pos);
+                float baseline = centerY - (fm.ascent + fm.descent) / 2f;
+                int alpha = SubtitleStyleCore.bgAlpha(bg);
+                if (alpha > 0) {
+                    float tw = text.measureText(phrase);
+                    paint.setColor((alpha << 24));
+                    c.drawRoundRect(new android.graphics.RectF(
+                        w / 2f - tw / 2f - s(22),
+                        baseline + fm.ascent - s(12),
+                        w / 2f + tw / 2f + s(22),
+                        baseline + fm.descent + s(12)),
+                        s(14), s(14), paint);
+                } else {
+                    text.setShadowLayer(s(4), 0, s(2), 0xCC000000);
+                }
+                c.drawText(phrase, w / 2f, baseline, text);
+                c.restore();
+                paint.setStyle(android.graphics.Paint.Style.STROKE);
+                paint.setStrokeWidth(s(1.5f));
+                paint.setColor(setBorder());
+                c.drawRoundRect(new android.graphics.RectF(
+                    s(1), s(1), w - s(1), h - s(1)),
+                    s(20), s(20), paint);
+            }
+        };
+        v.setContentDescription("Prévia da legenda: tamanho "
+            + SubtitleStyleCore.SIZE_NAMES[
+                SubtitleStyleCore.sizeIndex(size)]
+            + ", cor " + SubtitleStyleCore.COLOR_NAMES[
+                SubtitleStyleCore.colorIndex(color)]
+            + ", " + SubtitleStyleCore.BG_NAMES[bg]
+            + ", posição " + SubtitleStyleCore.POS_NAMES[pos]);
+        return v;
+    }
+
     LinearLayout settingsPanel(int cat) {
         LinearLayout page = col();
-        pad(page, 14, 2, 14, 48);
+        pad(page, 6, 2, 6, 56);
         if (cat == 0) {
-            page.addView(tv("Perfil e recomendações", 30, TXT, true));
-            page.addView(tv("Quem está usando e o que o Lil Hub aprendeu do gosto dessa pessoa.",
-                15, MUT, false), lpM(-1, -2, 0, 8, 0, 22));
-            // Perfis criados pelas pessoas (sem nomes embutidos):
-            // tocar num perfil ativa; cada um aprende o proprio gosto.
-            for (final String[] prof : taste.profiles()) {
-                final boolean active = prof[0].equals(taste.profileId());
-                int colorIdx = 0;
-                try { colorIdx = Integer.parseInt(prof[2]); } catch (Exception ignored) {}
-                String colorName = colorIdx >= 0 && colorIdx < Taste.PROFILE_COLOR_NAMES.length
-                    ? Taste.PROFILE_COLOR_NAMES[colorIdx] : "";
-                String initial = prof[1].isEmpty() ? "?"
-                    : prof[1].substring(0, 1).toUpperCase(Locale.ROOT);
-                addSettingsRow(page, settingsValueRow("set_profile_" + prof[0],
-                    (active ? "{dot} " : "{circle} ") + initial + " · " + prof[1],
-                    active ? "Ativo" : "Usar este",
-                    "Avatar " + colorName + (active
-                        ? " · é quem está usando agora."
-                        : " · OK troca para este perfil."),
-                    new View.OnClickListener() { public void onClick(View v) {
-                        taste.setProfile(prof[0]);
-                        toast("Perfil: " + taste.profileName());
-                        settingsFocusTag = "set_profile_" + prof[0];
-                        showSettings();
-                    }}));
-            }
-            addSettingsRow(page, settingsValueRow("set_profile_create",
-                "{plus} Criar perfil", "Novo",
-                "Cada pessoa cria o seu: nome e cor do avatar. Gosto separado.",
+            settingsHeader(page, "Perfis",
+                "Editar não troca o perfil em uso.");
+            settingsSection(page, "Quem assiste");
+            // Cards estilo Netflix: avatar grande, Usar este troca
+            // (acao explicita), Editar abre o modal de nome/avatar/
+            // cor/galeria sem trocar o ativo. Criar idem.
+            for (String[] prof : taste.profiles())
+                addSettingsRow(page, profileEditor().profileCard(prof));
+            addSettingsRow(page, profileEditor().createCard());
+            settingsSection(page, "Deste perfil");
+            int dlCount = 0;
+            for (Bloco3Core.DlEntry e : downloadEntries(null))
+                if (Bloco3Core.downloadVisible(e, profilePart(),
+                        kidsActive())) dlCount++;
+            addSettingsRow(page, settingsValueRow("set_stats",
+                "Estatísticas de uso",
+                Bloco3Core.formatDuration(loadStats().totalSec()),
+                "Tempo assistido/ouvido e categorias mais vistas, só deste perfil.",
                 new View.OnClickListener() { public void onClick(View v) {
-                    textInputDialog("Nome do perfil", new Cb<String>() {
-                        public void ok(final String name) {
-                            if (name == null || name.trim().isEmpty()) return;
-                            focusDialogFirst(new AlertDialog.Builder(MainActivity.this,
-                                android.R.style.Theme_Material_Dialog_Alert)
-                                .setTitle("Cor do avatar de " + name.trim())
-                                .setItems(Taste.PROFILE_COLOR_NAMES,
-                                    new android.content.DialogInterface.OnClickListener() {
-                                        public void onClick(android.content.DialogInterface d, int w) {
-                                            taste.createProfile(name, w);
-                                            toast("Perfil criado: " + taste.profileName());
-                                            settingsFocusTag = "set_profile_create";
-                                            showSettings();
-                                        }
-                                    }).show(), 0);
-                        }
-                    });
+                    closeOverlay();
+                    pushBack(new Runnable() { public void run() {
+                        settingsDetailOpen = true;
+                        settingsCategory = 0;
+                        showSettings(); }});
+                    showStats();
                 }}));
-            if (!taste.isGuest()) {
-                addSettingsRow(page, settingsValueRow("set_profile_rename",
-                    "Renomear perfil ativo", taste.profileName(),
-                    "Muda o nome de quem está usando agora.",
-                    new View.OnClickListener() { public void onClick(View v) {
-                        final String id = taste.profileId();
-                        textInputDialog("Novo nome do perfil", taste.profileName(),
-                            new Cb<String>() { public void ok(String name) {
-                                if (taste.renameProfile(id, name))
-                        toast("Perfil: " + taste.profileName());
-                                settingsFocusTag = "set_profile_rename";
-                                showSettings();
-                            }});
-                    }}));
-                addSettingsRow(page, settingsValueRow("set_profile_color",
-                    "Cor do avatar", "Trocar",
-                    "Cor do círculo com a inicial do perfil ativo.",
-                    new View.OnClickListener() { public void onClick(View v) {
-                        final String id = taste.profileId();
-                        focusDialogFirst(new AlertDialog.Builder(MainActivity.this,
-                            android.R.style.Theme_Material_Dialog_Alert)
-                            .setTitle("Cor do avatar")
-                            .setItems(Taste.PROFILE_COLOR_NAMES,
-                                new android.content.DialogInterface.OnClickListener() {
-                                    public void onClick(android.content.DialogInterface d, int w) {
-                                        taste.setProfileColor(id, w);
-                                        settingsFocusTag = "set_profile_color";
-                                        showSettings();
-                                    }
-                                }).show(), 0);
-                    }}));
-                addSettingsRow(page, settingsValueRow("set_profile_photo",
-                    "{user} Foto do perfil", avatarLabel(taste.profileAvatar()),
-                    "Foto pronta do Lil Hub ou uma foto sua. Sincroniza "
-                    + "no celular, projetor e PC.",
-                    new View.OnClickListener() { public void onClick(View v) {
-                        settingsFocusTag = "set_profile_photo";
-                        showAvatarPicker();
-                    }}));
-                if (taste.profiles().size() > 1)
-                addSettingsRow(page, settingsValueRow("set_profile_delete",
-                    "Apagar perfil ativo", "Apagar",
-                    "Apaga " + taste.profileName() + " e o gosto aprendido dele. Sem volta.",
-                    new View.OnClickListener() { public void onClick(View v) {
-                        final String id = taste.profileId();
-                        final String nm = taste.profileName();
-                        focusDialogFirst(new AlertDialog.Builder(MainActivity.this,
-                            android.R.style.Theme_Material_Dialog_Alert)
-                            .setTitle("Apagar o perfil " + nm + "?")
-                            .setMessage("O gosto aprendido deste perfil some junto.")
-                            .setPositiveButton("Apagar",
-                                new android.content.DialogInterface.OnClickListener() {
-                                    public void onClick(android.content.DialogInterface d, int w) {
-                                        if (taste.deleteProfile(id))
-                                            toast("Perfil " + nm + " apagado");
-                                        else toast("Este perfil não pode ser apagado");
-                                        settingsFocusTag = "set_profile_create";
-                                        showSettings();
-                                    }
-                                })
-                            .setNegativeButton("Cancelar", null).show(),
-                            android.content.DialogInterface.BUTTON_NEGATIVE);
-                    }}));
-            }
+            addSettingsRow(page, settingsValueRow("set_collections",
+                "Minhas coleções",
+                loadCollections().size() + " coleções",
+                "Filmes, séries e músicas juntos, só deste perfil.",
+                new View.OnClickListener() { public void onClick(View v) {
+                    closeOverlay();
+                    pushBack(new Runnable() { public void run() {
+                        settingsDetailOpen = true;
+                        settingsCategory = 0;
+                        showSettings(); }});
+                    showCollections();
+                }}));
+            addSettingsRow(page, settingsValueRow("set_downloads_hub",
+                "Downloads",
+                dlCount + (dlCount == 1 ? " item" : " itens"),
+                "Músicas e filmes offline deste perfil, espaço usado, pausar e remover.",
+                new View.OnClickListener() { public void onClick(View v) {
+                    closeOverlay();
+                    pushBack(new Runnable() { public void run() {
+                        settingsDetailOpen = true;
+                        settingsCategory = 0;
+                        showSettings(); }});
+                    showDownloadsHub();
+                }}));
             addSettingsRow(page, settingsValueRow("set_taste", "Recomendações personalizadas",
                 taste.enabled() ? "Ligadas" : "Desligadas",
                 "Aprende localmente do que você escuta/assiste: artistas, gêneros, tempo, pulos e curtidas.",
@@ -8810,7 +12779,16 @@ public class MainActivity extends Activity {
                     settingsFocusTag = "set_taste"; showSettings();
                 }}));
             StringBuilder learned = new StringBuilder();
-            for (String line : taste.summaryLines()) {
+            // Infantil: sinais herdados de antes da restricao
+            // nao aparecem; so o que este perfil ouviu ja
+            // filtrado (historico por perfil) conta.
+            if (kidsActive() && historySongs().isEmpty()
+                    && likedSongs().isEmpty()) {
+                learned.append("Perfil infantil começando do zero: "
+                    + "só músicas e títulos infantis entram aqui.");
+            } else for (String line : taste.summaryLines()) {
+                if (kidsActive() && !KidsProfileCore.musicAllowed(
+                        line, "", "")) continue;
                 if (learned.length() > 0) learned.append("\n");
                 learned.append("·  ").append(line);
             }
@@ -8825,39 +12803,65 @@ public class MainActivity extends Activity {
                     settingsFocusTag = "set_clear"; showSettings();
                 }}));
         } else if (cat == 1) {
-            page.addView(tv("Lil Cine", 30, TXT, true));
-            page.addView(tv("Como os filmes e séries abrem: dublado ou legendado, qualidade e Pluto TV.",
-                15, MUT, false), lpM(-1, -2, 0, 8, 0, 22));
-            addSettingsRow(page, cycleRow("set_default_mode", "Modo padrão do filme",
+            settingsHeader(page, "Lil Cine",
+                "Ajustes de filmes, séries e exibição");
+            LinearLayout cinePlay = settingsGroupCard(page,
+                "play", "Reprodução");
+            settingsFlatRows = true;
+            addSettingsRow(cinePlay, cycleRow("set_default_mode", "Modo padrão do filme",
                 "set_default_mode", new String[]{"Dublado PT-BR", "Legendado"},
-                "Qual botão vem primeiro no detalhe do título.", 0));
-            addSettingsRow(page, cycleRow("set_quality", "Qualidade preferida",
-                "set_quality",
-                new String[]{"Automática", "4K primeiro", "Até 1080p", "Até 720p (leve)"},
+                "Idioma preferido ao abrir um título.", 0));
+            final String[] qualityNames = {"Automática",
+                "4K primeiro", "Até 1080p", "Até 720p (leve)"};
+            int qualityCur = prefs.getInt("set_quality", 0);
+            if (qualityCur < 0 || qualityCur >= qualityNames.length)
+                qualityCur = 0;
+            addSettingsRow(cinePlay, settingsChipsRow(
+                "set_quality", "gear", "Qualidade preferida",
                 "Ordena as fontes e limita a resolução adaptativa. 720p economiza internet.",
-                0));
-            addSettingsRow(page, toggleRow("set_pluto_cine",
+                qualityNames[qualityCur],
+                new String[]{"Automática", "4K", "1080p", "720p"},
+                qualityCur, new Cb<Integer>() {
+                    public void ok(Integer idx) {
+                        prefs.edit().putInt("set_quality", idx).apply();
+                        settingsFocusTag = "set_quality_chip" + idx;
+                        showSettings();
+                    }}));
+            settingsFlatRows = false;
+            LinearLayout cineCatalog = settingsGroupCard(page,
+                "film", "Catálogo");
+            settingsFlatRows = true;
+            addSettingsRow(cineCatalog, toggleRow("set_pluto_cine",
                 "Pluto TV no Lil Cine", "pluto_cine",
-                "Catálogo grátis dublado PT (com anúncios do serviço): fileiras, "
-                + "busca e fonte no detalhe quando o título casa. Sem conta. "
+                "Fileiras e fontes gratuitas integradas, dublado PT "
+                + "(com anúncios do serviço), sem conta. "
                 + "Os canais ficam em Ajustes > TV ao vivo.", true));
-            if (hub != null) hub.addCineRows(page);
+            settingsFlatRows = false;
+            LinearLayout cineOffline = settingsGroupCard(page,
+                "download", "Offline e Downloads");
+            if (hub != null) {
+                settingsFlatRows = true;
+                hub.addCineRows(cineOffline);
+                settingsFlatRows = false;
+            }
         } else if (cat == 2) {
             addonsSettingsPage(page);
         } else if (cat == 3) {
-            page.addView(tv("Contas e fontes", 30, TXT, true));
-            page.addView(tv("Suas contas e bibliotecas viram fontes no detalhe do filme. Tokens ficam cifrados neste aparelho e sincronizam na sua conta do Lil Hub entre seus aparelhos.",
-                15, MUT, false), lpM(-1, -2, 0, 8, 0, 22));
+            settingsHeader(page, "Contas e fontes",
+                "Suas contas e bibliotecas viram fontes no detalhe do filme. Tokens ficam cifrados neste aparelho e sincronizam na sua conta do Lil Hub entre seus aparelhos.");
+            settingsSection(page, "Fontes premium");
             addSettingsRow(page, settingsRow("Real-Debrid (token)", "rd_token", true,
                 "Cole o token de real-debrid.com/apitoken",
                 "Libera as fontes premium do Torrentio."));
-            addSettingsRow(page, settingsInfo("Sua biblioteca",
+            settingsSection(page, "Sua biblioteca");
+            addSettingsRow(page, settingsInfo("Jellyfin",
                 "Se o título estiver no seu Jellyfin, ele aparece como fonte no detalhe."));
             addSettingsRow(page, settingsRow("Jellyfin (URL do servidor)", "jelly_url", false,
                 "Ex.: http://100.x.x.x:8096 (vazio desativa)", null));
             addSettingsRow(page, settingsRow("Jellyfin (chave de API)", "jelly_key", true,
                 "Chave criada no painel do Jellyfin", null));
-            addSettingsRow(page, settingsInfo("Outras fontes de filmes (sem addons)",
+            settingsSection(page, "Outras fontes");
+            addSettingsRow(page, settingsInfo("Sem addons",
                 "Pluto TV (acima) e Archive.org entram sozinhos na busca de fontes. "
                 + "Abaixo: seu Plex, sua lista VOD e sua biblioteca do Real-Debrid "
                 + "também viram fontes."));
@@ -8869,40 +12873,194 @@ public class MainActivity extends Activity {
                 "URL de playlist M3U de filmes/séries (vazio desativa)",
                 "A lista é procurada pelo nome do título ao abrir as fontes."));
         } else if (cat == 4) {
-            page.addView(tv("Player de vídeo", 30, TXT, true));
-            page.addView(tv("Como o filme, a série e a TV ao vivo tocam.",
-                15, MUT, false), lpM(-1, -2, 0, 8, 0, 22));
-            addSettingsRow(page, cycleRow("set_player", "Player de vídeo",
-                "set_player",
-                new String[]{"Interno Clássico (novo)", "Interno IPTV",
-                    "Interno Cinema", "Interno Compacto", "Externo: VLC",
-                    "Externo: MX Player", "Externo: Just Player",
-                    "Externo: mpv", "Externo: escolher app"},
-                "Clássico é o desenho limpo: título no topo, barra fina "
-                + "com bolinha e ícones embaixo com play no centro. "
-                + "Clássico/IPTV/Cinema/Compacto são interfaces do Lil Hub (motor Media3 + "
-                + "FFmpeg p/ AC3/DTS). Externo abre o filme/canal no app escolhido "
-                + "(VLC, MX, Just, mpv), com título, posição e legenda quando dá. "
-                + "Vale pro Lil Cine e pra TV ao vivo.", 0));
-            addSettingsRow(page, settingsInfo("Players externos detectados",
-                externalPlayersSummary()));
+            settingsHeader(page, "Player de vídeo",
+                "Como o filme, a série e a TV ao vivo tocam");
+            settingsSection(page, "Motor de reprodução");
+            final String[] playerNames = {"Interno Clássico",
+                "Interno IPTV", "Interno Cinema", "Interno Compacto",
+                "Externo: VLC", "Externo: MX Player",
+                "Externo: Just Player", "Externo: mpv",
+                "Externo: escolher app"};
+            final int mode = playerMode();
+            final boolean internal = SettingsStyleCore.playerInternal(mode);
+            int detected = 0;
+            String[][] extChips = {
+                {"VLC", "4"}, {"MX Player", "5"},
+                {"Just Player", "6"}, {"mpv", "7"}};
+            boolean[] extInstalled = new boolean[extChips.length];
+            for (int i = 0; i < extChips.length; i++) {
+                int m = Integer.parseInt(extChips[i][1]);
+                int idx = m == 4 ? 0 : m == 5 ? 1 : m == 6 ? 3 : 4;
+                extInstalled[i] = pkgInstalled(EXT_PLAYERS[idx][1])
+                    || (m == 5 && pkgInstalled(EXT_PLAYERS[2][1]));
+                if (extInstalled[i]) detected++;
+            }
+            LinearLayout motorRow = row();
+            // Interno: toque alterna Clássico/IPTV/Cinema/Compacto.
+            LinearLayout inCard = col();
+            inCard.setTag("set_player_internal");
+            inCard.setId(View.generateViewId());
+            pad(inCard, 24, 22, 24, 22);
+            inCard.setBackground(internal
+                ? roundStroke(setCard(), 20, setAccent(), 3)
+                : settingsCardBg(20));
+            focusable(inCard, setCard(), 20);
+            LinearLayout inTop = row();
+            inTop.setGravity(Gravity.CENTER_VERTICAL);
+            FrameLayout inIcon = new FrameLayout(this);
+            inIcon.setBackground(round(internal ? setAccent() : setChip(), 999));
+            inIcon.addView(new PlayerIcon(this, "film",
+                internal ? Color.WHITE : setAccent()),
+                new FrameLayout.LayoutParams(s(52), s(52), Gravity.CENTER));
+            inTop.addView(inIcon, lp(s(84), s(84)));
+            View inSpacer = new View(this);
+            inTop.addView(inSpacer, lpM(0, 1, 0, 0, 0, 0));
+            ((LinearLayout.LayoutParams) inSpacer.getLayoutParams()).weight = 1;
+            if (internal) {
+                TextView check = tv("{check}", 18, Color.WHITE, true);
+                check.setGravity(Gravity.CENTER);
+                check.setBackground(round(setAccent(), 999));
+                inTop.addView(check, lp(s(52), s(52)));
+            }
+            inCard.addView(inTop);
+            TextView inName = tv(internal ? playerNames[mode]
+                : "Interno Clássico", 18, TXT, true);
+            inName.setMaxLines(2);
+            inName.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            inCard.addView(inName, lpM(-1, -2, 0, 16, 0, 0));
+            TextView inSub = tv("Motor embutido leve · FFmpeg AC3/DTS. "
+                + "Toque para alternar Clássico, IPTV, Cinema e Compacto.",
+                13, setMut(), false);
+            inSub.setMaxLines(4);
+            inCard.addView(inSub, lpM(-1, -2, 0, 6, 0, 14));
+            LinearLayout inPills = row();
+            inPills.addView(settingsPillFilled("Recomendado"));
+            if (internal) inPills.addView(settingsPill("Em uso"),
+                lpM(-2, -2, 10, 0, 0, 0));
+            settingsActionRows(inCard, inPills);
+            inCard.setContentDescription("Player interno"
+                + (internal ? ", em uso: " + playerNames[mode] : "")
+                + ". Toque para alternar a interface interna.");
+            inCard.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    prefs.edit().putInt("set_player",
+                        SettingsStyleCore.nextInternalMode(playerMode()))
+                        .apply();
+                    settingsFocusTag = "set_player_internal";
+                    showSettings();
+                }});
+            motorRow.addView(inCard, lpM(0, -2, 0, 0, 14, 0));
+            ((LinearLayout.LayoutParams) inCard.getLayoutParams()).weight = 1;
+            // Externo: toque alterna VLC/MX/Just/mpv/escolher app.
+            LinearLayout exCard = col();
+            exCard.setTag("set_player_external");
+            exCard.setId(View.generateViewId());
+            pad(exCard, 24, 22, 24, 22);
+            exCard.setBackground(!internal
+                ? roundStroke(setCard(), 20, setAccent(), 3)
+                : settingsCardBg(20));
+            focusable(exCard, setCard(), 20);
+            LinearLayout exTop = row();
+            exTop.setGravity(Gravity.CENTER_VERTICAL);
+            FrameLayout exIcon = new FrameLayout(this);
+            exIcon.setBackground(round(!internal ? setAccent() : setChip(), 999));
+            exIcon.addView(new PlayerIcon(this, "external",
+                !internal ? Color.WHITE : setAccent()),
+                new FrameLayout.LayoutParams(s(52), s(52), Gravity.CENTER));
+            exTop.addView(exIcon, lp(s(84), s(84)));
+            View exSpacer = new View(this);
+            exTop.addView(exSpacer, lpM(0, 1, 0, 0, 0, 0));
+            ((LinearLayout.LayoutParams) exSpacer.getLayoutParams()).weight = 1;
+            if (!internal) {
+                TextView check = tv("{check}", 18, Color.WHITE, true);
+                check.setGravity(Gravity.CENTER);
+                check.setBackground(round(setAccent(), 999));
+                exTop.addView(check, lp(s(52), s(52)));
+            }
+            exCard.addView(exTop);
+            TextView exName = tv("Player Externo", 18, TXT, true);
+            exName.setMaxLines(2);
+            exCard.addView(exName, lpM(-1, -2, 0, 16, 0, 0));
+            TextView exSub = tv(!internal
+                ? "Em uso: " + playerNames[mode]
+                    + ". Toque para alternar o app externo."
+                : "Abrir no VLC, MX Player, Just ou mpv, com título, "
+                    + "posição e legenda quando dá.",
+                13, setMut(), false);
+            exSub.setMaxLines(4);
+            exCard.addView(exSub, lpM(-1, -2, 0, 6, 0, 14));
+            exCard.addView(settingsPill(detected == 0
+                ? "Instale se necessário"
+                : detected + (detected == 1
+                    ? " player detectado" : " players detectados")));
+            exCard.setContentDescription("Player externo"
+                + (!internal ? ", em uso: " + playerNames[mode] : "")
+                + ". Toque para alternar o app externo.");
+            exCard.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    prefs.edit().putInt("set_player",
+                        SettingsStyleCore.nextExternalMode(playerMode()))
+                        .apply();
+                    settingsFocusTag = "set_player_external";
+                    showSettings();
+                }});
+            motorRow.addView(exCard, lpM(0, -2, 0, 0, 0, 0));
+            ((LinearLayout.LayoutParams) exCard.getLayoutParams()).weight = 1;
+            page.addView(motorRow, lpM(-1, -2, 0, 0, 0, 12));
+            // Players detectados de verdade neste aparelho;
+            // tocar num chip escolhe aquele player externo.
+            LinearLayout detCard = col();
+            pad(detCard, 22, 18, 22, 18);
+            detCard.setBackground(settingsCardBg(18));
+            detCard.addView(tv("PLAYERS DETECTADOS", 13, setMut(), true));
+            LinearLayout detChips = row();
+            for (int i = 0; i < extChips.length; i++) {
+                final int m = Integer.parseInt(extChips[i][1]);
+                final String label = extChips[i][0]
+                    + (extInstalled[i] ? " · instalado" : " · não instalado");
+                detChips.addView(settingsSmallButton(label,
+                    "set_player_ext" + m, mode == m,
+                    new View.OnClickListener() {
+                        public void onClick(View v) {
+                            prefs.edit().putInt("set_player", m).apply();
+                            settingsFocusTag = "set_player_ext" + m;
+                            showSettings();
+                        }}), lpM(-2, -2, i == 0 ? 0 : 12, 0, 0, 0));
+            }
+            settingsActionRows(detCard, detChips);
+            page.addView(detCard, lpM(-1, -2, 0, 0, 0, 12));
+            settingsSection(page, "Ajustes de desempenho e reprodução");
             addSettingsRow(page, cycleRow("set_buffer", "Buffer de reprodução",
                 "set_buffer",
                 new String[]{"Rápido (começa já)", "Equilibrado", "Estável (internet fraca)"},
                 "Rápido começa em ~0,5s. Estável carrega mais antes e trava menos. "
                 + "Vale ao reabrir o app.", 0));
+            addSettingsRow(page, settingsValueRow(
+                "set_weak_net_player", "Internet fraca",
+                weakNet() ? "Ligada" : "Desligada",
+                "Vídeo até 720p quando a fonte oferece, áudio "
+                + "econômico, menos pré-busca e mais espera "
+                + "antes de trocar de fonte. Buffer vale ao "
+                + "reabrir o app.",
+                new View.OnClickListener() {
+                public void onClick(View v) {
+                    setWeakNet(!weakNet());
+                    settingsFocusTag = "set_weak_net_player";
+                    showSettings();
+                }}));
             addSettingsRow(page, cycleRow("set_decoder", "Decoder de áudio",
                 "set_decoder",
                 new String[]{"Automático", "Software primeiro", "Só hardware"},
                 "Automático: hardware e, se não tiver (AC3/DTS no projetor), "
                 + "FFmpeg do app. Vale ao reabrir o app.", 0));
-            addSettingsRow(page, toggleRow("set_auto_source", "Próxima fonte automática",
-                "set_auto_source",
-                "Se a fonte falhar ou o canal cair, pula pra próxima sozinho.", true));
             addSettingsRow(page, toggleRow("set_auto_episode", "Próximo episódio automático",
                 "set_auto_episode",
                 "Perto do fim aparece o cartão do próximo episódio com contagem; "
                 + "dá pra assistir agora ou cancelar antes de emendar.", true));
+            addSettingsRow(page, toggleRow("set_auto_source", "Próxima fonte automática",
+                "set_auto_source",
+                "Se a fonte falhar ou o canal cair, pula pra próxima sozinho.", true));
+            settingsSection(page, "Mais do player");
             addSettingsRow(page, toggleRow("set_skip_intro", "Botão Pular abertura",
                 "set_skip_intro",
                 "Em série, mostra Pular abertura/resumo no começo do episódio "
@@ -8917,7 +13075,6 @@ public class MainActivity extends Activity {
                 "set_ctrl_hide",
                 new String[]{"3 segundos", "5 segundos", "8 segundos", "Nunca"},
                 "Tempo até os controles do player sumirem sozinhos.", 1));
-            // ctrl_hide guarda segundos de verdade (0=nunca): traduz indice
             final float[] speeds = {0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f};
             float curSpeed = prefs.getFloat("jam_speed", 1f);
             addSettingsRow(page, settingsValueRow("set_speed", "Velocidade do filme",
@@ -8930,71 +13087,187 @@ public class MainActivity extends Activity {
                     settingsFocusTag = "set_speed"; showSettings();
                 }}));
         } else if (cat == 5) {
-            page.addView(tv("Legendas", 30, TXT, true));
-            page.addView(tv("Como a legenda aparece no player de filme.",
-                15, MUT, false), lpM(-1, -2, 0, 8, 0, 22));
-            addSettingsRow(page, cycleRow("set_sub_default", "Legenda padrão",
-                "set_sub_default",
-                new String[]{"Automática", "Sempre ligada (PT)", "Sempre desligada"},
-                "Automática: desligada no dublado, ligada no legendado.", 0));
-            final float[] sizes = {18f, 21f, 24f, 28f, 32f};
-            float curSize = prefs.getFloat("sub_size", 24f);
-            addSettingsRow(page, settingsValueRow("set_subsize", "Tamanho da legenda",
-                curSize <= 18 ? "Pequena" : curSize <= 21 ? "Média" : curSize <= 24 ? "Grande"
-                    : curSize <= 28 ? "Muito grande" : "Enorme",
-                "Tamanho do texto da legenda no player de filme.",
+            settingsHeader(page, "Legendas",
+                "Ajustes visuais das legendas para o perfil "
+                + taste.profileName());
+            page.addView(settingsSubtitlePreview(),
+                lpM(-1, s(PHONE ? 380 : 400), 0, 0, 0, 14));
+            LinearLayout liveRow = row();
+            liveRow.setGravity(Gravity.CENTER);
+            LinearLayout livePill = row();
+            livePill.setGravity(Gravity.CENTER_VERTICAL);
+            pad(livePill, 22, 10, 22, 10);
+            livePill.setBackground(roundStroke(setCard(), 40,
+                setBorder(), 1.5f));
+            View liveDot = new View(this);
+            liveDot.setBackground(round(0xFF34D399, 999));
+            livePill.addView(liveDot, lp(s(16), s(16)));
+            TextView liveText = tv("PRÉVIA AO VIVO", 12, setMut(), true);
+            liveText.setLetterSpacing(0.08f);
+            livePill.addView(liveText, lpM(-2, -2, 12, 0, 0, 0));
+            liveRow.addView(livePill);
+            page.addView(liveRow, lpM(-1, -2, 0, 0, 0, 22));
+            final String[] subDefNames = {"Automática",
+                "Sempre ligada (PT)", "Sempre desligada"};
+            addSettingsRow(page, settingsCustomRow("set_sub_default",
+                "subs", "Legenda padrão",
+                "Desligada no dublado, ligada no legendado",
+                settingsPillFilled(subDefNames[subDefaultMode()]),
                 new View.OnClickListener() { public void onClick(View v) {
-                    float cur = prefs.getFloat("sub_size", 24f); int next = 0;
-                    for (int i = 0; i < sizes.length; i++) if (sizes[i] == cur) next = (i + 1) % sizes.length;
-                    prefs.edit().putFloat("sub_size", sizes[next]).apply();
-                    cineApplySubStyle();
-                    settingsFocusTag = "set_subsize"; showSettings();
+                    prefs.edit().putInt(subKey("set_sub_default"),
+                        SubtitleStyleCore.nextIndex(
+                            subDefaultMode(), 3)).apply();
+                    settingsFocusTag = "set_sub_default";
+                    showSettings();
                 }}));
-            int curBg = prefs.getInt("sub_bg", 0);
-            addSettingsRow(page, settingsValueRow("set_subbg", "Fundo da legenda",
-                curBg == 1 ? "Caixa escura" : curBg == 2 ? "Sombra" : "Sem fundo",
-                "Ajuda a ler em cenas claras.",
+            final int sizeIdx = SubtitleStyleCore.sizeIndex(subSize());
+            addSettingsRow(page, settingsStepperRow("set_subsize",
+                "subs", "Tamanho da legenda",
+                "Grande ou compacta na tela",
+                SubtitleStyleCore.SIZE_NAMES[sizeIdx],
                 new View.OnClickListener() { public void onClick(View v) {
-                    prefs.edit().putInt("sub_bg", (prefs.getInt("sub_bg", 0) + 1) % 3).apply();
+                    int next = Math.max(0, sizeIdx - 1);
+                    prefs.edit().putFloat(subKey("sub_size"),
+                        SubtitleStyleCore.SIZES[next]).apply();
+                    cineApplySubStyle();
+                    settingsFocusTag = "set_subsize_minus";
+                    showSettings();
+                }},
+                new View.OnClickListener() { public void onClick(View v) {
+                    int next = Math.min(
+                        SubtitleStyleCore.SIZES.length - 1, sizeIdx + 1);
+                    prefs.edit().putFloat(subKey("sub_size"),
+                        SubtitleStyleCore.SIZES[next]).apply();
+                    cineApplySubStyle();
+                    settingsFocusTag = "set_subsize_plus";
+                    showSettings();
+                }},
+                new View.OnClickListener() { public void onClick(View v) {
+                    int next = SubtitleStyleCore.nextIndex(sizeIdx,
+                        SubtitleStyleCore.SIZES.length);
+                    prefs.edit().putFloat(subKey("sub_size"),
+                        SubtitleStyleCore.SIZES[next]).apply();
+                    cineApplySubStyle();
+                    settingsFocusTag = "set_subsize_plus";
+                    showSettings();
+                }}));
+            addSettingsRow(page, settingsValueRow("set_subbg",
+                "Fundo da legenda",
+                SubtitleStyleCore.BG_NAMES[subBg()],
+                "Caixa de contraste atrás do texto",
+                new View.OnClickListener() { public void onClick(View v) {
+                    prefs.edit().putInt(subKey("sub_bg"),
+                        SubtitleStyleCore.nextIndex(subBg(),
+                            SubtitleStyleCore.BG_NAMES.length))
+                        .apply();
                     cineApplySubStyle();
                     settingsFocusTag = "set_subbg"; showSettings();
                 }}));
-            boolean yellow = prefs.getInt("sub_color", TXT) != TXT;
-            addSettingsRow(page, settingsValueRow("set_subcolor", "Cor da legenda",
-                yellow ? "Amarela" : "Branca", "Cor do texto da legenda.",
+            LinearLayout colorRight = row();
+            colorRight.setGravity(Gravity.CENTER_VERTICAL);
+            for (int i = 0; i < 3; i++) {
+                View dot = new View(this);
+                dot.setBackground(roundStroke(
+                    SubtitleStyleCore.COLORS[i], 999, setBorder(), 1.5f));
+                colorRight.addView(dot,
+                    lpM(s(30), s(30), i == 0 ? 0 : 8, 0, 0, 0));
+            }
+            colorRight.addView(settingsPill(
+                SubtitleStyleCore.COLOR_NAMES[
+                    SubtitleStyleCore.colorIndex(subColor())]),
+                lpM(-2, -2, 14, 0, 0, 0));
+            addSettingsRow(page, settingsCustomRow("set_subcolor",
+                "star", "Cor da legenda",
+                "Branca, amarela ou outras cores legíveis",
+                colorRight,
                 new View.OnClickListener() { public void onClick(View v) {
-                    boolean y = prefs.getInt("sub_color", TXT) != TXT;
-                    prefs.edit().putInt("sub_color", y ? TXT : 0xFFFFFF00).apply();
+                    int next = SubtitleStyleCore.nextIndex(
+                        SubtitleStyleCore.colorIndex(subColor()),
+                        SubtitleStyleCore.COLORS.length);
+                    prefs.edit().putInt(subKey("sub_color"),
+                        SubtitleStyleCore.COLORS[next]).apply();
                     cineApplySubStyle();
                     settingsFocusTag = "set_subcolor"; showSettings();
                 }}));
-            int curPos = prefs.getInt("sub_pos", 0);
-            addSettingsRow(page, settingsValueRow("set_subpos", "Posição da legenda",
-                curPos == 1 ? "Meio" : curPos == 2 ? "Topo" : "Embaixo",
-                "Onde a legenda aparece na tela do filme.",
+            addSettingsRow(page, settingsValueRow("set_subpos",
+                "Posição da legenda",
+                SubtitleStyleCore.POS_NAMES[subPos()],
+                "Embaixo, meio ou topo da tela",
                 new View.OnClickListener() { public void onClick(View v) {
-                    prefs.edit().putInt("sub_pos", (prefs.getInt("sub_pos", 0) + 1) % 3).apply();
+                    prefs.edit().putInt(subKey("sub_pos"),
+                        SubtitleStyleCore.nextIndex(subPos(),
+                            SubtitleStyleCore.POS_NAMES.length))
+                        .apply();
                     cineApplySubStyle();
                     settingsFocusTag = "set_subpos"; showSettings();
                 }}));
-            long off = prefs.getLong("sub_offset", 0);
-            addSettingsRow(page, settingsValueRow("set_suboff", "Sincronia da legenda",
-                off == 0 ? "Sem ajuste" : (off > 0 ? "+" : "") + (off / 1000.0) + "s",
-                "OK soma 0,5s (volta ao zero depois de +3s). No player dá para ajustar fino.",
+            final long off = subOffsetPref();
+            addSettingsRow(page, settingsChipsRow("set_suboff",
+                "speed", "Sincronia da legenda",
+                "Ajuste fino de áudio e texto. No player dá para ajustar mais.",
+                SettingsStyleCore.subtitleOffsetLabel(off),
+                new String[]{"-0,5s", "0,0s", "+0,5s"},
+                off == 0 ? 1 : -1, new Cb<Integer>() {
+                    public void ok(Integer idx) {
+                        long next = idx == 1 ? 0
+                            : SettingsStyleCore.subtitleOffsetStep(
+                                subOffsetPref(), idx == 0 ? -500 : 500);
+                        prefs.edit().putLong(subKey("sub_offset"), next)
+                            .apply();
+                        subOffset = next;
+                        settingsFocusTag = "set_suboff_chip" + idx;
+                        showSettings();
+                    }}));
+            View resetRow = settingsCustomRow("set_subreset",
+                "repeat", "Restaurar padrão do perfil",
+                "Volta tamanho, cor, fundo, posição e sincronia "
+                    + "deste perfil ao padrão seguro.",
+                settingsPill("Restaurar"),
                 new View.OnClickListener() { public void onClick(View v) {
-                    long o = prefs.getLong("sub_offset", 0) + 500;
-                    if (o > 3000) o = -3000;
-                    prefs.edit().putLong("sub_offset", o).apply();
-                    settingsFocusTag = "set_suboff"; showSettings();
-                }}));
+                    subRestoreDefaults();
+                    toast("Legenda restaurada ao padrão");
+                    settingsFocusTag = "set_subreset";
+                    showSettings();
+                }});
+            resetRow.setBackground(roundStroke(setCard(),
+                SettingsStyleCore.CARD_RADIUS, setAccent(), 2));
+            addSettingsRow(page, resetRow);
+            page.addView(new View(this), lpM(-1, s(28), 0, 0, 0, 0));
         } else if (cat == 6) {
-            page.addView(tv("Música", 30, TXT, true));
-            page.addView(tv("Qualidade e comportamento da reprodução de música, sem PC.",
-                15, MUT, false), lpM(-1, -2, 0, 8, 0, 22));
+            settingsHeader(page, "Música",
+                "Qualidade e reprodução de música, sem PC.");
+            // Estado real: so aparece se ha musica na fila.
+            Song nowSong = "music".equals(nowKind) ? currentSong() : null;
+            if (nowSong != null && kidsSongAllowed(nowSong)) {
+                boolean playing = player != null && player.isPlaying();
+                LinearLayout status = row();
+                status.setGravity(Gravity.CENTER_VERTICAL);
+                pad(status, 24, 20, 24, 20);
+                status.setBackground(settingsCardBg(20));
+                status.addView(settingsIconChip("wave", 84));
+                LinearLayout statusTexts = col();
+                TextView statusTitle = tv(playing
+                    ? "Reproduzindo agora" : "Pausado agora",
+                    18, TXT, true);
+                statusTexts.addView(statusTitle);
+                TextView statusSub = tv(songTitle(nowSong)
+                    + (songArtist(nowSong).isEmpty() ? ""
+                        : " · " + songArtist(nowSong)),
+                    14, setMut(), false);
+                statusSub.setMaxLines(2);
+                statusSub.setEllipsize(
+                    android.text.TextUtils.TruncateAt.END);
+                statusTexts.addView(statusSub, lpM(-1, -2, 0, 5, 0, 0));
+                status.addView(statusTexts, lpM(0, -2, 20, 0, 16, 0));
+                ((LinearLayout.LayoutParams)
+                    statusTexts.getLayoutParams()).weight = 1;
+                status.addView(settingsPill(playing ? "Tocando" : "Pausado"));
+                page.addView(status, lpM(-1, -2, 0, 0, 0, 14));
+            }
             addSettingsRow(page, cycleRow("set_audio_quality", "Qualidade do áudio",
                 "set_audio_quality",
                 new String[]{"Automática", "Econômica (AAC)", "Alta (Opus)"},
-                "Alta usa Opus ~160k quando tiver; Econômica gasta menos internet.", 0));
+                "Formato e taxa de bits. Alta usa Opus ~160k quando tiver; Econômica gasta menos internet.", 0));
             final String[] clipQNames = {"Automática", "720p",
                 "480p", "360p", "1080p", "Máxima"};
             final int[] clipQOrder = {0, 5, 4, 1, 2, 3};
@@ -9020,23 +13293,43 @@ public class MainActivity extends Activity {
                 }}));
             addSettingsRow(page, toggleRow("set_karaoke", "Letra karaokê",
                 "set_karaoke",
-                "Letra grande sincronizada no player, com o trecho cantado em verde.", true));
+                "Sincronizada no player de música, com o trecho cantado em destaque.", true));
             final int[] cfOpts2 = {0, 3, 5, 8, 12};
-            addSettingsRow(page, settingsValueRow("set_crossfade", "Crossfade",
-                crossfadeSec() == 0 ? "Desligado" : crossfadeSec() + " segundos",
-                "Mistura o fim de uma música com o começo da próxima.",
+            final int cfCur = crossfadeSec();
+            addSettingsRow(page, settingsStepperRow("set_crossfade",
+                "shuffle", "Crossfade",
+                "Mistura suave entre as faixas",
+                cfCur == 0 ? "Desligado" : cfCur + " segundos",
                 new View.OnClickListener() { public void onClick(View v) {
-                    int cur = crossfadeSec(), next = cfOpts2[0];
+                    int next = cfOpts2[0];
+                    for (int i = cfOpts2.length - 1; i >= 0; i--)
+                        if (cfOpts2[i] < cfCur) { next = cfOpts2[i]; break; }
+                    prefs.edit().putInt("set_crossfade_sec", next).apply();
+                    if (next == 0) cancelFade();
+                    settingsFocusTag = "set_crossfade_minus";
+                    showSettings();
+                }},
+                new View.OnClickListener() { public void onClick(View v) {
+                    int next = cfOpts2[cfOpts2.length - 1];
                     for (int i = 0; i < cfOpts2.length; i++)
-                        if (cfOpts2[i] == cur)
+                        if (cfOpts2[i] > cfCur) { next = cfOpts2[i]; break; }
+                    prefs.edit().putInt("set_crossfade_sec", next).apply();
+                    settingsFocusTag = "set_crossfade_plus";
+                    showSettings();
+                }},
+                new View.OnClickListener() { public void onClick(View v) {
+                    int next = cfOpts2[0];
+                    for (int i = 0; i < cfOpts2.length; i++)
+                        if (cfOpts2[i] == cfCur)
                             next = cfOpts2[(i + 1) % cfOpts2.length];
                     prefs.edit().putInt("set_crossfade_sec", next).apply();
                     if (next == 0) cancelFade();
-                    settingsFocusTag = "set_crossfade"; showSettings();
+                    settingsFocusTag = "set_crossfade_plus";
+                    showSettings();
                 }}));
             addSettingsRow(page, settingsValueRow("set_eq", "Equalizador",
                 EQ_PRESETS[eqPreset()],
-                "Som da música: grave, voz, agudo e presets. Faixas manuais no botão Som do player.",
+                "Ajuste de grave, voz e agudos. Faixas manuais no botão Som do player.",
                 new View.OnClickListener() { public void onClick(View v) {
                     prefs.edit().putInt("set_eq_preset",
                         (eqPreset() + 1) % EQ_PRESETS.length).apply();
@@ -9073,7 +13366,8 @@ public class MainActivity extends Activity {
                 }}));
             addSettingsRow(page, toggleRow("set_autoplay_radio", "Rádio automática",
                 "set_autoplay_radio",
-                "Depois da música clicada, continua com relacionadas novas sem parar.", true));
+                "Continua tocando relacionadas depois da fila.", true));
+            settingsSection(page, "Fontes e mais");
             addSettingsRow(page, settingsInfo("Fontes de música",
                 "Proxy público provado primeiro, depois extrator local, SoundCloud "
                 + "e JioSaavn. Tudo no aparelho, sem computador ligado."));
@@ -9082,36 +13376,88 @@ public class MainActivity extends Activity {
                 "Avançado e opcional: só último recurso. Não precisa para usar o app."));
             if (hub != null) hub.addMusicRows(page);
         } else if (cat == 7) {
-            page.addView(tv("TV ao vivo", 30, TXT, true));
-            page.addView(tv("Fontes de canais e comportamento da grade. Ligar uma fonte recarrega os canais.",
-                15, MUT, false), lpM(-1, -2, 0, 8, 0, 22));
-            for (final String[] def : tvSourceDefs()) {
-                addSettingsRow(page, settingsValueRow("set_" + def[0],
-                    "Fonte: " + def[1],
-                    prefs.getBoolean(def[0], def[3].equals("1")) ? "Ligada" : "Desligada",
-                    def[0].equals("tv_src_samsung")
-                        ? "Canais FAST brasileiros da Samsung TV Plus (lista pública)."
-                    : def[0].equals("tv_src_lgbr")
-                        ? "Só os canais brasileiros do LG Channels (filtrados da lista mundial)."
+            settingsHeader(page, "TV ao vivo",
+                "Fontes de canais e comportamento da grade. Ativar fontes recarrega a TV.");
+            final String[][] defs = tvSourceDefs();
+            int sourcesOn = 0;
+            for (String[] def : defs)
+                if (prefs.getBoolean(def[0], def[3].equals("1")))
+                    sourcesOn++;
+            LinearLayout summary = row();
+            summary.setGravity(Gravity.CENTER_VERTICAL);
+            pad(summary, 24, 18, 24, 18);
+            summary.setBackground(settingsCardBg(18));
+            summary.addView(settingsIconChip("tv", 72));
+            TextView summaryText = tv(defs.length + " fontes disponíveis · "
+                + sourcesOn + " ligadas"
+                + (tvAll != null && !kidsActive()
+                    ? " · " + tvAll.size() + " canais na grade" : ""),
+                16, TXT, true);
+            summaryText.setMaxLines(2);
+            summaryText.setEllipsize(
+                android.text.TextUtils.TruncateAt.END);
+            summary.addView(summaryText, lpM(0, -2, 18, 0, 0, 0));
+            ((LinearLayout.LayoutParams)
+                summaryText.getLayoutParams()).weight = 1;
+            page.addView(summary, lpM(-1, -2, 0, 0, 0, 6));
+            for (int group = 0; group < 3; group++) {
+                settingsSection(page,
+                    SettingsStyleCore.TV_GROUP_NAMES[group]);
+                for (final String[] def : defs) {
+                    if (SettingsStyleCore.tvGroup(def[0]) != group)
+                        continue;
+                    final boolean on = prefs.getBoolean(def[0],
+                        def[3].equals("1"));
+                    String sub = def[0].equals("tv_src_samsung")
+                        ? "Canais FAST brasileiros gratuitos"
                     : def[0].equals("tv_src_pluto")
-                        ? "Canais do Pluto TV Brasil, grátis com anúncios, sem conta. "
-                            + "O catálogo segue o país da sua internet."
-                    : def[0].equals("tv_src_mais")
-                        ? "Canais extras conferidos um a um: "
-                            + "filmes, séries, esportes e desenhos "
-                            + "(espanhol/inglês)."
+                        ? "Canais grátis com anúncios"
+                    : def[0].equals("tv_src_lgbr")
+                        ? "Seleção de canais nacionais"
                     : def[0].equals("tv_src_fast")
-                        ? "LG Channels do mundo inteiro (1286 canais). Desligado por "
-                            + "padrão; o Brasil já entra na fonte LG Channels Brasil."
-                    : "Lista pública de canais. Categorias trazem muitos canais "
-                        + "internacionais e alguns fora do ar.",
-                    new View.OnClickListener() { public void onClick(View v) {
-                        boolean cur = prefs.getBoolean(def[0], def[3].equals("1"));
-                        prefs.edit().putBoolean(def[0], !cur).apply();
-                        tvAll = null;
-                        settingsFocusTag = "set_" + def[0]; showSettings();
-                    }}));
+                        ? "LG Channels do mundo inteiro. O Brasil já entra na fonte LG Channels Brasil."
+                    : def[0].equals("tv_src_br")
+                        ? "Canais abertos e regionais"
+                    : def[0].equals("tv_src_por")
+                        ? "Canais lusófonos mundiais"
+                    : def[0].equals("tv_src_pt")
+                        ? "Canais abertos portugueses"
+                    : def[0].equals("tv_src_mais")
+                        ? "Esportes, desenhos e séries conferidos um a um"
+                    : def[0].equals("tv_src_cats")
+                        ? "Canais internacionais por categoria"
+                    : "Canais de TV do addon USA TV";
+                    LinearLayout right = col();
+                    right.setGravity(Gravity.RIGHT);
+                    right.addView(settingsPill(
+                        SettingsStyleCore.tvTypePill(def[0])));
+                    right.addView(settingsToggleRight(
+                        on ? "Ligada" : "Desligada"),
+                        lpM(-2, -2, 0, 12, 0, 0));
+                    String icon = def[0].equals("tv_src_mais") ? "star"
+                        : def[0].equals("tv_src_br")
+                            || def[0].equals("tv_src_cats") ? "language"
+                        : def[0].equals("tv_src_por") ? "chat"
+                        : "tv";
+                    View sourceRow = settingsCustomRow("set_" + def[0],
+                        icon, def[1], sub, right,
+                        new View.OnClickListener() {
+                            public void onClick(View v) {
+                                boolean cur = prefs.getBoolean(def[0],
+                                    def[3].equals("1"));
+                                prefs.edit().putBoolean(def[0], !cur)
+                                    .apply();
+                                tvAll = null;
+                                settingsFocusTag = "set_" + def[0];
+                                showSettings();
+                            }});
+                    sourceRow.setContentDescription(def[1] + ", "
+                        + SettingsStyleCore.tvTypePill(def[0]) + ", "
+                        + (on ? "ligada" : "desligada") + ". " + sub);
+                    addSettingsRow(page, sourceRow);
+                }
             }
+            settingsSection(page, "Sua lista e grade");
             addSettingsRow(page, settingsRow("Minha playlist M3U (URL)", "tv_custom_m3u", false,
                 "URL(s) de playlist M3U separadas por vírgula (vazio desativa)",
                 "Sua lista IPTV entra junto na grade e na busca de canais."));
@@ -9138,10 +13484,9 @@ public class MainActivity extends Activity {
                     + " — fica em Seus canais e no topo da busca."));
             if (hub != null) hub.addTvRows(page);
         } else if (cat == 8) {
-            page.addView(tv("Sobre", 30, TXT, true));
-            page.addView(tv(PHONE ? "Lil Hub para celular, feito para o toque."
-                : "Lil Hub para TV e projetor, feito para o controle.",
-                15, MUT, false), lpM(-1, -2, 0, 8, 0, 22));
+            settingsHeader(page, "Sobre",
+                PHONE ? "Lil Hub para celular, feito para o toque."
+                : "Lil Hub para TV e projetor, feito para o controle.");
             addSettingsRow(page, settingsInfo("Lil Hub v" + appVersionName(),
                 "Música, Lil Cine, TV ao vivo e rádio num lugar só. Sem conta, sem anúncios."));
             if (!PHONE) {
@@ -9195,13 +13540,47 @@ public class MainActivity extends Activity {
                 + "Brasil, LG Channels Brasil, Pluto TV Brasil, sua M3U e addons "
                 + "de TV; rádio pela Radio Browser."));
         } else if (cat == 11) {
-            page.addView(tv("Personalização", 30, TXT, true));
-            page.addView(tv("Skin e cor de destaque do Lil Hub inteiro. "
-                + "Vale no celular, projetor e PC pela sua conta.",
-                15, MUT, false), lpM(-1, -2, 0, 8, 0, 22));
+            settingsHeader(page, "Personalização",
+                "Skin e cor de destaque do Lil Hub inteiro. Pode ser do perfil "
+                + taste.profileName()
+                + " ou seguir a conta em todos os aparelhos.");
+            settingsSection(page, "Tema");
+            final Bloco4Core.ThemeChoice theme = themeChoice();
+            if (kidsActive())
+                addSettingsRow(page, settingsInfo(
+                    "Tema infantil em uso",
+                    "No perfil infantil as cores vivas infantis "
+                    + "mandam. O tema escolhido abaixo vale "
+                    + "quando sair do perfil infantil."));
+            addSettingsRow(page, settingsValueRow("set_theme_follow",
+                "Tema deste perfil",
+                theme.followAccount ? "Segue a conta" : "Personalizado",
+                theme.followAccount
+                    ? "Usa a skin e a cor da conta. OK para "
+                        + "personalizar só o perfil "
+                        + taste.profileName() + "."
+                    : "Skin e cor só do perfil "
+                        + taste.profileName()
+                        + ". OK para voltar a seguir a conta.",
+                new View.OnClickListener() { public void onClick(View v) {
+                    Bloco4Core.ThemeChoice c = themeChoice();
+                    if (c.followAccount) {
+                        c.followAccount = false;
+                        c.skin = prefs.getInt("set_skin", 0);
+                        c.accent = prefs.getInt("set_accent", 0);
+                    } else c.followAccount = true;
+                    saveThemeChoice(c);
+                    applySkinLive();
+                    settingsFocusTag = "set_theme_follow";
+                    showSettings();
+                }}));
+            int curSkin = theme.followAccount
+                ? prefs.getInt("set_skin", 0) : theme.skin;
+            int curAccent = theme.followAccount
+                ? prefs.getInt("set_accent", 0) : theme.accent;
             for (int i = 0; i < SKIN_NAMES.length; i++) {
                 final int idx = i;
-                boolean cur = prefs.getInt("set_skin", 0) == i;
+                boolean cur = curSkin == i;
                 addSettingsRow(page, settingsValueRow("set_skin_" + i,
                     "Skin " + SKIN_NAMES[i], cur ? "Em uso" : "Usar",
                     i == 1 ? "Preto puro, sem brilho. Economiza bateria "
@@ -9209,24 +13588,32 @@ public class MainActivity extends Activity {
                     : i == 0 ? "A de sempre: vidro fosco com brilho "
                         + "verde e violeta."
                     : i == 2 ? "Cinza grafite, discreta e limpa."
-                    : "Fundo roxo bem escuro, clima de cinema.",
+                    : i == 3 ? "Fundo roxo bem escuro, clima de cinema."
+                    : i == 4 ? "Azul bem escuro, calmo pra noite."
+                    : "Verde bem escuro, clima de mata.",
                     new View.OnClickListener() { public void onClick(View v) {
-                        prefs.edit().putInt("set_skin", idx).apply();
+                        Bloco4Core.ThemeChoice c = themeChoice();
+                        if (c.followAccount)
+                            prefs.edit().putInt("set_skin", idx).apply();
+                        else { c.skin = idx; saveThemeChoice(c); }
                         applySkinLive();
                         settingsFocusTag = "set_skin_" + idx;
                         showSettings();
                     }}));
             }
-            page.addView(tv("Cor de destaque", 21, TXT, true),
-                lpM(-1, -2, 2, 18, 0, 13));
+            settingsSection(page, "Cor de destaque");
             for (int i = 0; i < ACCENT_NAMES.length; i++) {
                 final int idx = i;
-                boolean cur = prefs.getInt("set_accent", 0) == i;
+                boolean cur = curAccent == i;
                 addSettingsRow(page, settingsValueRow("set_accent_" + i,
                     ACCENT_NAMES[i], cur ? "Em uso" : "Usar",
-                    "Botões, foco, chips e progresso nesta cor.",
+                    "Botões, chips e progresso nesta cor. "
+                    + "O anel de foco do controle continua branco.",
                     new View.OnClickListener() { public void onClick(View v) {
-                        prefs.edit().putInt("set_accent", idx).apply();
+                        Bloco4Core.ThemeChoice c = themeChoice();
+                        if (c.followAccount)
+                            prefs.edit().putInt("set_accent", idx).apply();
+                        else { c.accent = idx; saveThemeChoice(c); }
                         applySkinLive();
                         settingsFocusTag = "set_accent_" + idx;
                         showSettings();
@@ -9237,10 +13624,62 @@ public class MainActivity extends Activity {
                 "Ligado: o menu de Música muda com a cor da música "
                 + "que está tocando. Desligado: fica na skin escolhida.",
                 true));
+            addSettingsRow(page, settingsValueRow(
+                "set_home_edit", "Personalizar início",
+                "Abrir",
+                "Ordem dos blocos, mostrar/ocultar, atalhos "
+                + "fixados e restaurar padrão do perfil "
+                + taste.profileName() + ".",
+                new View.OnClickListener() {
+                public void onClick(View v) {
+                    settingsDetailOpen = false;
+                    closeOverlay();
+                    pushBack(new Runnable() {
+                        public void run() {
+                            settingsCategory = 11;
+                            settingsDetailOpen = true;
+                            settingsFocusTag = "set_home_edit";
+                            showSettings();
+                        }});
+                    renderHomeEditor(null);
+                }}));
+            addSettingsRow(page, settingsValueRow(
+                "set_history", "Histórico", "Abrir",
+                "Filmes, séries, músicas e TV ao vivo deste "
+                + "perfil, com filtro, busca e limpar.",
+                new View.OnClickListener() {
+                public void onClick(View v) {
+                    settingsDetailOpen = false;
+                    closeOverlay();
+                    pushBack(new Runnable() {
+                        public void run() {
+                            settingsCategory = 11;
+                            settingsDetailOpen = true;
+                            settingsFocusTag = "set_history";
+                            showSettings();
+                        }});
+                    renderUnifiedHistory(null);
+                }}));
+            addSettingsRow(page, settingsValueRow(
+                "set_weak_net", "Internet fraca",
+                weakNet() ? "Ligada" : "Desligada",
+                "Qualidade leve quando a fonte oferece (vídeo "
+                + "até 720p, áudio econômico), menos pré-busca "
+                + "e miniaturas menores, mais espera antes de "
+                + "trocar de fonte. Buffer e capas em paralelo "
+                + "valem ao reabrir o app. É deste aparelho.",
+                new View.OnClickListener() {
+                public void onClick(View v) {
+                    setWeakNet(!weakNet());
+                    settingsFocusTag = "set_weak_net";
+                    showSettings();
+                }}));
             addSettingsRow(page, settingsInfo("Vale em tudo",
                 "Início, Música, Lil Cine, TV ao vivo, Ajustes e "
                 + "players usam a mesma skin. O player de música "
                 + "continua tingindo pela capa da música."));
+        } else if (cat == 12) {
+            diagPanel(page);
         } else {
             if (hub != null) hub.settingsPanel(page, cat);
         }
@@ -9265,16 +13704,17 @@ public class MainActivity extends Activity {
     }
     TextView settingsAccountButton(String tag, String label, boolean primary,
             View.OnClickListener click) {
-        TextView b = tv(label, 15, primary ? Color.BLACK : TXT, true);
+        TextView b = tv(label, 15,
+            primary ? (kidsActive() ? Color.BLACK : Color.WHITE) : TXT, true);
         b.setTag(tag);
         b.setId(View.generateViewId());
         b.setGravity(Gravity.CENTER);
         b.setMaxLines(1);
         b.setEllipsize(android.text.TextUtils.TruncateAt.END);
         pad(b, 16, 16, 16, 16);
-        b.setBackground(primary ? settingsGrad(GREEN, GREEN, 40)
-            : round(0x2EFFFFFF, 40));
-        focusable(b, primary ? GREEN : CARD2, 40);
+        b.setBackground(primary ? round(setAccent(), 40)
+            : roundStroke(setChip(), 40, setBorder(), 1.5f));
+        focusable(b, primary ? setAccent() : setChip(), 40);
         b.setOnClickListener(click);
         return b;
     }
@@ -9297,7 +13737,7 @@ public class MainActivity extends Activity {
     }
     LinearLayout settingsAccountPanel(final boolean logged, String email) {
         LinearLayout panel = col();
-        panel.setBackground(settingsGrad(CARD2, BG, 26));
+        panel.setBackground(roundStroke(setCard(), 26, setBorder(), 1.5f));
         if (PHONE) pad(panel, 34, 30, 34, 32); else pad(panel, 38, 34, 38, 34);
         // Avatar do perfil ativo com selo, igual a referencia.
         FrameLayout avatarWrap = new FrameLayout(this);
@@ -9305,8 +13745,10 @@ public class MainActivity extends Activity {
         int avatarSize = PHONE ? 128 : 152;
         FrameLayout avatar = avatarView(pn, taste.profileColor(),
             taste.profileAvatar(), avatarSize, 44);
+        avatar.setTag("set_acct_avatar");
+        avatar.setId(View.generateViewId());
         focusable(avatar, GREEN, avatarSize / 2f);
-        avatar.setContentDescription("Trocar foto do perfil");
+        avatar.setContentDescription("Editar perfil");
         avatar.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) { showAvatarPicker(); }});
         FrameLayout.LayoutParams ap = new FrameLayout.LayoutParams(
@@ -9338,26 +13780,36 @@ public class MainActivity extends Activity {
         }
         // Embaixo, igual a referencia: sem conta, Criar conta e
         // Entrar; logado, Entrar com outras contas e Deslogar.
+        // Trocar/sair de conta tambem sai do perfil infantil:
+        // passa pelo PIN (kidsExitGuard libera fora dele).
         TextView primary = settingsAccountButton("set_acct_primary",
             logged ? "Trocar de conta" : "Criar conta", true,
             new View.OnClickListener() { public void onClick(View v) {
-                if (logged) {
-                    if (hub != null) hub.firebaseLogout(false, new Runnable() {
-                        public void run() {
-                            if (hub != null) hub.showLoginModal(false);
-                        }});
-                } else if (hub != null) hub.showLoginModal(true);
+                kidsExitGuard(new Runnable() { public void run() {
+                    if (logged) {
+                        if (hub != null) hub.firebaseLogout(false,
+                            new Runnable() { public void run() {
+                                if (hub != null)
+                                    hub.showLoginModal(false);
+                            }});
+                    } else if (hub != null)
+                        hub.showLoginModal(true);
+                }});
             }});
         TextView secondary = settingsAccountButton("set_acct_secondary",
             logged ? "Deslogar" : "Entrar", false,
             new View.OnClickListener() { public void onClick(View v) {
-                if (logged) {
-                    if (hub != null) hub.firebaseLogout(true, new Runnable() {
-                        public void run() {
-                            settingsFocusTag = "set_acct_primary";
-                            showSettings();
-                        }});
-                } else if (hub != null) hub.showLoginModal(false);
+                kidsExitGuard(new Runnable() { public void run() {
+                    if (logged) {
+                        if (hub != null) hub.firebaseLogout(true,
+                            new Runnable() { public void run() {
+                                settingsFocusTag =
+                                    "set_acct_primary";
+                                showSettings();
+                            }});
+                    } else if (hub != null)
+                        hub.showLoginModal(false);
+                }});
             }});
         if (PHONE) {
             LinearLayout btns = row();
@@ -9376,11 +13828,10 @@ public class MainActivity extends Activity {
         FrameLayout banner = new FrameLayout(this);
         banner.setTag("set_banner");
         banner.setId(View.generateViewId());
-        banner.setBackground(settingsGrad(BG2,
-            SKIN == 1 ? BG : orbMix(BG2, GREEN, 0.38f), 24));
+        banner.setBackground(settingsCardBg(24));
         pad(banner, 34, 18, 34, 18);
         LinearLayout texts = col();
-        texts.addView(tv("LIL HUB {dot}", 12, GREEN, true));
+        texts.addView(tv("• LIL HUB •", 12, setAccent(), true));
         TextView title = tv("Música, cinema e TV num lugar só", PHONE ? 21 : 23, TXT, true);
         title.setMaxLines(2);
         title.setEllipsize(android.text.TextUtils.TruncateAt.END);
@@ -9391,10 +13842,10 @@ public class MainActivity extends Activity {
             12, 0xFFD1D5DB, false), lpM(-1, -2, 0, 5, 0, 0));
         LinearLayout pillRow = row();
         TextView pill = tv(logged ? "Sincronizar agora" : "Entrar na minha conta",
-            13, Color.BLACK, true);
+            13, kidsActive() ? Color.BLACK : Color.WHITE, true);
         pill.setGravity(Gravity.CENTER);
         pad(pill, 26, 10, 26, 10);
-        pill.setBackground(round(GREEN, 40));
+        pill.setBackground(round(setAccent(), 40));
         pillRow.addView(pill);
         texts.addView(pillRow, lpM(-1, -2, 0, 12, 0, 0));
         banner.addView(texts, new FrameLayout.LayoutParams(-1, -2));
@@ -9408,7 +13859,7 @@ public class MainActivity extends Activity {
             dp.setMargins(0, 0, s(30), 0);
             banner.addView(deco, dp);
         }
-        focusable(banner, BG2, 24);
+        focusable(banner, setCard(), 24);
         banner.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
                 if (logged) { if (hub != null) hub.firebaseSyncNow(true); }
@@ -9424,16 +13875,16 @@ public class MainActivity extends Activity {
         // Cor do cartao misturada com o fundo da skin: mantem a
         // identidade de cada categoria sem cor forte brigando
         // com a skin nem entre cartoes (foto dele 19/12).
-        float mix = SKIN == 1 ? 0.62f : 0.42f;
-        c1 = orbMix(c1, BG, mix);
-        c2 = orbMix(c2, BG, mix + 0.12f);
+        float mix = kidsActive() ? 0.35f : 0.58f;
+        c1 = orbMix(c1, setBg(), mix);
+        c2 = orbMix(c2, setBg(), mix + 0.12f);
         card.setBackground(settingsGrad(c1, c2, 20));
         pad(card, 20, 18, 20, 18);
         // Icone em chip de vidro de tamanho fixo: antes ele
         // ocupava o card inteiro (mancha branca) e empurrava
         // nome/descricao pra fora do card.
         FrameLayout chip = new FrameLayout(this);
-        chip.setBackground(round(0x2EFFFFFF, 26));
+        chip.setBackground(round(setChip(), 26));
         chip.addView(new PlayerIcon(this, icon, TXT),
             new FrameLayout.LayoutParams(s(52), s(52), Gravity.CENTER));
         if (wide) {
@@ -9493,15 +13944,17 @@ public class MainActivity extends Activity {
         // Sem "Sua conta" aqui: a conta ja e o painel do topo
         // desta tela (e a aba Perfil). Fundos todos da skin,
         // sem preto/azul/roxo soltos.
-        int[] bottomOrder = {10, 11, 8};
-        String[] bottomIcons = {"save", "eq", "info"};
-        String[] bottomNames = {"Backup e downloads", "Personalização", "Sobre"};
+        int[] bottomOrder = {10, 11, 12, 8};
+        String[] bottomIcons = {"save", "eq", "gear", "info"};
+        String[] bottomNames = {"Backup e downloads",
+            "Personalização", "Diagnóstico", "Sobre"};
         String[] bottomDescs = {
             "Cópia e filmes offline",
             "Skin e cores",
+            "Rede, conta e caches",
             "Versão " + appVersionName()};
         int[][] bottomColors = {{CARD2, BG2}, {CARD2, BG2},
-            {CARD2, BG2}};
+            {CARD2, BG2}, {CARD2, BG2}};
         LinearLayout right = col();
         right.addView(settingsBanner(logged),
             lpM(-1, PHONE ? s(262) : s(202), 0, 0, 0, 0));
@@ -9545,8 +13998,8 @@ public class MainActivity extends Activity {
             pad(inner, 36, 14, 36, 320);
             inner.addView(settingsAccountPanel(logged, email));
             // Atalhos pessoais na area de perfil (celular):
-            // biblioteca, favoritos, playlists, comunidade e
-            // radios. Busca e Ajustes nao entram aqui porque ja
+            // biblioteca, favoritos, playlists e radios.
+            // Busca e Ajustes nao entram aqui porque ja
             // tem lugar proprio no topo e nesta mesma tela.
             inner.addView(tv("Atalhos", 21, TXT, true),
                 lpM(-1, -2, 2, 24, 0, 13));
@@ -9554,7 +14007,6 @@ public class MainActivity extends Activity {
                 {"library", "Biblioteca", "library"},
                 {"heartFill", "Favoritos", "liked"},
                 {"queue", "Minhas playlists", "playlists"},
-                {"people", "Comunidade", "community"},
                 {"radio", "R\u00e1dio mundial", "radio"},
                 {"moodHappy", "R\u00e1dio de humor", "mood"}};
             for (final String[] sc : shortcuts) {
@@ -9564,8 +14016,8 @@ public class MainActivity extends Activity {
                 LinearLayout b = row();
                 b.setGravity(Gravity.CENTER_VERTICAL);
                 FrameLayout chip = new FrameLayout(this);
-                chip.setBackground(round(0x2EFFFFFF, 18));
-                chip.addView(new PlayerIcon(this, sc[0], TXT),
+                chip.setBackground(round(setChip(), 18));
+                chip.addView(new PlayerIcon(this, sc[0], setAccent()),
                     new FrameLayout.LayoutParams(s(42), s(42),
                         Gravity.CENTER));
                 b.addView(chip, lp(s(64), s(64)));
@@ -9576,14 +14028,14 @@ public class MainActivity extends Activity {
                 ((LinearLayout.LayoutParams) lab.getLayoutParams())
                     .weight = 1;
                 pad(b, 24, 16, 24, 16);
-                b.setBackground(glass(22));
-                focusable(b, CARD, 14);
+                b.setBackground(settingsCardBg(18));
+                focusable(b, setCard(), 18);
                 b.setOnClickListener(new View.OnClickListener() {
                     public void onClick(View v) { go(sc[2]); } });
                 inner.addView(b, lpM(-1, -2, 0, 0, 0, 12));
             }
             inner.addView(right, lpM(-1, -2, 0, 8, 0, 0));
-            ScrollView scroll = new ScrollView(this);
+            ScrollView scroll = new FocusScrollView(this, !PHONE);
             scroll.setFillViewport(true);
             scroll.setClipChildren(true); scroll.setClipToPadding(true);
             scroll.addView(inner, new ViewGroup.LayoutParams(-1, -2));
@@ -9663,27 +14115,31 @@ public class MainActivity extends Activity {
         FrameLayout fr = new FrameLayout(this);
         fr.setBackgroundColor(0xB3000000);
         LinearLayout modal = col();
-        modal.setBackground(SKIN == 1 ? roundStroke(0xFF000000, 26, 0xFF262626, 2) : settingsGrad(CARD2, BG2, 26));
-        if (PHONE) pad(modal, 34, 30, 34, 30);
-        else pad(modal, 48, 36, 48, 36);
+        modal.setBackground(roundStroke(setBg(), 26, setBorder(), 1.5f));
+        if (PHONE) pad(modal, 26, 28, 26, 24);
+        else pad(modal, 48, 36, 48, 32);
         LinearLayout top = row();
         top.setGravity(Gravity.CENTER_VERTICAL);
-        top.addView(tv("LIL HUB {dot}", 13, GREEN, true));
+        TextView eyebrow = tv("• LIL HUB •", 13, setAccent(), true);
+        eyebrow.setLetterSpacing(0.12f);
+        top.addView(eyebrow);
         LinearLayout tsp = col();
         top.addView(tsp, lpM(0, 1, 0, 0, 0, 0));
         ((LinearLayout.LayoutParams) tsp.getLayoutParams()).weight = 1;
-        TextView close = tv("{close}", 20, MUT, true);
+        TextView close = tv("{close}", 20, setMut(), true);
         close.setTag("set_back");
+        close.setId(View.generateViewId());
         close.setGravity(Gravity.CENTER);
-        pad(close, 18, 10, 18, 10);
-        focusable(close, CARD2, 40);
+        pad(close, 18, 14, 18, 14);
+        close.setBackground(round(setChip(), 999));
+        focusable(close, setChip(), 999);
         close.setContentDescription("Fechar");
         close.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) { closeSettingsMenu(); } });
-        top.addView(close);
+        top.addView(close, lp(s(76), s(76)));
         modal.addView(top, lpM(-1, -2, 0, 0, 0, 18));
         final LinearLayout panel = settingsPanel(settingsCategory);
-        ScrollView scroll = new ScrollView(this);
+        ScrollView scroll = new FocusScrollView(this, !PHONE);
         scroll.setFillViewport(true);
         scroll.setClipChildren(true); scroll.setClipToPadding(true);
         scroll.setVerticalScrollBarEnabled(false);
@@ -9756,8 +14212,70 @@ public class MainActivity extends Activity {
     }
     void playQueue(List<Song> songs, int idx) { playQueue(songs, idx, MODE_RADIO); }
     void playQueue(List<Song> songs, int idx, int mode) {
-        artistOnlyRadio = "";
         if (songs == null || songs.isEmpty() || idx < 0 || idx >= songs.size()) return;
+        if (!kidsSongAllowed(songs.get(idx))) {
+            toast("Esta música não está disponível no perfil infantil.");
+            return;
+        }
+        if (kidsActive()) {
+            // Fila ordenada tambem filtrada: proxima nunca cai
+            // em faixa fora da faixa infantil.
+            List<Song> kept = new ArrayList<>();
+            int keptIdx = 0;
+            for (int i = 0; i < songs.size(); i++) {
+                if (!kidsSongAllowed(songs.get(i))) continue;
+                if (i == idx) keptIdx = kept.size();
+                kept.add(songs.get(i));
+            }
+            songs = kept; idx = keptIdx;
+            if (songs.isEmpty()) return;
+        }
+        // Escolher faixa sendo seguidor: manda fila+indice pro
+        // aparelho ativo e so espelha na tela (sem play local,
+        // sem salvar fila local, sem relacionadas daqui).
+        JSONObject rp = remotePayload();
+        try {
+            JSONArray arr = new JSONArray();
+            int from = mode == MODE_ORDERED
+                ? Math.max(0, idx - 5) : idx;
+            int to = mode == MODE_ORDERED
+                ? Math.min(songs.size(), from + 80) : idx + 1;
+            for (int i = from; i < to; i++)
+                arr.put(songs.get(i).toJson());
+            rp.put("songs", arr);
+            rp.put("index", idx - from);
+            rp.put("mode", mode);
+            rp.put("song", songs.get(idx).toJson());
+            rp.put("songId", nz(songs.get(idx).id));
+            rp.put("playing", true);
+            rp.put("positionMs", 0);
+        } catch (Exception ignored) {}
+        if (remoteCmd("playQueue", rp)) {
+            artistOnlyRadio = "";
+            queue = new ArrayList<>();
+            if (mode == MODE_ORDERED) {
+                for (Song x : songs) {
+                    Song y = queueCopy(x, x.manualQueue,
+                        x.queueReason);
+                    y.contextQueue = true;
+                    queue.add(y);
+                }
+                qIndex = idx;
+            } else {
+                queue.add(songs.get(idx)); qIndex = 0;
+            }
+            queueContextSeed = currentSong();
+            queueOrderedContext = mode == MODE_ORDERED;
+            remoteOptPlaying = true; remoteOptHasPlaying = true;
+            remoteOptPlayAt = System.currentTimeMillis();
+            musicWantPlay = true; setNowKind("music");
+            nowItem = null;
+            remoteOptSeek(0);
+            refreshPlayerBar(); refreshUpNext();
+            if (expandedOpen) showExpanded();
+            return;
+        }
+        artistOnlyRadio = "";
         if (!prefs.getBoolean("set_autoplay_radio", true)) mode = MODE_ORDERED;
         queueGen++; relatedRound = 0; fetchingRelated = false; pendingAdvance = false;
         relatedFailStreak = 0; relatedRetryAt = 0; relatedRetryScheduled = false;
@@ -9814,6 +14332,7 @@ public class MainActivity extends Activity {
         return x;
     }
     boolean relatedWanted(Song x, java.util.Set<String> seenIds, java.util.Set<String> seenTitles) {
+        if (!kidsSongAllowed(x)) return false;
         if (x == null || x.id == null || x.id.isEmpty()) return false;
         if (seenIds.contains(x.id)) return false;
         String nt = normTitle(x.title);
@@ -10582,13 +15101,40 @@ public class MainActivity extends Activity {
             }
         });
     }
+    // Gate Connect: play local com outro aparelho do mesmo
+    // perfil tocando pergunta onde ouvir (HubFeatures). Todos os
+    // caminhos de play de musica passam por aqui, togglePlay,
+    // nextSong e prevSong.
     void playCurrent() {
+        if (hub != null) {
+            hub.connectGate(new Runnable() { public void run() {
+                playCurrentInternal();
+            }}, null);
+            return;
+        }
+        playCurrentInternal();
+    }
+    void playCurrentInternal() {
         cancelFade();
         fadeTriedKey = "";
         if (player != null && sleepAtMs <= 0) player.setVolume(1f);
         final Song x = currentSong();
         android.util.Log.i("LilHub", "playCurrent idx=" + qIndex);
         if (x == null) return;
+        if (!kidsSongAllowed(x)) {
+            // Fila restaurada/remota com faixa fora da faixa:
+            // pula pra proxima permitida ou para limpo.
+            for (int i = qIndex + 1; i < queue.size(); i++) {
+                if (kidsSongAllowed(queue.get(i))) {
+                    qIndex = i; playCurrentInternal(); return;
+                }
+            }
+            musicWantPlay = false;
+            try { if (player != null) player.pause(); }
+            catch (Exception ignored) {}
+            refreshPlayerBar();
+            return;
+        }
         // Escolha manual que comecou a tocar vira o novo estilo do
         // momento; automatica nao arrasta o contexto sozinha.
         if (x.manualQueue || queueContextSeed == null)
@@ -10950,7 +15496,31 @@ public class MainActivity extends Activity {
         }
         nextSong(true);
     }
-    void nextSong(boolean auto) {
+    void nextSong(final boolean auto) {
+        if (!auto && nowKind.equals("music")) {
+            JSONObject p = remotePayload();
+            try { p.put("playing", true); } catch (Exception ignored) {}
+            if (remoteCmd("next", p)) {
+                if (qIndex + 1 < queue.size()) qIndex++;
+                remoteOptPlaying = true;
+                remoteOptHasPlaying = true;
+                remoteOptPlayAt = System.currentTimeMillis();
+                musicWantPlay = true;
+                remoteOptSeek(0);
+                refreshPlayerBar(); refreshUpNext();
+                if (expandedOpen) showExpanded();
+                return;
+            }
+        }
+        if (!auto && hub != null) {
+            hub.connectGate(new Runnable() { public void run() {
+                nextSongInternal(auto);
+            }}, null);
+            return;
+        }
+        nextSongInternal(auto);
+    }
+    void nextSongInternal(boolean auto) {
         if (!auto) cancelFade();
         if (queue.isEmpty()) return;
         if (!auto) {
@@ -11018,6 +15588,37 @@ public class MainActivity extends Activity {
         refreshPlayerBar(); refreshUpNext();
     }
     void prevSong() {
+        if (nowKind.equals("music")) {
+            JSONObject p = remotePayload();
+            try { p.put("playing", true);
+                p.put("positionMs", musicPosUi()); }
+            catch (Exception ignored) {}
+            if (remoteCmd("previous", p)) {
+                // Mesma regra local: passou de 4s, recomeca a
+                // atual; senao volta uma faixa na fila.
+                if (musicPosUi() <= 4000 && qIndex > 0) qIndex--;
+                remoteOptPlaying = true;
+                remoteOptHasPlaying = true;
+                remoteOptPlayAt = System.currentTimeMillis();
+                musicWantPlay = true;
+                remoteOptSeek(0);
+                refreshPlayerBar(); refreshUpNext();
+                if (expandedOpen) showExpanded();
+                return;
+            }
+        }
+        if (hub != null) {
+            hub.connectGate(new Runnable() { public void run() {
+                prevSongInternal();
+            }}, new Runnable() { public void run() {
+                // Escolheu ouvir aqui: anterior pausado vira play.
+                if (!musicWantPlay) togglePlay();
+            }});
+            return;
+        }
+        prevSongInternal();
+    }
+    void prevSongInternal() {
         cancelFade();
         pendingAdvance = false;
         if (player.getCurrentPosition() > 4000 || qIndex <= 0) { player.seekTo(0); return; }
@@ -11054,6 +15655,35 @@ public class MainActivity extends Activity {
             + " kind=" + nowKind);
     }
     void togglePlay() {
+        if (nowKind.equals("music") && currentSong() != null) {
+            boolean nv = !uiPlaying();
+            JSONObject p = remotePayload();
+            try { p.put("playing", nv);
+                p.put("positionMs", musicPosUi()); }
+            catch (Exception ignored) {}
+            if (remoteCmd(nv ? "play" : "pause", p)) {
+                remoteOptPlaying = nv;
+                remoteOptHasPlaying = true;
+                remoteOptPlayAt = System.currentTimeMillis();
+                musicWantPlay = nv;
+                refreshPlayerBar(); refreshExpanded();
+                if (orbPlayerOpen) updateOrbControls();
+                return;
+            }
+        }
+        // Retomar musica passa pelo gate Connect; pausar, filme
+        // e TV nunca esperam dialogo.
+        boolean resumeMusic = nowKind.equals("music")
+            && !player.isPlaying() && !musicWantPlay;
+        if (resumeMusic && hub != null) {
+            hub.connectGate(new Runnable() { public void run() {
+                togglePlayInternal();
+            }}, null);
+            return;
+        }
+        togglePlayInternal();
+    }
+    void togglePlayInternal() {
         // Pausar durante a resolucao pausa de verdade: sem isto
         // o playWhenReady ainda era false e o toggle "tocava".
         if (nowKind.equals("music") && resolving) {
@@ -11081,7 +15711,7 @@ public class MainActivity extends Activity {
     TextView barTitle, barSub, barPlay, barTime;
     SeekBar barSeek;
     ImageView barCover;
-    TextView barHeart;
+    TextView barHeart, barDevices;
     // Mini player do canto (menus fora de home/musica)
     TextView miniTitle, miniSub, miniPlay, miniHeart;
     SeekBar miniSeek;
@@ -11089,7 +15719,10 @@ public class MainActivity extends Activity {
     String miniBuiltKind = "", miniPaletteSongId = "";
     LinearLayout miniBar;
     FrameLayout miniPlayButton;
-    PlayerIcon miniPlayIcon, miniHeartIcon, miniPrevIcon, miniNextIcon;
+    PlayerIcon miniPlayIcon, miniHeartIcon, miniPrevIcon, miniNextIcon,
+        miniDevicesIcon;
+    View miniDevicesBtn;
+    int miniOrbFg = Color.WHITE;
     boolean fullPlayerScreen() {
         return screen.equals("home") || screen.equals("music");
     }
@@ -11112,7 +15745,7 @@ public class MainActivity extends Activity {
             // outras telas nao mudam.
             label = "{search}  Buscar canal"; mode = "tv";
             back = new Runnable() { public void run() { showTv(); } };
-        } else if (screen.equals("library") || screen.equals("community")
+        } else if (screen.equals("library")
                 || screen.equals("radio") || screen.equals("mood")
                 || screen.equals("playlists") || screen.equals("liked")
                 || screen.equals("recent") || screen.equals("localplaylist")
@@ -11166,6 +15799,7 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) {}
     }
     boolean lastWasPlaying = false;
+    boolean lastFollowerUiPlaying = false;
     void updateMusicService() {
         updateMusicWake();
         if (!PHONE) return;
@@ -11229,7 +15863,440 @@ public class MainActivity extends Activity {
             android.util.Log.i("LilHub", "servico de musica nao iniciou: " + e);
         }
     }
+    // ---------- Connect seguidor: controle remoto ----------
+    // Contrato do nucleo (HubFeatures): connectRemoteCommand
+    // devolve true quando este aparelho e seguidor (comando
+    // vai pro aparelho ativo, NADA toca aqui); false = lider/
+    // sem Connect, caminho local de sempre. applyingRemote =
+    // nucleo aplicando estado/comando recebido: nunca rebate.
+    long remoteOptPos = -1, remoteOptAt = 0;
+    String remoteOptSongId = "";
+    boolean remoteOptPlaying = false, remoteOptHasPlaying = false;
+    long remoteOptPlayAt = 0;
+    Boolean remoteOptInfinity = null;
+    long remoteOptInfinityAt = 0;
+    void remoteOptReset() {
+        remoteOptPos = -1; remoteOptAt = 0; remoteOptSongId = "";
+        remoteOptHasPlaying = false; remoteOptPlayAt = 0;
+        remoteOptInfinity = null; remoteOptInfinityAt = 0;
+    }
+    boolean remoteCmd(String type, JSONObject payload) {
+        if (hub == null || hub.applyingRemote) return false;
+        try {
+            return hub.connectRemoteCommand(type,
+                payload == null ? "{}" : payload.toString());
+        } catch (Throwable e) {
+            android.util.Log.e("LilHub",
+                "connectRemoteCommand falhou " + type, e);
+            // Seguidor confirmado nao cai pra audio local por
+            // erro de integracao: consome o comando.
+            try { return hub.musicFollowerFresh(); }
+            catch (Throwable ignored) { return false; }
+        }
+    }
+    JSONObject remotePayload() {
+        JSONObject o = new JSONObject();
+        try {
+            Song x = currentSong();
+            o.put("songId", x == null ? "" : nz(x.id));
+            o.put("index", qIndex);
+            o.put("shuffle", shuffle);
+            o.put("repeat", repeat);
+            o.put("at", System.currentTimeMillis());
+        } catch (Exception ignored) {}
+        return o;
+    }
+    boolean followerUi() {
+        // Seguidor comandavel (sessao de outro aparelho do
+        // mesmo perfil dentro do TTL/presenca), tocando ou
+        // pausado la: nao depende do rotulo "Tocando em ...",
+        // que apaga quando o outro pausa.
+        return nowKind.equals("music") && hub != null
+            && hub.connectIsFollowerUi();
+    }
+    // Tocando segundo a tela: seguidor nao tem audio local
+    // (adota a sessao pausado), entao o icone le o playing
+    // da sessao remota, com o otimista por cima ate o ack.
+    // Cair pro musicWantPlay local mostrava Play com o
+    // projetor tocando.
+    boolean uiPlaying() {
+        // Fonte unica do seguidor: followerPlaying do nucleo
+        // (sessao remota do mesmo perfil + otimista dele).
+        // Rotulo "Tocando em ..." e o remoteOpt local NAO
+        // mandam no icone -- eram fontes divergentes e o
+        // botao central mostrava Play com o outro tocando.
+        if (nowKind.equals("music") && hub != null) {
+            Boolean remote = hub.connectFollowerPlaying();
+            if (remote != null) return remote.booleanValue();
+        }
+        if (followerUi()) return false;
+        return player != null && (player.isPlaying()
+            || (nowKind.equals("music") && musicWantPlay
+                && player.getPlayWhenReady()));
+    }
+    // Posicao do seguidor com guarda otimista: seek recem
+    // pedido nao reverte quando um poll velho chega; poll que
+    // confirma (perto do otimista) ou guarda vencida libera.
+    long followerPos() {
+        Song x = currentSong();
+        long pos = x != null && nz(x.id).equals(queueResumeSongId)
+            ? queueResumePos : 0;
+        if (remoteOptPos >= 0 && x != null
+                && nz(x.id).equals(remoteOptSongId)) {
+            long age = System.currentTimeMillis() - remoteOptAt;
+            long opt = remoteOptPos
+                + (uiPlaying() ? Math.max(0, age) : 0);
+            if (Math.abs(pos - opt) <= 3000) {
+                remoteOptPos = -1;
+                return pos;
+            }
+            if (age < 5000) return opt;
+            remoteOptPos = -1;
+        }
+        return pos;
+    }
+    long musicPosUi() {
+        return followerUi() ? followerPos()
+            : player == null ? 0 : player.getCurrentPosition();
+    }
+    long musicDurUi() {
+        long dur = player == null ? 0 : player.getDuration();
+        if (dur <= 0 && currentSong() != null)
+            dur = currentSong().duration * 1000L;
+        return dur;
+    }
+    void remoteOptSeek(long pos) {
+        Song x = currentSong();
+        remoteOptPos = Math.max(0, pos);
+        remoteOptAt = System.currentTimeMillis();
+        remoteOptSongId = x == null ? "" : nz(x.id);
+        if (x != null) {
+            queueResumePos = remoteOptPos;
+            queueResumeSongId = nz(x.id);
+        }
+        refreshProgress();
+        refreshExpanded();
+    }
+    // Seek de musica (todas as telas): seguidor manda pro
+    // ativo e mostra otimista; lider busca no player local.
+    boolean musicSeekTo(long pos) {
+        long target = Math.max(0, pos);
+        long dur = musicDurUi();
+        if (dur > 0) target = Math.min(target, Math.max(0, dur - 500));
+        JSONObject p = remotePayload();
+        try { p.put("positionMs", target); p.put("pos", target); }
+        catch (Exception ignored) {}
+        if (remoteCmd("seek", p)) { remoteOptSeek(target); return true; }
+        if (player != null) player.seekTo(target);
+        return false;
+    }
+    boolean toggleShuffleRemote() {
+        boolean nv = !shuffle;
+        JSONObject p = remotePayload();
+        try { p.put("shuffle", nv); } catch (Exception ignored) {}
+        if (!remoteCmd("shuffle", p)) return false;
+        shuffle = nv;
+        refreshPlayerBar(); refreshUpNext();
+        if (orbPlayerOpen) updateOrbControls();
+        if (tvAppleOpen) tvRefreshToggles();
+        return true;
+    }
+    boolean cycleRepeatRemote() {
+        int nv = (repeat + 1) % 3;
+        JSONObject p = remotePayload();
+        try { p.put("repeat", nv); } catch (Exception ignored) {}
+        if (!remoteCmd("repeat", p)) return false;
+        repeat = nv;
+        refreshPlayerBar(); refreshUpNext();
+        if (orbPlayerOpen) updateOrbControls();
+        if (tvAppleOpen) tvRefreshToggles();
+        return true;
+    }
+    boolean uiInfinite() {
+        if (remoteOptInfinity != null
+                && System.currentTimeMillis()
+                    - remoteOptInfinityAt < 8000)
+            return remoteOptInfinity.booleanValue();
+        return prefs.getBoolean("set_autoplay_radio", true);
+    }
+    boolean toggleInfinityRemote() {
+        boolean nv = !uiInfinite();
+        JSONObject p = remotePayload();
+        try { p.put("enabled", nv); p.put("infinity", nv); }
+        catch (Exception ignored) {}
+        if (!remoteCmd("infinity", p)) return false;
+        remoteOptInfinity = Boolean.valueOf(nv);
+        remoteOptInfinityAt = System.currentTimeMillis();
+        if (orbPlayerOpen) updateOrbControls();
+        if (tvAppleOpen) tvRefreshToggles();
+        return true;
+    }
+    String connectFollowerLabel() {
+        return hub == null ? "" : hub.connectFollowerLabel();
+    }
+    // Painel de controle pelo celular (Bloco 4): comanda o
+    // aparelho ativo do MESMO perfil pelo Connect existente
+    // (sem schema novo, sem duplicar o Lil Controller e sem
+    // mexer em sistema do aparelho). Play/pause, faixas,
+    // volume, aleatorio/repetir, fila e busca pra tocar la.
+    // Canal de TV/filme nao entra: o Connect e de musica e
+    // trocar isso pediria schema novo (limite honesto).
+    void showRemoteControl() {
+        if (hub == null || !hub.connectCanCommandUi()) {
+            toast("Nenhum aparelho tocando neste perfil agora. "
+                + "Abra o Lil Hub no outro aparelho, na mesma "
+                + "conta e no mesmo perfil.");
+            return;
+        }
+        final String pid = profilePart();
+        final int gen = accountGen;
+        LinearLayout page = col();
+        pad(page, PHONE ? 36 : 56, 30, PHONE ? 36 : 56, 30);
+        page.addView(tv("Controlar " + hub.connectActiveDeviceName(),
+            30, TXT, true));
+        Song cur = currentSong();
+        page.addView(tv(cur == null ? "Música neste perfil"
+            : songTitle(cur) + " — " + songArtist(cur),
+            16, MUT, false), lpM(-1, -2, 0, 8, 0, 4));
+        double vol = hub.connectActiveVolume();
+        page.addView(tv(vol >= 0
+            ? "Volume lá: " + Math.round(vol) + "%"
+            : "Volume lá: use os botões abaixo",
+            14, MUT, false), lpM(-1, -2, 0, 0, 0, 20));
+        LinearLayout transport = row();
+        transport.setGravity(Gravity.CENTER_VERTICAL);
+        transport.addView(ctrlBtn("{prev} Anterior", 17, TXT,
+            new View.OnClickListener() {
+                public void onClick(View v) {
+                    if (pid.equals(profilePart())) prevSong();
+                }}), lpM(-2, -2, 0, 0, 14, 0));
+        transport.addView(ctrlBtn(
+            uiPlaying() ? "{pause} Pausar" : "{play} Tocar",
+            17, Color.BLACK, GREEN, new View.OnClickListener() {
+                public void onClick(View v) {
+                    if (!pid.equals(profilePart())) return;
+                    togglePlay();
+                    showRemoteControl();
+                }}), lpM(-2, -2, 0, 0, 14, 0));
+        transport.addView(ctrlBtn("Próxima {next}", 17, TXT,
+            new View.OnClickListener() {
+                public void onClick(View v) {
+                    if (pid.equals(profilePart())) nextSong(false);
+                }}));
+        page.addView(hRow(transport), lpM(-1, -2, 0, 0, 0, 14));
+        LinearLayout volRow = row();
+        volRow.setGravity(Gravity.CENTER_VERTICAL);
+        volRow.addView(ctrlBtn("Volume -", 17, TXT,
+            new View.OnClickListener() {
+                public void onClick(View v) {
+                    remoteVolumeStep(-1);
+                }}), lpM(-2, -2, 0, 0, 14, 0));
+        volRow.addView(ctrlBtn("Volume +", 17, TXT,
+            new View.OnClickListener() {
+                public void onClick(View v) {
+                    remoteVolumeStep(1);
+                }}), lpM(-2, -2, 0, 0, 14, 0));
+        volRow.addView(ctrlBtn("{shuffle} Aleatório"
+            + (shuffle ? " ligado" : ""), 16,
+            shuffle ? GREEN : TXT, new View.OnClickListener() {
+                public void onClick(View v) {
+                    if (pid.equals(profilePart())
+                            && toggleShuffleRemote())
+                        showRemoteControl();
+                }}), lpM(-2, -2, 0, 0, 14, 0));
+        volRow.addView(ctrlBtn("{repeat} Repetir"
+            + (repeat == 1 ? " fila" : repeat == 2
+                ? " música" : ""), 16,
+            repeat > 0 ? GREEN : TXT, new View.OnClickListener() {
+                public void onClick(View v) {
+                    if (pid.equals(profilePart())
+                            && cycleRepeatRemote())
+                        showRemoteControl();
+                }}));
+        page.addView(hRow(volRow), lpM(-1, -2, 0, 0, 0, 14));
+        LinearLayout queueRow = row();
+        queueRow.addView(ctrlBtn("{queue} Ver fila", 16, TXT,
+            new View.OnClickListener() {
+                public void onClick(View v) {
+                    if (!pid.equals(profilePart())) return;
+                    closeOverlay();
+                    showQueue();
+                }}), lpM(-2, -2, 0, 0, 14, 0));
+        queueRow.addView(ctrlBtn("{devices} Aparelhos", 16, TXT,
+            new View.OnClickListener() {
+                public void onClick(View v) {
+                    closeOverlay();
+                    openConnectDevices();
+                }}));
+        page.addView(hRow(queueRow), lpM(-1, -2, 0, 0, 0, 22));
+        page.addView(tv("Buscar e tocar lá", 20, TXT, true),
+            lpM(-1, -2, 0, 0, 0, 12));
+        final android.widget.EditText input =
+            new android.widget.EditText(this);
+        input.setHint(Bloco3Core.searchPlaceholder("music"));
+        input.setSingleLine(true);
+        input.setTextColor(TXT);
+        input.setHintTextColor(MUT);
+        input.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX,
+            17 * S * 1.9f);
+        input.setBackground(glass(40));
+        pad(input, 28, 15, 28, 15);
+        input.setImeOptions(
+            android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
+        page.addView(input, lpM(-1, -2, 0, 0, 0, 14));
+        final LinearLayout results = col();
+        page.addView(results);
+        final Runnable[] doSearch = new Runnable[1];
+        doSearch[0] = new Runnable() { public void run() {
+            final String q = input.getText().toString().trim();
+            if (q.isEmpty()) return;
+            results.removeAllViews();
+            results.addView(loadingRow("Buscando…"));
+            searchSongs(q, 12, new Cb<List<Song>>() {
+                public void ok(List<Song> songs) {
+                    if (gen != accountGen
+                            || !pid.equals(profilePart())) return;
+                    results.removeAllViews();
+                    if (songs == null || songs.isEmpty()) {
+                        results.addView(loadingRow(kidsActive()
+                            ? "Nenhuma música infantil com esse nome."
+                            : "Nenhuma música com esse nome."));
+                        return;
+                    }
+                    final List<Song> found =
+                        kidsSongFilter(songs);
+                    for (int i = 0; i < found.size(); i++) {
+                        final Song x = found.get(i);
+                        final int idx = i;
+                        LinearLayout r = row();
+                        r.setGravity(Gravity.CENTER_VERTICAL);
+                        pad(r, 20, 14, 20, 14);
+                        focusable(r, CARD, 14);
+                        ImageView iv = new ImageView(MainActivity.this);
+                        iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                        iv.setBackground(round(CARD2, 8));
+                        r.addView(iv, lp(s(72), s(72)));
+                        loadImg(iv, x.image, s(120));
+                        LinearLayout t = col();
+                        TextView tt = tv(songTitle(x), 16, TXT, true);
+                        tt.setMaxLines(1);
+                        tt.setEllipsize(
+                            android.text.TextUtils.TruncateAt.END);
+                        t.addView(tt);
+                        t.addView(tv(songArtist(x), 13, MUT, false),
+                            lpM(-1, -2, 0, 4, 0, 0));
+                        r.addView(t, lpM(0, -2, 16, 0, 0, 0));
+                        ((LinearLayout.LayoutParams)
+                            t.getLayoutParams()).weight = 1;
+                        r.setContentDescription("Tocar "
+                            + songTitle(x) + " de " + songArtist(x)
+                            + " no outro aparelho");
+                        r.setOnClickListener(
+                            new View.OnClickListener() {
+                                public void onClick(View v) {
+                                    if (!pid.equals(profilePart()))
+                                        return;
+                                    if (!kidsSongAllowed(x)) {
+                                        toast("Esta música não está "
+                                            + "disponível no perfil "
+                                            + "infantil.");
+                                        return;
+                                    }
+                                    closeOverlay();
+                                    // Seguidor: playQueue manda
+                                    // pro ativo e espelha aqui.
+                                    playQueueFromList(found, idx,
+                                        MODE_ORDERED);
+                                }});
+                        results.addView(r, lpM(-1, -2, 0, 0, 0, 10));
+                    }
+                }});
+        }};
+        input.setOnEditorActionListener(
+            new android.widget.TextView.OnEditorActionListener() {
+                public boolean onEditorAction(
+                        android.widget.TextView v, int actionId,
+                        android.view.KeyEvent event) {
+                    doSearch[0].run();
+                    return true;
+                }});
+        TextView searchBtn = tv("{search} Buscar", 16,
+            Color.BLACK, true);
+        pad(searchBtn, 26, 13, 26, 13);
+        focusable(searchBtn, GREEN, 40);
+        searchBtn.setLayoutParams(lpM(-2, -2, 0, 0, 0, 18));
+        searchBtn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { doSearch[0].run(); }});
+        page.addView(searchBtn);
+        TextView close = tv("Fechar controle", 16, TXT, true);
+        close.setGravity(Gravity.CENTER);
+        pad(close, 24, 18, 24, 18);
+        focusable(close, CARD, 16);
+        close.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { closeOverlay(); }});
+        page.addView(close, lpM(-1, -2, 0, 10, 0, 0));
+        ScrollView sv = new ScrollView(this);
+        sv.setBackgroundColor(BG);
+        sv.addView(page);
+        overlayKind = "remoteControl";
+        showOverlay(sv);
+        if (!PHONE) {
+            View first = firstFocusable(page);
+            if (first != null) first.requestFocus();
+        }
+    }
+    void remoteVolumeStep(int dir) {
+        JSONObject p = remotePayload();
+        try {
+            p.put("delta", Bloco4Core.volumeStepPoints(dir));
+            p.put("deltaScale", 100);
+        } catch (Exception ignored) {}
+        if (remoteCmd("volume", p))
+            toast("Volume " + (dir > 0 ? "+" : "-") + " em "
+                + hub.connectActiveDeviceName());
+    }
+    void openConnectDevices() {
+        // TV tela cheia: ao fechar o seletor/reconstruir, o
+        // foco volta pro botao de aparelhos (papel devices).
+        if (!PHONE && expandedOpen && tvAppleOpen)
+            pendingExpFocusRole = "devices";
+        if (hub != null) hub.connectShowDevices();
+    }
+    // Estado ativo-seguidor dos botoes de aparelhos fora do
+    // Orb/TV tela cheia (que tem refresh proprio): barra TV,
+    // mini TV/celular e mini Orb seguem a mesma familia
+    // (verde = tocando em outro aparelho).
+    void refreshDevicesButtons() {
+        boolean active = followerUi();
+        if (barDevices != null) {
+            barDevices.setTextColor(active ? GREEN : TXT);
+            barDevices.setContentDescription(active
+                ? "Aparelhos, tocando em outro aparelho"
+                : "Aparelhos");
+        }
+        if (miniDevicesBtn instanceof TextView) {
+            ((TextView) miniDevicesBtn).setTextColor(
+                active ? GREEN : MUT);
+            miniDevicesBtn.setContentDescription(active
+                ? "Aparelhos, tocando em outro aparelho"
+                : "Aparelhos");
+        }
+        if (miniDevicesIcon != null)
+            miniDevicesIcon.setColor(active ? GREEN : miniOrbFg);
+    }
     void refreshPlayerBar() {
+        if (kidsActive() && nowKind.equals("music")
+                && currentSong() != null
+                && !kidsSongAllowed(currentSong())) {
+            // Herdada/restaurada/remota fora da faixa: some do
+            // mini-player e nao toca.
+            musicWantPlay = false;
+            try { if (player != null) player.pause(); }
+            catch (Exception ignored) {}
+            queue = kidsSongFilter(queue);
+            qIndex = queue.isEmpty() ? -1 : 0;
+            if (queue.isEmpty()) setNowKind("");
+        }
         updateMusicService();
         // Segundo plano no celular: servico/notificacao atualizados
         // acima; redesenhar a interface invisivel so gasta CPU.
@@ -11278,34 +16345,50 @@ public class MainActivity extends Activity {
                 : "Tocando agora" + (nx != null ? " \u00b7 a seguir: " + songTitle(nx) + " \u2014 " + songArtist(nx) : "");
             img = x.image; }
         else if (nowItem != null) { title = nz(nowItem.title); sub = nz(nowItem.sub); img = nz(nowItem.image); }
+        String follower = nowKind.equals("music") && hub != null
+            ? hub.connectFollowerStatusLabel() : "";
+        if (!follower.isEmpty()) sub = follower;
         if (barTitle != null) {
-            barTitle.setText(title); barSub.setText(sub);
+            setTextIfChanged(barTitle, title);
+            setTextIfChanged(barSub, sub);
             if (barHeart != null && x != null) {
-                barHeart.setText(isLiked(x) ? "{heartFill}" : "{heart}");
-                barHeart.setTextColor(isLiked(x) ? GREEN : MUT);
+                setTextIfChanged(barHeart,
+                    isLiked(x) ? "{heartFill}" : "{heart}");
+                int hc = isLiked(x) ? GREEN : MUT;
+                if (barHeart.getCurrentTextColor() != hc)
+                    barHeart.setTextColor(hc);
             }
             loadImg(barCover, img, s(72));
-            barPlay.setText(resolving ? "\u2026" : (player.isPlaying() ? "{pause}" : "{play}"));
+            setTextIfChanged(barPlay, resolving && !followerUi()
+                ? "\u2026" : (uiPlaying() ? "{pause}" : "{play}"));
         }
         if (miniTitle != null) {
-            miniTitle.setText(title);
-            miniSub.setText(x != null ? songArtist(x)
+            setTextIfChanged(miniTitle, title);
+            setTextIfChanged(miniSub, !follower.isEmpty() ? follower
+                : x != null ? songArtist(x)
                 : nowKind.equals("tv") ? "TV ao vivo" : sub);
             if (miniHeart != null) {
-                miniHeart.setVisibility(x != null ? View.VISIBLE : View.GONE);
+                int hv = x != null ? View.VISIBLE : View.GONE;
+                if (miniHeart.getVisibility() != hv)
+                    miniHeart.setVisibility(hv);
                 if (x != null) {
-                    miniHeart.setText(isLiked(x) ? "{heartFill}" : "{heart}");
-                    miniHeart.setTextColor(isLiked(x) ? GREEN : MUT);
+                    setTextIfChanged(miniHeart,
+                        isLiked(x) ? "{heartFill}" : "{heart}");
+                    int hc = isLiked(x) ? GREEN : MUT;
+                    if (miniHeart.getCurrentTextColor() != hc)
+                        miniHeart.setTextColor(hc);
                 }
             }
             if (miniHeartIcon != null && x != null)
                 miniHeartIcon.setKind(isLiked(x) ? "heartFill" : "heart");
             loadImg(miniCover, img, PHONE && nowKind.equals("music") ? s(256) : s(52));
-            miniPlay.setText(resolving ? "\u2026" : (player.isPlaying() ? "{pause}" : "{play}"));
+            setTextIfChanged(miniPlay, resolving && !followerUi()
+                ? "\u2026" : (uiPlaying() ? "{pause}" : "{play}"));
             if (miniPlayIcon != null)
-                miniPlayIcon.setKind(player.isPlaying() ? "pause" : "play");
+                miniPlayIcon.setKind(uiPlaying() ? "pause" : "play");
             if (PHONE && x != null) updateOrbMiniPalette(x);
         }
+        refreshDevicesButtons();
         refreshProgress();
     }
     View miniBtn(String label, float size, int color, int bg, View.OnClickListener click) {
@@ -11362,10 +16445,12 @@ public class MainActivity extends Activity {
         miniBar.setBackground(orbGlassBg(tint, 38));
         if (miniTitle != null) miniTitle.setTextColor(fg);
         if (miniSub != null) miniSub.setTextColor(muted);
+        miniOrbFg = fg;
         PlayerIcon[] icons = {miniPrevIcon, miniPlayIcon, miniNextIcon,
             miniHeartIcon};
         for (PlayerIcon icon : icons)
             if (icon != null) icon.setColor(fg);
+        refreshDevicesButtons();
         if (miniPlayButton != null)
             miniPlayButton.setBackground(orbGlassBg(
                 orbMix(tint, fg, light ? 0.13f : 0.20f), 30));
@@ -11400,6 +16485,15 @@ public class MainActivity extends Activity {
         t.addView(miniTitle); t.addView(miniSub);
         r.addView(t, lpM(0, -2, 18, 0, 8, 0));
         ((LinearLayout.LayoutParams) t.getLayoutParams()).weight = 1;
+        miniOrbFg = fg;
+        FrameLayout devicesBtn = orbIconButton("devices", 42,
+            "Aparelhos", new Runnable() { public void run() {
+                openConnectDevices();
+            }});
+        miniDevicesIcon = (PlayerIcon) devicesBtn.getTag();
+        miniDevicesIcon.setColor(
+            connectFollowerLabel().isEmpty() ? fg : GREEN);
+        r.addView(devicesBtn, lp(s(62), s(72)));
         FrameLayout heartBtn = orbIconButton("heart", 42, "Curtir",
             new Runnable() { public void run() {
                 Song c = currentSong();
@@ -11420,7 +16514,7 @@ public class MainActivity extends Activity {
             orbMix(tint, fg, light ? 0.13f : 0.20f), 30));
         miniPlayButton.setContentDescription("Tocar ou pausar");
         miniPlayIcon = new PlayerIcon(this,
-            player.isPlaying() ? "pause" : "play", fg);
+            uiPlaying() ? "pause" : "play", fg);
         miniPlayButton.addView(miniPlayIcon,
             new FrameLayout.LayoutParams(s(52), s(52), Gravity.CENTER));
         miniPlay = tv("", 1, fg, false);
@@ -11473,7 +16567,11 @@ public class MainActivity extends Activity {
         LinearLayout bar = col();
         bar.setBackground(PHONE ? glassDark(36)
             : roundStroke(0xF2161616, 40, CARD2, 2));
-        pad(bar, 18, 10, 18, 14);
+        // Respiro vertical menor na casca pra caber o
+        // respiro interno do bloco titulo/subtitulo sem
+        // estourar a altura do canto (122) e cortar
+        // descendentes (g/p) embaixo.
+        pad(bar, 18, 6, 18, 8);
         bar.setClipChildren(false); bar.setClipToPadding(false);
         LinearLayout r = row();
         r.setGravity(Gravity.CENTER_VERTICAL);
@@ -11485,13 +16583,22 @@ public class MainActivity extends Activity {
         LinearLayout t = col();
         miniTitle = tv("", 15, TXT, true);
         miniTitle.setMaxLines(1); miniTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        miniTitle.setIncludeFontPadding(true);
         miniSub = tv("", 12, MUT, false);
         miniSub.setMaxLines(1); miniSub.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        miniSub.setIncludeFontPadding(true);
         t.addView(miniTitle); t.addView(miniSub);
+        // Respiro interno do bloco focavel: o anel do
+        // seletor (inset 1 + traco 6) nao come a primeira
+        // letra nem encosta nos descendentes embaixo.
+        // focusable() so garantia respiro minimo em
+        // TextView; este bloco e LinearLayout, sem padding.
+        pad(t, 14, 7, 14, 13);
+        miniSub.setPadding(0, 0, 0, s(2));
         focusable(t, 0x00000000, 12);
         t.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) { openNowPlaying(); } });
-        r.addView(t, lpM(0, -2, 12, 0, 4, 0));
+        r.addView(t, lpM(0, -2, 6, 0, 2, 0));
         ((LinearLayout.LayoutParams) t.getLayoutParams()).weight = 1;
         r.addView(miniBtn("{prev}", 18, TXT, 0x00000000, new View.OnClickListener() {
             public void onClick(View v) {
@@ -11500,17 +16607,23 @@ public class MainActivity extends Activity {
             }}));
         miniPlay = (TextView) miniBtn("{play}", 20, TXT, GREEN, new View.OnClickListener() {
             public void onClick(View v) { togglePlay(); } });
-        r.addView(miniPlay, lp(s(58), s(58)));
+        r.addView(miniPlay, lpM(s(58), s(58), 4, 0, 0, 0));
         r.addView(miniBtn("{next}", 18, TXT, 0x00000000, new View.OnClickListener() {
             public void onClick(View v) {
                 if (nowKind.equals("music")) nextSong(false); else if (nowKind.equals("tv")) tvZap(1);
                 else if (nowKind.equals("cine")) cineSeekTo(cineEffectivePos() + 10000);
-            }}));
+            }}), lpM(-2, -2, 4, 0, 0, 0));
         miniHeart = (TextView) miniBtn("{heart}", 19, MUT, 0x00000000,
             new View.OnClickListener() {
             public void onClick(View v) { Song c = currentSong(); if (c != null) toggleLike(c); }
         });
-        r.addView(miniHeart);
+        r.addView(miniHeart, lpM(-2, -2, 4, 0, 0, 0));
+        miniDevicesBtn = miniBtn("{devices}", 19, MUT, 0x00000000,
+            new View.OnClickListener() {
+            public void onClick(View v) { openConnectDevices(); }
+        });
+        miniDevicesBtn.setContentDescription("Aparelhos");
+        r.addView(miniDevicesBtn, lpM(-2, -2, 4, 0, 0, 0));
         bar.addView(r);
         if (PHONE) {
             // Toque no mini player (fora dos botoes) abre a tela cheia.
@@ -11532,7 +16645,7 @@ public class MainActivity extends Activity {
         miniSeek.setThumbOffset(s(9));
         miniSeek.setPadding(s(12), 0, s(12), 0);
         miniSeek.setSplitTrack(false);
-        bar.addView(miniSeek, lpM(-1, s(32), 2, 4, 2, 2));
+        bar.addView(miniSeek, lpM(-1, s(28), 2, 2, 2, 0));
         host.removeAllViews();
         FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(-1, -1);
         if (PHONE) blp.setMargins(s(20), s(8), s(20), s(8));
@@ -11541,16 +16654,23 @@ public class MainActivity extends Activity {
     void refreshProgress() {
         long dur = nowKind.equals("cine") ? cineEffectiveDur() : player.getDuration();
         long pos = nowKind.equals("cine") ? cineEffectivePos() : player.getCurrentPosition();
-        if (barSeek != null && dur > 0) {
-            barSeek.setMax((int) (dur / 1000)); barSeek.setProgress((int) (pos / 1000));
+        // Seguidor Connect: o player local esta parado, mas a
+        // barra acompanha a sessao (com guarda otimista).
+        if (followerUi()) {
+            pos = followerPos();
+            if (dur <= 0) dur = musicDurUi();
         }
-        if (miniSeek != null && dur > 0) {
-            miniSeek.setMax((int) (dur / 1000)); miniSeek.setProgress((int) (pos / 1000));
-            if (miniSeek instanceof OrbSeekBar)
-                ((OrbSeekBar) miniSeek).setPlaying(player.isPlaying());
+        if (dur > 0) {
+            setSeekIfChanged(barSeek, (int) (dur / 1000),
+                (int) (pos / 1000));
+            setSeekIfChanged(miniSeek, (int) (dur / 1000),
+                (int) (pos / 1000));
         }
-        if (barTime != null)
-            barTime.setText(nowKind.equals("tv") ? "AO VIVO" : fmtTime(pos) + " / " + fmtTime(Math.max(dur, 0)));
+        if (miniSeek instanceof OrbSeekBar)
+            ((OrbSeekBar) miniSeek).setPlaying(uiPlaying());
+        setTextIfChanged(barTime, nowKind.equals("tv")
+            ? "AO VIVO"
+            : fmtTime(pos) + " / " + fmtTime(Math.max(dur, 0)));
     }
     View ctrlBtn(String label, float size, int color, View.OnClickListener click) {
         return ctrlBtn(label, size, color, 0x00000000, click);
@@ -11567,7 +16687,10 @@ public class MainActivity extends Activity {
         LinearLayout bar = row();
         bar.setBackground(roundStroke(0xF2161616, 44, CARD2, 2));
         bar.setGravity(Gravity.CENTER_VERTICAL);
-        pad(bar, 30, 12, 30, 12);
+        // Altura com folga pro respiro interno do titulo/
+        // subtitulo + inset do anel: a linha de baixo
+        // (Tocando agora/a seguir) nao corta no seletor.
+        pad(bar, 30, 10, 30, 12);
         barCover = new ImageView(this);
         barCover.setScaleType(ImageView.ScaleType.CENTER_CROP);
         barCover.setBackground(round(CARD2, 8));
@@ -11575,35 +16698,44 @@ public class MainActivity extends Activity {
         LinearLayout t = col();
         barTitle = tv("", 17, TXT, true);
         barTitle.setMaxLines(1); barTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        barTitle.setIncludeFontPadding(true);
         barSub = tv("", 13, MUT, false);
         barSub.setMaxLines(1); barSub.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        barSub.setIncludeFontPadding(true);
         t.addView(barTitle); t.addView(barSub);
+        // Respiro interno (padding + inset do anel de foco):
+        // sem ele o seletor comia a primeira letra do
+        // titulo (o "U") e cortava descendentes do
+        // subtitulo. Largura cresce junto pra nao perder
+        // texto util (a barra de progresso absorve).
+        pad(t, 16, 10, 16, 16);
+        barSub.setPadding(0, 0, 0, s(3));
         focusable(t, 0x00000000, 12);
         t.setOnClickListener(new View.OnClickListener() { public void onClick(View v) {
             if (nowKind.equals("music")) showExpanded();
             else if (nowKind.equals("tv")) showTvPlayer();
             else if (nowKind.equals("cine")) showJamPlayer();
         }});
-        bar.addView(t, lpM(s(400), -2, 16, 0, 6, 0));
+        bar.addView(t, lpM(s(432), -2, 8, 0, 2, 0));
         bar.addView(ctrlBtn("{prev}", 22, TXT, new View.OnClickListener() { public void onClick(View v) {
             if (nowKind.equals("music")) prevSong(); else if (nowKind.equals("tv")) tvZap(-1);
             else if (nowKind.equals("cine")) cineSeekTo(cineEffectivePos() - 10000);
         }}));
         barPlay = (TextView) ctrlBtn("{play}", 26, TXT, GREEN, new View.OnClickListener() { public void onClick(View v) { togglePlay(); } });
-        bar.addView(barPlay, lp(s(76), s(76)));
+        bar.addView(barPlay, lpM(s(76), s(76), 6, 0, 0, 0));
         bar.addView(ctrlBtn("{next}", 22, TXT, new View.OnClickListener() { public void onClick(View v) {
             if (nowKind.equals("music")) nextSong(false); else if (nowKind.equals("tv")) tvZap(1);
             else if (nowKind.equals("cine")) cineSeekTo(cineEffectivePos() + 10000);
-        }}));
+        }}), lpM(-2, -2, 6, 0, 0, 0));
         barHeart = (TextView) ctrlBtn("{heart}", 24, MUT, new View.OnClickListener() {
             public void onClick(View v) { Song c = currentSong(); if (c != null) toggleLike(c); }
         });
-        bar.addView(barHeart);
+        bar.addView(barHeart, lpM(-2, -2, 6, 0, 0, 0));
         barSeek = new SeekBar(this);
         barSeek.setFocusable(false); // visual na barra; seek no expandido
         barSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             public void onProgressChanged(SeekBar sb, int p, boolean user) {
-                if (user && nowKind.equals("music")) player.seekTo(p * 1000L);
+                if (user && nowKind.equals("music")) musicSeekTo(p * 1000L);
             }
             public void onStartTrackingTouch(SeekBar sb) {}
             public void onStopTrackingTouch(SeekBar sb) {}
@@ -11612,14 +16744,26 @@ public class MainActivity extends Activity {
         ((LinearLayout.LayoutParams) barSeek.getLayoutParams()).weight = 1;
         barTime = tv("", 13, MUT, false);
         bar.addView(barTime);
-        bar.addView(ctrlBtn("{queue} Fila", 17, TXT, new View.OnClickListener() { public void onClick(View v) {
+        barDevices = (TextView) ctrlBtn("{devices} Aparelhos", 17, TXT, new View.OnClickListener() { public void onClick(View v) {
+            openConnectDevices();
+        }});
+        barDevices.setContentDescription("Aparelhos");
+        // Espaco real icone-texto (alem da margem entre
+        // botoes): icone grudado no rotulo nao se le de longe.
+        ((IconTextView) barDevices).setIconGapExtra(0.42f);
+        bar.addView(barDevices, lpM(-2, -2, 14, 0, 0, 0));
+        View barQueueBtn = ctrlBtn("{queue} Fila", 17, TXT, new View.OnClickListener() { public void onClick(View v) {
             if (nowKind.equals("music")) showQueue();
-        }}));
-        bar.addView(ctrlBtn("{fullscreen} Abrir", 17, TXT, new View.OnClickListener() { public void onClick(View v) {
+        }});
+        ((IconTextView) barQueueBtn).setIconGapExtra(0.42f);
+        bar.addView(barQueueBtn, lpM(-2, -2, 8, 0, 0, 0));
+        View barOpenBtn = ctrlBtn("{fullscreen} Abrir", 17, TXT, new View.OnClickListener() { public void onClick(View v) {
             if (nowKind.equals("music")) showExpanded();
             else if (nowKind.equals("tv")) showTvPlayer();
             else if (nowKind.equals("cine")) showJamPlayer();
-        }}));
+        }});
+        ((IconTextView) barOpenBtn).setIconGapExtra(0.42f);
+        bar.addView(barOpenBtn, lpM(-2, -2, 8, 0, 0, 0));
         playerBarHost.removeAllViews();
         FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(-1, -1);
         blp.setMargins(s(48), s(6), s(48), s(6));
@@ -11776,6 +16920,9 @@ public class MainActivity extends Activity {
         } catch (Exception e) { return false; }
     }
     TextView clipIconView(final Song x) {
+        return clipIconView(x, false);
+    }
+    TextView clipIconView(final Song x, boolean deferDetect) {
         TextView badge = tv("{film}", 12, TXT, true);
         badge.setBackground(round(0xCC12351F, 20));
         pad(badge, 8, 3, 8, 3);
@@ -11791,7 +16938,7 @@ public class MainActivity extends Activity {
                 clipIconViews.put(x.id, list);
             }
             list.add(new java.lang.ref.WeakReference<TextView>(badge));
-            if (!has) enqueueClipDetect(x, false);
+            if (!has && !deferDetect) enqueueClipDetect(x, false);
         }
         return badge;
     }
@@ -11822,6 +16969,9 @@ public class MainActivity extends Activity {
         detectClip(x, priority, null);
     }
     void detectClip(final Song x, boolean priority, Cb<Boolean> waiter) {
+        // Internet fraca: deteccao em segundo plano espera;
+        // a musica atual (priority) continua detectando.
+        if (weakNet() && !priority && waiter == null) return;
         if (x == null || x.id == null || x.id.isEmpty()
                 || songTitle(x).isEmpty()) {
             if (waiter != null) waiter.ok(false);
@@ -11946,11 +17096,22 @@ public class MainActivity extends Activity {
             }}, 8000);
             return;
         }
-        // Paralelo (4 por vez): uma busca por vez com pausa fazia o
-        // icone demorar dezenas de segundos numa tela cheia de
-        // musicas. Resultado continua guardado (memoria + prefs) e
-        // a busca em si usa o cache de busca em disco.
-        while (clipDetectRunning < 4 && !clipDetectQueue.isEmpty()) {
+        // TV/projetor fraco: deteccao espera a navegacao
+        // parar (cada deteccao = 2 buscas de rede competindo
+        // com o D-pad) e roda 1 por vez; celular mantem 4.
+        if (!PHONE && !clipDetectQueue.isEmpty()
+                && System.currentTimeMillis() - lastNavAt < 2500) {
+            if (!clipDetectRetryQueued) {
+                clipDetectRetryQueued = true;
+                ui.postDelayed(new Runnable() { public void run() {
+                    clipDetectRetryQueued = false;
+                    processClipDetectQueue();
+                }}, 2600);
+            }
+            return;
+        }
+        while (clipDetectRunning < (PHONE ? 4 : 1)
+                && !clipDetectQueue.isEmpty()) {
             final Song x = clipDetectQueue.pollFirst();
             clipDetectQueued.remove(x.id);
             if (knownClipVideoId(x) != null) {
@@ -12116,7 +17277,8 @@ public class MainActivity extends Activity {
             return out;
         Song cur = currentSong();
         if (cur != null && cur.id != null) out.add(cur);
-        int n = meteredNet() ? 1 : 3;
+        int n = Bloco2Core.weakPreloadCount(
+            meteredNet() ? 1 : 3, weakNet());
         for (int i = qIndex + 1; i < queue.size() && out.size() <= n; i++) {
             Song x = queue.get(i);
             if (x != null && x.id != null && !out.contains(x)) out.add(x);
@@ -12383,8 +17545,8 @@ public class MainActivity extends Activity {
     // fonte nao tiver, cai pra mais perto e o selo mostra a
     // qualidade real tocando.
     int clipQualityPref() {
-        return Math.max(0, Math.min(5,
-            prefs.getInt("set_clip_quality", 0)));
+        return Bloco2Core.weakClipPref(Math.max(0, Math.min(5,
+            prefs.getInt("set_clip_quality", 0))), weakNet());
     }
     String clipQualityLabel() {
         ClipSrc src = clipVideoId == null ? null
@@ -12404,10 +17566,7 @@ public class MainActivity extends Activity {
     }
     void clipSeekBy(long deltaMs) {
         if (player == null) return;
-        long dur = player.getDuration();
-        long pos = Math.max(0, player.getCurrentPosition() + deltaMs);
-        if (dur > 0) pos = Math.min(pos, Math.max(0, dur - 500));
-        player.seekTo(pos);
+        musicSeekTo(musicPosUi() + deltaMs);
         refreshExpanded();
     }
     View clipChromeHead, clipChromeBottom;
@@ -13119,13 +18278,18 @@ public class MainActivity extends Activity {
         LinearLayout closeRow = row(); closeRow.setGravity(Gravity.RIGHT);
         closeRow.addView(close);
         modal.addView(closeRow, lpM(-1, -2, 0, 22, 0, 0));
-        ScrollView sv = new ScrollView(this);
+        ScrollView sv = new FocusScrollView(this, !PHONE);
         sv.addView(modal, new ViewGroup.LayoutParams(-1, -2));
         FrameLayout.LayoutParams mp = new FrameLayout.LayoutParams(
             PHONE ? -1 : s(1040), -2);
         mp.gravity = Gravity.CENTER;
         if (PHONE) mp.setMargins(s(28), s(28), s(28), s(28));
         fr.addView(sv, mp);
+        // Painel consome o toque fora do modal (nao fecha nem
+        // vaza pra tela de tras; voltar e pelo botao/Voltar).
+        fr.setClickable(true);
+        fr.setFocusable(false);
+        modal.setClickable(true);
         overlayKind = "sound";
         showOverlay(fr);
     }
@@ -13156,9 +18320,10 @@ public class MainActivity extends Activity {
     }
     void refreshSleepBtn() {
         if (expSleepLabel != null) {
-            expSleepLabel.setText(sleepLabelText());
+            setTextIfChanged(expSleepLabel, sleepLabelText());
             int c = (sleepAtMs > 0 || sleepEndOfTrack) ? GREEN : TXT;
-            expSleepLabel.setTextColor(c);
+            if (expSleepLabel.getCurrentTextColor() != c)
+                expSleepLabel.setTextColor(c);
             if (expSleepIcon != null) expSleepIcon.setColor(c);
         }
     }
@@ -13224,7 +18389,7 @@ public class MainActivity extends Activity {
         sleepCloseRow.setGravity(Gravity.RIGHT);
         sleepCloseRow.addView(sleepClose);
         modal.addView(sleepCloseRow, lpM(-1, -2, 0, 18, 0, 0));
-        ScrollView sv = new ScrollView(this);
+        ScrollView sv = new FocusScrollView(this, !PHONE);
         sv.addView(modal, new ViewGroup.LayoutParams(-1, -2));
         FrameLayout.LayoutParams mp = new FrameLayout.LayoutParams(
             PHONE ? -1 : s(760), -2);
@@ -13510,6 +18675,10 @@ public class MainActivity extends Activity {
     // Recriado no nosso codigo, com as nossas fontes e funcoes:
     // nada de codigo, conta, backend ou cobranca do Orb.
     boolean orbPlayerOpen = false;
+    // Aba de onde o Orb expandido abriu (celular): fechar
+    // volta pra ela, sem acoes internas navegarem a tela de
+    // tras. Capturada na 1a abertura, limpa ao fechar.
+    String orbOriginScreen = "";
     // Tela cheia do clipe no celular: video na tela inteira,
     // controles sobrepostos que somem; tocar no video traz de
     // volta (botao invisivel nao recebe toque: GONE).
@@ -13541,9 +18710,11 @@ public class MainActivity extends Activity {
     LinearLayout orbSegmentBar;
     PlayerIcon orbPlayIcon, orbHeartIcon, orbDotsIcon, orbPrevIcon,
         orbNextIcon, orbLyricIcon, orbChevronIcon, orbWaveIcon,
-        orbShuffleIcon, orbRepeatIcon, orbInfinityIcon, orbQueueIcon;
-    TextView orbQuality, orbRepeatBadge;
+        orbShuffleIcon, orbRepeatIcon, orbInfinityIcon, orbQueueIcon,
+        orbDevicesIcon;
+    TextView orbQuality, orbRepeatBadge, orbConnectLabel;
     final List<View> orbSegmentButtons = new ArrayList<>();
+    String orbSegmentSig = "";
     final List<TextView> orbSegmentDots = new ArrayList<>();
     int orbBaseColor = 0xFF241B18, orbFg = Color.WHITE,
         orbMuted = 0xB3FFFFFF, orbSurface = 0x33FFFFFF,
@@ -13621,6 +18792,10 @@ public class MainActivity extends Activity {
     }
 
     void showOrbExpanded(final Song x) {
+        // Origem so na 1a abertura: reconstruir (troca de
+        // faixa, voltar de folha/painel) mantem a aba original.
+        orbOriginScreen = PlayerGuardCore.captureOrigin(
+            orbOriginScreen, screen, orbPlayerOpen);
         expandedOpen = true;
         orbPlayerOpen = true;
         orbSheet = null; orbSheetKind = "";
@@ -13649,6 +18824,14 @@ public class MainActivity extends Activity {
         expandedRoot = fr;
         fr.setClipChildren(true); fr.setClipToPadding(true);
         fr.setBackgroundColor(orbBaseColor);
+        // Raiz do player consome todo toque que os controles
+        // nao pegarem (titulo, tempos, mola, respiros da barra
+        // segmentada, faixa exposta no gesto de fechar): sem
+        // isto o gesto atravessava pra aba/rolagem de tras.
+        // O overlayHost clicavel e a segunda parede.
+        fr.setClickable(true);
+        fr.setFocusable(false);
+        fr.setSoundEffectsEnabled(false);
 
         // Fundo numa camada so (OrbBackdrop): base em gradiente,
         // blur com veu e capa quadrada derretendo, sem emenda.
@@ -13849,6 +19032,13 @@ public class MainActivity extends Activity {
         orbDotsIcon = (PlayerIcon) dotsBtn.getTag();
         titleRow.addView(dotsBtn, lp(s(64), s(78)));
         page.addView(titleRow, lpM(-1, -2, 0, 0, 0, 0));
+        String orbStatus = hub == null ? ""
+            : hub.connectFollowerStatusLabel();
+        orbConnectLabel = tv(orbStatus, 14, orbMuted, true);
+        orbConnectLabel.setMaxLines(1);
+        orbConnectLabel.setVisibility(orbStatus.isEmpty()
+            ? View.GONE : View.VISIBLE);
+        page.addView(orbConnectLabel, lpM(-1, -2, 0, 6, 0, 0));
 
         LinearLayout lyricRow = row();
         lyricRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -13874,15 +19064,15 @@ public class MainActivity extends Activity {
         seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             public void onProgressChanged(SeekBar sb, int p, boolean user) {
                 if (!user) return;
-                player.seekTo(p * 1000L);
+                musicSeekTo(p * 1000L);
                 if (expTime != null) expTime.setText(fmtTime(p * 1000L));
-                long dur = player.getDuration();
+                long dur = musicDurUi();
                 if (expDur != null && dur > 0)
                     expDur.setText("-" + fmtTime(Math.max(0, dur - p * 1000L)));
             }
             public void onStartTrackingTouch(SeekBar sb) {}
             public void onStopTrackingTouch(SeekBar sb) {
-                saveQueueState();
+                if (!followerUi()) saveQueueState();
                 refreshExpanded();
             }
         });
@@ -13919,9 +19109,9 @@ public class MainActivity extends Activity {
         orbPlayButton = new FrameLayout(this);
         orbPlayButton.setBackground(orbGlassBg(orbSurface, 42));
         orbPlayButton.setContentDescription(
-            player.isPlaying() ? "Pausar" : "Tocar");
+            uiPlaying() ? "Pausar" : "Tocar");
         orbPlayIcon = new PlayerIcon(this,
-            player.isPlaying() ? "pause" : "play", orbFg);
+            uiPlaying() ? "pause" : "play", orbFg);
         orbPlayButton.addView(orbPlayIcon,
             new FrameLayout.LayoutParams(s(82), s(82), Gravity.CENTER));
         orbPressable(orbPlayButton, new Runnable() {
@@ -13945,8 +19135,10 @@ public class MainActivity extends Activity {
         ((LinearLayout) orbSegmentBar).setGravity(Gravity.CENTER_VERTICAL);
         orbSegmentBar.setBackground(orbGlassBg(orbSegmentColor, 32));
         pad(orbSegmentBar, 7, 7, 7, 7);
-        String[] segKinds = {"shuffle", "repeat", "infinity", "queue"};
-        String[] segDesc = {"Aleatório", "Repetir", "Fila infinita", "Ver fila"};
+        String[] segKinds = {"shuffle", "repeat", "infinity", "queue",
+            "devices"};
+        String[] segDesc = {"Aleatório", "Repetir", "Fila infinita",
+            "Ver fila", "Aparelhos"};
         for (int i = 0; i < segKinds.length; i++) {
             final int idx = i;
             FrameLayout seg = new FrameLayout(this);
@@ -13972,30 +19164,43 @@ public class MainActivity extends Activity {
                 bp.setMargins(0, s(10), s(22), 0);
                 seg.addView(orbRepeatBadge, bp);
             } else if (i == 2) orbInfinityIcon = icon;
-            else orbQueueIcon = icon;
+            else if (i == 3) orbQueueIcon = icon;
+            else orbDevicesIcon = icon;
             orbSegmentButtons.add(seg);
             orbSegmentDots.add(dot);
             orbPressable(seg, new Runnable() { public void run() {
                 if (idx == 0) {
-                    shuffle = !shuffle;
-                    if (shuffle) { savePreShuffle(); smartShuffleUpcoming(); }
-                    else restorePreShuffle();
-                    saveQueueState(); refreshUpNext();
+                    if (!toggleShuffleRemote()) {
+                        shuffle = !shuffle;
+                        if (shuffle) { savePreShuffle(); smartShuffleUpcoming(); }
+                        else restorePreShuffle();
+                        saveQueueState(); refreshUpNext();
+                    }
                     toast(shuffle ? "Aleatório ligado" : "Aleatório desligado");
                 } else if (idx == 1) {
-                    repeat = (repeat + 1) % 3;
-                    if (repeat == 1) trimUpcomingAuto();
-                    saveQueueState(); refreshUpNext();
+                    if (!cycleRepeatRemote()) {
+                        repeat = (repeat + 1) % 3;
+                        if (repeat == 1) trimUpcomingAuto();
+                        saveQueueState(); refreshUpNext();
+                    }
                     toast(repeat == 2 ? "Repetir esta música"
                         : repeat == 1 ? "Repetir a fila" : "Repetir desligado");
                 } else if (idx == 2) {
-                    boolean on = !prefs.getBoolean("set_autoplay_radio", true);
-                    prefs.edit().putBoolean("set_autoplay_radio", on).apply();
-                    if (on) ensureRelated();
-                    else { trimUpcomingAuto(); saveQueueState(); refreshUpNext(); }
+                    boolean on;
+                    if (toggleInfinityRemote()) {
+                        on = uiInfinite();
+                    } else {
+                        on = !prefs.getBoolean("set_autoplay_radio", true);
+                        prefs.edit().putBoolean("set_autoplay_radio", on).apply();
+                        if (on) ensureRelated();
+                        else { trimUpcomingAuto(); saveQueueState(); refreshUpNext(); }
+                    }
                     toast(on ? "Fila infinita ligada" : "Fila infinita desligada");
-                } else {
+                } else if (idx == 3) {
                     showOrbSheet("queue");
+                    return;
+                } else {
+                    openConnectDevices();
                     return;
                 }
                 updateOrbControls();
@@ -14156,9 +19361,11 @@ public class MainActivity extends Activity {
         return "Áudio em alta qualidade";
     }
     void updateOrbControls() {
-        if (!orbPlayerOpen || player == null) return;
-        boolean playing = player.isPlaying()
-            || (musicWantPlay && player.getPlayWhenReady());
+        // Sem trava de player local: seguidor pode nunca ter
+        // tocado aqui e o icone central precisa seguir a
+        // sessao remota mesmo assim.
+        if (!orbPlayerOpen) return;
+        boolean playing = uiPlaying();
         if (orbPlayIcon != null) {
             String kind = playing ? "pause" : "play";
             if (!kind.equals(orbPlayIcon.getKind())) {
@@ -14182,27 +19389,53 @@ public class MainActivity extends Activity {
             orbHeartIcon.setKind(isLiked(cur) ? "heartFill" : "heart");
             orbHeartIcon.setColor(orbFg);
         }
-        boolean infinite = prefs.getBoolean("set_autoplay_radio", true);
-        boolean[] active = {shuffle, repeat > 0, infinite, false};
+        boolean infinite = uiInfinite();
+        boolean[] active = {shuffle, repeat > 0, infinite, false,
+            followerUi()};
         PlayerIcon[] segIcons = {orbShuffleIcon, orbRepeatIcon,
-            orbInfinityIcon, orbQueueIcon};
+            orbInfinityIcon, orbQueueIcon, orbDevicesIcon};
+        // Assinatura dos segmentos: refreshExpanded chama isto
+        // a cada 1s; sem mudanca, nada de drawable novo nem
+        // invalidate nos 5 botoes.
+        StringBuilder segSig = new StringBuilder();
+        for (boolean b : active) segSig.append(b ? '1' : '0');
+        segSig.append('|').append(orbBaseColor)
+            .append('|').append(orbFg).append('|').append(orbMuted)
+            .append('|').append(orbSegmentButtons.size());
+        boolean segChanged = !segSig.toString()
+            .equals(orbSegmentSig);
+        if (segChanged) orbSegmentSig = segSig.toString();
         for (int i = 0; i < segIcons.length; i++) {
             if (segIcons[i] != null)
                 segIcons[i].setColor(active[i] ? orbFg : orbMuted);
-            if (i < orbSegmentButtons.size())
+            if (segChanged && i < orbSegmentButtons.size())
                 orbSegmentButtons.get(i).setBackground(active[i]
                     ? orbGlassBg(orbMix(orbBaseColor, orbFg, 0.13f), 26)
                     : round(0x00000000, 26));
-            if (i < orbSegmentDots.size()) {
+            if (segChanged && i < orbSegmentDots.size()) {
                 orbSegmentDots.get(i).setTextColor(orbFg);
                 orbSegmentDots.get(i).setVisibility(active[i]
                     ? View.VISIBLE : View.INVISIBLE);
             }
         }
         if (orbRepeatBadge != null) {
-            orbRepeatBadge.setTextColor(orbFg);
-            orbRepeatBadge.setVisibility(repeat == 2
-                ? View.VISIBLE : View.GONE);
+            if (orbRepeatBadge.getCurrentTextColor() != orbFg)
+                orbRepeatBadge.setTextColor(orbFg);
+            int rv = repeat == 2 ? View.VISIBLE : View.GONE;
+            if (orbRepeatBadge.getVisibility() != rv)
+                orbRepeatBadge.setVisibility(rv);
+        }
+        if (orbConnectLabel != null) {
+            // Mesmo estado efetivo do icone central: subtitulo
+            // e botao nunca divergem.
+            String fl = hub == null ? ""
+                : hub.connectFollowerStatusLabel();
+            setTextIfChanged(orbConnectLabel, fl);
+            if (orbConnectLabel.getCurrentTextColor() != orbMuted)
+                orbConnectLabel.setTextColor(orbMuted);
+            int cv = fl.isEmpty() ? View.GONE : View.VISIBLE;
+            if (orbConnectLabel.getVisibility() != cv)
+                orbConnectLabel.setVisibility(cv);
         }
         if (orbQuality != null) {
             String q = orbQualityText();
@@ -14467,7 +19700,7 @@ public class MainActivity extends Activity {
         List<Song> l = likedSongs();
         for (int i = l.size() - 1; i >= 0; i--)
             if (nz(l.get(i).id).equals(nz(x.id))) l.remove(i);
-        saveSongList("liked", l); likedIdCache = null;
+        saveSongList(songListKey("liked"), l); likedIdCache = null;
         for (int i = queue.size() - 1; i > qIndex; i--)
             if (nz(queue.get(i).id).equals(nz(x.id))) queue.remove(i);
         toast("Não vou recomendar esta música.");
@@ -14499,7 +19732,12 @@ public class MainActivity extends Activity {
         FrameLayout host = new FrameLayout(this);
         host.setBackgroundColor(0x66000000);
         host.setAlpha(0f);
+        // Folha consome tudo: toque no veu fecha a folha, toque
+        // na folha fica nela; nada vaza pro player nem pra tela
+        // de tras (inclusive durante a animacao de fechar, em
+        // que o host segue clicavel ate sair da arvore).
         host.setClickable(true);
+        host.setFocusable(false);
         host.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) { closeOrbSheet(); }});
 
@@ -14510,6 +19748,7 @@ public class MainActivity extends Activity {
         sheet.setClipChildren(true); sheet.setClipToPadding(true);
         pad(sheet, 34, 18, 34, 30);
         sheet.setClickable(true);
+        sheet.setFocusable(false);
         View handle = new View(this);
         handle.setBackground(round(orbWithAlpha(orbFg, 90), 4));
         LinearLayout handleRow = row();
@@ -14566,7 +19805,7 @@ public class MainActivity extends Activity {
                         "Ir para " + fmtTime(lyricTimes.get(i)[0]));
                     orbPressable(lineRow, new Runnable() {
                         public void run() {
-                            player.seekTo(lyricTimes.get(idx)[0]);
+                            musicSeekTo(lyricTimes.get(idx)[0]);
                             closeOrbSheet();
                             refreshExpanded();
                         }});
@@ -14589,18 +19828,24 @@ public class MainActivity extends Activity {
             LinearLayout acts = row();
             acts.addView(orbSheetRow("shuffle", "Aleatório", "", new Runnable() {
                 public void run() {
-                    shuffle = !shuffle;
-                    if (shuffle) { savePreShuffle(); smartShuffleUpcoming(); }
-                    else restorePreShuffle();
-                    saveQueueState(); refreshUpNext(); updateOrbControls();
+                    if (!toggleShuffleRemote()) {
+                        shuffle = !shuffle;
+                        if (shuffle) { savePreShuffle(); smartShuffleUpcoming(); }
+                        else restorePreShuffle();
+                        saveQueueState(); refreshUpNext();
+                    }
+                    updateOrbControls();
                     showOrbSheet("queue");
                 }}), new LinearLayout.LayoutParams(0, -2, 1f));
             acts.addView(orbSheetRow("repeat",
                 repeat == 2 ? "Repetir esta" : repeat == 1 ? "Repetir fila" : "Repetir",
                 "", new Runnable() { public void run() {
-                    repeat = (repeat + 1) % 3;
-                    if (repeat == 1) trimUpcomingAuto();
-                    saveQueueState(); refreshUpNext(); updateOrbControls();
+                    if (!cycleRepeatRemote()) {
+                        repeat = (repeat + 1) % 3;
+                        if (repeat == 1) trimUpcomingAuto();
+                        saveQueueState(); refreshUpNext();
+                    }
+                    updateOrbControls();
                     showOrbSheet("queue");
                 }}), new LinearLayout.LayoutParams(0, -2, 1f));
             list.addView(acts);
@@ -14907,7 +20152,7 @@ public class MainActivity extends Activity {
                     }}));
         }
 
-        ScrollView scroll = new ScrollView(this);
+        ScrollView scroll = new FocusScrollView(this, !PHONE);
         scroll.setFillViewport(false);
         scroll.setVerticalScrollBarEnabled(false);
         scroll.addView(list, new ViewGroup.LayoutParams(-1, -2));
@@ -15000,7 +20245,8 @@ public class MainActivity extends Activity {
     int tvPlainShown = -1;
     long tvScrubPos = -1;
     View tvTogShuffle, tvTogRepeat, tvTogInfinity, tvTogLyrics;
-    View tvTogClip, tvHeartCircle;
+    View tvTogClip, tvHeartCircle, tvTogDevices;
+    TextView tvConnectLabel;
     OrbBackdrop tvBackdrop;
     int tvCurrentBase = 0xFF14181F;
     int tvArtGen = 0;
@@ -15045,15 +20291,21 @@ public class MainActivity extends Activity {
     // nada. Agora todo focavel do player usa este padrao.
     void tvFocusPop(View v, boolean f, float scale) {
         if (v == null) return;
+        if (f) ensureClipOff(v);
         v.animate().cancel();
-        v.setElevation(f ? s(22) : 0);
-        // tvOS: o focado cresce, levanta de leve e assenta com
-        // mola; ao sair volta suave. Nada de seletor seco.
-        v.animate().scaleX(f ? scale : 1f).scaleY(f ? scale : 1f)
+        // Sem elevacao/sombra (passo de desenho a mais por
+        // tecla no projetor fraco): fundo branco + escala +
+        // subida ja dao o pop estilo Apple Music TV.
+        // Duracao curta p/ o seletor acompanhar o D-pad.
+        long now = System.currentTimeMillis();
+        boolean rapid = now - lastFocusAnimAt < 160;
+        lastFocusAnimAt = now;
+        float effScale = f ? focusScaleCapped(v, scale, 9f) : 1f;
+        v.animate().scaleX(effScale).scaleY(effScale)
             .translationY(f ? -s(6) : 0)
-            .setDuration(f ? 240 : 170)
+            .setDuration(rapid ? 70 : (f ? 150 : 110))
             .setInterpolator(f
-                ? new android.view.animation.OvershootInterpolator(1.7f)
+                ? new android.view.animation.OvershootInterpolator(1.1f)
                 : new android.view.animation.DecelerateInterpolator())
             .start();
     }
@@ -15158,6 +20410,10 @@ public class MainActivity extends Activity {
     View tvFocusLabelOwner;
     int tvFocusLabelGen = 0;
     void tvShowFocusLabel(final View owner) {
+        tvShowFocusLabel(owner, false);
+    }
+    void tvShowFocusLabel(final View owner,
+                          final boolean recentered) {
         if (tvFocusLabel == null || owner == null) return;
         CharSequence d = owner.getContentDescription();
         if (d == null || d.length() == 0) return;
@@ -15178,14 +20434,27 @@ public class MainActivity extends Activity {
                     View.MeasureSpec.UNSPECIFIED));
             int lw = tvFocusLabel.getMeasuredWidth();
             int lh = tvFocusLabel.getMeasuredHeight();
-            float cx = ol[0] - rl[0] + owner.getWidth() / 2f;
+            // Geometria FINAL do pop (escala teto 9 + subida
+            // 6), nao a do meio da animacao: antes o rotulo
+            // nascia colado/sobre o icone ja crescido.
+            float effScale = focusScaleCapped(owner, 1.22f, 9f);
+            float baseTop = ol[1] - rl[1]
+                - owner.getTranslationY();
+            float effBottom = baseTop - s(6)
+                + owner.getHeight() / 2f
+                + owner.getHeight() * effScale / 2f;
+            float effTop = baseTop - s(6)
+                + owner.getHeight() / 2f
+                - owner.getHeight() * effScale / 2f;
+            float cx = ol[0] - rl[0] - owner.getTranslationX()
+                + owner.getWidth() / 2f;
             float x = Math.max(s(16), Math.min(
                 expandedRoot.getWidth() - lw - s(16), cx - lw / 2f));
-            float y = ol[1] - rl[1] + owner.getHeight() + s(14);
+            float y = effBottom + s(14);
             // Rodape/barra: embaixo nao cabe (sobrepunha o
             // rodape) -- o nome nasce ACIMA do icone.
             if (y + lh > expandedRoot.getHeight() - s(16))
-                y = ol[1] - rl[1] - lh - s(14);
+                y = effTop - lh - s(14);
             y = Math.max(s(16), y);
             final float fy = y;
             tvFocusLabel.setTranslationX(x);
@@ -15197,6 +20466,14 @@ public class MainActivity extends Activity {
                 .setDuration(190)
                 .setInterpolator(new android.view.animation
                     .DecelerateInterpolator()).start();
+            // Layout/scroll assentou: recentra uma vez so.
+            if (!recentered)
+                ui.postDelayed(new Runnable() { public void run() {
+                    if (gen == tvFocusLabelGen
+                            && owner.isFocused()
+                            && owner.isAttachedToWindow())
+                        tvShowFocusLabel(owner, true);
+                }}, 220);
             ui.postDelayed(new Runnable() { public void run() {
                 if (gen != tvFocusLabelGen
                         || tvFocusLabel == null) return;
@@ -15225,13 +20502,17 @@ public class MainActivity extends Activity {
             }}).start();
     }
     void tvRefreshToggles() {
+        if (tvConnectLabel != null)
+            tvConnectLabel.setText(connectFollowerLabel());
+        if (tvTogDevices != null)
+            tvCircleState(tvTogDevices,
+                !connectFollowerLabel().isEmpty());
         tvCircleState(tvTogShuffle, shuffle);
         tvCircleState(tvTogRepeat, repeat > 0);
         if (tvRepeatBadge != null)
             tvRepeatBadge.setVisibility(repeat == 2
                 ? View.VISIBLE : View.GONE);
-        tvCircleState(tvTogInfinity,
-            prefs.getBoolean("set_autoplay_radio", true));
+        tvCircleState(tvTogInfinity, uiInfinite());
         tvCircleState(tvTogLyrics, tvLyricsMode);
         if (tvTogClip != null) {
             // So aparece pra musica que TEM videoclipe (pedido
@@ -15468,6 +20749,7 @@ public class MainActivity extends Activity {
         seek.setBackground(round(0x00000000, 20));
         seek.setOnFocusChangeListener(new View.OnFocusChangeListener() {
             public void onFocusChange(View v, boolean f) {
+                if (f) ensureClipOff(v);
                 v.setBackground(f
                     ? roundStroke(0x26FFFFFF, 20, Color.WHITE, 3)
                     : round(0x00000000, 20));
@@ -15481,7 +20763,7 @@ public class MainActivity extends Activity {
                 if (f) tvShowFocusLabel(v);
                 else tvHideFocusLabel(v);
                 if (!f && tvScrubPos >= 0) {
-                    player.seekTo(tvScrubPos);
+                    musicSeekTo(tvScrubPos);
                     tvScrubPos = -1;
                 }
             }
@@ -15490,7 +20772,7 @@ public class MainActivity extends Activity {
             new SeekBar.OnSeekBarChangeListener() {
             public void onProgressChanged(SeekBar sb, int p,
                                           boolean user) {
-                if (user) player.seekTo(p * 1000L);
+                if (user) musicSeekTo(p * 1000L);
             }
             public void onStartTrackingTouch(SeekBar sb) {}
             public void onStopTrackingTouch(SeekBar sb) {}
@@ -15665,10 +20947,12 @@ public class MainActivity extends Activity {
         tvTogShuffle = tvCircleBtn("shuffle", "shuffle",
             "Aleatório", shuffle, new View.OnClickListener() {
             public void onClick(View v) {
-                shuffle = !shuffle;
-                if (shuffle) { savePreShuffle(); smartShuffleUpcoming(); }
-                else restorePreShuffle();
-                saveQueueState();
+                if (!toggleShuffleRemote()) {
+                    shuffle = !shuffle;
+                    if (shuffle) { savePreShuffle(); smartShuffleUpcoming(); }
+                    else restorePreShuffle();
+                    saveQueueState();
+                }
                 tvRefreshToggles();
                 toast(shuffle ? "Aleatório ligado."
                               : "Aleatório desligado.");
@@ -15680,8 +20964,10 @@ public class MainActivity extends Activity {
         tvTogRepeat = tvCircleBtn("repeat", "repeat",
             "Repetir", repeat > 0, new View.OnClickListener() {
             public void onClick(View v) {
-                repeat = (repeat + 1) % 3;
-                saveQueueState();
+                if (!cycleRepeatRemote()) {
+                    repeat = (repeat + 1) % 3;
+                    saveQueueState();
+                }
                 tvRefreshToggles();
                 toast(repeat == 2 ? "Repetir esta música."
                     : repeat == 1 ? "Repetir a fila."
@@ -15701,13 +20987,16 @@ public class MainActivity extends Activity {
         tvCircleIconSize(tvTogRepeat, 50);
         toggles.addView(repWrap, lpM(s(78), s(78), 18, 0, 0, 0));
         tvTogInfinity = tvCircleBtn("infinity", "infinity",
-            "Fila infinita",
-            prefs.getBoolean("set_autoplay_radio", true),
+            "Fila infinita", uiInfinite(),
             new View.OnClickListener() {
             public void onClick(View v) {
-                boolean on = !prefs.getBoolean("set_autoplay_radio", true);
-                prefs.edit().putBoolean("set_autoplay_radio", on).apply();
-                if (on) ensureRelated();
+                boolean on;
+                if (toggleInfinityRemote()) on = uiInfinite();
+                else {
+                    on = !prefs.getBoolean("set_autoplay_radio", true);
+                    prefs.edit().putBoolean("set_autoplay_radio", on).apply();
+                    if (on) ensureRelated();
+                }
                 tvRefreshToggles();
                 toast(on ? "Fila infinita ligada."
                          : "Fila infinita desligada.");
@@ -15726,6 +21015,19 @@ public class MainActivity extends Activity {
         tvIcoLyrics = tvCircleIcon(tvTogLyrics);
         tvCircleIconSize(tvTogLyrics, 50);
         toggles.addView(tvTogLyrics, lpM(s(78), s(78), 18, 0, 0, 0));
+        tvTogDevices = tvCircleBtn("devices", "devices",
+            "Aparelhos", !connectFollowerLabel().isEmpty(),
+            new View.OnClickListener() {
+            public void onClick(View v) { openConnectDevices(); }});
+        tvCircleIconSize(tvTogDevices, 50);
+        toggles.addView(tvTogDevices, lpM(s(78), s(78), 18, 0, 0, 0));
+        tvConnectLabel = tv(connectFollowerLabel(), 16,
+            0xFFFFFFFF, true);
+        tvConnectLabel.setMaxLines(1);
+        FrameLayout.LayoutParams clp =
+            new FrameLayout.LayoutParams(-2, -2);
+        clp.gravity = Gravity.LEFT | Gravity.CENTER_VERTICAL;
+        head.addView(tvConnectLabel, clp);
         FrameLayout.LayoutParams tlp =
             new FrameLayout.LayoutParams(-2, -2);
         tlp.gravity = Gravity.RIGHT | Gravity.CENTER_VERTICAL;
@@ -16297,10 +21599,13 @@ public class MainActivity extends Activity {
         ((LinearLayout.LayoutParams) texts.getLayoutParams())
             .weight = 1;
         final boolean cur0 = current;
+        final android.graphics.drawable.Drawable rowBgOn =
+            round(0xFFFFFFFF, 18);
+        final android.graphics.drawable.Drawable rowBgOff =
+            round(cur0 ? 0x33FFFFFF : 0x1AFFFFFF, 18);
         r.setOnFocusChangeListener(new View.OnFocusChangeListener() {
             public void onFocusChange(View v, boolean f) {
-                v.setBackground(round(f ? 0xFFFFFFFF
-                    : cur0 ? 0x33FFFFFF : 0x1AFFFFFF, 18));
+                v.setBackground(f ? rowBgOn : rowBgOff);
                 t.setTextColor(f ? 0xFF111111 : Color.WHITE);
                 if (st != null) st.setTextColor(f ? 0xFF555555
                     : 0xFFBDBDBD);
@@ -16323,11 +21628,14 @@ public class MainActivity extends Activity {
         pill.setClickable(true);
         final boolean act0 = active;
         final int col0 = color;
+        final android.graphics.drawable.Drawable pillBgOn =
+            round(0xFFFFFFFF, 100);
+        final android.graphics.drawable.Drawable pillBgOff =
+            round(act0 ? GREEN : 0x26FFFFFF, 100);
         pill.setOnFocusChangeListener(
             new View.OnFocusChangeListener() {
             public void onFocusChange(View v, boolean f) {
-                pill.setBackground(round(f ? 0xFFFFFFFF
-                    : act0 ? GREEN : 0x26FFFFFF, 100));
+                pill.setBackground(f ? pillBgOn : pillBgOff);
                 pill.setTextColor(f || act0 ? 0xFF111111 : col0);
                 tvFocusPop(v, f, 1.08f);
             }
@@ -16362,8 +21670,11 @@ public class MainActivity extends Activity {
             : repeat == 1 ? "Repetir fila" : "Repetir",
             repeat > 0, Color.WHITE, new View.OnClickListener() {
             public void onClick(View v) {
-                repeat = (repeat + 1) % 3;
-                saveQueueState(); tvRefreshToggles();
+                if (!cycleRepeatRemote()) {
+                    repeat = (repeat + 1) % 3;
+                    saveQueueState();
+                }
+                tvRefreshToggles();
                 showTvQueuePanel();
             }}), lpM(0, -2, 0, 0, 0, 0));
         ((LinearLayout.LayoutParams) act1.getChildAt(1)
@@ -16441,11 +21752,14 @@ public class MainActivity extends Activity {
                 r.addView(dur);
             }
             final boolean cur0 = current;
+            final android.graphics.drawable.Drawable qBgOn =
+                round(0xFFFFFFFF, 18);
+            final android.graphics.drawable.Drawable qBgOff =
+                round(cur0 ? 0x33FFFFFF : 0x1AFFFFFF, 18);
             r.setOnFocusChangeListener(
                 new View.OnFocusChangeListener() {
                 public void onFocusChange(View v, boolean f) {
-                    v.setBackground(round(f ? 0xFFFFFFFF
-                        : cur0 ? 0x33FFFFFF : 0x1AFFFFFF, 18));
+                    v.setBackground(f ? qBgOn : qBgOff);
                     tt.setTextColor(f ? 0xFF111111 : Color.WHITE);
                     aa.setTextColor(f ? 0xFF555555
                         : x.manualQueue ? GREEN : 0xFFBDBDBD);
@@ -16497,7 +21811,7 @@ public class MainActivity extends Activity {
                 list.addView(acts, lpM(-1, -2, 0, 0, 0, 14));
             }
         }
-        ScrollView sv = new ScrollView(this);
+        ScrollView sv = new FocusScrollView(this, !PHONE);
         sv.setVerticalScrollBarEnabled(false);
         sv.setClipChildren(false); sv.setClipToPadding(false);
         sv.addView(list, new ViewGroup.LayoutParams(-1, -2));
@@ -16536,7 +21850,8 @@ public class MainActivity extends Activity {
         page.addView(head, lpM(-1, -2, 0, 0, 0, 26));
         final String[] opts = {"Tocar a seguir", "Adicionar à fila",
             "Ver fila", isLiked(x) ? "Remover das curtidas" : "Curtir",
-            "Adicionar a playlist", "Rádio desta música",
+            "Adicionar a playlist", "Adicionar à coleção",
+            "Rádio desta música",
             "Rádio do artista", "Ver álbum", "Ver artista",
             isDownloaded(x) ? "Baixada (remover download)"
                 : "Baixar para ouvir offline",
@@ -16544,7 +21859,7 @@ public class MainActivity extends Activity {
             sleepLabelText(),
             clipOnly ? "Só videoclipes (ligado)" : "Só videoclipes"};
         final String[] kinds = {"next", "plus", "queue", "heartFill",
-            "plus", "radio", "user", "disc", "user",
+            "plus", "library", "radio", "user", "disc", "user",
             isDownloaded(x) ? "check" : "download", "share",
             "eq", "moon", "tv"};
         LinearLayout list = col();
@@ -16564,30 +21879,32 @@ public class MainActivity extends Activity {
                     if (w == 0) playNextInQueue(x);
                     else if (w == 1) addToQueue(x);
                     else if (w == 3) { toggleLike(x); tvRefreshToggles(); }
-                    else if (w == 5) startSongRadio(x);
-                    else if (w == 6) startArtistRadio(songArtist(x));
-                    else if (w == 7) openSongAlbum(x);
-                    else if (w == 8) openSongArtist(x);
-                    else if (w == 9) {
+                    else if (w == 5) addToCollectionDialog(
+                        collItemFromSong(x));
+                    else if (w == 6) startSongRadio(x);
+                    else if (w == 7) startArtistRadio(songArtist(x));
+                    else if (w == 8) openSongAlbum(x);
+                    else if (w == 9) openSongArtist(x);
+                    else if (w == 10) {
                         if (isDownloaded(x)) removeDownload(x);
                         else downloadSong(x);
                     }
-                    else if (w == 10) shareSong(x);
-                    else if (w == 11) {
+                    else if (w == 11) shareSong(x);
+                    else if (w == 12) {
                         pendingExpFocusRole = "menu";
                         showSoundPanel();
                     }
-                    else if (w == 12) {
+                    else if (w == 13) {
                         pendingExpFocusRole = "menu";
                         showSleepPanel();
                     }
-                    else if (w == 13) setClipOnly(!clipOnly);
+                    else if (w == 14) setClipOnly(!clipOnly);
                 }
             });
             if (focusFirst == null) focusFirst = r;
             list.addView(r, lpM(-1, -2, 0, 0, 0, 10));
         }
-        ScrollView sv = new ScrollView(this);
+        ScrollView sv = new FocusScrollView(this, !PHONE);
         sv.setVerticalScrollBarEnabled(false);
         sv.setClipChildren(false); sv.setClipToPadding(false);
         sv.addView(list, new ViewGroup.LayoutParams(-1, -2));
@@ -16645,7 +21962,7 @@ public class MainActivity extends Activity {
         });
         if (focusFirst == null) focusFirst = nova;
         list.addView(nova, lpM(-1, -2, 0, 0, 0, 10));
-        ScrollView sv = new ScrollView(this);
+        ScrollView sv = new FocusScrollView(this, !PHONE);
         sv.setVerticalScrollBarEnabled(false);
         sv.setClipChildren(false); sv.setClipToPadding(false);
         sv.addView(list, new ViewGroup.LayoutParams(-1, -2));
@@ -17023,7 +22340,7 @@ public class MainActivity extends Activity {
         if (PHONE) {
             // Fileira rolavel no celular: com o botao Tela cheia
             // do clipe ela passava da largura e cortava o ultimo.
-            HorizontalScrollView hsv = new HorizontalScrollView(this);
+            HorizontalScrollView hsv = new FocusHScrollView(this, !PHONE);
             hsv.setHorizontalScrollBarEnabled(false);
             hsv.setFocusable(false);
             hsv.addView(heartRow, new ViewGroup.LayoutParams(-2, -1));
@@ -17069,12 +22386,13 @@ public class MainActivity extends Activity {
         expSeek.setBackground(round(0x00000000, 20));
         expSeek.setOnFocusChangeListener(new View.OnFocusChangeListener() {
             public void onFocusChange(View x2, boolean f) {
+                if (f) ensureClipOff(x2);
                 x2.setBackground(f ? roundStroke(0x33FFFFFF, 20, Color.WHITE, 4)
                                    : round(0x00000000, 20));
             }
         });
         expSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            public void onProgressChanged(SeekBar sb, int p, boolean user) { if (user) player.seekTo(p * 1000L); }
+            public void onProgressChanged(SeekBar sb, int p, boolean user) { if (user) musicSeekTo(p * 1000L); }
             public void onStartTrackingTouch(SeekBar sb) {}
             public void onStopTrackingTouch(SeekBar sb) {}
         });
@@ -17099,10 +22417,12 @@ public class MainActivity extends Activity {
         ctrls.setGravity(Gravity.CENTER);
         expShuffle = (TextView) ctrlBtn("Aleatório", 17, shuffle ? GREEN : MUT, new View.OnClickListener() {
             public void onClick(View v) {
-                shuffle = !shuffle;
+                if (!toggleShuffleRemote()) {
+                    shuffle = !shuffle;
+                    if (shuffle) smartShuffleUpcoming();
+                    saveQueueState(); refreshUpNext();
+                }
                 expShuffle.setTextColor(shuffle ? GREEN : MUT);
-                if (shuffle) smartShuffleUpcoming();
-                saveQueueState(); refreshUpNext();
             }
         });
         ctrls.addView(expShuffle, lp(s(PHONE ? 190 : 230), s(64)));
@@ -17111,7 +22431,7 @@ public class MainActivity extends Activity {
         if (clipActive) ctrls.addView(ctrlBtn("{rew} 10s", 20, TXT,
             new View.OnClickListener() { public void onClick(View v) {
                 clipSeekBy(-10000); }}), lpM(s(150), s(64), 0, 0, 18, 0));
-        expPlay = (TextView) ctrlBtn(player.isPlaying() ? "{pause}" : "{play}", 30, TXT, GREEN, new View.OnClickListener() {
+        expPlay = (TextView) ctrlBtn(uiPlaying() ? "{pause}" : "{play}", 30, TXT, GREEN, new View.OnClickListener() {
             public void onClick(View v) { togglePlay(); }
         });
         ctrls.addView(expPlay, lp(s(92), s(92)));
@@ -17122,7 +22442,9 @@ public class MainActivity extends Activity {
             lpM(s(110), s(64), 26, 0, 26, 0));
         expRepeat = (TextView) ctrlBtn("Repetir", 17, repeat > 0 ? GREEN : MUT, new View.OnClickListener() {
             public void onClick(View v) {
-                repeat = (repeat + 1) % 3; saveQueueState();
+                if (!cycleRepeatRemote()) {
+                    repeat = (repeat + 1) % 3; saveQueueState();
+                }
                 expRepeat.setText(repeat == 2 ? "Repetir 1" : repeat == 1 ? "Repetir fila" : "Repetir");
                 expRepeat.setTextColor(repeat > 0 ? GREEN : MUT);
             }
@@ -17133,7 +22455,7 @@ public class MainActivity extends Activity {
         if (PHONE && !clipActive) {
             // Paisagem no celular e baixa: pagina rolavel com o dedo.
             page.addView(bottom, lpM(-1, -2, 0, 0, 0, 0));
-            ScrollView esv = new ScrollView(this);
+            ScrollView esv = new FocusScrollView(this, !PHONE);
             esv.setFillViewport(true);
             esv.addView(page, new ViewGroup.LayoutParams(-1, -2));
             fr.addView(esv, new FrameLayout.LayoutParams(-1, -1));
@@ -17157,28 +22479,37 @@ public class MainActivity extends Activity {
         if (expNext == null) return;
         if (!expandedOpen) return;
         Song nx = qIndex + 1 < queue.size() ? queue.get(qIndex + 1) : null;
-        if (nx != null) expNext.setText("A seguir:  " + songTitle(nx) + " — " + songArtist(nx));
-        else expNext.setText(fetchingRelated ? "A seguir: buscando relacionadas…" : "A seguir: autoplay relacionado");
+        setTextIfChanged(expNext, nx != null
+            ? "A seguir:  " + songTitle(nx) + " — " + songArtist(nx)
+            : fetchingRelated
+                ? "A seguir: buscando relacionadas…"
+                : "A seguir: autoplay relacionado");
     }
     void refreshExpanded() {
-        if (!expandedOpen || expSeek == null) return;
-        long dur = player.getDuration(), pos = player.getCurrentPosition();
+        if (!expandedOpen) return;
+        if (expSeek == null) {
+            if (orbPlayerOpen) updateOrbControls();
+            return;
+        }
+        long dur = musicDurUi(), pos = musicPosUi();
         if (dur > 0) {
-            expSeek.setMax((int) (dur / 1000));
             boolean scrubbing = tvScrubPos >= 0
                 || (expSeek instanceof OrbSeekBar
                     && ((OrbSeekBar) expSeek).isScrubbing());
-            if (!scrubbing) expSeek.setProgress((int) (pos / 1000));
+            setSeekIfChanged(expSeek, (int) (dur / 1000),
+                scrubbing ? expSeek.getProgress()
+                    : (int) (pos / 1000));
         }
-        if (expTime != null) expTime.setText(
+        setTextIfChanged(expTime,
             fmtTime(tvScrubPos >= 0 ? tvScrubPos : pos));
-        if (expDur != null) expDur.setText(orbPlayerOpen || tvAppleOpen
+        setTextIfChanged(expDur, orbPlayerOpen || tvAppleOpen
             ? "-" + fmtTime(Math.max(0, dur
                 - (tvScrubPos >= 0 ? tvScrubPos : pos)))
             : fmtTime(Math.max(dur, 0)));
-        if (expPlay != null) expPlay.setText(player.isPlaying() ? "{pause}" : "{play}");
+        setTextIfChanged(expPlay,
+            uiPlaying() ? "{pause}" : "{play}");
         if (tvAppleOpen && tvBars != null)
-            tvBars.setBarsPlaying(player.isPlaying());
+            tvBars.setBarsPlaying(uiPlaying());
         if (tvAppleOpen && tvLyricsMode) {
             refreshTvLyrics(pos);
             if (!lyricTimes.isEmpty()) startFastTick();
@@ -17561,7 +22892,8 @@ public class MainActivity extends Activity {
         LinearLayout left = col();
         String title = mode.equals("music") ? "Buscar música"
             : mode.equals("cine") ? "Buscar no Lil Cine"
-            : mode.equals("tv") ? "Buscar canal" : "Buscar";
+            : mode.equals("tv") ? "Buscar canal"
+            : "Buscar em tudo";
         left.addView(tv(title, 26, TXT, true));
         searchField = tv("", 18, TXT, false);
         pad(searchField, 24, 10, 24, 10);
@@ -17584,8 +22916,11 @@ public class MainActivity extends Activity {
                 focusable(b, CARD2, 30);
                 b.setOnFocusChangeListener(new View.OnFocusChangeListener() {
                     public void onFocusChange(View x, boolean f) {
+                        if (f) ensureClipOff(x);
                         boolean active = cineSearchFilter == idx;
-                        x.setScaleX(f ? 1.025f : 1f); x.setScaleY(f ? 1.025f : 1f);
+                        float scSide = f ? focusScaleCapped(x, 1.025f, 4f)
+                    : 1f;
+                x.setScaleX(scSide); x.setScaleY(scSide);
                         ((TextView) x).setTextColor(active ? Color.BLACK : TXT);
                         x.setBackground(f
                             ? roundStroke(active ? GREEN : CARD2, 30, Color.WHITE, 5)
@@ -17623,7 +22958,7 @@ public class MainActivity extends Activity {
         split.addView(left, lpM(s(760), -1, 0, 0, 30, 0));
         searchResults = col();
         searchResults.setPadding(s(8), 0, s(12), s(28));
-        ScrollView rsv = new ScrollView(this);
+        ScrollView rsv = new FocusScrollView(this, !PHONE);
         searchScroll = rsv;
         attachCatScroll(rsv);
         rsv.setFillViewport(true);
@@ -17643,7 +22978,8 @@ public class MainActivity extends Activity {
         pad(page, 36, 16, 36, 10);
         String title = mode.equals("music") ? "Buscar música"
             : mode.equals("cine") ? "Buscar no Lil Cine"
-            : mode.equals("tv") ? "Buscar canal" : "Buscar";
+            : mode.equals("tv") ? "Buscar canal"
+            : "Buscar em tudo";
         page.addView(tv(title, 28, TXT, true));
         phoneSearchInput = new android.widget.EditText(this);
         phoneSearchInput.setHint(searchPlaceholder());
@@ -17704,7 +23040,7 @@ public class MainActivity extends Activity {
         }
         searchResults = col();
         searchResults.setPadding(0, s(8), 0, s(40));
-        ScrollView rsv = new ScrollView(this);
+        ScrollView rsv = new FocusScrollView(this, !PHONE);
         searchScroll = rsv;
         attachCatScroll(rsv);
         // Sem faixa preta: o fundo aurora aparece atras dos cards.
@@ -17726,10 +23062,10 @@ public class MainActivity extends Activity {
         }}, 250);
     }
     String searchPlaceholder() {
-        return searchMode.equals("cine") ? "{search}  Filme, série, dorama, terror…"
-            : searchMode.equals("tv") ? "{search}  Nome do canal…"
-            : searchMode.equals("music") ? "{search}  Música, álbum ou artista…"
-            : "{search}  O que você quer ouvir?";
+        // Texto limpo, sem token de icone: no celular isto e
+        // hint de EditText puro e o token aparecia literal
+        // no campo "Buscar em tudo".
+        return Bloco3Core.searchPlaceholder(searchMode);
     }
     View searchPill(String label, final String mode, final Runnable back) {
         TextView b = tv(label, 16, TXT, true);
@@ -17756,7 +23092,7 @@ public class MainActivity extends Activity {
                 k.setOnClickListener(new View.OnClickListener() { public void onClick(View v) {
                     searchQuery += ch; updateSearchField(); debounceSearch();
                 }});
-                line.addView(k, lpM(s(68), s(58), 0, 0, 8, 8));
+                line.addView(k, lpM(s(68), s(62), 0, 0, 8, 8));
             }
             kb.addView(line, lpM(-1, s(66), 0, 0, 0, 0));
         }
@@ -17778,7 +23114,7 @@ public class MainActivity extends Activity {
                 else searchQuery += " ";
                 updateSearchField(); debounceSearch();
             }});
-            line.addView(k, lpM(s(178), s(58), 0, 0, 8, 8));
+            line.addView(k, lpM(s(178), s(62), 0, 0, 8, 8));
         }
         kb.addView(line, lpM(-1, s(66), 0, 0, 0, 0));
         return kb;
@@ -17798,7 +23134,8 @@ public class MainActivity extends Activity {
     void debounceSearch() {
         if (searchDeb != null) ui.removeCallbacks(searchDeb);
         searchDeb = new Runnable() { public void run() { runSearch(); } };
-        ui.postDelayed(searchDeb, 120); // ao vivo, ao lado
+        ui.postDelayed(searchDeb, Bloco2Core.weakDebounceMs(
+            120, weakNet())); // ao vivo, ao lado
         // Sugestoes vem antes do resultado: completam o nome sem
         // a pessoa precisar digitar tudo (igual YouTube).
         if (suggestDeb != null) ui.removeCallbacks(suggestDeb);
@@ -17995,6 +23332,7 @@ public class MainActivity extends Activity {
     // Aquece o cache com a sugestao principal: tocar nela abre
     // o resultado na hora, sem esperar a rede de novo.
     void prefetchTopSuggestion(final String q, List<String> remote) {
+        if (weakNet()) return; // sem pre-busca no fraco
         if (searchMode.equals("tv")) return;
         if (remote == null || remote.isEmpty()) return;
         final String top = remote.get(0);
@@ -18239,8 +23577,13 @@ public class MainActivity extends Activity {
         if (searchMode.equals("cine")) {
             searchResults.addView(firstSectionTitle(cineSearchFilter == 1 ? "Explorar filmes"
                 : cineSearchFilter == 2 ? "Explorar séries" : "Explorar no Lil Cine"));
-            String[] cats = {"Dorama", "Anime", "C-drama", "Terror", "Ação", "Comédia",
-                "Romance", "Suspense", "Drama", "Animação", "Ficção científica", "Crime"};
+            // No infantil, categoria adulta nem aparece como
+            // atalho (o resultado tambem e filtrado na grade).
+            String[] cats = kidsActive()
+                ? new String[]{"Infantil", "Animação", "Família",
+                    "Fantasia", "Aventura", "Comédia"}
+                : new String[]{"Dorama", "Anime", "C-drama", "Terror", "Ação", "Comédia",
+                    "Romance", "Suspense", "Drama", "Animação", "Ficção científica", "Crime"};
             LinearLayout grid = col();
             for (int i = 0; i < cats.length; i += 2) {
                 LinearLayout r = row();
@@ -18265,6 +23608,10 @@ public class MainActivity extends Activity {
                 "Experimente buscar só o gênero: dorama, c-drama, terror, "
                     + "comédia romântica, filme de ação…",
                 14, MUT, false), lpM(-2, -2, 4, 6, 0, 0));
+            return;
+        }
+        if (searchMode.equals("all")) {
+            showUniversalEmpty();
             return;
         }
         showSearchCategories();
@@ -18349,10 +23696,22 @@ public class MainActivity extends Activity {
                 sb.setEllipsize(android.text.TextUtils.TruncateAt.END);
                 sb.setGravity(Gravity.CENTER);
                 c.addView(sb, lpM(-1, -2, 0, 0, 0, 0));
+                String epgLabel = hub == null ? ""
+                    : hub.epgNowLabel(it);
+                if (!epgLabel.isEmpty()) {
+                    TextView ep = tv(epgLabel, 12,
+                        epgLabel.startsWith("Agora")
+                            ? GREEN : MUT, false);
+                    ep.setMaxLines(2);
+                    ep.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                    ep.setGravity(Gravity.CENTER);
+                    c.addView(ep, lpM(-1, -2, 0, 6, 0, 0));
+                }
                 c.setOnClickListener(new View.OnClickListener() { public void onClick(View v) {
                     tvChannels = chans; tvIndex = idx; playTvChannel();
                 }});
-                c.setContentDescription(it.title);
+                c.setContentDescription(it.title
+                    + (epgLabel.isEmpty() ? "" : ". " + epgLabel));
                 c.setOnLongClickListener(new View.OnLongClickListener() {
                     public boolean onLongClick(View v) {
                         toggleTvFav(it);
@@ -18374,6 +23733,8 @@ public class MainActivity extends Activity {
     }
     // Grade de posters (busca Lil Cine), 3 por fileira na coluna.
     void addPosterGrid(LinearLayout body, List<Item> items) {
+        // Busca/categoria no perfil infantil: mesmo filtro.
+        items = kidsFilter(items);
         int cols = PHONE ? 2 : 3;
         for (int i = 0; i < items.size(); i += cols) {
             LinearLayout r = row();
@@ -18395,8 +23756,7 @@ public class MainActivity extends Activity {
                 final TextView t = tv(it.title, 15, TXT, true);
                 t.setMaxLines(1); t.setEllipsize(android.text.TextUtils.TruncateAt.END);
                 c.addView(t, lpM(PHONE ? -1 : s(240), -2, 4, 10, 0, 2));
-                localizeCineItem(it, false, new Runnable() {
-                    public void run() { t.setText(it.title); }});
+                bindCineTitle(t, it);
                 TextView sub = tv(it.sub, 12, MUT, false);
                 sub.setMaxLines(1); sub.setEllipsize(android.text.TextUtils.TruncateAt.END);
                 c.addView(sub, lpM(PHONE ? -1 : s(240), -2, 4, 0, 0, 0));
@@ -18615,6 +23975,9 @@ public class MainActivity extends Activity {
         if (searchQuery.trim().isEmpty()) { showSearchEmpty(); return; }
         if (searchMode.equals("cine")) { runCineSearch(); return; }
         if (searchMode.equals("tv")) { runTvSearch(); return; }
+        if (searchMode.equals("all")) {
+            runUniversalSearch(); return;
+        }
         final String q = searchQuery.trim();
         final String nq = searchNorm(q);
         final int tabAtStart = searchTab;
@@ -19077,7 +24440,7 @@ public class MainActivity extends Activity {
             t.setMaxLines(1); t.setEllipsize(android.text.TextUtils.TruncateAt.END);
             c.addView(t, lpM(s(200), -2, 0, 12, 0, 2));
             c.addView(tv("Artista", 13, MUT, false));
-            c.setLayoutParams(lpM(-2, -2, 0, 0, 18, 8));
+            c.setLayoutParams(lpM(-2, -2, 0, 0, 18, 12));
             c.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { showArtist(a2); } });
             r.addView(c);
         }
@@ -19354,6 +24717,7 @@ public class MainActivity extends Activity {
             o.put("origSyn", nz(it.origSyn));
             o.put("imdbId", nz(it.imdbId));
             o.put("ptReady", it.ptReady);
+            o.put("ageRating", nz(it.ageRating));
         } catch (Exception ignored) {}
         return o;
     }
@@ -19369,6 +24733,7 @@ public class MainActivity extends Activity {
         it.origSyn = o.optString("origSyn");
         it.imdbId = o.optString("imdbId");
         it.ptReady = o.optBoolean("ptReady", false);
+        it.ageRating = o.optString("ageRating");
         // Item TMDB com imdb conhecido toca pelas fontes pelo tt.
         if (it.id.startsWith("tmdb:") && it.imdbId.startsWith("tt"))
             it.id = it.imdbId;
@@ -19806,12 +25171,16 @@ public class MainActivity extends Activity {
             while (catVideoPlaying()
                     || (nowKind.equals("music") && player != null
                         && player.isPlaying())
-                    // Celular navegando no Lil Cine: o preload de
-                    // categorias (rede+parse+disco em 3 threads)
-                    // espera, pra nao competir com a rolagem.
-                    // Retoma sozinho ao sair da tela.
+                    // Navegando no Lil Cine (celular ou TV) ou
+                    // andando no D-pad: o preload de categorias
+                    // (rede+parse+disco em 3 threads) espera,
+                    // pra nao competir com a navegacao.
+                    // Retoma sozinho ao sair/parar.
                     || (PHONE && (!activityResumed
-                        || "lilcine".equals(screen))))
+                        || "lilcine".equals(screen)))
+                    || (!PHONE && ("lilcine".equals(screen)
+                        || System.currentTimeMillis()
+                            - lastNavAt < 3000)))
                 Thread.sleep(2000);
             synchronized (st) {
                 if (st.exhausted.contains(stream)) return;
@@ -20439,7 +25808,7 @@ public class MainActivity extends Activity {
             slot.removeAllViews();
             String nq = norm(q);
             List<Item> found = new ArrayList<>();
-            for (Item it : all)
+            for (Item it : kidsTvFilter(all))
                 if (norm(it.title).contains(nq)
                         || (it.extra != null && norm(it.extra).contains(nq))) found.add(it);
             if (found.isEmpty()) {
@@ -20499,7 +25868,10 @@ public class MainActivity extends Activity {
     }
     void showTrackList(LinearLayout page, List<Song> songs) { showTrackList(page, songs, MODE_ORDERED); }
     void showTrackList(LinearLayout page, List<Song> songs, int mode) {
-        if (songs.isEmpty()) { page.addView(loadingRow("Nenhuma faixa disponível.")); return; }
+        songs = kidsSongFilter(songs);
+        if (songs.isEmpty()) { page.addView(loadingRow(kidsActive()
+            ? "Nenhuma música infantil por aqui ainda."
+            : "Nenhuma faixa disponível.")); return; }
         for (int i = 0; i < songs.size(); i++)
             page.addView(songRowCompact(songs.get(i), songs, i + 1, mode), lpM(-1, -2, 0, 0, 0, 8));
     }
@@ -20784,7 +26156,7 @@ public class MainActivity extends Activity {
         if (PHONE) pad(body, 36, 26, 36, 0); else pad(body, 48, 26, 48, 0);
         body.addView(loadingRow("Carregando faixas…"));
         page.addView(body);
-        ScrollView sv = new ScrollView(this);
+        ScrollView sv = new FocusScrollView(this, !PHONE);
         if (!PHONE) sv.setBackgroundColor(BG2); sv.setFillViewport(true);
         sv.setVerticalScrollBarEnabled(false);
         sv.addView(page, new ViewGroup.LayoutParams(-1, -2));
@@ -20820,7 +26192,7 @@ public class MainActivity extends Activity {
         if (PHONE) pad(body, 36, 26, 36, 0); else pad(body, 48, 26, 48, 0);
         body.addView(loadingRow("Carregando faixas…"));
         page.addView(body);
-        ScrollView sv = new ScrollView(this);
+        ScrollView sv = new FocusScrollView(this, !PHONE);
         if (!PHONE) sv.setBackgroundColor(BG2); sv.setFillViewport(true);
         sv.setVerticalScrollBarEnabled(false);
         sv.addView(page, new ViewGroup.LayoutParams(-1, -2));
@@ -21310,7 +26682,7 @@ public class MainActivity extends Activity {
                     c.addView(t, lpM(s(200), -2, 0, 12, 0, 2));
                     c.addView(tv(it.sub.isEmpty() ? "Artista" : it.sub,
                         13, MUT, false));
-                    c.setLayoutParams(lpM(-2, -2, 0, 0, 18, 8));
+                    c.setLayoutParams(lpM(-2, -2, 0, 0, 18, 12));
                     c.setOnClickListener(new View.OnClickListener() {
                         public void onClick(View v) { showArtist(it); }});
                     r.addView(c);
@@ -21566,7 +26938,7 @@ public class MainActivity extends Activity {
         else showTrackList(body, liked);
         LinearLayout wrap = col();
         wrap.addView(page); wrap.addView(body);
-        ScrollView sv = new ScrollView(this);
+        ScrollView sv = new FocusScrollView(this, !PHONE);
         if (!PHONE) sv.setBackgroundColor(BG2); sv.setFillViewport(true);
         sv.setVerticalScrollBarEnabled(false);
         sv.addView(wrap, new ViewGroup.LayoutParams(-1, -2));
@@ -21593,11 +26965,43 @@ public class MainActivity extends Activity {
         r2.setLayoutParams(lpM(-1, -2, 0, 18, 0, 0));
         r2.addView(libCard("play", "Continuar assistindo", cineContinueItems().size() + " títulos no Lil Cine", 0xFF7F1D1D, "lilcine"), lpM(0, libH, 0, 0, 18, 0));
         ((LinearLayout.LayoutParams) r2.getChildAt(0).getLayoutParams()).weight = 1;
-        r2.addView(libCard("plus", "Minha lista", cineMyList().size() + " filmes e séries salvos", CARD, "lilcine"), lpM(0, libH, 0, 0, 18, 0));
+        r2.addView(libCard("plus", "Minha lista", kidsFilter(cineMyList()).size() + " filmes e séries salvos", CARD, "lilcine"), lpM(0, libH, 0, 0, 18, 0));
         ((LinearLayout.LayoutParams) r2.getChildAt(1).getLayoutParams()).weight = 1;
         r2.addView(libCard("radio", "Rádio de humor", "Treino, chill, noite, foco e festa", CARD, "mood"), lpM(0, libH, 0, 0, 0, 0));
         ((LinearLayout.LayoutParams) r2.getChildAt(2).getLayoutParams()).weight = 1;
         page.addView(r2);
+        LinearLayout r3 = row();
+        r3.setLayoutParams(lpM(-1, -2, 0, 18, 0, 0));
+        r3.addView(libCard("library", "Minhas coleções",
+            loadCollections().size() + " coleções deste perfil",
+            CARD, "collections"), lpM(0, libH, 0, 0, 18, 0));
+        ((LinearLayout.LayoutParams) r3.getChildAt(0)
+            .getLayoutParams()).weight = 1;
+        r3.addView(libCard("bars", "Estatísticas de uso",
+            Bloco3Core.formatDuration(loadStats().totalSec())
+                + " neste perfil", CARD, "stats"),
+            lpM(0, libH, 0, 0, 18, 0));
+        ((LinearLayout.LayoutParams) r3.getChildAt(1)
+            .getLayoutParams()).weight = 1;
+        r3.addView(libCard("download", "Downloads",
+            "Músicas e filmes offline deste perfil",
+            CARD, "downloads"), lpM(0, libH, 0, 0, 0, 0));
+        ((LinearLayout.LayoutParams) r3.getChildAt(2)
+            .getLayoutParams()).weight = 1;
+        page.addView(r3);
+        TextView histBtn = tv("Histórico completo · filmes, "
+            + "séries, músicas e TV ao vivo", 16, TXT, true);
+        histBtn.setTag("lib_history");
+        pad(histBtn, 30, 22, 30, 22);
+        focusable(histBtn, CARD, 20);
+        histBtn.setContentDescription("Abrir histórico completo");
+        histBtn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                pushBack(new Runnable() { public void run() {
+                    showLibrary(); } });
+                renderUnifiedHistory(null);
+            }});
+        page.addView(histBtn, lpM(-1, -2, 0, 18, 0, 0));
         List<Item> saved = savedAlbums();
         if (!saved.isEmpty())
             addAlbumRow(page, "Álbuns salvos", saved, false);
@@ -21613,7 +27017,10 @@ public class MainActivity extends Activity {
     View libCard(String icon, String title, String sub, int color, final String dest) {
         LinearLayout c = col();
         pad(c, 26, 26, 26, 26);
-        focusable(c, color, 16);
+        focusable(c, kidsActive() ? KIDS_PURPLE : color,
+            kidsActive() ? 32 : 16);
+        if (kidsActive()) c.setBackground(
+            grad(KIDS_PURPLE, KIDS_CARD, 32));
         c.addView(new PlayerIcon(this, icon, TXT), lp(s(76), s(76)));
         TextView libTitle = tv(title, PHONE ? 17 : 21, TXT, true);
         libTitle.setMaxLines(2);
@@ -21631,10 +27038,760 @@ public class MainActivity extends Activity {
                 navFromProfile = true;
                 pushBack(new Runnable() { public void run() { showLibrary(); } });
                 setContent(scrollPage(p), "recent");
+            } else if (dest.equals("collections")
+                    || dest.equals("stats")
+                    || dest.equals("downloads")) {
+                navFromProfile = true;
+                pushBack(new Runnable() { public void run() {
+                    showLibrary(); } });
+                if (dest.equals("collections"))
+                    showCollections();
+                else if (dest.equals("stats")) showStats();
+                else showDownloadsHub();
             } else go(dest);
         }});
         return c;
     }
+    // ---------- Bloco 3: estatisticas, colecoes,
+    // compartilhamento e downloads inteligentes ----------
+    // Regras puras em Bloco3Core. Persistencia local por
+    // profileId nas preferencias da identidade ativa (cofre
+    // do AccountScope separa conta/convidado); o texto
+    // guardado carrega o dono e leitura de outro perfil
+    // devolve vazio. Infantil so ve item permitido.
+
+    Bloco3Core.Stats statsCache;
+    String statsCacheProfile = "";
+    int statsFlushCounter = 0;
+    String statsLastPlayKey = "";
+    final java.util.Set<String> pausedDownloadIds =
+        java.util.Collections.synchronizedSet(
+            new HashSet<String>());
+
+    Bloco3Core.Stats loadStats() {
+        String pid = profilePart();
+        if (statsCache == null
+                || !pid.equals(statsCacheProfile)) {
+            statsCache = Bloco3Core.parseStats(prefs.getString(
+                Bloco3Core.statsKey(pid), ""), pid);
+            statsCacheProfile = pid;
+        }
+        return statsCache;
+    }
+    void statsFlush() {
+        if (statsCache == null) return;
+        prefs.edit().putString(
+            Bloco3Core.statsKey(statsCacheProfile),
+            Bloco3Core.formatStats(statsCache)).apply();
+    }
+    // Tick de 1s do player: tempo tocando de verdade entra
+    // no resumo do perfil atual; grava a cada 15s (leve).
+    void statsTick(boolean playing) {
+        if (!playing) return;
+        String cat = null, genre = "", playKey = "";
+        if (nowKind.equals("music") && currentSong() != null) {
+            Song x = currentSong();
+            if (!kidsSongAllowed(x)) return;
+            cat = Bloco2Core.CAT_MUSICA;
+            playKey = "music|" + nz(x.id);
+        } else if (nowKind.equals("cine") && cineItem != null) {
+            if (!kidsAllowed(cineItem)) return;
+            cat = "series".equals(cineItem.kind2)
+                ? Bloco2Core.CAT_SERIE : Bloco2Core.CAT_FILME;
+            genre = nz(cineItem.extra);
+            playKey = "cine|" + nz(cineItem.id) + "|"
+                + cineSeason + "x" + cineEpisode;
+        } else if (nowKind.equals("tv") && nowItem != null) {
+            if (kidsActive() && !Bloco2Core.tvKidsAllowed(
+                    nowItem.title, nowItem.extra)) return;
+            cat = Bloco2Core.CAT_TV;
+            playKey = "tv|" + norm(nowItem.title);
+        }
+        if (cat == null) return;
+        Bloco3Core.Stats st = loadStats();
+        Bloco3Core.statsAddSeconds(st, cat, 1, genre);
+        if (!playKey.equals(statsLastPlayKey)) {
+            statsLastPlayKey = playKey;
+            Bloco3Core.statsAddPlay(st, cat);
+        }
+        if (++statsFlushCounter >= 15) {
+            statsFlushCounter = 0;
+            statsFlush();
+        }
+    }
+    void showStats() {
+        statsFlush();
+        Bloco3Core.Stats st = loadStats();
+        LinearLayout page = col();
+        TextView eyebrow = tv("• LIL HUB •", 13, setAccent(), true);
+        eyebrow.setLetterSpacing(0.12f);
+        page.addView(eyebrow, lpM(-1, -2, 0, 0, 0, 10));
+        settingsHeader(page, "Estatísticas de uso",
+            "Resumo local de " + taste.profileName()
+            + (kidsActive() ? " · Infantil" : "")
+            + ". Só deste perfil, neste aparelho.");
+        // Resumo do perfil: total real + contadores reais.
+        LinearLayout summary = row();
+        summary.setGravity(Gravity.CENTER_VERTICAL);
+        pad(summary, 26, 22, 26, 22);
+        summary.setBackground(settingsCardBg(20));
+        summary.addView(settingsIconChip("bars", 84));
+        LinearLayout summaryTexts = col();
+        TextView summaryTitle = tv(Bloco3Core.formatDuration(st.totalSec())
+            + " neste perfil", 21, TXT, true);
+        summaryTitle.setMaxLines(2);
+        summaryTitle.setEllipsize(
+            android.text.TextUtils.TruncateAt.END);
+        summaryTexts.addView(summaryTitle);
+        TextView summarySub = tv((st.cinePlays + st.musicPlays + st.tvPlays)
+            + " sessões no total · " + taste.profileName(),
+            14, setMut(), false);
+        summarySub.setMaxLines(2);
+        summaryTexts.addView(summarySub, lpM(-1, -2, 0, 5, 0, 0));
+        summary.addView(summaryTexts, lpM(0, -2, 20, 0, 0, 0));
+        ((LinearLayout.LayoutParams)
+            summaryTexts.getLayoutParams()).weight = 1;
+        page.addView(summary, lpM(-1, -2, 0, 0, 0, 8));
+        // Contagens do historico unificado (mesmo filtro de
+        // dono/infantil da tela de Historico).
+        List<Bloco2Core.HistoryEntry> hist =
+            Bloco2Core.filterHistory(
+                unifiedHistoryEntries(null, null),
+                profilePart(), "tudo", "", kidsActive());
+        int[] histCount = new int[4];
+        for (Bloco2Core.HistoryEntry e : hist)
+            for (int i = 0; i < 4; i++)
+                if (Bloco2Core.HISTORY_CATS[i].equals(e.cat))
+                    histCount[i]++;
+        settingsSection(page, "Tempo neste perfil");
+        page.addView(statsRow("Tempo total",
+            Bloco3Core.formatDuration(st.totalSec())));
+        page.addView(statsRow("Assistindo (filmes e séries)",
+            Bloco3Core.formatDuration(st.cineSec)
+                + " · " + st.cinePlays + " sessões"));
+        page.addView(statsRow("Ouvindo música",
+            Bloco3Core.formatDuration(st.musicSec)
+                + " · " + st.musicPlays + " faixas"));
+        page.addView(statsRow("TV ao vivo",
+            Bloco3Core.formatDuration(st.tvSec)
+                + " · " + st.tvPlays + " canais"));
+        settingsSection(page, "No histórico deste perfil");
+        for (int i = 0; i < 4; i++)
+            page.addView(statsRow(
+                Bloco2Core.historyCatLabel(
+                    Bloco2Core.HISTORY_CATS[i]),
+                histCount[i] + " itens"));
+        settingsSection(page, "Categorias mais vistas");
+        java.util.Set<String> kidsGenres = new HashSet<>(
+            java.util.Arrays.asList("animation", "animacao",
+                "family", "familia", "comedy", "comedia",
+                "fantasy", "fantasia", "adventure", "aventura",
+                "musical", "kids", "infantil", "children"));
+        boolean anyGenre = false;
+        for (Map.Entry<String, Long> e
+                : Bloco3Core.topGenres(st, 8)) {
+            if (kidsActive()
+                    && !kidsGenres.contains(e.getKey()))
+                continue;
+            anyGenre = true;
+            String label = e.getKey().isEmpty() ? e.getKey()
+                : Character.toUpperCase(e.getKey().charAt(0))
+                    + e.getKey().substring(1);
+            page.addView(statsRow(label,
+                Bloco3Core.formatDuration(e.getValue())));
+        }
+        if (!anyGenre)
+            page.addView(tv("Assista a um filme ou série que "
+                + "as categorias aparecem aqui.",
+                15, setMut(), false), lpM(-1, -2, 4, 0, 0, 12));
+        settingsSection(page, "Gerenciar");
+        // Zerar so as estatisticas DESTE perfil (chave do
+        // perfil na identidade ativa), com a confirmacao que
+        // ja existe no app. Outro perfil nao muda.
+        addSettingsRow(page, settingsValueRow("stats_reset",
+            "Zerar estatísticas deste perfil", "Zerar",
+            "Apaga tempo, sessões e categorias de "
+                + taste.profileName()
+                + " neste aparelho. Histórico, favoritos e "
+                + "outros perfis ficam como estão.",
+            new View.OnClickListener() { public void onClick(View v) {
+                confirmBloco2("Zerar estatísticas de "
+                    + taste.profileName() + "?",
+                    "Tempo, sessões e categorias deste perfil "
+                        + "voltam a zero neste aparelho. Sem volta.",
+                    new Runnable() { public void run() {
+                        String pid = profilePart();
+                        prefs.edit().remove(
+                            Bloco3Core.statsKey(pid)).apply();
+                        statsCache = Bloco3Core.parseStats("", pid);
+                        statsCacheProfile = pid;
+                        statsLastPlayKey = "";
+                        toast("Estatísticas zeradas neste perfil.");
+                        showStats();
+                    }});
+            }}));
+        setContent(scrollPage(page), "stats");
+    }
+    View statsRow(String label, String value) {
+        LinearLayout r = row();
+        r.setGravity(Gravity.CENTER_VERTICAL);
+        pad(r, 22, 16, 22, 16);
+        r.setMinimumHeight(s(PHONE ? 104 : 96));
+        r.setBackground(settingsCardBg(18));
+        r.addView(settingsIconChip(
+            settingsIconFor(null, label), 64));
+        TextView l = tv(label, 16, TXT, true);
+        l.setMaxLines(2);
+        l.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        r.addView(l, lpM(0, -2, 18, 0, 16, 0));
+        ((LinearLayout.LayoutParams) l.getLayoutParams())
+            .weight = 1;
+        r.addView(settingsPill(value));
+        r.setLayoutParams(lpM(-1, -2, 0, 0, 0, 10));
+        r.setContentDescription(label + ": " + value);
+        return r;
+    }
+
+    // ---------- compartilhamento ----------
+    void shareTextIntent(String text, String chooserTitle) {
+        String clean = text == null ? "" : text.trim();
+        if (clean.isEmpty()) {
+            toast("Nada para compartilhar agora.");
+            return;
+        }
+        try {
+            Intent i = new Intent(Intent.ACTION_SEND);
+            i.setType("text/plain");
+            i.putExtra(Intent.EXTRA_TEXT, clean);
+            startActivity(Intent.createChooser(i, chooserTitle));
+        } catch (Exception e) {
+            toast("Não consegui compartilhar agora.");
+        }
+    }
+    void shareCineItem(Item it) {
+        if (it == null) return;
+        String link = Bloco3Core.imdbLink(
+            nz(it.imdbId).isEmpty()
+                && nz(it.id).startsWith("tt") ? it.id
+                : it.imdbId);
+        shareTextIntent(Bloco3Core.shareText(it.title,
+            nz(it.sub), link), "Compartilhar título");
+    }
+    void shareCollection(Bloco3Core.Collection c) {
+        if (c == null) return;
+        List<String> titles = new ArrayList<>();
+        for (Bloco3Core.CollItem it
+                : Bloco3Core.visibleItems(c, kidsActive()))
+            titles.add(it.title
+                + (nz(it.sub).isEmpty() ? "" : " — " + it.sub));
+        shareTextIntent(Bloco3Core.shareCollectionText(
+            c.name, titles), "Compartilhar coleção");
+    }
+
+    // ---------- colecoes ----------
+    List<Bloco3Core.Collection> loadCollections() {
+        return Bloco3Core.parseCollections(prefs.getString(
+            Bloco3Core.collectionsKey(profilePart()), ""),
+            profilePart());
+    }
+    void saveCollections(List<Bloco3Core.Collection> all) {
+        prefs.edit().putString(
+            Bloco3Core.collectionsKey(profilePart()),
+            Bloco3Core.formatCollections(all, profilePart()))
+            .apply();
+    }
+    Bloco3Core.CollItem collItemFromItem(Item it) {
+        return new Bloco3Core.CollItem(
+            nz(it.kind2).isEmpty() ? "movie" : it.kind2,
+            nz(it.id).isEmpty() ? nz(it.imdbId) : it.id,
+            nz(it.title), nz(it.sub), nz(it.image),
+            nz(it.extra), nz(it.ageRating));
+    }
+    Bloco3Core.CollItem collItemFromSong(Song x) {
+        // genres guarda a fonte da faixa (uso interno da
+        // colecao; filtro infantil de musica nao usa genero).
+        return new Bloco3Core.CollItem("music", nz(x.id),
+            songTitle(x), songArtist(x), nz(x.image),
+            nz(x.source), "");
+    }
+    void addToCollectionDialog(final Bloco3Core.CollItem item) {
+        if (item == null || item.id.isEmpty()) {
+            toast("Este item não pode entrar numa coleção.");
+            return;
+        }
+        if (kidsActive()
+                && !Bloco3Core.collItemVisible(item, true)) {
+            toast("Este item não está disponível no perfil "
+                + "infantil.");
+            return;
+        }
+        final List<Bloco3Core.Collection> all =
+            loadCollections();
+        final List<String> names = new ArrayList<>();
+        for (Bloco3Core.Collection c : all) names.add(c.name);
+        names.add("Nova coleção…");
+        showIconMenu("Adicionar à coleção: " + item.title,
+            new String[]{"library"}, names.toArray(new String[0]),
+            new IconMenuClick() {
+                public void onPick(int w) {
+                    if (w == names.size() - 1) {
+                        textInputDialog("Nome da coleção",
+                            new Cb<String>() {
+                            public void ok(String name) {
+                                List<Bloco3Core.Collection> cur =
+                                    loadCollections();
+                                Bloco3Core.Collection c =
+                                    Bloco3Core.createCollection(
+                                        cur, name,
+                                        System.currentTimeMillis());
+                                if (c == null) return;
+                                Bloco3Core.addToCollection(c, item);
+                                saveCollections(cur);
+                                toast("Adicionado a " + c.name);
+                            }});
+                        return;
+                    }
+                    List<Bloco3Core.Collection> cur =
+                        loadCollections();
+                    if (w < 0 || w >= cur.size()) return;
+                    boolean added = Bloco3Core.addToCollection(
+                        cur.get(w), item);
+                    saveCollections(cur);
+                    toast(added
+                        ? "Adicionado a " + cur.get(w).name
+                        : "Já estava em " + cur.get(w).name);
+                }});
+    }
+    void showCollections() {
+        LinearLayout page = col();
+        page.addView(tv("Minhas coleções", 34, TXT, true));
+        page.addView(tv("Filmes, séries e músicas juntos, "
+            + "só deste perfil.", 15, MUT, false),
+            lpM(-1, -2, 0, 6, 0, 20));
+        LinearLayout actions = row();
+        actions.addView(bloco2Button("{plus} Nova coleção",
+            "coll_new", true, new View.OnClickListener() {
+            public void onClick(View v) {
+                textInputDialog("Nome da coleção",
+                    new Cb<String>() {
+                    public void ok(String name) {
+                        List<Bloco3Core.Collection> cur =
+                            loadCollections();
+                        Bloco3Core.Collection c =
+                            Bloco3Core.createCollection(cur,
+                                name, System.currentTimeMillis());
+                        if (c == null) return;
+                        saveCollections(cur);
+                        showCollectionDetail(c.id);
+                    }});
+            }}), lpM(-2, -2, 0, 0, 12, 0));
+        page.addView(actions, lpM(-1, -2, 0, 0, 0, 18));
+        List<Bloco3Core.Collection> all = loadCollections();
+        if (all.isEmpty())
+            page.addView(tv("Nenhuma coleção ainda. Crie uma "
+                + "e adicione pelo detalhe do filme ou pelo "
+                + "menu da música.", 16, MUT, false));
+        for (final Bloco3Core.Collection c : all) {
+            int visible = Bloco3Core.visibleItems(
+                c, kidsActive()).size();
+            LinearLayout r = row();
+            r.setGravity(Gravity.CENTER_VERTICAL);
+            pad(r, 24, 20, 24, 20);
+            focusable(r, CARD, 18);
+            r.addView(tv("{library}", 24,
+                kidsActive() ? KIDS_ACCENT : GREEN, true),
+                lp(s(56), -2));
+            LinearLayout t = col();
+            t.addView(tv(c.name, 19, TXT, true));
+            t.addView(tv(visible + " itens"
+                + (kidsActive() && visible != c.items.size()
+                    ? " neste perfil" : ""), 13, MUT, false));
+            r.addView(t, lpM(0, -2, 10, 0, 12, 0));
+            ((LinearLayout.LayoutParams) t.getLayoutParams())
+                .weight = 1;
+            r.setTag("coll_" + c.id);
+            r.setContentDescription("Coleção " + c.name
+                + ", " + visible + " itens");
+            r.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    pushBack(new Runnable() { public void run() {
+                        showCollections(); }});
+                    showCollectionDetail(c.id);
+                }});
+            page.addView(r, lpM(-1, -2, 0, 0, 0, 12));
+        }
+        setContent(scrollPage(page), "collections");
+    }
+    Bloco3Core.Collection findCollection(
+            List<Bloco3Core.Collection> all, String id) {
+        for (Bloco3Core.Collection c : all)
+            if (c.id.equals(id)) return c;
+        return null;
+    }
+    void showCollectionDetail(final String collId) {
+        List<Bloco3Core.Collection> all = loadCollections();
+        final Bloco3Core.Collection c =
+            findCollection(all, collId);
+        if (c == null) { showCollections(); return; }
+        final List<Bloco3Core.CollItem> visible =
+            Bloco3Core.visibleItems(c, kidsActive());
+        LinearLayout page = col();
+        page.addView(tv(c.name, 34, TXT, true));
+        page.addView(tv(visible.size() + " itens neste perfil",
+            15, MUT, false), lpM(-1, -2, 0, 6, 0, 18));
+        LinearLayout actions = PHONE ? col() : row();
+        actions.addView(bloco2Button("{share} Compartilhar",
+            "coll_share", false, new View.OnClickListener() {
+            public void onClick(View v) { shareCollection(c); }
+            }), lpM(-2, -2, 0, 0, 12, PHONE ? 10 : 0));
+        actions.addView(bloco2Button("Renomear", "coll_rename",
+            false, new View.OnClickListener() {
+            public void onClick(View v) {
+                textInputDialog("Novo nome da coleção", c.name,
+                    new Cb<String>() {
+                    public void ok(String name) {
+                        List<Bloco3Core.Collection> cur =
+                            loadCollections();
+                        Bloco3Core.Collection cc =
+                            findCollection(cur, collId);
+                        if (cc != null && Bloco3Core
+                                .renameCollection(cc, name)) {
+                            saveCollections(cur);
+                            showCollectionDetail(collId);
+                        }
+                    }});
+            }}), lpM(-2, -2, 0, 0, 12, PHONE ? 10 : 0));
+        actions.addView(bloco2Button("Apagar coleção",
+            "coll_delete", false, new View.OnClickListener() {
+            public void onClick(View v) {
+                confirmBloco2("Apagar a coleção?",
+                    "“" + c.name + "” sai deste perfil. "
+                        + "Os filmes e músicas continuam no "
+                        + "catálogo.", new Runnable() {
+                    public void run() {
+                        List<Bloco3Core.Collection> cur =
+                            loadCollections();
+                        Bloco3Core.deleteCollection(cur, collId);
+                        saveCollections(cur);
+                        showCollections();
+                    }});
+            }}), lpM(-2, -2, 0, 0, 0, 0));
+        page.addView(actions, lpM(-1, -2, 0, 0, 0, 18));
+        if (visible.isEmpty())
+            page.addView(tv("Nada aqui neste perfil ainda. "
+                + "Adicione pelo detalhe do filme ou pelo "
+                + "menu da música.", 16, MUT, false));
+        for (final Bloco3Core.CollItem it : visible) {
+            LinearLayout r = row();
+            r.setGravity(Gravity.CENTER_VERTICAL);
+            pad(r, 22, 16, 22, 16);
+            focusable(r, CARD, 16);
+            ImageView iv = new ImageView(this);
+            iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            iv.setBackground(round(CARD2, 10));
+            if (PHONE) clipRound(iv, 14);
+            r.addView(iv, lp(s(72), s(72)));
+            if (!nz(it.image).isEmpty())
+                loadImg(iv, it.image, s(72));
+            LinearLayout t = col();
+            TextView tt = tv(it.title, 17, TXT, true);
+            tt.setMaxLines(1);
+            tt.setEllipsize(
+                android.text.TextUtils.TruncateAt.END);
+            t.addView(tt);
+            t.addView(tv(collKindLabel(it.kind)
+                + (nz(it.sub).isEmpty() ? "" : " · " + it.sub),
+                13, MUT, false));
+            r.addView(t, lpM(0, -2, 16, 0, 12, 0));
+            ((LinearLayout.LayoutParams) t.getLayoutParams())
+                .weight = 1;
+            r.setContentDescription(it.title);
+            r.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    openCollectionItem(c, it);
+                }});
+            r.addView(bloco2Button("Remover",
+                "coll_rm_" + it.key(), false,
+                new View.OnClickListener() {
+                public void onClick(View v) {
+                    confirmBloco2("Remover da coleção?",
+                        "“" + it.title + "” sai de “"
+                            + c.name + "”.", new Runnable() {
+                        public void run() {
+                            List<Bloco3Core.Collection> cur =
+                                loadCollections();
+                            Bloco3Core.Collection cc =
+                                findCollection(cur, collId);
+                            if (cc != null) {
+                                Bloco3Core.removeFromCollection(
+                                    cc, it.kind, it.id);
+                                saveCollections(cur);
+                            }
+                            showCollectionDetail(collId);
+                        }});
+                }}), lpM(-2, -2, 0, 0, 0, 0));
+            page.addView(r, lpM(-1, -2, 0, 0, 0, 10));
+        }
+        setContent(scrollPage(page), "collection");
+    }
+    String collKindLabel(String kind) {
+        if ("music".equals(kind)) return "Música";
+        if ("series".equals(kind)) return "Série";
+        if ("tv".equals(kind)) return "TV ao vivo";
+        return "Filme";
+    }
+    void openCollectionItem(Bloco3Core.Collection c,
+            Bloco3Core.CollItem it) {
+        if ("music".equals(it.kind)) {
+            List<Song> songs = new ArrayList<>();
+            int at = 0;
+            for (Bloco3Core.CollItem x
+                    : Bloco3Core.visibleItems(c, kidsActive())) {
+                if (!"music".equals(x.kind)) continue;
+                Song song = new Song();
+                song.id = x.id;
+                song.title = x.title;
+                song.artist = x.sub;
+                song.image = x.image;
+                song.source = nz(x.genres).isEmpty()
+                    ? (x.id.length() == 11 ? "yt" : "")
+                    : x.genres;
+                if (x.key().equals(it.key())) at = songs.size();
+                songs.add(song);
+            }
+            if (!songs.isEmpty())
+                playQueueFromList(songs, at, MODE_ORDERED);
+            return;
+        }
+        Item item = new Item();
+        item.id = it.id;
+        item.kind2 = it.kind;
+        item.title = it.title;
+        item.sub = it.sub;
+        item.image = it.image;
+        item.extra = it.genres;
+        item.ageRating = it.ageRating;
+        if (it.id.startsWith("tt")) item.imdbId = it.id;
+        showJamDetail(item);
+    }
+
+    // ---------- downloads inteligentes ----------
+    List<Bloco3Core.DlEntry> downloadEntries(
+            Map<String, JSONObject> rawByKey) {
+        List<Bloco3Core.DlEntry> out = new ArrayList<>();
+        JSONArray songs = musicDownloadIndex();
+        for (int i = 0; i < songs.length(); i++) {
+            JSONObject o = songs.optJSONObject(i);
+            if (o == null) continue;
+            Bloco3Core.DlEntry e = new Bloco3Core.DlEntry();
+            e.kind = Bloco3Core.DL_MUSIC;
+            e.id = o.optString("id");
+            e.title = o.optString("title");
+            e.sub = o.optString("artist");
+            e.state = o.optString("state", "done");
+            e.pct = o.optInt("pct");
+            e.size = o.optLong("size");
+            e.at = o.optLong("at");
+            e.profile = o.optString("profile");
+            if (e.title.isEmpty()) continue;
+            out.add(e);
+            if (rawByKey != null)
+                rawByKey.put("music|" + e.id, o);
+        }
+        if (hub != null) {
+            JSONArray movies = hub.movieIndex();
+            for (int i = 0; i < movies.length(); i++) {
+                JSONObject o = movies.optJSONObject(i);
+                if (o == null) continue;
+                Bloco3Core.DlEntry e = new Bloco3Core.DlEntry();
+                e.kind = Bloco3Core.DL_MOVIE;
+                e.id = o.optString("file").isEmpty()
+                    ? o.optString("title")
+                    : o.optString("file");
+                e.title = o.optString("title");
+                e.state = o.optString("state", "done");
+                e.pct = o.optInt("pct");
+                e.size = o.optLong("size");
+                e.at = o.optLong("at");
+                e.profile = o.optString("profile");
+                e.genres = o.optString("genres");
+                e.ageRating = o.optString("ageRating");
+                if (e.title.isEmpty()) continue;
+                out.add(e);
+                if (rawByKey != null)
+                    rawByKey.put("movie|" + e.title, o);
+            }
+        }
+        return out;
+    }
+    void showDownloadsHub() {
+        Map<String, JSONObject> raw = new HashMap<>();
+        List<Bloco3Core.DlEntry> visible = new ArrayList<>();
+        for (Bloco3Core.DlEntry e : downloadEntries(raw))
+            if (Bloco3Core.downloadVisible(e, profilePart(),
+                    kidsActive())) visible.add(e);
+        visible = Bloco3Core.sortDownloads(visible);
+        long[] sum = Bloco3Core.downloadSummary(visible);
+        LinearLayout page = col();
+        page.addView(tv("Downloads", 34, TXT, true));
+        long free = 0;
+        try {
+            java.io.File dir = getExternalFilesDir(null);
+            if (dir != null) free = dir.getUsableSpace();
+        } catch (Exception ignored) {}
+        page.addView(tv(sum[0] + " músicas · " + sum[1]
+            + " filmes/séries · usando "
+            + Bloco3Core.formatBytes(sum[2] + sum[3])
+            + (free > 0 ? " · livres "
+                + Bloco3Core.formatBytes(free) : "")
+            + ". Só o que é deste perfil aparece aqui.",
+            15, MUT, false), lpM(-1, -2, 0, 6, 0, 20));
+        if (visible.isEmpty())
+            page.addView(tv("Nenhum download neste perfil. "
+                + "Baixe pelo menu da música ou pelo detalhe "
+                + "do filme.", 16, MUT, false));
+        String lastGroup = "";
+        for (final Bloco3Core.DlEntry e : visible) {
+            String group = "downloading".equals(e.state)
+                    || "paused".equals(e.state) ? "Em andamento"
+                : "failed".equals(e.state) ? "Não concluíram"
+                : "Prontos offline";
+            if (!group.equals(lastGroup)) {
+                lastGroup = group;
+                page.addView(sectionTitle(group));
+            }
+            final JSONObject o = raw.get(
+                Bloco3Core.DL_MUSIC.equals(e.kind)
+                    ? "music|" + e.id : "movie|" + e.title);
+            LinearLayout r = col();
+            pad(r, 24, 18, 24, 18);
+            r.setBackground(glass(18));
+            TextView tt = tv(e.title, 17, TXT, true);
+            tt.setMaxLines(1);
+            tt.setEllipsize(
+                android.text.TextUtils.TruncateAt.END);
+            r.addView(tt);
+            r.addView(tv((Bloco3Core.DL_MUSIC.equals(e.kind)
+                    ? "Música" : "Filme/série")
+                + (nz(e.sub).isEmpty() ? "" : " · " + e.sub)
+                + " · " + Bloco3Core.downloadStateLabel(e)
+                + (e.size > 0 ? " · "
+                    + Bloco3Core.formatBytes(e.size) : ""),
+                13, MUT, false), lpM(-1, -2, 0, 4, 0, 12));
+            LinearLayout acts = row();
+            if ("done".equals(e.state))
+                acts.addView(bloco2Button(
+                    Bloco3Core.DL_MUSIC.equals(e.kind)
+                        ? "{play} Tocar" : "{play} Assistir",
+                    "dl_play_" + e.kind + e.id, true,
+                    new View.OnClickListener() {
+                    public void onClick(View v) {
+                        if (o == null) return;
+                        if (Bloco3Core.DL_MUSIC.equals(e.kind))
+                            playDownloadedSong(o);
+                        else if (hub != null)
+                            hub.playDownloaded(o);
+                    }}), lpM(-2, -2, 0, 0, 12, 0));
+            if ("downloading".equals(e.state))
+                acts.addView(bloco2Button("{pause} Pausar",
+                    "dl_pause_" + e.kind + e.id, false,
+                    new View.OnClickListener() {
+                    public void onClick(View v) {
+                        pauseDownload(e);
+                    }}), lpM(-2, -2, 0, 0, 12, 0));
+            if ("paused".equals(e.state)
+                    || "failed".equals(e.state))
+                acts.addView(bloco2Button(
+                    Bloco3Core.DL_MUSIC.equals(e.kind)
+                        ? "Retomar" : "Como retomar",
+                    "dl_resume_" + e.kind + e.id, false,
+                    new View.OnClickListener() {
+                    public void onClick(View v) {
+                        resumeDownload(e, o);
+                    }}), lpM(-2, -2, 0, 0, 12, 0));
+            acts.addView(bloco2Button("Remover",
+                "dl_rm_" + e.kind + e.id, false,
+                new View.OnClickListener() {
+                public void onClick(View v) {
+                    confirmBloco2("Remover o download?",
+                        "“" + e.title + "” sai do aparelho. "
+                            + "Dá pra baixar de novo depois.",
+                        new Runnable() { public void run() {
+                            removeDownloadEntry(e, o);
+                            showDownloadsHub();
+                        }});
+                }}), lpM(-2, -2, 0, 0, 0, 0));
+            r.addView(acts);
+            page.addView(r, lpM(-1, -2, 0, 0, 0, 12));
+        }
+        setContent(scrollPage(page), "downloads");
+    }
+    // Pausa cooperativa: o laco de transferencia confere o
+    // conjunto a cada bloco e para limpo, guardando estado
+    // "paused" com o percentual. Retomar musica baixa de
+    // novo (a fonte nao guarda posicao); filme retoma pelo
+    // titulo, porque o endereco da fonte nunca e guardado.
+    void pauseDownload(Bloco3Core.DlEntry e) {
+        pausedDownloadIds.add(e.kind + "|" + e.id);
+        pausedDownloadIds.add(e.kind + "|" + e.title);
+        toast("Pausando " + e.title + "…");
+        ui.postDelayed(new Runnable() { public void run() {
+            if ("downloads".equals(screen)) showDownloadsHub();
+        }}, 1200);
+    }
+    boolean downloadPauseRequested(String kind, String id,
+            String title) {
+        return pausedDownloadIds.contains(kind + "|" + id)
+            || pausedDownloadIds.contains(kind + "|" + title);
+    }
+    void resumeDownload(Bloco3Core.DlEntry e, JSONObject o) {
+        pausedDownloadIds.remove(e.kind + "|" + e.id);
+        pausedDownloadIds.remove(e.kind + "|" + e.title);
+        if (Bloco3Core.DL_MUSIC.equals(e.kind)) {
+            if (o == null) return;
+            downloadSong(Song.fromJson(o));
+            ui.postDelayed(new Runnable() { public void run() {
+                if ("downloads".equals(screen))
+                    showDownloadsHub();
+            }}, 800);
+        } else {
+            toast("Abra o título no Lil Cine e escolha "
+                + "Baixar de novo. O endereço da fonte não "
+                + "fica guardado no aparelho.");
+        }
+    }
+    void removeDownloadEntry(Bloco3Core.DlEntry e,
+            JSONObject o) {
+        pausedDownloadIds.remove(e.kind + "|" + e.id);
+        pausedDownloadIds.remove(e.kind + "|" + e.title);
+        if (Bloco3Core.DL_MUSIC.equals(e.kind)) {
+            if (o != null) removeDownload(Song.fromJson(o));
+            return;
+        }
+        if (hub != null && o != null) {
+            try {
+                String file = o.optString("file");
+                if (!file.isEmpty()) {
+                    java.io.File dir = hub.movieDir();
+                    java.io.File f = new java.io.File(dir, file);
+                    if (f.getCanonicalPath().startsWith(
+                            dir.getCanonicalPath()
+                                + java.io.File.separator))
+                        f.delete();
+                }
+            } catch (Exception ignored) {}
+            JSONArray cur = hub.movieIndex();
+            JSONArray kept = new JSONArray();
+            for (int i = 0; i < cur.length(); i++) {
+                JSONObject x = cur.optJSONObject(i);
+                if (x != null && !x.optString("title")
+                        .equals(e.title)) kept.put(x);
+            }
+            hub.saveMovieIndex(kept);
+            toast("Download removido.");
+        }
+    }
+
     void showPlaylists() {
         LinearLayout page = col();
         page.addView(tv("Minhas playlists", 34, TXT, true));
@@ -21653,7 +27810,7 @@ public class MainActivity extends Activity {
             });
         }});
         page.addView(create);
-        TextView imp = tv("{download} Importar playlist (Spotify / YouTube Music)", 17, TXT, true);
+        TextView imp = tv("{download} Importar playlist (Spotify / YouTube / lista)", 17, TXT, true);
         pad(imp, 28, 14, 28, 14);
         focusable(imp, CARD, 40);
         imp.setLayoutParams(lpM(-2, -2, 0, 0, 0, 26));
@@ -21682,7 +27839,7 @@ public class MainActivity extends Activity {
                 LinearLayout b = col(); if (PHONE) pad(b, 36, 26, 36, 0); else pad(b, 48, 26, 48, 0);
                 showTrackList(b, e.getValue());
                 LinearLayout wrap = col(); wrap.addView(p); wrap.addView(b);
-                ScrollView sv = new ScrollView(MainActivity.this);
+                ScrollView sv = new FocusScrollView(MainActivity.this, !PHONE);
                 if (!PHONE) sv.setBackgroundColor(BG2); sv.setFillViewport(true);
         sv.setVerticalScrollBarEnabled(false);
                 sv.addView(wrap, new ViewGroup.LayoutParams(-1, -2));
@@ -21691,46 +27848,157 @@ public class MainActivity extends Activity {
             }});
             page.addView(r);
         }
+        // Importadas deste perfil (Bloco 4): isoladas por
+        // conta+perfil, com resumo pendentes/bloqueadas.
+        List<Bloco4Core.ImportedPlaylist> imported =
+            importedPlaylists();
+        if (!imported.isEmpty()) {
+            page.addView(sectionTitle("Importadas · "
+                + taste.profileName()));
+            for (final Bloco4Core.ImportedPlaylist ip : imported) {
+                final List<Song> songs = importedSongs(ip);
+                LinearLayout r = row();
+                r.setGravity(Gravity.CENTER_VERTICAL);
+                pad(r, 22, 18, 22, 18);
+                focusable(r, CARD, 14);
+                r.setLayoutParams(lpM(-1, -2, 0, 0, 0, 12));
+                r.addView(tv("{download}", 24, MUT, true), lp(s(56), -2));
+                LinearLayout t = col();
+                t.addView(tv(ip.name, 19, TXT, true));
+                String sub = songs.size() + " músicas · " + ip.source;
+                if (ip.pending > 0)
+                    sub += " · " + ip.pending + " pendentes";
+                if (ip.blocked > 0)
+                    sub += " · " + ip.blocked
+                        + " bloqueadas no infantil";
+                t.addView(tv(sub, 13, MUT, false));
+                r.addView(t, lpM(0, -2, 10, 0, 0, 0));
+                ((LinearLayout.LayoutParams) t.getLayoutParams()).weight = 1;
+                r.setContentDescription(ip.name + ". " + sub
+                    + ". Segurar apaga a importada.");
+                r.setOnClickListener(new View.OnClickListener() {
+                    public void onClick(View v) {
+                        if (songs.isEmpty()) {
+                            toast("Nenhuma música casou nesta importação.");
+                            return;
+                        }
+                        LinearLayout p2 = col();
+                        p2.addView(detailHeader(songs.get(0).image,
+                            "Playlist importada", ip.name,
+                            songs.size() + " músicas", songs));
+                        LinearLayout b = col();
+                        if (PHONE) pad(b, 36, 26, 36, 0);
+                        else pad(b, 48, 26, 48, 0);
+                        showTrackList(b, songs);
+                        LinearLayout wrap = col();
+                        wrap.addView(p2); wrap.addView(b);
+                        ScrollView sv = new FocusScrollView(
+                            MainActivity.this, !PHONE);
+                        if (!PHONE) sv.setBackgroundColor(BG2);
+                        sv.setFillViewport(true);
+                        sv.setVerticalScrollBarEnabled(false);
+                        sv.addView(wrap,
+                            new ViewGroup.LayoutParams(-1, -2));
+                        pushBack(new Runnable() {
+                            public void run() { showPlaylists(); }});
+                        setContent(sv, "localplaylist");
+                    }});
+                r.setOnLongClickListener(
+                    new View.OnLongClickListener() {
+                        public boolean onLongClick(View v) {
+                            List<Bloco4Core.ImportedPlaylist> all =
+                                importedPlaylists();
+                            for (int i = all.size() - 1; i >= 0; i--)
+                                if (all.get(i).id.equals(ip.id))
+                                    all.remove(i);
+                            saveImportedPlaylists(all);
+                            toast("Playlist importada apagada.");
+                            showPlaylists();
+                            return true;
+                        }});
+                page.addView(r);
+            }
+        }
         setContent(scrollPage(page), "playlists");
     }
+    List<Bloco4Core.ImportedPlaylist> importedPlaylists() {
+        return Bloco4Core.parseImported(prefs.getString(
+            Bloco4Core.importsKey(profilePart()), ""),
+            profilePart());
+    }
+    void saveImportedPlaylists(
+            List<Bloco4Core.ImportedPlaylist> all) {
+        prefs.edit().putString(
+            Bloco4Core.importsKey(profilePart()),
+            Bloco4Core.formatImported(all, profilePart()))
+            .apply();
+    }
+    List<Song> importedSongs(Bloco4Core.ImportedPlaylist ip) {
+        List<Song> out = new ArrayList<>();
+        try {
+            JSONArray a = new JSONArray(ip.songsJson);
+            for (int i = 0; i < a.length(); i++) {
+                JSONObject o = a.optJSONObject(i);
+                if (o == null) continue;
+                Song x = Song.fromJson(o);
+                if (!nz(x.id).isEmpty() && kidsSongAllowed(x))
+                    out.add(x);
+            }
+        } catch (Exception ignored) {}
+        return out;
+    }
     // ---------- importar playlist (link publico / lista) ----------
-    // Spotify: playlist publica pelo embed oficial (sem login, sem
-    // senha). YouTube Music/YouTube: playlist publica pelo id da
-    // lista. Biblioteca privada (curtidas etc.) exige login oficial
-    // de cada servico e nao entra por link; lista de texto
-    // "Artista - Musica" por linha tambem importa.
+    // Bloco 4: Spotify playlist/album e YouTube/YouTube Music
+    // playlist?list= so https publico dos hosts oficiais, sem
+    // token de terceiros e sem login (embed publico do
+    // Spotify; playlist publica do YouTube). Link privado,
+    // local ou malformado e rejeitado com o motivo. Fallback
+    // manual: colar CSV/JSON/M3U ou linhas "Artista - Musica".
+    // Dedupe artista+titulo, casamento nas fontes de musica
+    // existentes, infantil filtra antes de exibir/tocar e o
+    // resultado salva isolado por conta+perfil com resumo
+    // importadas/pendentes/bloqueadas.
     void importPlaylistDialog() {
-        textInputDialog("Cole o link da playlist pública ou uma lista (Artista - Música por linha)",
+        textInputDialog("Cole o link público (Spotify/YouTube) ou a lista (CSV/JSON/M3U, Artista - Música por linha)",
             new Cb<String>() { public void ok(String raw) {
-                String in = raw == null ? "" : raw.trim();
-                if (in.isEmpty()) return;
-                java.util.regex.Matcher sp = java.util.regex.Pattern
-                    .compile("spotify\\.com/(?:intl-[a-z-]+/)?playlist/([A-Za-z0-9]+)").matcher(in);
-                java.util.regex.Matcher yt = java.util.regex.Pattern
-                    .compile("[?&]list=([A-Za-z0-9_-]+)").matcher(in);
-                if (sp.find()) importSpotify(sp.group(1));
-                else if (yt.find() && (in.contains("youtube") || in.contains("youtu.be")))
-                    importYoutubePlaylist(yt.group(1));
-                else if (in.contains("\n") || in.contains(" - ")) {
-                    List<String[]> pairs = new ArrayList<>();
-                    for (String line : in.split("\n")) {
-                        String l = line.trim();
-                        if (l.isEmpty()) continue;
-                        int dash = l.indexOf(" - ");
-                        if (dash > 0) pairs.add(new String[]{l.substring(dash + 3).trim(),
-                            l.substring(0, dash).trim()});
-                        else pairs.add(new String[]{l, ""});
+                Bloco4Core.ImportRef ref =
+                    Bloco4Core.classifyImport(raw);
+                if (Bloco4Core.IMP_INVALID.equals(ref.kind)) {
+                    toast(ref.error);
+                    return;
+                }
+                if (Bloco4Core.IMP_SPOTIFY_PLAYLIST.equals(ref.kind))
+                    importSpotify(ref.id, false);
+                else if (Bloco4Core.IMP_SPOTIFY_ALBUM.equals(ref.kind))
+                    importSpotify(ref.id, true);
+                else if (Bloco4Core.IMP_YOUTUBE_PLAYLIST.equals(ref.kind))
+                    importYoutubePlaylist(ref.id);
+                else {
+                    Bloco4Core.ManualResult mr =
+                        Bloco4Core.parseManual(raw);
+                    if (mr.tracks.isEmpty()) {
+                        toast("Não achei músicas nessa lista. "
+                            + "Use CSV/JSON/M3U ou uma linha "
+                            + "por música: Artista - Música.");
+                        return;
                     }
-                    matchAndSavePlaylist("Importada", pairs);
-                } else toast("Link não reconhecido. Use playlist pública do Spotify ou YouTube Music.");
+                    matchAndSavePlaylist("Importada", mr.tracks,
+                        "Lista colada", mr.skipped);
+                }
             }});
     }
-    void importSpotify(final String id) {
-        toast("Importando do Spotify…");
+    void importSpotify(final String id, final boolean album) {
+        final String pid = profilePart();
+        final int gen = accountGen;
+        toast(album ? "Importando álbum do Spotify…"
+            : "Importando do Spotify…");
         net.execute(new Runnable() { public void run() {
-            String name = "Spotify"; final List<String[]> pairs = new ArrayList<>();
+            String name = album ? "Álbum do Spotify" : "Spotify";
+            String albumArtist = "";
+            final List<Bloco4Core.Track> tracks = new ArrayList<>();
             try {
-                String html = httpGet("https://open.spotify.com/embed/playlist/" + id);
+                String html = httpGet("https://open.spotify.com/embed/"
+                    + (album ? "album/" : "playlist/") + id);
                 int a = html.indexOf("__NEXT_DATA__");
                 int b = a < 0 ? -1 : html.indexOf(">", a);
                 int c = b < 0 ? -1 : html.indexOf("</script>", b);
@@ -21740,109 +28008,191 @@ public class MainActivity extends Activity {
                         .optJSONObject("pageProps").optJSONObject("state")
                         .optJSONObject("data").optJSONObject("entity");
                     if (entity != null) {
-                        name = entity.optString("title", "Spotify");
+                        name = entity.optString("title", name);
+                        JSONArray artists =
+                            entity.optJSONArray("artists");
+                        if (artists != null && artists.length() > 0) {
+                            JSONObject a0 = artists.optJSONObject(0);
+                            if (a0 != null)
+                                albumArtist = a0.optString("name");
+                        }
                         JSONArray tl = entity.optJSONArray("trackList");
-                        if (tl != null) for (int i = 0; i < tl.length() && pairs.size() < 60; i++) {
+                        if (tl != null) for (int i = 0;
+                                i < tl.length()
+                                    && tracks.size() < Bloco4Core.IMPORT_MAX_SONGS;
+                                i++) {
                             JSONObject t = tl.optJSONObject(i);
                             if (t == null) continue;
                             String sub = t.optString("subtitle")
                                 .replace("\u00a0", " ").split(",")[0].trim();
-                            pairs.add(new String[]{t.optString("title"), sub});
+                            if (sub.isEmpty()) sub = albumArtist;
+                            String title = t.optString("title").trim();
+                            if (!title.isEmpty())
+                                tracks.add(new Bloco4Core.Track(
+                                    title, sub,
+                                    album ? name : ""));
                         }
                     }
                 }
             } catch (Exception ignored) {}
             final String fname = name;
             ui.post(new Runnable() { public void run() {
-                if (pairs.isEmpty())
-                    toast("Não consegui ler essa playlist. Ela precisa ser pública.");
-                else matchAndSavePlaylist(fname, pairs);
+                if (gen != accountGen
+                        || !pid.equals(profilePart())) return;
+                if (tracks.isEmpty())
+                    toast("Não consegui ler esse link sem login. "
+                        + "Ele precisa ser público. Se não der, "
+                        + "cole a lista em texto (CSV/JSON/M3U).");
+                else matchAndSavePlaylist(fname, tracks,
+                    album ? "Spotify (álbum)" : "Spotify", 0);
             }});
         }});
     }
     void importYoutubePlaylist(final String id) {
-        if (id.startsWith("LM") || id.startsWith("LL") || id.equals("WL")) {
-            toast("Essa é uma lista privada da conta. Torne a playlist pública e cole o link dela.");
-            return;
-        }
-        toast("Importando do YouTube Music…");
+        final String pid = profilePart();
+        final int gen = accountGen;
+        toast("Importando do YouTube…");
         getJson(INVIDIOUS[0] + "/api/v1/playlists/" + id, new Cb<JSONObject>() {
             public void ok(JSONObject o) {
+                if (gen != accountGen
+                        || !pid.equals(profilePart())) return;
                 JSONArray vids = o == null ? null : o.optJSONArray("videos");
                 if (vids == null || vids.length() == 0) {
-                    toast("Não consegui ler essa playlist. Ela precisa ser pública.");
+                    toast("Não consegui ler essa playlist sem login. "
+                        + "Ela precisa ser pública. Se não der, "
+                        + "cole a lista em texto (CSV/JSON/M3U).");
                     return;
                 }
                 List<Song> songs = new ArrayList<>();
-                for (int i = 0; i < vids.length() && songs.size() < 100; i++) {
+                java.util.Set<String> seen = new HashSet<>();
+                int blocked = 0, dupes = 0;
+                for (int i = 0; i < vids.length()
+                        && songs.size() < Bloco4Core.IMPORT_MAX_SONGS; i++) {
                     JSONObject v = vids.optJSONObject(i);
                     if (v == null || v.optString("videoId").isEmpty()) continue;
-                    songs.add(parseYtVideo(v));
+                    Song x = parseYtVideo(v);
+                    if (!seen.add(Bloco4Core.trackKey(
+                            songTitle(x), songArtist(x)))) {
+                        dupes++;
+                        continue;
+                    }
+                    if (!kidsSongAllowed(x)) { blocked++; continue; }
+                    songs.add(x);
                 }
-                saveImported(o.optString("title", "YouTube Music"), songs);
+                saveImported(o.optString("title", "YouTube"),
+                    songs, "YouTube", 0, blocked, dupes);
             }
         });
     }
-    void matchAndSavePlaylist(final String name, final List<String[]> pairs) {
-        toast("Casando " + pairs.size() + " músicas…");
+    // Casa cada faixa pedida nas fontes de musica existentes.
+    // Infantil: bloqueada nem busca. Sem casamento decente
+    // (Bloco4Core.matchScore) vira pendente, nao musica errada.
+    void matchAndSavePlaylist(final String name,
+            List<Bloco4Core.Track> tracksIn, final String source,
+            final int skipped) {
+        final String pid = profilePart();
+        final int gen = accountGen;
+        List<Bloco4Core.Track> deduped =
+            Bloco4Core.dedupeTracks(tracksIn);
+        final int dupes = Math.max(0,
+            (tracksIn == null ? 0 : tracksIn.size())
+                - deduped.size());
+        final List<Bloco4Core.Track> tracks = new ArrayList<>();
+        int blockedCount = 0;
+        for (Bloco4Core.Track t : deduped) {
+            if (tracks.size() >= Bloco4Core.IMPORT_MAX_SONGS)
+                break;
+            if (kidsActive() && !KidsProfileCore.musicAllowed(
+                    t.title, t.artist, t.album)) {
+                blockedCount++;
+                continue;
+            }
+            tracks.add(t);
+        }
+        final int blocked = blockedCount;
+        if (tracks.isEmpty()) {
+            toast("Nada importado: " + Bloco4Core.importSummary(
+                0, skipped, blocked, dupes) + ".");
+            return;
+        }
+        toast("Casando " + tracks.size() + " músicas…");
         final List<Song> found = new ArrayList<>();
+        final java.util.Set<String> foundIds = new HashSet<>();
         final int[] idx = {0};
+        final int[] pending = {skipped};
         final Cb<List<Song>>[] step = new Cb[1];
         step[0] = new Cb<List<Song>>() { public void ok(List<Song> ignored) {
-            if (idx[0] >= pairs.size()) { saveImported(name, found); return; }
-            final String[] pr = pairs.get(idx[0]++);
-            searchSongs((pr[1] + " " + pr[0]).trim(), 5, new Cb<List<Song>>() {
+            if (gen != accountGen || !pid.equals(profilePart()))
+                return;
+            if (idx[0] >= tracks.size()) {
+                saveImported(name, found, source, pending[0],
+                    blocked, dupes);
+                return;
+            }
+            final Bloco4Core.Track want = tracks.get(idx[0]++);
+            if (idx[0] % 25 == 0)
+                toast("Casando músicas… " + idx[0] + "/"
+                    + tracks.size());
+            searchSongs((want.artist + " " + want.title).trim(),
+                6, new Cb<List<Song>>() {
                 public void ok(List<Song> songs) {
-                    Song best = null;
-                    if (songs != null) for (Song x : songs) {
-                        if (normTitle(x.title).contains(normTitle(pr[0]))
-                                || normTitle(pr[0]).contains(normTitle(x.title))) { best = x; break; }
-                    }
-                    if (best == null && songs != null && !songs.isEmpty()) best = songs.get(0);
-                    if (best != null) found.add(best);
+                    if (gen != accountGen
+                            || !pid.equals(profilePart())) return;
+                    List<String[]> cands = new ArrayList<>();
+                    if (songs != null) for (Song x : songs)
+                        cands.add(new String[]{songTitle(x),
+                            songArtist(x)});
+                    int best = Bloco4Core.bestMatchIndex(want,
+                        cands);
+                    if (best >= 0 && songs != null) {
+                        Song x = songs.get(best);
+                        if (kidsSongAllowed(x)
+                                && foundIds.add(nz(x.id)))
+                            found.add(x);
+                        else pending[0]++;
+                    } else pending[0]++;
                     step[0].ok(null);
                 }
             });
         }};
         step[0].ok(null);
     }
-    void saveImported(String name, List<Song> songs) {
-        if (songs.isEmpty()) { toast("Nenhuma música casou na importação."); return; }
-        Map<String, List<Song>> m = localPlaylists();
-        String key = name == null || name.trim().isEmpty() ? "Importada" : name.trim();
-        if (m.containsKey(key)) key = key + " (importada)";
-        m.put(key, songs); savePlaylists(m);
-        toast("Playlist \"" + key + "\" importada com " + songs.size() + " músicas");
+    void saveImported(String name, List<Song> songs,
+            String source, int pending, int blocked, int dupes) {
+        List<Song> kept = kidsSongFilter(songs);
+        if (kept.isEmpty()) {
+            toast("Nada importado: " + Bloco4Core.importSummary(
+                0, pending, blocked, dupes) + ".");
+            return;
+        }
+        String clean = name == null || name.trim().isEmpty()
+            ? "Importada" : name.trim();
+        if (clean.length() > 80)
+            clean = clean.substring(0, 80).trim();
+        Bloco4Core.ImportedPlaylist ip =
+            new Bloco4Core.ImportedPlaylist();
+        ip.id = "imp" + System.currentTimeMillis();
+        ip.name = clean;
+        ip.source = source;
+        ip.createdAt = System.currentTimeMillis();
+        ip.count = kept.size();
+        ip.pending = pending;
+        ip.blocked = blocked;
+        try {
+            JSONArray a = new JSONArray();
+            for (Song x : kept) a.put(x.toJson());
+            ip.songsJson = a.toString();
+        } catch (Exception ignored) {}
+        List<Bloco4Core.ImportedPlaylist> all =
+            importedPlaylists();
+        all.add(0, ip);
+        while (all.size() > Bloco4Core.IMPORT_MAX_PLAYLISTS)
+            all.remove(all.size() - 1);
+        saveImportedPlaylists(all);
+        toast("Playlist \"" + clean + "\": "
+            + Bloco4Core.importSummary(kept.size(), pending,
+                blocked, dupes) + ".");
         if (screen.equals("playlists")) showPlaylists();
-    }
-    void showCommunity() {
-        LinearLayout page = col();
-        page.addView(tv("Comunidade", 34, TXT, true));
-        page.addView(tv("Playlists em alta da comunidade", 15, MUT, false), lpM(-2, -2, 0, 6, 0, 10));
-        final LinearLayout body = col();
-        body.addView(loadingRow("Carregando…"));
-        page.addView(body);
-        setContent(scrollPage(page), "community");
-        getJsonArr(INVIDIOUS[0] + "/api/v1/search?q=" + enc("playlist hits brasil sertanejo funk") + "&type=playlist&region=BR",
-            new Cb<JSONArray>() {
-                public void ok(JSONArray a) {
-                    body.removeAllViews();
-                    List<Item> pls = new ArrayList<>();
-                    if (a != null) for (int i = 0; i < a.length() && pls.size() < 20; i++) {
-                        JSONObject o = a.optJSONObject(i);
-                        if (o == null || !"playlist".equals(o.optString("type"))) continue;
-                        Item it = new Item();
-                        it.id = o.optString("playlistId");
-                        it.title = clean(o.optString("title"));
-                        it.sub = clean(o.optString("author")) + " · " + o.optInt("videoCount") + " músicas";
-                        it.image = o.optString("playlistThumbnail");
-                        it.extra = "yt";
-                        pls.add(it);
-                    }
-                    if (pls.isEmpty()) body.addView(loadingRow("Sem conexão."));
-                    else addAlbumRow(body, "Community Playlists", pls, true);
-                }
-            });
     }
     String moodLang = "Português";
     String moodLastLabel = "", moodLastQuery = "";
@@ -21945,61 +28295,154 @@ public class MainActivity extends Activity {
         setContent(scrollPage(page), "radio");
         loadStations(body, "bycountry/Brazil");
     }
+    // Radio mundial: a lista vem da Radio Browser, que tem
+    // espelhos (de1/de2/nl1). Antes era so o de1: se ele caia ou
+    // demorava, a tela ficava sem estacao nenhuma e a resposta
+    // lenta de um chip podia sobrescrever o chip seguinte.
+    // Agora tenta os espelhos em ordem, ignora resposta velha
+    // (radioGen), guarda a ultima lista boa por categoria e,
+    // se tudo falhar, mostra a salva avisando -- ou mensagem
+    // honesta com botao de tentar de novo.
+    int radioGen = 0;
+    static final String[] RADIO_MIRRORS = {
+        "https://de1.api.radio-browser.info",
+        "https://de2.api.radio-browser.info",
+        "https://nl1.api.radio-browser.info"};
     void loadStations(final LinearLayout body, String path) {
+        final int gen = ++radioGen;
         body.removeAllViews();
         body.addView(loadingRow("Buscando estações…"));
-        String url = "https://de1.api.radio-browser.info/json/stations/" + path +
+        loadStationsMirror(body, path, gen, 0);
+    }
+    void loadStationsMirror(final LinearLayout body, final String path,
+            final int gen, final int mirror) {
+        String url = RADIO_MIRRORS[mirror] + "/json/stations/" + path +
             (path.contains("?") ? "" : "?limit=40&order=votes&reverse=true&hidebroken=true");
         getJsonArr(url, new Cb<JSONArray>() {
             public void ok(JSONArray a) {
-                body.removeAllViews();
-                if (a == null || a.length() == 0) { body.addView(loadingRow("Nenhuma estação encontrada.")); return; }
-                LinearLayout grid = col();
-                grid.setLayoutParams(lpM(-1, -2, 0, 22, 0, 0));
-                List<Item> stations = new ArrayList<>();
-                for (int i = 0; i < a.length(); i++) {
-                    JSONObject o = a.optJSONObject(i);
-                    Item it = new Item();
-                    it.title = clean(o.optString("name"));
-                    it.sub = o.optString("country") + (o.optString("state").isEmpty() ? "" : " · " + o.optString("state"));
-                    it.image = o.optString("favicon");
-                    it.url = o.optString("url_resolved");
-                    if (it.url.isEmpty()) it.url = o.optString("url");
-                    if (!it.url.isEmpty()) stations.add(it);
-                }
-                int stCols = PHONE ? 1 : 3;
-                for (int i = 0; i < stations.size(); i += stCols) {
-                    LinearLayout r = row();
-                    for (int j = i; j < Math.min(i + stCols, stations.size()); j++) {
-                        final Item it = stations.get(j);
-                        LinearLayout c = row();
-                        c.setGravity(Gravity.CENTER_VERTICAL);
-                        pad(c, 18, 16, 18, 16);
-                        focusable(c, CARD, 14);
-                        ImageView iv = new ImageView(MainActivity.this);
-                        iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
-                        iv.setBackground(round(CARD2, 10));
-                        c.addView(iv, lp(s(72), s(72)));
-                        loadImg(iv, it.image, s(72));
-                        LinearLayout t = col();
-                        TextView tt = tv(it.title, 16, TXT, true);
-                        tt.setMaxLines(2); tt.setEllipsize(android.text.TextUtils.TruncateAt.END);
-                        t.addView(tt);
-                        t.addView(tv(it.sub, 13, MUT, false));
-                        c.addView(t, lpM(0, -2, 16, 0, 0, 0));
-                        ((LinearLayout.LayoutParams) t.getLayoutParams()).weight = 1;
-                        c.setOnClickListener(new View.OnClickListener() { public void onClick(View v) {
-                            playStreamItem(it, "radio");
-              toast(it.title);
-                        }});
-                        r.addView(c, lpM(0, s(132), 0, 0, 16, 16));
-                        ((LinearLayout.LayoutParams) c.getLayoutParams()).weight = 1;
+                if (gen != radioGen) return; // chip trocou no meio
+                List<Item> stations = parseStations(a);
+                if (stations.isEmpty()) {
+                    if (mirror + 1 < RADIO_MIRRORS.length) {
+                        loadStationsMirror(body, path, gen, mirror + 1);
+                        return;
                     }
-                    grid.addView(r);
+                    // Todos os espelhos falharam: ultima lista boa.
+                    List<Item> saved = parseStations(radioCache(path));
+                    if (!saved.isEmpty()) {
+                        renderStations(body, path, saved,
+                            "Sem conexão com a lista de rádios agora. "
+                            + "Mostrando as estações salvas da última vez.");
+                    } else {
+                        body.removeAllViews();
+                        body.addView(loadingRow(
+                            "Não consegui carregar as rádios agora. "
+                            + "Confira a internet e tente de novo."));
+                        TextView retry = tv("Tentar de novo", 16,
+                            Color.BLACK, true);
+                        pad(retry, 30, 13, 30, 13);
+                        retry.setBackground(round(GREEN, 40));
+                        focusable(retry, GREEN, 40);
+                        retry.setOnClickListener(
+                            new View.OnClickListener() {
+                            public void onClick(View v) {
+                                loadStations(body, path);
+                            }});
+                        body.addView(retry, lpM(-2, -2, 0, 16, 0, 0));
+                        retry.requestFocus();
+                    }
+                    return;
                 }
-                body.addView(grid);
+                try {
+                    prefs.edit()
+                        .putString("radio_cache_" + path, a.toString())
+                        .putLong("radio_cache_at_" + path,
+                            System.currentTimeMillis())
+                        .apply();
+                } catch (Exception ignored) {}
+                renderStations(body, path, stations, "");
             }
         });
+    }
+    JSONArray radioCache(String path) {
+        try {
+            String raw = prefs.getString("radio_cache_" + path, "");
+            return raw.isEmpty() ? null : new JSONArray(raw);
+        } catch (Exception e) { return null; }
+    }
+    List<Item> parseStations(JSONArray a) {
+        List<Item> out = new ArrayList<>();
+        if (a == null) return out;
+        java.util.Set<String> seen = new HashSet<>();
+        for (int i = 0; i < a.length(); i++) {
+            JSONObject o = a.optJSONObject(i);
+            if (o == null) continue;
+            Item it = new Item();
+            it.title = clean(o.optString("name"));
+            it.sub = o.optString("country")
+                + (o.optString("state").isEmpty() ? ""
+                    : " · " + o.optString("state"));
+            it.image = o.optString("favicon");
+            it.url = o.optString("url_resolved");
+            if (it.url.isEmpty()) it.url = o.optString("url");
+            if (it.url.isEmpty() || it.title.isEmpty()) continue;
+            if (!seen.add(it.url)) continue;
+            out.add(it);
+        }
+        // Segura: estacao so-HTTP publica e forcada pra HTTPS e
+        // pode nao tocar; as HTTPS de verdade vem primeiro.
+        if (Edition.SECURE_ONLY) {
+            List<Item> https = new ArrayList<>(), rest = new ArrayList<>();
+            for (Item it : out)
+                if (it.url.toLowerCase(Locale.ROOT)
+                        .startsWith("https://")) https.add(it);
+                else rest.add(it);
+            https.addAll(rest);
+            return https;
+        }
+        return out;
+    }
+    void renderStations(final LinearLayout body, String path,
+            List<Item> stations, String note) {
+        body.removeAllViews();
+        if (note != null && !note.isEmpty())
+            body.addView(tv(note, 14, MUT, false),
+                lpM(-1, -2, 0, 18, 0, 0));
+        LinearLayout grid = col();
+        grid.setLayoutParams(lpM(-1, -2, 0, 22, 0, 0));
+        int stCols = PHONE ? 1 : 3;
+        for (int i = 0; i < stations.size(); i += stCols) {
+            LinearLayout r = row();
+            for (int j = i; j < Math.min(i + stCols, stations.size()); j++) {
+                final Item it = stations.get(j);
+                LinearLayout c = row();
+                c.setGravity(Gravity.CENTER_VERTICAL);
+                pad(c, 18, 16, 18, 16);
+                focusable(c, CARD, 14);
+                ImageView iv = new ImageView(MainActivity.this);
+                iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                iv.setBackground(round(CARD2, 10));
+                c.addView(iv, lp(s(72), s(72)));
+                loadImg(iv, it.image, s(72));
+                LinearLayout t = col();
+                TextView tt = tv(it.title, 16, TXT, true);
+                tt.setMaxLines(2);
+                tt.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                t.addView(tt);
+                t.addView(tv(it.sub, 13, MUT, false));
+                c.addView(t, lpM(0, -2, 16, 0, 0, 0));
+                ((LinearLayout.LayoutParams) t.getLayoutParams()).weight = 1;
+                c.setOnClickListener(new View.OnClickListener() {
+                    public void onClick(View v) {
+                        playStreamItem(it, "radio");
+                        toast(it.title);
+                    }});
+                r.addView(c, lpM(0, s(132), 0, 0, 16, 16));
+                ((LinearLayout.LayoutParams) c.getLayoutParams()).weight = 1;
+            }
+            grid.addView(r);
+        }
+        body.addView(grid);
     }
 
 
@@ -22327,15 +28770,41 @@ public class MainActivity extends Activity {
         LinearLayout page = col();
         TextView h = tv("TV ao vivo", 38, TXT, true);
         page.addView(h);
-        page.addView(tv("Canais ao vivo · Brasil", 15, MUT, false), lpM(-2, -2, 0, 6, 0, 16));
+        page.addView(tv(kidsActive()
+            ? "Canais infantis ao vivo"
+            : "Canais ao vivo · Brasil", 15, MUT, false), lpM(-2, -2, 0, 6, 0, 16));
+        TextView grade = tv("{tv} Grade de programação", 16, TXT, true);
+        pad(grade, 26, 13, 26, 13);
+        focusable(grade, CARD, 40);
+        grade.setLayoutParams(lpM(-2, -2, 0, 0, 0, 18));
+        grade.setContentDescription("Abrir grade de programação");
+        grade.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                if (hub != null) hub.showEpg();
+            }});
+        page.addView(grade);
         final LinearLayout body = col();
         body.addView(loadingRow("Carregando canais…"));
         page.addView(body);
         setContent(scrollPage(page), "tv");
+        // Grade em segundo plano: rotulo agora/a seguir entra
+        // nos cards quando chegar, sem travar a lista.
+        if (hub != null && hub.epgProgrammes == null)
+            hub.ensureEpgAsync(new Runnable() {
+                public void run() {
+                    if ("tv".equals(screen)
+                            && hub.epgProgrammes != null)
+                        showTv();
+                }});
+        final String pid = profilePart();
         loadTvChannels(new Cb<List<Item>>() {
-            public void ok(List<Item> all) {
+            public void ok(List<Item> allIn) {
+                if (!pid.equals(profilePart())) return;
+                List<Item> all = kidsTvFilter(allIn);
                 body.removeAllViews();
-                if (all.isEmpty()) { body.addView(loadingRow("Não consegui carregar a lista de canais.")); return; }
+                if (all.isEmpty()) { body.addView(loadingRow(kidsActive()
+                    ? "Nenhum canal infantil agora."
+                    : "Não consegui carregar a lista de canais.")); return; }
                 Map<String, List<Item>> cats = new LinkedHashMap<>();
                 for (Item it : all) {
                     String cat = tvCatName(it.extra);
@@ -22439,8 +28908,18 @@ public class MainActivity extends Activity {
             t.setGravity(Gravity.CENTER);
             c.addView(t, lpM(s(200), -2, 0, 12, 0, 2));
             c.addView(tv(it.sub, 12, MUT, false));
-            c.setLayoutParams(lpM(-2, -2, 0, 0, 18, 8));
-            c.setContentDescription(it.title);
+            String epgRow = hub == null ? "" : hub.epgNowLabel(it);
+            if (!epgRow.isEmpty()) {
+                TextView ep = tv(epgRow, 12,
+                    epgRow.startsWith("Agora") ? GREEN : MUT, false);
+                ep.setMaxLines(2);
+                ep.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                ep.setGravity(Gravity.CENTER);
+                c.addView(ep, lpM(s(200), -2, 0, 6, 0, 0));
+            }
+            c.setLayoutParams(lpM(-2, -2, 0, 0, 18, 12));
+            c.setContentDescription(it.title
+                + (epgRow.isEmpty() ? "" : ". " + epgRow));
             c.setOnClickListener(new View.OnClickListener() { public void onClick(View v) {
                 tvChannels = chans; tvIndex = idx; playTvChannel();
             }});
@@ -22530,6 +29009,22 @@ public class MainActivity extends Activity {
     void parseM3u(String m3u, String sourceLabel, List<Item> out,
             java.util.Set<String> seenUrls, boolean filterBr,
             String groupOverride) {
+        parseM3u(m3u, sourceLabel, out, seenUrls, filterBr,
+            groupOverride, false);
+    }
+    // captureEpg: so a lista propria da pessoa pode apontar a
+    // grade (x-tvg-url https publico); fonte publica nao troca
+    // a grade configurada/padrao por conta propria.
+    void parseM3u(String m3u, String sourceLabel, List<Item> out,
+            java.util.Set<String> seenUrls, boolean filterBr,
+            String groupOverride, boolean captureEpg) {
+        if (captureEpg && hub != null) {
+            String epg = Bloco4Core.m3uEpgUrl(m3u);
+            if (!epg.isEmpty()
+                    && !epg.equals(prefs.getString(
+                        "epg_url_auto", "")))
+                prefs.edit().putString("epg_url_auto", epg).apply();
+        }
         String name = "", logo = "", group = "", tvgId = "";
         java.util.Map<String,String> hdrs = null;
         for (String line : m3u.split("\n")) {
@@ -22858,7 +29353,8 @@ public class MainActivity extends Activity {
                     List<Item> mine = new ArrayList<>();
                     try {
                         parseM3u(httpGet(u), "Minha lista", mine,
-                            new java.util.HashSet<String>());
+                            new java.util.HashSet<String>(),
+                            false, "", true);
                     } catch (Exception ignored) {}
                     synchronized (parts) {
                         parts.add(mine); partOrder.add(ord);
@@ -23018,6 +29514,13 @@ public class MainActivity extends Activity {
     void playTvChannel() {
         if (tvIndex < 0 || tvIndex >= tvChannels.size()) return;
         final Item it = tvChannels.get(tvIndex);
+        if (kidsActive() && !Bloco2Core.tvKidsAllowed(
+                it.title, it.extra)) {
+            toast("Este canal não está disponível no "
+                + "perfil infantil.");
+            return;
+        }
+        recordTvHistory(it);
         if (taste != null) taste.recordChannel(it.title, it.extra, 1.0);
         prefs.edit().putString("tv_last_channel", it.title).apply();
         if ("pluto-tv".equals(it.kind2)) {
@@ -23193,6 +29696,15 @@ public class MainActivity extends Activity {
             titleCol.addView(chTitle);
             titleCol.addView(tv("{dot} AO VIVO · canal " + (tvIndex + 1) + "/"
                 + tvChannels.size(), 12, MUT, true), lpM(-1, -2, 0, 3, 0, 0));
+            String epgNow = hub == null || nowItem == null ? ""
+                : hub.epgNowLabel(nowItem);
+            if (!epgNow.isEmpty()) {
+                TextView ep = tv(epgNow, 13,
+                    epgNow.startsWith("Agora") ? GREEN : MUT, false);
+                ep.setMaxLines(1);
+                ep.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                titleCol.addView(ep, lpM(-1, -2, 0, 3, 0, 0));
+            }
             LinearLayout.LayoutParams tcp = lpM(0, -2, 10, 0, 18, 0);
             tcp.weight = 1;
             topBar.addView(titleCol, tcp);
@@ -23208,6 +29720,7 @@ public class MainActivity extends Activity {
                     final List<String> kinds = new ArrayList<>();
                     items.add("Canal anterior"); kinds.add("chevronLeft");
                     items.add("Canal seguinte"); kinds.add("chevronRight");
+                    items.add("Grade de programação"); kinds.add("tv");
                     if (nowItem != null) {
                         items.add(isTvFav(nowItem)
                             ? "Desfavoritar canal" : "Favoritar canal");
@@ -23224,6 +29737,9 @@ public class MainActivity extends Activity {
                                 String it = items.get(w);
                                 if (it.equals("Canal anterior")) tvZap(-1);
                                 else if (it.equals("Canal seguinte")) tvZap(1);
+                                else if (it.equals("Grade de programação")) {
+                                    if (hub != null) hub.showEpg();
+                                }
                                 else if (it.contains("favoritar canal")) {
                                     if (nowItem != null)
                                         toggleTvFav(nowItem);
@@ -23292,6 +29808,12 @@ public class MainActivity extends Activity {
             info.addView(tv((tvStyle == 1 ? "CANAL " : "Server 1 · ")
                 + (tvIndex + 1) + "/" + tvChannels.size(), 15,
                 tvStyle == 1 ? GREEN : MUT, tvStyle == 1), lpM(-2, -2, 0, 6, 0, 0));
+        String epgInfo = hub == null || nowItem == null ? ""
+            : hub.epgNowLabel(nowItem);
+        if (!epgInfo.isEmpty())
+            info.addView(tv(epgInfo, 15,
+                epgInfo.startsWith("Agora") ? GREEN : MUT, false),
+                lpM(-2, -2, 0, 6, 0, 0));
         if (PHONE) {
             LinearLayout tvBtns = row();
             tvBtns.addView(ctrlBtn("{back} Voltar", 18, TXT, new View.OnClickListener() {
@@ -23492,6 +30014,8 @@ public class MainActivity extends Activity {
             + "Pluto TV · grátis com anúncios";
         it.extra = o.optString("genre");
         it.extra2 = o.optString("description", o.optString("summary"));
+        it.ageRating = o.optString("rating",
+            o.optString("ageRating"));
         ptPrepare(it);
         return it;
     }
@@ -23623,6 +30147,37 @@ public class MainActivity extends Activity {
             }
             it.sub = "Pluto TV Brasil";
             it.extra = "Pluto TV Brasil";
+            // Timelines da propria fonte, quando vem: viram a
+            // grade deste canal (sem grade, fallback limpo).
+            JSONArray tls = o.optJSONArray("timelines");
+            if (tls != null && hub != null) {
+                List<Bloco4Core.Prog> progs = new ArrayList<>();
+                for (int j = 0; j < tls.length(); j++) {
+                    JSONObject tl = tls.optJSONObject(j);
+                    if (tl == null) continue;
+                    long start = Bloco4Core.parseIsoDate(
+                        tl.optString("start"));
+                    long stop = Bloco4Core.parseIsoDate(
+                        tl.optString("stop",
+                            tl.optString("end")));
+                    String title = tl.optString("title");
+                    JSONObject ep = tl.optJSONObject("episode");
+                    if (title.isEmpty() && ep != null)
+                        title = ep.optString("name",
+                            ep.optString("title"));
+                    if (title.isEmpty() || start <= 0
+                            || stop <= start) continue;
+                    Bloco4Core.Prog pr = new Bloco4Core.Prog(
+                        id, name, title, start, stop);
+                    if (ep != null) {
+                        pr.desc = ep.optString("description");
+                        pr.category = ep.optString("genre");
+                    }
+                    progs.add(pr);
+                }
+                if (!progs.isEmpty())
+                    hub.epgPluto.put(id, progs);
+            }
             out.add(it); added++;
         }
         android.util.Log.i("LilHub", "pluto canais=" + added);
@@ -23780,11 +30335,86 @@ public class MainActivity extends Activity {
         }
     }
     class DetailUi {
-        LinearLayout extra, moreRow;
-        TextView title, altTitle, meta, syn, primary, avail;
+        LinearLayout extra, moreRow, card, actionsRow;
+        View primarySpacer, progressTrack, progressFill;
+        ScrollView scroll;
+        View back, initialFocus;
+        TextView title, altTitle, meta, syn, primary, avail,
+            progressLabel;
         final List<TextView> chipViews = new ArrayList<>();
     }
     interface SeasonPick { void pick(int season); }
+    // Abertura do detalhe (item 10): Continuar/Assistir e o
+    // foco inicial; sem principal, o voltar (topo, seguro).
+    // Episodios chegando depois nunca roubam esse foco.
+    static int detailInitialFocusKind(boolean hasPrimary) {
+        return hasPrimary ? 1 : 0;
+    }
+    // Scroll de abertura: topo sempre que o principal cabe
+    // na viewport; se nao couber (tela baixa), o minimo pra
+    // ele ficar visivel, nunca a lista de episodios.
+    static int detailOpenScrollY(int primaryBottom, int viewH,
+                                 int marginBottom) {
+        if (viewH <= 0 || primaryBottom <= viewH) return 0;
+        return Math.max(0, primaryBottom - viewH + marginBottom);
+    }
+    // Async so pode devolver o foco inicial se ele se perdeu
+    // (nulo/fora do detalhe) ou continua no foco inicial;
+    // quem ja navegou dentro do detalhe nao e interrompido.
+    static boolean detailAsyncMayRefocus(boolean focusInside,
+                                         boolean focusIsInitial) {
+        return !focusInside || focusIsInitial;
+    }
+    void detailAnchorOpen(final DetailUi ui2) {
+        if (ui2 == null || ui2.scroll == null) return;
+        final ScrollView msv = ui2.scroll;
+        msv.scrollTo(0, 0);
+        final View initial = ui2.initialFocus;
+        if (!PHONE && initial != null) initial.requestFocus();
+        msv.post(new Runnable() { public void run() {
+            if (!msv.isAttachedToWindow()) return;
+            // Quem ja navegou dentro do detalhe nao e puxado
+            // de volta ao topo por post/atualizacao atrasada.
+            View cur0 = getCurrentFocus();
+            boolean inside0 = cur0 != null
+                && cur0.isAttachedToWindow()
+                && isDescendant(cur0, msv);
+            if (!detailAsyncMayRefocus(inside0, cur0 == initial))
+                return;
+            int want = 0;
+            if (ui2.primary != null && ui2.primary.isShown()
+                    && msv.getHeight() > 0) {
+                android.graphics.Rect r =
+                    new android.graphics.Rect(0, 0,
+                        ui2.primary.getWidth(),
+                        ui2.primary.getHeight());
+                try {
+                    msv.offsetDescendantRectToMyCoords(
+                        ui2.primary, r);
+                    want = detailOpenScrollY(r.bottom + msv.getScrollY(),
+                        msv.getHeight(), s(24));
+                } catch (Exception ignored) { want = 0; }
+            }
+            if (msv.getScrollY() != want) msv.scrollTo(0, want);
+            if (!PHONE && initial != null
+                    && initial.isAttachedToWindow()) {
+                View cur = getCurrentFocus();
+                boolean inside = cur != null
+                    && cur.isAttachedToWindow()
+                    && isDescendant(cur, msv);
+                if (detailAsyncMayRefocus(inside, cur == initial))
+                    initial.requestFocus();
+            }
+        }});
+    }
+    void detailKeepInitialFocus(final DetailUi ui2) {
+        if (PHONE || ui2 == null || ui2.initialFocus == null) return;
+        View cur = getCurrentFocus();
+        boolean inside = cur != null && cur.isAttachedToWindow()
+            && ui2.scroll != null && isDescendant(cur, ui2.scroll);
+        if (detailAsyncMayRefocus(inside, cur == ui2.initialFocus))
+            detailAnchorOpen(ui2);
+    }
 
     boolean cineIsFavorite(Item it) {
         if (it == null || nz(it.id).isEmpty()) return false;
@@ -23852,7 +30482,8 @@ public class MainActivity extends Activity {
         pad(v, 30, 13, 30, 13);
         v.setBackground(c.green ? round(GREEN, 40) : glass(40));
         if (c.click != null) {
-            focusable(v, c.green ? GREEN : CARD2, 40);
+            if (c.green) focusableLight(v, GREEN, 40);
+            else focusable(v, CARD2, 40);
             v.setOnClickListener(c.click);
         }
         return v;
@@ -23898,6 +30529,7 @@ public class MainActivity extends Activity {
         back.setGravity(Gravity.CENTER);
         back.setBackground(roundStroke(0x66000000, 100, 0x33FFFFFF, 2));
         focusable(back, CARD2, 100);
+        ui2.back = back;
         back.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) { closeOverlay(); } });
         int circle = PHONE ? s(80) : s(88);
@@ -23968,40 +30600,52 @@ public class MainActivity extends Activity {
             ? "Baixável" : "Não baixável");
         ratingRow.addView(dlIcon, lpM(s(58), s(58), 22, 0, 0, 0));
         card.addView(ratingRow, lpM(-1, -2, 0, 12, 0, 0));
-        if (saved > 60000) {
-            card.addView(tv(isSeries
-                ? "Continuar de onde parou \u2014 T" + sHint + ":E" + eHint
-                : "Continuar de onde parou \u2014 " + fmtTime(saved),
-                16, 0xFFE1F0EA, true), lpM(-1, -2, 0, 24, 0, 0));
-            if (savedDur > 0) {
-                FrameLayout track = new FrameLayout(this);
-                track.setBackground(round(0x40FFFFFF, 8));
-                clipRound(track, 8);
-                View fill = new View(this);
-                fill.setBackground(round(GREEN, 8));
-                float frac = Math.max(0.03f,
-                    Math.min(1f, (float) saved / (float) savedDur));
-                int trackW = PHONE ? s(688) : s(1696);
-                track.addView(fill, new FrameLayout.LayoutParams(
-                    Math.round(trackW * frac), -1));
-                card.addView(track, lpM(-1, s(12), 0, 14, 0, 0));
-            }
-        }
+        ui2.card = card;
+        // Linha/barra de progresso sempre criadas (ocultas sem
+        // progresso): o progresso pode so casar depois que o
+        // meta completo traz o imdbId (item vindo da Busca) e
+        // ai detailShowContinue mostra no lugar, sem remontar
+        // o detalhe nem mexer em foco/rolagem.
+        ui2.progressLabel = tv(isSeries
+            ? "Continuar de onde parou \u2014 T" + sHint + ":E" + eHint
+            : "Continuar de onde parou \u2014 " + fmtTime(saved),
+            16, 0xFFE1F0EA, true);
+        ui2.progressLabel.setVisibility(saved > 60000
+            ? View.VISIBLE : View.GONE);
+        card.addView(ui2.progressLabel, lpM(-1, -2, 0, 24, 0, 0));
+        FrameLayout track = new FrameLayout(this);
+        track.setBackground(round(0x40FFFFFF, 8));
+        clipRound(track, 8);
+        View fill = new View(this);
+        fill.setBackground(round(GREEN, 8));
+        float frac = savedDur > 0 ? Math.max(0.03f,
+            Math.min(1f, (float) saved / (float) savedDur)) : 0.03f;
+        int trackW = PHONE ? s(688) : s(1696);
+        track.addView(fill, new FrameLayout.LayoutParams(
+            Math.round(trackW * frac), -1));
+        track.setVisibility(saved > 60000 && savedDur > 0
+            ? View.VISIBLE : View.GONE);
+        ui2.progressTrack = track;
+        ui2.progressFill = fill;
+        card.addView(track, lpM(-1, s(12), 0, 14, 0, 0));
         // Principal verde + acoes circulares (+ lista, favorito, compartilhar).
         LinearLayout actions = row();
+        ui2.actionsRow = actions;
         actions.setGravity(Gravity.CENTER_VERTICAL);
         if (primaryLabel != null && primaryClick != null) {
             ui2.primary = tv(primaryLabel, PHONE ? 19 : 20, Color.BLACK, true);
             ui2.primary.setGravity(Gravity.CENTER);
             ui2.primary.setSingleLine(true);
+            pad(ui2.primary, 36, 0, 36, 0);
             ui2.primary.setBackground(round(GREEN, 48));
-            focusable(ui2.primary, GREEN, 48);
+            focusableLight(ui2.primary, GREEN, 48);
             ui2.primary.setOnClickListener(primaryClick);
             actions.addView(ui2.primary,
                 lpM(0, PHONE ? s(96) : s(100), 0, 0, 0, 0));
             ((LinearLayout.LayoutParams) ui2.primary.getLayoutParams()).weight = 1;
         } else {
             LinearLayout sp = col();
+            ui2.primarySpacer = sp;
             actions.addView(sp, lpM(0, 1, 0, 0, 0, 0));
             ((LinearLayout.LayoutParams) sp.getLayoutParams()).weight = 1;
         }
@@ -24032,19 +30676,7 @@ public class MainActivity extends Activity {
                     : "Removido dos favoritos");
             } });
         share.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) {
-                try {
-                    Intent i = new Intent(Intent.ACTION_SEND);
-                    i.setType("text/plain");
-                    i.putExtra(Intent.EXTRA_SUBJECT, nz(it.title));
-                    i.putExtra(Intent.EXTRA_TEXT, nz(it.title)
-                        + (nz(it.sub).isEmpty() ? "" : " \u2014 " + it.sub)
-                        + "\nLil Hub \u00b7 Lil Cine");
-                    startActivity(Intent.createChooser(i, nz(it.title)));
-                } catch (Exception e) {
-                    toast("N\u00e3o consegui compartilhar agora.");
-                }
-            } });
+            public void onClick(View v) { shareCineItem(it); } });
         int act = PHONE ? s(84) : s(92);
         actions.addView(plus, lpM(act, act, 18, 0, 0, 0));
         actions.addView(heart, lpM(act, act, 14, 0, 0, 0));
@@ -24077,7 +30709,7 @@ public class MainActivity extends Activity {
             chipsRow.addView(v, lpM(-2, -2, 0, 0, 14, 0));
         }
         if (chipsRow.getChildCount() > 0) {
-            HorizontalScrollView hs = new HorizontalScrollView(this);
+            HorizontalScrollView hs = new FocusHScrollView(this, !PHONE);
             hs.setClipChildren(false); hs.setClipToPadding(false);
             hs.setHorizontalScrollBarEnabled(false);
             hs.addView(chipsRow, new ViewGroup.LayoutParams(-2, -2));
@@ -24090,7 +30722,7 @@ public class MainActivity extends Activity {
             TextView v = detailChipView(c);
             ui2.moreRow.addView(v, lpM(-2, -2, 0, 0, 14, 0));
         }
-        HorizontalScrollView hs2 = new HorizontalScrollView(this);
+        HorizontalScrollView hs2 = new FocusHScrollView(this, !PHONE);
         hs2.setClipChildren(false); hs2.setClipToPadding(false);
         hs2.setHorizontalScrollBarEnabled(false);
         hs2.addView(ui2.moreRow, new ViewGroup.LayoutParams(-2, -2));
@@ -24105,14 +30737,20 @@ public class MainActivity extends Activity {
         modal.addView(ui2.syn, lpM(-1, -2, 0, 28, 0, 0));
         ui2.extra = col();
         modal.addView(ui2.extra);
-        ScrollView msv = new ScrollView(this);
+        ScrollView msv = new FocusScrollView(this, !PHONE);
         msv.setClipChildren(true); msv.setClipToPadding(true);
         msv.setVerticalScrollBarEnabled(false);
         msv.addView(modal, new ViewGroup.LayoutParams(-1, -2));
         fr.addView(msv, new FrameLayout.LayoutParams(-1, -1));
+        ui2.scroll = msv;
+        ui2.initialFocus = detailInitialFocusKind(
+            ui2.primary != null) == 1 ? ui2.primary : ui2.back;
         overlayKind = "cineDetail";
         showOverlay(fr);
-        if (!PHONE && ui2.primary != null) ui2.primary.requestFocus();
+        // Abre no topo com foco no Continuar/Assistir (ou no
+        // voltar, sem principal): nada de nascer rolado na
+        // lista de episodios, inclusive via Continuar.
+        detailAnchorOpen(ui2);
         return ui2;
     }
     // Cabecalho Episodios + seletor de temporada (pilula da previa).
@@ -24138,7 +30776,7 @@ public class MainActivity extends Activity {
                     : roundStroke(CARD, 24, CARD2, 2));
                 pad(box, 32, 28, 32, 28);
                 View focusRow = null;
-                ScrollView sv = new ScrollView(MainActivity.this);
+                ScrollView sv = new FocusScrollView(MainActivity.this, !PHONE);
                 sv.setVerticalScrollBarEnabled(false);
                 LinearLayout list = col();
                 for (final Integer sn : seasons) {
@@ -24221,6 +30859,10 @@ public class MainActivity extends Activity {
         top.addView(thumbFr, lp(tw, th));
         LinearLayout tx = col();
         TextView name = tv(titleLine, PHONE ? 18 : 20, TXT, true);
+        // Tag pra atualizar titulo/sinopse no lugar quando a
+        // traducao chega, sem reconstruir a lista (foco/rolagem
+        // do D-pad ficam onde estao).
+        name.setTag("epTitle");
         name.setMaxLines(2);
         name.setEllipsize(android.text.TextUtils.TruncateAt.END);
         tx.addView(name);
@@ -24232,6 +30874,7 @@ public class MainActivity extends Activity {
         card.addView(top);
         if (overview != null && !overview.trim().isEmpty()) {
             TextView ov = tv(overview, 15, 0xFFB2C6C0, false);
+            ov.setTag("epOverview");
             ov.setLineSpacing(s(5), 1f);
             ov.setMaxLines(PHONE ? 3 : 2);
             ov.setEllipsize(android.text.TextUtils.TruncateAt.END);
@@ -24313,6 +30956,7 @@ public class MainActivity extends Activity {
             }});
     }
     void showPlutoDetail(final Item it) {
+        cineApplyProgressHint(it);
         final boolean isSeries = "pluto-series".equals(it.kind2);
         final int sHint = Math.max(1, it.seasonHint);
         final int eHint = Math.max(1, it.episodeHint);
@@ -24376,8 +31020,9 @@ public class MainActivity extends Activity {
                             } }));
                         extra.addView(epBox);
                         plutoEpisodeList(it, epBox, seasons, firstSeason);
-                        if (!PHONE && epBox.getChildCount() > 0)
-                            epBox.getChildAt(0).requestFocus();
+                        // Episodios assincronos nao roubam o foco
+                        // inicial nem rolam pra lista (item 10).
+                        detailKeepInitialFocus(ui2);
                     }});
                 } catch (Exception e) {
                     ui.post(new Runnable() { public void run() {
@@ -24492,7 +31137,17 @@ public class MainActivity extends Activity {
         Long at = cineSrcCacheAt.get(k);
         if (hit == null || hit.isEmpty() || at == null
                 || System.currentTimeMillis() - at > 20 * 60 * 1000L) return null;
-        return new ArrayList<>(hit);
+        // Os objetos do cache sao os mesmos que tocaram: fonte
+        // marcada failed numa tentativa nao pode voltar como
+        // "cache quente" e travar o continuar de novo. Se todas
+        // falharam, cache cai e a busca roda fresca nos addons.
+        List<CineSource> alive = new ArrayList<>();
+        for (CineSource x : hit) if (!x.failed) alive.add(x);
+        if (alive.isEmpty()) {
+            cineSrcCache.remove(k); cineSrcCacheAt.remove(k);
+            return null;
+        }
+        return alive;
     }
     void cineCachePut(Item it, int season, int episode, boolean leg,
                       List<CineSource> list) {
@@ -24505,6 +31160,7 @@ public class MainActivity extends Activity {
     // (teto ~1,4s, sai cedo se a melhor responder rapido) e toca a
     // que responder primeiro/melhor. Fonte morta nao segura 12-20s.
     int cinePlayGen = 0;
+    int cineSearchRetryGen = -1; // 1 repeticao automatica por busca
     // Sessao de reproducao do Lil Cine (feedback 19/12: filme nao
     // carregou, saiu e o "Carregando" ficou preso). cineSessionActive
     // so e verdade entre apertar Assistir e sair/falhar de vez;
@@ -24516,6 +31172,7 @@ public class MainActivity extends Activity {
         boolean wasActive = cineSessionActive;
         cineSessionActive = false; cineStarted = false;
         cineDownloadOnly = false; cineBufferingSince = 0;
+        cineSeekGuard.disarm();
         hideLoading();
         if (stopPlayer && (wasActive || cinePlayerOpen)
                 && nowKind.equals("cine") && player != null) {
@@ -24532,6 +31189,7 @@ public class MainActivity extends Activity {
             if (gen != cinePlayGen || !cineSessionActive || cineStarted)
                 return;
             android.util.Log.i("LilHub", "lilcine prazo de carregamento estourou");
+            cineInvalidateCache();
             cineSessionActive = false; cineDownloadOnly = false;
             cineBufferingSince = 0; hideLoading();
             try { if (nowKind.equals("cine")) player.pause(); }
@@ -24543,6 +31201,22 @@ public class MainActivity extends Activity {
             else if (cineItem != null) showJamDetail(cineItem);
             else closeOverlay();
         }}, 30000);
+    }
+    // Falha total nao deixa cache morto pra proxima tentativa:
+    // continuar de novo busca fonte fresca nos addons.
+    void cineInvalidateCache() {
+        if (cineItem == null) return;
+        String k = cineCacheKey(cineItem, cineSeason, cineEpisode,
+            cineLegendado);
+        cineSrcCache.remove(k); cineSrcCacheAt.remove(k);
+        cineAvailCache.remove(
+            cineAvailKey(cineItem, cineSeason, cineEpisode));
+    }
+    // Fontes que servem pro modo atual (dublado PT-BR de verdade
+    // ou legendado), com o mesmo filtro do Assistir.
+    int cineUsableCount(List<CineSource> raw) {
+        return cineLegendado ? cineLegList(raw).size()
+            : cineDubList(raw).size();
     }
     void cineRaceAndStart() {
         if (cineSources == null || cineSources.isEmpty()) return;
@@ -25067,6 +31741,10 @@ public class MainActivity extends Activity {
     List<CineSource> cineCands = new ArrayList<>();
     int cineTotalFound = 0;
     List<CineEp> cineEpisodes = new ArrayList<>();
+    // Dono da lista acima (id/imdb da serie): Watch Next so
+    // usa a lista se ela for da obra atual, nunca a de outra
+    // serie aberta antes no detalhe.
+    String cineEpisodesForId = "";
     int cineSourceIdx = -1, cineTries = 0;
     long cinePendingSeek = 0;
     boolean cinePlayerOpen = false;
@@ -25173,6 +31851,15 @@ public class MainActivity extends Activity {
         }
         it.extra = g.toString();
         it.extra2 = o.optString("description");
+        // Classificacao etaria quando o catalogo traz (nem
+        // sempre traz): primeiro campo conhecido nao vazio.
+        for (String f : new String[]{"ageRating",
+                "certification", "contentRating", "rated",
+                "age_rating", "parentalRating",
+                "classification"}) {
+            String v = o.optString(f).trim();
+            if (!v.isEmpty()) { it.ageRating = v; break; }
+        }
         // Meta TMDB pt-BR ja vem com titulo/sinopse em portugues:
         // nao precisa buscar PT de novo pra cada card da grade
         // (centenas de cards). Titulo em alfabeto nao-latino
@@ -25242,9 +31929,20 @@ public class MainActivity extends Activity {
     void ptApply(Item it, PtMeta.Info info) {
         if (it == null || info == null) return;
         ptPrepare(it);
-        if (!nz(info.title).isEmpty()) it.title = info.title;
-        if (!nz(info.detailTitle).isEmpty())
-            it.ptDetailTitle = info.detailTitle;
+        // Titulo PT ja resolvido (conhecido/oficial) nunca e
+        // derrubado por nome igual ao original vindo de cache
+        // antigo ou de fonte sem versao PT-BR.
+        String known = PtMeta.knownTitle(cineOrigTitle(it));
+        if (!known.isEmpty()) it.title = known;
+        else if (!nz(info.title).isEmpty()
+                && !(PtMeta.norm(info.title).equals(
+                        PtMeta.norm(cineOrigTitle(it)))
+                    && !PtMeta.norm(it.title).equals(
+                        PtMeta.norm(cineOrigTitle(it)))))
+            it.title = info.title;
+        // detailTitle era traducao automatica de nome de obra:
+        // nao aplica mais (cache antigo incluso), 21/12.
+        it.ptDetailTitle = "";
         if (!nz(info.syn).isEmpty()) it.extra2 = info.syn;
         if (nz(it.extra).isEmpty() && !nz(info.genres).isEmpty())
             it.extra = info.genres;
@@ -25324,7 +32022,7 @@ public class MainActivity extends Activity {
                 try { fresh = PtMeta.fetch(ptHost, it); }
                 catch (Exception ignored) {}
                 if (fresh != null) {
-                    info = PtMeta.merge(info, fresh);
+                    info = PtMeta.merge(info, fresh, cineOrigTitle(it));
                     try {
                         JSONObject o = new JSONObject();
                         o.put("title", info.title);
@@ -25359,10 +32057,139 @@ public class MainActivity extends Activity {
         }};
         if (urgent) net.execute(job); else ptNet.execute(job);
     }
+    // ---------- titulo oficial PT-BR leve (21/12) ----------
+    // Card/grade/hero so precisam do nome: caminho curto com
+    // cache proprio (memoria + disco), sem esperar sinopse,
+    // Wikidata nem tradutor na fila. Positivo vale 180 dias;
+    // negativo confirmado (sem versao PT-BR, fica o original)
+    // vale 30 dias; falha de rede nao vira negativo, so segura
+    // 10 min em memoria pra nao martelar. Fila e o ptNet (4).
+    final Map<String, Object[]> ptTitleMem = new HashMap<>();
+    final Map<String, List<Object[]>> ptTitleWaiters = new HashMap<>();
+    String ptTitleKey(Item it) {
+        String id = nz(it.imdbId).startsWith("tt") ? it.imdbId
+            : nz(it.id);
+        return PtMeta.typeOf(it) + "|" + id + "|"
+            + PtMeta.norm(cineOrigTitle(it));
+    }
+    void ptTitleApply(Item it, String title, int state) {
+        ptPrepare(it);
+        String known = PtMeta.knownTitle(cineOrigTitle(it));
+        if (!known.isEmpty()) it.title = known;
+        else if (state == 1 && !nz(title).isEmpty()) it.title = title;
+        else if (state == 2 && it.savedTitle)
+            // Sem PT-BR oficial: titulo salvo antigo (romaji)
+            // sai e fica o titulo original oficial da obra.
+            it.title = cineOrigTitle(it);
+        // state 2 catalogo: fica o original que ptPrepare deixou.
+    }
+    void localizeTitleOnly(final Item it, final Runnable refresh) {
+        if (it == null || !ptIsCine(it)) return;
+        ptPrepare(it);
+        if (!PtMeta.knownTitle(cineOrigTitle(it)).isEmpty()) {
+            if (refresh != null) refresh.run();
+            return;
+        }
+        final String key = ptTitleKey(it);
+        long now = System.currentTimeMillis();
+        synchronized (ptTitleMem) {
+            Object[] hit = ptTitleMem.get(key);
+            if (hit != null
+                    && ((Long) hit[2]).longValue() > now) {
+                ptTitleApply(it, (String) hit[0],
+                    ((Integer) hit[1]).intValue());
+                if (refresh != null) refresh.run();
+                return;
+            }
+            List<Object[]> waiters = ptTitleWaiters.get(key);
+            if (waiters != null) {
+                waiters.add(new Object[]{it, refresh});
+                return;
+            }
+            List<Object[]> first = new ArrayList<>();
+            first.add(new Object[]{it, refresh});
+            ptTitleWaiters.put(key, first);
+        }
+        ptNet.execute(new Runnable() { public void run() {
+            String title = ""; int state = 0;
+            try {
+                byte[] data = diskCacheRead("pttitle1", key,
+                    180L * 24 * 3600 * 1000);
+                if (data != null) {
+                    JSONObject o = new JSONObject(
+                        new String(data, "UTF-8"));
+                    int st = o.optInt("state");
+                    long age = System.currentTimeMillis()
+                        - o.optLong("savedAt");
+                    if (st == 1 || (st == 2
+                            && age < 30L * 24 * 3600 * 1000)) {
+                        state = st; title = o.optString("title");
+                    }
+                }
+            } catch (Exception ignored) {}
+            if (state == 0) {
+                PtMeta.Info info = null;
+                try { info = PtMeta.fetchTitle(ptHost, it); }
+                catch (Exception ignored) {}
+                if (info != null) {
+                    if (!nz(info.title).isEmpty()
+                            && !PtMeta.norm(info.title).equals(
+                                PtMeta.norm(cineOrigTitle(it)))) {
+                        title = info.title; state = 1;
+                    } else if (info.titleSameOriginal
+                            || info.titleOk) {
+                        state = 2;
+                    }
+                    if (state != 0) try {
+                        JSONObject o = new JSONObject();
+                        o.put("title", title); o.put("state", state);
+                        o.put("savedAt", System.currentTimeMillis());
+                        diskCacheWrite("pttitle1", key,
+                            o.toString().getBytes("UTF-8"));
+                    } catch (Exception ignored) {}
+                }
+            }
+            final String fTitle = title; final int fState = state;
+            final List<Object[]> waiters;
+            synchronized (ptTitleMem) {
+                long ttl = fState == 1 ? 180L * 24 * 3600 * 1000
+                    : fState == 2 ? 30L * 24 * 3600 * 1000
+                    : 10L * 60 * 1000;
+                ptTitleMem.put(key, new Object[]{fTitle,
+                    Integer.valueOf(fState), Long.valueOf(
+                        System.currentTimeMillis() + ttl)});
+                waiters = ptTitleWaiters.remove(key);
+            }
+            if (waiters == null) return;
+            ui.post(new Runnable() { public void run() {
+                for (Object[] w : waiters) {
+                    ptTitleApply((Item) w[0], fTitle, fState);
+                    if (w[1] != null) ((Runnable) w[1]).run();
+                }
+            }});
+        }});
+    }
+    // Liga o TextView do card ao titulo oficial: atualiza no
+    // lugar, conferindo a tag (card reciclado/lista trocada
+    // nao recebe titulo de outra obra), sem reconstruir nada:
+    // foco do D-pad e rolagem nao se mexem.
+    void bindCineTitle(final TextView t, final Item it) {
+        ptPrepare(it);
+        t.setText(it.title);
+        final String key = ptTitleKey(it);
+        t.setTag(key);
+        localizeTitleOnly(it, new Runnable() { public void run() {
+            if (key.equals(t.getTag())) t.setText(it.title);
+            cinePersistContinueTitle(it);
+        }});
+    }
     // Detalhe: titulo/sinopse atualizam no lugar quando o PT
     // chega; serie tambem ganha nome/sinopse de episodio em PT
     // do TMDB quando houver.
     void localizeDetail(final Item it, final DetailUi ui2) {
+        localizeTitleOnly(it, new Runnable() { public void run() {
+            if (ui2.title != null) ui2.title.setText(nz(it.title));
+        }});
         localizeCineItem(it, true, new Runnable() { public void run() {
             if (ui2.title != null) ui2.title.setText(nz(it.title));
             if (ui2.altTitle != null) {
@@ -25384,6 +32211,7 @@ public class MainActivity extends Activity {
             }
             if (ui2.syn != null && !nz(it.extra2).isEmpty())
                 ui2.syn.setText(it.extra2);
+            detailShowContinue(it, ui2);
         }});
     }
     PtMeta.Info ptInfoCached(Item it) {
@@ -25400,16 +32228,240 @@ public class MainActivity extends Activity {
             for (CineEp ep : cineEpisodes) {
                 if (ep.season != season || ep.episode != episode)
                     continue;
-                String name = v.optString("name");
+                String name = v.optString("name").trim();
                 String over = v.optString("overview",
                     v.optString("description"));
-                if (!name.isEmpty()
-                        && !name.toLowerCase(Locale.ROOT)
-                            .startsWith("episode"))
+                // TMDB pt-BR manda quando tem titulo oficial em
+                // portugues. Sem traducao oficial ele devolve o
+                // nome em ingles: esse nao sobrescreve nome que
+                // ja esta em portugues nem troca um ingles por
+                // outro (a traducao assincrona cuida dele).
+                if (!PtMeta.isGenericEpisodeName(name)
+                        && (PtMeta.looksPortugueseName(name)
+                            || PtMeta.isGenericEpisodeName(ep.name)))
                     ep.name = name;
                 if (PtMeta.looksPortuguese(over)) ep.overview = over;
             }
         }
+    }
+    // Titulo de episodio em portugues no detalhe (21/12):
+    // temporada nova sem traducao oficial no TMDB pt-BR vinha
+    // com nome em ingles (Percy Jackson T3) e a traducao em
+    // lote do PtMeta so rodava pra anime. Aqui, so no detalhe
+    // da serie (grade nao paga esse custo), o nome em ingles
+    // aparece na hora e e trocado no lugar quando a traducao
+    // chega, com cache em memoria e disco por serie. Offline
+    // ou tradutor fora: fica o original, sem travar a tela.
+    final Map<String, String> epNamePtMem = new HashMap<>();
+    final Set<String> epNamePtBusy = new HashSet<>();
+    // Pedido que chegou com outra traducao da mesma serie em
+    // andamento (troca de temporada/detalhe reaberto): nao e
+    // descartado, roda de novo quando a atual termina. Antes
+    // ele sumia e a temporada nova ficava em ingles.
+    final Map<String, Object[]> epNamePtPending = new HashMap<>();
+    String epNamePtKey(Item it, CineEp ep) {
+        return ptKey(it) + "|" + ep.season + ":" + ep.episode
+            + "|" + PtMeta.norm(ep.name);
+    }
+    String episodeTitleLine(CineEp ep) {
+        String name = nz(ep.name).trim();
+        return PtMeta.isGenericEpisodeName(name)
+            ? "Episódio " + ep.episode
+            : ep.episode + ". " + name;
+    }
+    TextView findTaggedText(View v, String tag) {
+        if (v == null) return null;
+        if (tag.equals(v.getTag()) && v instanceof TextView)
+            return (TextView) v;
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                TextView hit = findTaggedText(g.getChildAt(i), tag);
+                if (hit != null) return hit;
+            }
+        }
+        return null;
+    }
+    // Atualiza os cartoes visiveis sem reconstruir a lista:
+    // foco do D-pad e posicao da rolagem nao se mexem.
+    void updateEpisodeCardTexts(Item it, LinearLayout epBox) {
+        if (epBox == null) return;
+        for (int i = 0; i < epBox.getChildCount(); i++) {
+            View card = epBox.getChildAt(i);
+            if (!(card.getTag() instanceof CineEp)) continue;
+            CineEp ep = (CineEp) card.getTag();
+            TextView title = findTaggedText(card, "epTitle");
+            if (title != null)
+                title.setText(episodeTitleLine(ep));
+            TextView ov = findTaggedText(card, "epOverview");
+            if (ov != null && PtMeta.looksPortuguese(ep.overview))
+                ov.setText(ep.overview);
+        }
+    }
+    void translateEpisodeTitlesAsync(final Item it,
+            final LinearLayout epBox) {
+        if (it == null || epBox == null) return;
+        final List<CineEp> eps = cineEpisodes;
+        // Temporada visivel primeiro: se o lote cair pro nome
+        // a nome, quem esta na tela traduz antes do resto.
+        final Set<Integer> visibleSeasons = new HashSet<>();
+        for (int i = 0; i < epBox.getChildCount(); i++) {
+            Object tag = epBox.getChildAt(i).getTag();
+            if (tag instanceof CineEp)
+                visibleSeasons.add(((CineEp) tag).season);
+        }
+        final List<CineEp> todo = new ArrayList<>();
+        synchronized (epNamePtMem) {
+            for (CineEp ep : eps) {
+                if (!PtMeta.episodeNameNeedsPt(ep.name)) continue;
+                String hit = epNamePtMem.get(epNamePtKey(it, ep));
+                if (hit != null && !hit.isEmpty()
+                        && !PtMeta.norm(hit).equals(
+                            PtMeta.norm(ep.name)))
+                    ep.name = hit;
+                else todo.add(ep);
+            }
+        }
+        Collections.sort(todo, new Comparator<CineEp>() {
+            public int compare(CineEp a, CineEp b) {
+                boolean av = visibleSeasons.contains(a.season);
+                boolean bv = visibleSeasons.contains(b.season);
+                if (av != bv) return av ? -1 : 1;
+                return a.season != b.season ? a.season - b.season
+                    : a.episode - b.episode;
+            }
+        });
+        updateEpisodeCardTexts(it, epBox);
+        if (todo.isEmpty()) return;
+        final String key = ptKey(it);
+        synchronized (epNamePtBusy) {
+            if (!epNamePtBusy.add(key)) {
+                synchronized (epNamePtPending) {
+                    epNamePtPending.put(key,
+                        new Object[]{it, epBox});
+                }
+                android.util.Log.i("LilHub",
+                    "episodios traducao aguardando pendentes="
+                    + todo.size());
+                return;
+            }
+        }
+        android.util.Log.i("LilHub",
+            "episodios traducao inicio pendentes=" + todo.size());
+        // Pool urgente (net), nao o ptNet: o ptNet fica cheio
+        // de localizacao de cartoes da grade/busca e a
+        // traducao do detalhe esperava atras de dezenas de
+        // chamadas, sem nunca trocar na tela.
+        net.execute(new Runnable() { public void run() {
+            try {
+                // Cache em disco da serie: {"1:2":{"o":orig,"t":pt}}
+                JSONObject disk = new JSONObject();
+                try {
+                    byte[] data = diskCacheRead("epnames1", key,
+                        180L * 24 * 3600 * 1000);
+                    if (data != null)
+                        disk = new JSONObject(new String(data, "UTF-8"));
+                } catch (Exception ignored) {}
+                final List<CineEp> ask = new ArrayList<>();
+                final List<String> orig = new ArrayList<>();
+                // season:episode|origNorm -> traducao
+                final Map<String, String> got = new HashMap<>();
+                for (CineEp ep : todo) {
+                    JSONObject e = disk.optJSONObject(
+                        ep.season + ":" + ep.episode);
+                    String cached = e == null ? ""
+                        : e.optString("t").trim();
+                    if (e != null && PtMeta.norm(e.optString("o"))
+                            .equals(PtMeta.norm(ep.name))
+                            && !cached.isEmpty()
+                            && !PtMeta.norm(cached).equals(
+                                PtMeta.norm(ep.name)))
+                        got.put(ep.season + ":" + ep.episode + "|"
+                            + PtMeta.norm(ep.name), cached);
+                    else { ask.add(ep); orig.add(ep.name.trim()); }
+                }
+                if (!ask.isEmpty()) {
+                    List<String> done =
+                        PtMeta.translateNames(ptHost, orig);
+                    for (int i = 0; i < ask.size(); i++) {
+                        String t = done.get(i).trim();
+                        if (t.isEmpty() || PtMeta.norm(t).equals(
+                                PtMeta.norm(orig.get(i))))
+                            continue;
+                        CineEp ep = ask.get(i);
+                        got.put(ep.season + ":" + ep.episode + "|"
+                            + PtMeta.norm(orig.get(i)), t);
+                        try {
+                            JSONObject e = new JSONObject();
+                            e.put("o", orig.get(i));
+                            e.put("t", t);
+                            disk.put(ep.season + ":" + ep.episode, e);
+                        } catch (Exception ignored) {}
+                    }
+                    try {
+                        diskCacheWrite("epnames1", key,
+                            disk.toString().getBytes("UTF-8"));
+                    } catch (Exception ignored) {}
+                }
+                if (got.isEmpty()) {
+                    android.util.Log.i("LilHub",
+                        "episodios traducao falhou pendentes="
+                        + todo.size() + " motivo="
+                        + (PtMeta.lastTranslateError.isEmpty()
+                            ? "sem resposta do tradutor"
+                            : PtMeta.lastTranslateError));
+                    return;
+                }
+                android.util.Log.i("LilHub",
+                    "episodios traducao fim aplicados=" + got.size()
+                    + " de " + todo.size());
+                ui.post(new Runnable() { public void run() {
+                    // Aplica por temporada:episodio+original na
+                    // lista ATUAL e nos cartoes atuais, mesmo
+                    // se cineEpisodes foi trocada no meio
+                    // (detalhe reaberto). So troca quem ainda
+                    // esta com o nome original em ingles:
+                    // titulo oficial em PT nao e sobrescrito.
+                    synchronized (epNamePtMem) {
+                        for (Map.Entry<String, String> en
+                                : got.entrySet())
+                            epNamePtMem.put(key + "|" + en.getKey(),
+                                en.getValue());
+                    }
+                    List<CineEp> targets = new ArrayList<>();
+                    targets.addAll(cineEpisodes);
+                    for (int i = 0; i < epBox.getChildCount(); i++) {
+                        Object tag = epBox.getChildAt(i).getTag();
+                        if (tag instanceof CineEp
+                                && !targets.contains(tag))
+                            targets.add((CineEp) tag);
+                    }
+                    for (CineEp ep : targets) {
+                        if (!PtMeta.episodeNameNeedsPt(ep.name))
+                            continue;
+                        String t = got.get(ep.season + ":"
+                            + ep.episode + "|"
+                            + PtMeta.norm(ep.name));
+                        if (t != null && !t.isEmpty()) ep.name = t;
+                    }
+                    updateEpisodeCardTexts(it, epBox);
+                }});
+            } finally {
+                synchronized (epNamePtBusy) {
+                    epNamePtBusy.remove(key);
+                }
+                final Object[] pending;
+                synchronized (epNamePtPending) {
+                    pending = epNamePtPending.remove(key);
+                }
+                if (pending != null) ui.post(new Runnable() {
+                    public void run() {
+                        translateEpisodeTitlesAsync(
+                            (Item) pending[0],
+                            (LinearLayout) pending[1]);
+                    }});
+            }
+        }});
     }
     // Destaque rotativo do Lil Cine (previa aprovada, aproveitando
     // a tela de forma premium): mistura gosto da pessoa + novidades.
@@ -25434,9 +32486,11 @@ public class MainActivity extends Activity {
         if ((!screen.equals("lilcine") && !screen.equals("home"))
                 || cineHeroItems.size() < 2) return;
         boolean busy = overlayHost.getVisibility() == View.VISIBLE
-            // Celular: nao troca o destaque (backdrop novo +
-            // animacao) no meio da rolagem das fileiras.
+            // Nao troca o destaque (backdrop novo + animacao)
+            // no meio da rolagem/navegacao das fileiras.
             || (PHONE && System.currentTimeMillis() < cineScrollBusyUntil)
+            || (!PHONE && System.currentTimeMillis()
+                - lastNavAt < 6000)
             || (screen.equals("lilcine") && getCurrentFocus() != null
                 && isDescendant(getCurrentFocus(), content)
                 && !(cineHeroFrame != null
@@ -25459,8 +32513,15 @@ public class MainActivity extends Activity {
                 ? nx.image : nx.backdrop, s(1024));
     }
     void renderHomeHero() {
+        // Cache de outro perfil nunca renderiza (troca
+        // adulto->infantil vazava o titulo adulto aqui).
+        if (!Bloco3Core.heroCacheValid(cineHeroProfile,
+                profilePart())) { invalidateHeroCache(); return; }
         final Item it = cineHeroCurrent();
         if (it == null || homeHeroTitle == null) return;
+        localizeTitleOnly(it, new Runnable() { public void run() {
+            if (cineHeroCurrent() == it && homeHeroTitle != null)
+                homeHeroTitle.setText(it.title); }});
         localizeCineItem(it, false, new Runnable() { public void run() {
             if (cineHeroCurrent() == it && homeHeroTitle != null)
                 homeHeroTitle.setText(it.title); }});
@@ -25482,6 +32543,8 @@ public class MainActivity extends Activity {
         heroPrefetchNext();
     }
     Item cineHeroCurrent() {
+        if (!Bloco3Core.heroCacheValid(cineHeroProfile,
+                profilePart())) return null;
         return cineHeroItems.isEmpty() ? null
             : cineHeroItems.get(Math.min(cineHeroIdx, cineHeroItems.size() - 1));
     }
@@ -25558,7 +32621,7 @@ public class MainActivity extends Activity {
         final LinearLayout body = col();
         if (PHONE) pad(body, 36, 10, 36, 0); else pad(body, 64, 10, 64, 0);
         page.addView(body);
-        final ScrollView sv = new ScrollView(this);
+        final ScrollView sv = new FocusScrollView(this, !PHONE);
         sv.setVerticalScrollBarEnabled(false);
         if (!PHONE) sv.setBackgroundColor(BG2);
         sv.setFillViewport(true);
@@ -25566,7 +32629,8 @@ public class MainActivity extends Activity {
         sv.addView(page, new ViewGroup.LayoutParams(-1, -2));
         setContent(sv, "lilcine");
         if (heroNeedsLoad()) loadJamHero();
-        if (!cineHeroItems.isEmpty()) {
+        if (Bloco3Core.heroCacheValid(cineHeroProfile,
+                profilePart()) && !cineHeroItems.isEmpty()) {
             cineHeroBuildThumbs();
             cineHeroRender(cineHeroIdx);
             ui.postDelayed(cineHeroRotate, 9000);
@@ -25635,8 +32699,43 @@ public class MainActivity extends Activity {
             addonCatalogRows(body);
         }});
         if (!PHONE) {
-            for (Runnable t : rowTasks) t.run();
-            attachInfiniteCine(sv, body);
+            // TV progressiva igual celular: 3 primeiras ja,
+            // resto escalonado 180ms (slot reservado na ordem,
+            // foco nao pula) em vez de 9+ buscas de uma vez
+            // disputando com D-pad/capas no HY320. Descer alem
+            // da ultima fileira puxa o resto na hora.
+            final int genAcc = accountGen;
+            final int[] nextTask = {0};
+            final boolean[] infiniteOn = {false};
+            final Runnable[] runNext = new Runnable[1];
+            runNext[0] = new Runnable() { public void run() {
+                if (genAcc != accountGen
+                        || !screen.equals("lilcine")) return;
+                if (nextTask[0] >= rowTasks.size()) {
+                    if (!infiniteOn[0]) {
+                        infiniteOn[0] = true;
+                        attachInfiniteCine(sv, body);
+                    }
+                    return;
+                }
+                rowTasks.get(nextTask[0]++).run();
+                ui.postDelayed(runNext[0], 180);
+            }};
+            for (int n = 0; n < 3
+                    && nextTask[0] < rowTasks.size(); n++)
+                rowTasks.get(nextTask[0]++).run();
+            cineLoadMoreHook = new Runnable() { public void run() {
+                if (genAcc != accountGen
+                        || !screen.equals("lilcine")) return;
+                ui.removeCallbacks(runNext[0]);
+                while (nextTask[0] < rowTasks.size())
+                    rowTasks.get(nextTask[0]++).run();
+                if (!infiniteOn[0]) {
+                    infiniteOn[0] = true;
+                    attachInfiniteCine(sv, body);
+                }
+            }};
+            ui.postDelayed(runNext[0], 180);
         } else {
             cineLoadMoreHook = null;
             final int gen = cinePhoneGen;
@@ -25724,8 +32823,15 @@ public class MainActivity extends Activity {
         // trava a rolagem vertical: o ScrollView continua
         // podendo interceptar gesto vertical e manda CANCEL.
         @Override public boolean onTouchEvent(MotionEvent e) {
+            // super primeiro: e ele que dispara o clique
+            // (home abre o Lil Cine, destaque abre detalhes).
+            // Consumir sem super matava o clique com 2+ itens
+            // carregados. Se o super nao consumiu (destaque
+            // sem clique proprio), consome pra continuar
+            // recebendo os MOVEs do swipe.
+            boolean handled = super.onTouchEvent(e);
             if (PHONE && cineHeroItems.size() >= 2) return true;
-            return super.onTouchEvent(e);
+            return handled;
         }
         @Override public boolean dispatchTouchEvent(MotionEvent e) {
             if (!PHONE || cineHeroItems.size() < 2)
@@ -25961,15 +33067,29 @@ public class MainActivity extends Activity {
             rp.gravity = Gravity.BOTTOM | Gravity.RIGHT;
             fr.addView(rot, rp);
         }
+        // Tocar no destaque (fora dos botoes) abre a obra:
+        // nenhum clique morto no banner. Sem focusable: no
+        // D-pad o foco continua nos botoes de acao.
+        fr.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                Item it = cineHeroCurrent();
+                if (it != null) showJamDetail(it);
+            }});
+        fr.setContentDescription("Destaque do Lil Cine");
         // Cartao emoldurado na grade (margens iguais as das fileiras)
         fr.setLayoutParams(PHONE ? lpM(-1, s(780), 36, 16, 36, 14)
                                  : lpM(-1, s(600), 64, 18, 64, 12));
         return fr;
     }
     void cineHeroRender(int idx) {
+        if (!Bloco3Core.heroCacheValid(cineHeroProfile,
+                profilePart())) { invalidateHeroCache(); return; }
         if (cineHeroItems.isEmpty() || cineHeroTitle == null) return;
         cineHeroIdx = idx;
         final Item it = cineHeroCurrent();
+        localizeTitleOnly(it, new Runnable() { public void run() {
+            if (cineHeroCurrent() == it && cineHeroTitle != null)
+                cineHeroTitle.setText(it.title); }});
         localizeCineItem(it, false, new Runnable() { public void run() {
             if (cineHeroCurrent() == it && cineHeroTitle != null) {
                 cineHeroTitle.setText(it.title);
@@ -26024,8 +33144,7 @@ public class MainActivity extends Activity {
             loadImg(iv, cineHeroItems.get(i).image, s(90));
             final Item thItem = cineHeroItems.get(i);
             final TextView thTitle = tv(thItem.title, 8, TXT, true);
-            localizeCineItem(thItem, false, new Runnable() {
-                public void run() { thTitle.setText(thItem.title); }});
+            bindCineTitle(thTitle, thItem);
             thTitle.setMaxLines(1);
             thTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
             thTitle.setBackgroundColor(0xB3000000);
@@ -26171,6 +33290,7 @@ public class MainActivity extends Activity {
         it.origSyn = it.extra2;
         it.rating = o.optDouble("rating");
         it.imdbId = o.optString("imdbId");
+        it.ageRating = o.optString("ageRating");
         String year = o.optString("year");
         it.sub = year + (it.rating > 0
             ? "  ·  Nota " + String.format(Locale.US, "%.1f", it.rating)
@@ -26202,6 +33322,7 @@ public class MainActivity extends Activity {
             o.put("year", year > 0 ? String.valueOf(year) : "");
             o.put("rating", it.rating);
             o.put("imdbId", nz(it.imdbId));
+            o.put("ageRating", nz(it.ageRating));
         } catch (Exception ignored) {}
         return o;
     }
@@ -26215,7 +33336,9 @@ public class MainActivity extends Activity {
                         || screen.equals("home")) loadJamHero();
                 return;
             }
-            cineHeroItems = new ArrayList<>(items);
+            // Destaque tambem e catalogo: no infantil so entra
+            // titulo dentro do criterio (pode ficar vazio).
+            cineHeroItems = new ArrayList<>(kidsFilter(items));
             cineHeroTaste = new ArrayList<>();
             for (Item it : cineHeroItems)
                 cineHeroTaste.add(taste != null && taste.enabled()
@@ -26226,7 +33349,12 @@ public class MainActivity extends Activity {
             if (screen.equals("lilcine")) {
                 feedMarkSeen(cineHeroItems);
                 cineHeroBuildThumbs();
-                cineHeroRender(0);
+                if (cineHeroItems.isEmpty()
+                        && cineHeroTitle != null)
+                    cineHeroTitle.setText(kidsActive()
+                        ? "Perfil infantil"
+                        : "Carregando destaques…");
+                else cineHeroRender(0);
             } else if (screen.equals("home")) {
                 renderHomeHero();
             }
@@ -26276,6 +33404,19 @@ public class MainActivity extends Activity {
         // bilheteria/estreia de streaming no app: "em alta" é
         // posição no top + ano recente + boa nota.
         List<String[]> jobs = new ArrayList<>(); // {url,tipo,peso}
+        if (kidsActive()) {
+            // Destaque infantil nasce de generos seguros;
+            // heroApply ainda filtra pelo KidsProfileCore.
+            String[][] kidsJobs = {
+                {"movie", "Family"}, {"movie", "Animation"},
+                {"series", "Animation"}, {"movie", "Fantasy"},
+                {"series", "Family"}, {"movie", "Adventure"}};
+            for (String[] kj : kidsJobs)
+                jobs.add(new String[]{
+                    "https://v3-cinemeta.strem.io/catalog/"
+                        + kj[0] + "/top/genre=" + enc(kj[1])
+                        + ".json", kj[0], "1"});
+        } else {
         jobs.add(new String[]{
             "https://v3-cinemeta.strem.io/catalog/movie/top.json",
             "movie", "1"});
@@ -26288,7 +33429,8 @@ public class MainActivity extends Activity {
         jobs.add(new String[]{
             "https://v3-cinemeta.strem.io/catalog/series/top/skip=50.json",
             "series", "0.55"});
-        if (taste != null && taste.enabled()) {
+        }
+        if (!kidsActive() && taste != null && taste.enabled()) {
             List<String> fav = taste.topVideoGenres(2);
             for (int i = 0; i < fav.size(); i++) {
                 String en = genreEn(fav.get(i));
@@ -26358,6 +33500,10 @@ public class MainActivity extends Activity {
                     for (Object[] x : ranked) {
                         Item it = (Item) x[0];
                         if (picked.contains(it)) continue;
+                        // Infantil: pick so do permitido, pra
+                        // nao escolher 6 e filtrar pra 1 depois.
+                        if (kidsActive() && !kidsAllowed(it))
+                            continue;
                         if (pass == 0
                                 && !wantType.equals(it.kind2))
                             continue;
@@ -26453,6 +33599,99 @@ public class MainActivity extends Activity {
         }
         if (jobs.isEmpty()) ui.post(done);
     }
+
+    // ---------- variedade infantil do Lil Cine ----------
+    // Uma pagina do catalogo (genero, em alta ou busca),
+    // sincrona: chamar fora da UI. Genero exige o exato na
+    // lista do meta, igual ao cineRow adulto.
+    List<Item> fetchCineCatalogPage(String type, String spec,
+            int skip) {
+        List<Item> out = new ArrayList<>();
+        String url;
+        if (spec != null && spec.startsWith("search:"))
+            url = "https://v3-cinemeta.strem.io/catalog/" + type
+                + "/top/search=" + enc(spec.substring(7))
+                + ".json";
+        else if (spec == null || spec.isEmpty())
+            url = "https://v3-cinemeta.strem.io/catalog/" + type
+                + "/top/skip=" + skip + ".json";
+        else
+            url = "https://v3-cinemeta.strem.io/catalog/" + type
+                + "/top/genre=" + enc(spec) + "&skip=" + skip
+                + ".json";
+        try {
+            JSONObject o = new JSONObject(httpGet(url));
+            JSONArray metas = o.optJSONArray("metas");
+            if (metas != null)
+                for (int i = 0; i < metas.length(); i++) {
+                    JSONObject meta = metas.optJSONObject(i);
+                    if (spec != null && !spec.isEmpty()
+                            && !spec.startsWith("search:")
+                            && (meta == null || !catMetaOk(
+                                "cinemeta|" + type + "|" + spec,
+                                meta))) continue;
+                    Item it = parseMeta(meta, type);
+                    if (!it.id.isEmpty() && !it.image.isEmpty())
+                        out.add(it);
+                }
+        } catch (Exception ignored) {}
+        return out;
+    }
+    /**
+     * Fileira infantil densa: agrega paginas do genero e
+     * fallbacks seguros (Bloco3Core.kidsCatalogPlan) ate
+     * juntar o alvo de titulos PERMITIDOS, sem afrouxar o
+     * KidsProfileCore. Antes era 1 pagina adulta filtrada
+     * no fim: "Filmes em alta"/"Comedia" rendiam 1 titulo.
+     * Sincrono: chamar fora da UI. seed = cache do genero.
+     */
+    List<Item> kidsAggregatedRow(String type, String genre,
+            List<Item> seed, int target) {
+        List<List<Bloco3Core.Cand>> pages = new ArrayList<>();
+        Map<String, Item> byId = new HashMap<>();
+        java.util.Set<String> seenSnapshot =
+            new HashSet<>(feedSeenVideos);
+        if (seed != null && !seed.isEmpty()) {
+            pages.add(kidsCands(seed, byId));
+            if (Bloco3Core.aggregateKids(pages, seenSnapshot,
+                    target).size() >= target)
+                return kidsItems(pages, byId, seenSnapshot,
+                    target);
+        }
+        for (String[] step : Bloco3Core.kidsCatalogPlan(
+                type, genre)) {
+            int skip = 0;
+            try { skip = Integer.parseInt(step[1]); }
+            catch (Exception ignored) {}
+            List<Item> page = fetchCineCatalogPage(
+                type, step[0], skip);
+            if (!page.isEmpty()) pages.add(kidsCands(page, byId));
+            if (Bloco3Core.aggregateKids(pages, seenSnapshot,
+                    target).size() >= target) break;
+        }
+        return kidsItems(pages, byId, seenSnapshot, target);
+    }
+    List<Bloco3Core.Cand> kidsCands(List<Item> items,
+            Map<String, Item> byId) {
+        List<Bloco3Core.Cand> out = new ArrayList<>();
+        for (Item it : items) {
+            if (!byId.containsKey(it.id)) byId.put(it.id, it);
+            out.add(new Bloco3Core.Cand(it.id, it.kind2,
+                it.title, it.extra, it.ageRating));
+        }
+        return out;
+    }
+    List<Item> kidsItems(List<List<Bloco3Core.Cand>> pages,
+            Map<String, Item> byId,
+            java.util.Set<String> seenSnapshot, int target) {
+        List<Item> out = new ArrayList<>();
+        for (Bloco3Core.Cand c : Bloco3Core.aggregateKids(
+                pages, seenSnapshot, target)) {
+            Item it = byId.get(c.id);
+            if (it != null) out.add(it);
+        }
+        return out;
+    }
     void cineRow(final LinearLayout body, final LinearLayout heroSlot, final String title,
                 final String type, String catalog, String genre, final boolean hero) {
         // Slot reservado NA ORDEM com altura de fileira: a fileira
@@ -26461,6 +33700,7 @@ public class MainActivity extends Activity {
         final LinearLayout slot = col();
         slot.setMinimumHeight(s(500));
         body.addView(slot);
+        final List<Item> cachedSeed = new ArrayList<>();
         // Fileira de genero com cache pre-carregado: aparece de
         // cara, so titulo certo do genero, sem esperar rede.
         if (genre != null) {
@@ -26473,7 +33713,13 @@ public class MainActivity extends Activity {
                     if (st.loaded) for (Item it : st.items)
                         if (it.kind2.equals(type)) cached.add(it);
                 }
-                if (cached.size() >= 12) {
+                cachedSeed.addAll(cached);
+                // Infantil: cache so rende de cara se a fileira
+                // PERMITIDA for densa; senao vira semente da
+                // agregacao com fallbacks (nunca 1 titulo).
+                if (cached.size() >= 12 && (!kidsActive()
+                        || kidsFilter(cached).size()
+                            >= Bloco3Core.KIDS_ROW_TARGET)) {
                     // Fatia do dia do cache + ranking do gosto:
                     // nem sempre os mesmos 12 do gênero.
                     int start = cached.size() > 24
@@ -26503,11 +33749,40 @@ public class MainActivity extends Activity {
             (genre == null ? "/skip=" + skip
                 : "/genre=" + enc(genre) + "&skip=" + skip) + ".json";
         final int gen = cinePhoneGen;
+        final int genAcc = accountGen;
         // Busca E parse fora da UI: antes o parse de ate 100
         // metas + filtro de genero rodava na thread da tela,
         // bem no meio da rolagem. Na UI so entra o feedFresh
         // (dedupe na ordem) e a montagem da fileira.
-        net.execute(new Runnable() { public void run() {
+        final boolean kidsRow = kidsActive();
+        cineNet.execute(new Runnable() { public void run() {
+            if (kidsRow) {
+                // Agrega paginas/fallbacks ate a fileira
+                // infantil ficar densa, filtro intacto.
+                List<Item> agg = kidsAggregatedRow(type,
+                    fGenre, cachedSeed,
+                    PHONE ? Bloco3Core.KIDS_ROW_TARGET : 20);
+                final List<Item> rankedKids =
+                    cineRankForFeed(agg, "cine-row-" + title);
+                ui.post(new Runnable() { public void run() {
+                    if (genAcc != accountGen) return;
+                    if (PHONE && (gen != cinePhoneGen
+                            || !screen.equals("lilcine"))) return;
+                    if (!kidsActive()) {
+                        slot.setMinimumHeight(0); return;
+                    }
+                    List<Item> items = feedFresh(rankedKids,
+                        PHONE ? 12 : 20);
+                    items = kidsFilter(items);
+                    if (!Bloco3Core.kidsRowShouldShow(
+                            items.size(), false)) {
+                        slot.setMinimumHeight(0); return;
+                    }
+                    addPosterRow(slot, title, items);
+                    slot.setMinimumHeight(0);
+                }});
+                return;
+            }
             final List<Item> parsed = new ArrayList<>();
             try {
                 JSONObject o = new JSONObject(httpGet(url));
@@ -26529,6 +33804,7 @@ public class MainActivity extends Activity {
             final List<Item> ranked =
                 cineRankForFeed(parsed, "cine-row-" + title);
             ui.post(new Runnable() { public void run() {
+                if (genAcc != accountGen) return;
                 if (PHONE && (gen != cinePhoneGen
                         || !screen.equals("lilcine"))) return;
                 List<Item> items = feedFresh(ranked,
@@ -26566,6 +33842,7 @@ public class MainActivity extends Activity {
         // ultimas da tela; busca continua achando tudo).
         final int[] budget = {PHONE ? 4 : 8};
         final int gen = cinePhoneGen;
+        final int genAcc = accountGen;
         // AnimesFHD primeiro: fileira de anime dublado nao pode
         // ficar fora do orcamento de fileiras de addon.
         List<JSONObject> ordered = new ArrayList<>();
@@ -26623,8 +33900,9 @@ public class MainActivity extends Activity {
                         body.addView(slot);
                         final String catUrl = base + "/catalog/"
                             + type + "/" + enc(cid) + ".json";
-                        // Parse fora da UI, igual ao cineRow.
-                        net.execute(new Runnable() { public void run() {
+                        // Parse fora da UI, igual ao cineRow,
+                        // no pool curto de catalogo.
+                        cineNet.execute(new Runnable() { public void run() {
                             final List<Item> parsed = new ArrayList<>();
                             try {
                                 JSONObject r = new JSONObject(
@@ -26646,6 +33924,9 @@ public class MainActivity extends Activity {
                                 parsed, "addon-" + rowTitle);
                             ui.post(new Runnable() { public void run() {
                                 pendingCatalogs[0]--;
+                                if (genAcc != accountGen) {
+                                    checkAddonDone.run(); return;
+                                }
                                 if (!screen.equals("lilcine")) {
                                     checkAddonDone.run(); return;
                                 }
@@ -26792,6 +34073,7 @@ public class MainActivity extends Activity {
         }
     }
     void cineArchiveRow(final LinearLayout body) {
+        if (kidsActive()) return;
         String url = "https://archive.org/advancedsearch.php?q=" +
             enc("collection:feature_films AND mediatype:movies") +
             "&fl[]=identifier&fl[]=title&fl[]=year&sort[]=downloads+desc&rows=15&page=1&output=json";
@@ -26819,7 +34101,11 @@ public class MainActivity extends Activity {
         }});
     }
     void addPosterRow(LinearLayout body, String title, List<Item> itemsIn) {
+        // Perfil infantil: catalogo, Continuar e Minha lista
+        // passam pelo mesmo filtro (KidsProfileCore).
+        itemsIn = kidsFilter(itemsIn);
         if (itemsIn.isEmpty()) return;
+        posterRowsCache = null; // fileira nova: cache do cima/baixo
         List<Item> items = new ArrayList<>(itemsIn);
         if (!title.startsWith("Continuar")
                 && !title.startsWith("Minha lista")) {
@@ -26887,44 +34173,33 @@ public class MainActivity extends Activity {
         r.setTag("poster_row");
         final HorizontalScrollView hs = hRow(r);
         body.addView(hs);
-        // Celular: capa + localizacao PT so dos cards perto da
-        // tela. Antes TODOS os cards de TODAS as fileiras
-        // baixavam capa e disparavam busca de titulo PT na
-        // abertura -- centenas de pedidos competindo com a
-        // rolagem. Card longe carrega ao rolar a fileira.
-        final List<Runnable> lazyLoaders = new ArrayList<>();
-        if (PHONE) hs.setOnScrollChangeListener(
-            new View.OnScrollChangeListener() {
-                public void onScrollChange(View v, int x, int y,
-                        int ox, int oy) {
-                    cineScrollBusyUntil =
-                        System.currentTimeMillis() + 800;
-                    int right = x + hs.getWidth() + s(700);
-                    for (int i = 0; i < lazyLoaders.size(); i++) {
-                        Runnable load = lazyLoaders.get(i);
-                        if (load == null || i >= r.getChildCount())
-                            continue;
-                        if (r.getChildAt(i).getLeft() < right) {
-                            lazyLoaders.set(i, null);
-                            load.run();
-                        }
-                    }
-                }});
+        // Capa + localizacao PT so dos cards perto da tela,
+        // no celular E na TV (20/12: na TV todos os 20 de
+        // cada fileira carregavam de uma vez -- centenas de
+        // capas/buscas PT competindo com o D-pad). Card
+        // longe carrega ao rolar a fileira ou ao foco chegar
+        // perto (runLazyAround); o card em si ja existe, o
+        // foco D-pad nao depende da capa ter carregado.
+        attachLazyRowScroll(hs, r);
         final int gen = cinePhoneGen;
         final int[] built = {0};
         final Runnable[] buildChunk = new Runnable[1];
         buildChunk[0] = new Runnable() { public void run() {
             if (PHONE && (gen != cinePhoneGen
                     || !screen.equals("lilcine"))) return;
-            // Celular monta 4 cards por frame; TV monta tudo
-            // (foco D-pad precisa dos cards existindo).
-            int end = PHONE
-                ? Math.min(rowItems.size(), built[0] + 4)
-                : rowItems.size();
+            // Monta em levas por frame (celular 4, TV 8):
+            // montar 20 cards de uma vez na thread da tela
+            // estourava o frame bem quando a fileira chegava.
+            // A 1a leva e sincrona (foco inicial existe) e o
+            // resto entra em ~2 frames, antes do D-pad chegar.
+            int end = Math.min(rowItems.size(),
+                built[0] + (PHONE ? 4 : 8));
             for (int idx = built[0]; idx < end; idx++) {
                 final Item it = rowItems.get(idx);
+                final boolean contRow = title.startsWith("Continuar");
                 LinearLayout c = col();
                 c.setTag("poster_card");
+                c.setContentDescription(it.title);
                 focusable(c, CARD, PHONE ? 24 : 10);
                 pad(c, 8, 8, 8, 12);
                 final ImageView iv = new ImageView(
@@ -26932,18 +34207,72 @@ public class MainActivity extends Activity {
                 iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
                 iv.setBackground(round(CARD2, 8));
                 if (PHONE) clipRound(iv, 18);
-                c.addView(iv, lp(s(220), s(330)));
+                FrameLayout coverWrap = new FrameLayout(
+                    MainActivity.this);
+                coverWrap.addView(iv,
+                    new FrameLayout.LayoutParams(-1, -1));
+                if (contRow) {
+                    // Continuar: play sobre a capa retoma direto;
+                    // capa/titulo (card) abre a info. Play consome
+                    // o toque/foco, nao propaga pro card.
+                    FrameLayout playBtn = new FrameLayout(
+                        MainActivity.this);
+                    playBtn.setTag("poster_play");
+                    playBtn.setContentDescription(
+                        "Continuar " + it.title);
+                    playBtn.setBackground(round(GREEN, 100));
+                    PlayerIcon playIc = new PlayerIcon(
+                        MainActivity.this, "play", Color.BLACK);
+                    FrameLayout.LayoutParams picLp =
+                        new FrameLayout.LayoutParams(s(38), s(38),
+                            Gravity.CENTER);
+                    playBtn.addView(playIc, picLp);
+                    focusable(playBtn, GREEN, 100);
+                    playBtn.setOnClickListener(
+                        new View.OnClickListener() {
+                        public void onClick(View v) {
+                            cineContinuePlay(it); } });
+                    FrameLayout.LayoutParams pbLp =
+                        new FrameLayout.LayoutParams(s(68), s(68),
+                            Gravity.BOTTOM | Gravity.START);
+                    pbLp.setMargins(s(12), 0, 0, s(18));
+                    coverWrap.addView(playBtn, pbLp);
+                    posterCardKeys.put(playBtn,
+                        posterKey(title, it));
+                    if (it.continueDur > 0) {
+                        View track = new View(MainActivity.this);
+                        track.setBackground(round(0x66FFFFFF, 4));
+                        FrameLayout.LayoutParams trLp =
+                            new FrameLayout.LayoutParams(-1, s(7),
+                                Gravity.BOTTOM);
+                        coverWrap.addView(track, trLp);
+                        float frac = Math.max(0.02f, Math.min(1f,
+                            (float) it.continuePos
+                                / (float) it.continueDur));
+                        View fill = new View(MainActivity.this);
+                        fill.setBackground(round(GREEN, 4));
+                        FrameLayout.LayoutParams fiLp =
+                            new FrameLayout.LayoutParams(
+                                Math.round(s(220) * frac), s(7),
+                                Gravity.BOTTOM | Gravity.START);
+                        coverWrap.addView(fill, fiLp);
+                    }
+                }
+                c.addView(coverWrap, lp(s(220), s(330)));
                 final TextView t = tv(it.title, 15, TXT, true);
                 t.setMaxLines(1);
                 t.setEllipsize(
                     android.text.TextUtils.TruncateAt.END);
-                c.addView(t, lpM(s(220), -2, 4, 10, 0, 2));
+                // Altura fixa titulo/sub: troca de titulo PT ou
+                // capa nao muda a altura da fileira nem o foco.
+                c.addView(t, lpM(s(220), s(42), 4, 10, 0, 2));
                 TextView sub = tv(it.sub, 12, MUT, false);
                 sub.setMaxLines(1);
                 sub.setEllipsize(
                     android.text.TextUtils.TruncateAt.END);
-                c.addView(sub, lpM(s(220), -2, 4, 0, 0, 0));
-                c.setLayoutParams(lpM(-2, -2, 0, 0, 16, 8));
+                c.addView(sub, lpM(s(220), s(34), 4, 0, 0, 0));
+                c.setLayoutParams(lpM(-2, -2, 0, 0, 16, 12));
+                posterCardKeys.put(c, posterKey(title, it));
                 c.setOnClickListener(new View.OnClickListener() {
                     public void onClick(View v) {
                         showJamDetail(it); } });
@@ -26954,18 +34283,32 @@ public class MainActivity extends Activity {
                 final Runnable load = new Runnable() {
                     public void run() {
                         loadImg(iv, it.image, s(220));
-                        localizeCineItem(it, false,
-                            new Runnable() { public void run() {
-                                t.setText(it.title); }});
+                        bindCineTitle(t, it);
                     }};
-                // Primeiros 5 (os visiveis + folga) carregam
-                // ja; o resto espera a fileira rolar ate perto.
-                if (!PHONE || idx < 5) {
-                    lazyLoaders.add(null);
-                    load.run();
-                } else lazyLoaders.add(load);
+                // Primeiros 6 (visiveis + folga) carregam ja;
+                // o resto espera rolagem/foco chegar perto.
+                if (idx < 6) load.run();
+                else lazyCardLoaders.put(c, load);
             }
             built[0] = end;
+            if (!PHONE && screen.equals("lilcine")
+                    && !lastPosterKey.isEmpty()) {
+                View curF = getCurrentFocus();
+                boolean lost = curF == null
+                    || !curF.isAttachedToWindow()
+                    || curF == root || curF == content;
+                if (lost) {
+                    for (int i = 0; i < r.getChildCount(); i++) {
+                        View cardV = r.getChildAt(i);
+                        if (lastPosterKey.equals(
+                                posterCardKeys.get(cardV))) {
+                            cardV.requestFocus();
+                            ensureFocusedVisible(cardV);
+                            break;
+                        }
+                    }
+                }
+            }
             if (built[0] < rowItems.size())
                 ui.postDelayed(buildChunk[0], 16);
         }};
@@ -26975,6 +34318,14 @@ public class MainActivity extends Activity {
     // ---------- detalhe + episódios ----------
     void showJamDetail(final Item it) {
         if (it == null) { toast("T\u00edtulo indispon\u00edvel agora."); return; }
+        // Defesa em profundidade: mesmo que um card antigo ou
+        // outro caminho chegue aqui, o infantil nao abre titulo
+        // fora do criterio.
+        if (!kidsAllowed(it)) {
+            toast("Este título não está disponível no "
+                + "perfil infantil.");
+            return;
+        }
         if (nz(it.kind2).startsWith("pluto-")) { showPlutoDetail(it); return; }
         // Trocar de titulo cancela a busca do anterior: nada dela
         // abre por cima deste detalhe nem deixa carregamento preso.
@@ -26982,6 +34333,10 @@ public class MainActivity extends Activity {
             cineCancelPending(false);
         hideLoading();
         final boolean isSeries = "series".equals(it.kind2);
+        // Pela Busca nao ha dica de episodio: descobre onde
+        // parou (alias imdb/tmdb) antes de decidir o botao,
+        // senao procurava so no T1:E1 e o Continuar sumia.
+        cineApplyProgressHint(it);
         final int sHint = Math.max(1, it.seasonHint);
         final int eHint = Math.max(1, it.episodeHint);
         final long saved = cineSavedPos(it, sHint, eHint);
@@ -27007,8 +34362,19 @@ public class MainActivity extends Activity {
             // Legendado no detalhe; chips sao os generos e apertar
             // num episodio pergunta Padrao/Legendado/Personalizado.
             // Com progresso, o Continuar abre essa mesma pergunta
-            // pro episodio salvo.
-            if (saved > 60000) {
+            // pro episodio salvo. Watch Next: o primario sugere
+            // o proximo episodio (resolvido no play, sem
+            // inventar numero quando ainda pendente).
+            if (it.watchNext) {
+                primaryLabel = it.watchNextKnown
+                    ? "{play}  Próximo episódio T" + sHint
+                        + ":E" + eHint
+                    : "{play}  Próximo episódio";
+                primaryClick = new View.OnClickListener() {
+                    public void onClick(View v) {
+                        cineContinuePlay(it);
+                    } };
+            } else if (saved > 60000) {
                 primaryLabel = "{play}  Continuar";
                 primaryClick = new View.OnClickListener() {
                     public void onClick(View v) {
@@ -27023,6 +34389,10 @@ public class MainActivity extends Activity {
             }
             chips.addAll(genreChips(it));
         }
+        more.add(new DetailChip("{library}  Coleção", false,
+            new View.OnClickListener() { public void onClick(View v) {
+                addToCollectionDialog(collItemFromItem(it));
+            } }));
         final DetailUi ui2 = buildAuroraDetail(it, "LIL CINE", isSeries,
             primaryLabel, primaryClick, chips, more, true,
             "Dublado e legendado");
@@ -27050,6 +34420,16 @@ public class MainActivity extends Activity {
             new Cb<JSONObject>() { public void ok(JSONObject o) {
                 extra.removeAllViews();
                 JSONObject meta = o == null ? null : o.optJSONObject("meta");
+                if (meta != null) {
+                    String mid = meta.optString("imdb_id",
+                        meta.optString("id"));
+                    if (mid.startsWith("tt")) {
+                        it.imdbId = mid;
+                        if (nz(it.id).startsWith("tmdb:"))
+                            it.id = mid;
+                    }
+                }
+                detailShowContinue(it, ui2);
                 JSONArray vids = meta == null ? null : meta.optJSONArray("videos");
                 if (vids == null || vids.length() == 0) {
                     extra.addView(tv("Epis\u00f3dios indispon\u00edveis no cat\u00e1logo.",
@@ -27062,6 +34442,8 @@ public class MainActivity extends Activity {
                     .matcher(meta.optString("runtime") + " " + nz(it.sub));
                 if (rm.find()) seriesDurMs = Long.parseLong(rm.group(1)) * 60000L;
                 cineEpisodes = new ArrayList<>();
+                cineEpisodesForId = nz(it.imdbId).isEmpty()
+                    ? nz(it.id) : it.imdbId;
                 java.util.TreeSet<Integer> seasons = new java.util.TreeSet<>();
                 for (int i = 0; i < vids.length(); i++) {
                     JSONObject v = vids.optJSONObject(i);
@@ -27102,23 +34484,33 @@ public class MainActivity extends Activity {
                     new SeasonPick() { public void pick(int season) {
                         curSeason[0] = season;
                         cineEpisodeList(it, epBox, season);
+                        translateEpisodeTitlesAsync(it, epBox);
                     } }));
                 extra.addView(epBox);
                 cineEpisodeList(it, epBox, firstSeason);
+                // Nome de episodio ainda em ingles (sem traducao
+                // oficial no TMDB pt-BR) traduz em segundo plano
+                // e troca no lugar, sem travar a abertura.
+                translateEpisodeTitlesAsync(it, epBox);
                 // Com a lista de episodios na mao da pra verificar
                 // o episodio salvo/primeiro (anime incluido).
                 cineAvailBindDetail(it, sHint, eHint, true, ui2,
                     primaryLabelF, primaryClickF, false);
                 // Nome/sinopse de episodio em PT chegando depois
-                // atualiza a lista no lugar, na temporada aberta.
+                // atualiza os cartoes no lugar, sem reconstruir
+                // a lista (foco/rolagem nao se mexem). Se ainda
+                // sobrou nome em ingles, traduz em seguida.
                 localizeCineItem(it, true, new Runnable() {
                     public void run() {
                         ptMergeEpisodes(it, ptInfoCached(it));
-                        if (epBox.getParent() != null)
-                            cineEpisodeList(it, epBox, curSeason[0]);
+                        if (epBox.getParent() != null) {
+                            updateEpisodeCardTexts(it, epBox);
+                            translateEpisodeTitlesAsync(it, epBox);
+                        }
                     }});
-                if (!PHONE && epBox.getChildCount() > 0)
-                    epBox.getChildAt(0).requestFocus();
+                // Idem detalhe comum: lista chegando nao rouba
+                // foco do Continuar nem rola a tela (item 10).
+                detailKeepInitialFocus(ui2);
             }});
     }
     void cineEpisodeList(final Item it, LinearLayout epBox, int season) {
@@ -27128,22 +34520,21 @@ public class MainActivity extends Activity {
             long saved = cineSavedPos(it, ep.season, ep.episode);
             long dur = cineSavedDur(it, ep.season, ep.episode);
             if (dur <= 0) dur = ep.durMs;
-            String name = nz(ep.name);
-            String titleLine = name.isEmpty()
-                ? "Epis\u00f3dio " + ep.episode
-                : ep.episode + ". " + name;
+            String titleLine = episodeTitleLine(ep);
             String epSyn = PtMeta.looksPortuguese(ep.overview)
                 ? ep.overview
                 : "Episódio " + ep.episode + " da temporada "
                     + ep.season + " de " + nz(it.title)
                     + ". A história continua com novos conflitos "
                     + "e reviravoltas.";
-            epBox.addView(episodeCard(ep.thumb, titleLine,
+            View card = episodeCard(ep.thumb, titleLine,
                 episodeDurLine(ep.durMs, saved),
                 epSyn, saved, dur,
                 new View.OnClickListener() { public void onClick(View v) {
                     cineEpisodeOptions(it, ep);
-                }}));
+                }});
+            card.setTag(ep);
+            epBox.addView(card);
         }
         if (epBox.getChildCount() == 0)
             epBox.addView(tv("Sem epis\u00f3dios nesta temporada.", 15, MUT, false),
@@ -27213,7 +34604,8 @@ public class MainActivity extends Activity {
         for (int i = 0; i < opts.length; i++) {
             final int idx = i;
             LinearLayout b = col(); pad(b, 28, 18, 28, 18);
-            focusable(b, i == 0 ? GREEN : CARD2, 18);
+            if (i == 0) focusableLight(b, GREEN, 18);
+            else focusable(b, CARD2, 18);
             if (i == 0) b.setBackground(round(GREEN, 18));
             b.addView(tv(opts[i][0], 18, i == 0 ? Color.BLACK : TXT, true));
             b.addView(tv(opts[i][1], 14, i == 0 ? CARD : MUT, false),
@@ -27276,7 +34668,8 @@ public class MainActivity extends Activity {
             final int idx = i;
             LinearLayout b = col();
             pad(b, 28, 18, 28, 18);
-            focusable(b, i == 0 ? GREEN : CARD2, 18);
+            if (i == 0) focusableLight(b, GREEN, 18);
+            else focusable(b, CARD2, 18);
             if (i == 0) b.setBackground(round(GREEN, 18));
             b.addView(tv(opts[i][0], 18, i == 0 ? Color.BLACK : TXT, true));
             b.addView(tv(opts[i][1], 14, i == 0 ? CARD : MUT, false),
@@ -27381,7 +34774,8 @@ public class MainActivity extends Activity {
         if (x.contains("[rd+]") || x.contains("rd+")) s += 100;       // cache no RD: instantaneo
         if (src.compatible) s += 60;                                  // toca direto, sem transcode
         if (src.incompatible) s -= 90; // sem decoder nem software: evita
-        int qp = prefs == null ? 0 : prefs.getInt("set_quality", 0);
+        int qp = Bloco2Core.weakQualityPref(prefs == null ? 0
+            : prefs.getInt("set_quality", 0), weakNet());
         if (qp == 1) {           // 4K primeiro
             if (x.contains("2160p") || x.contains("4k")) s += 60;
             else if (x.contains("1080p")) s += 30;
@@ -27913,6 +35307,7 @@ public class MainActivity extends Activity {
                     JSONArray vids = o == null || o.optJSONObject("meta") == null
                         ? null : o.optJSONObject("meta").optJSONArray("videos");
                     cineEpisodes = new ArrayList<>();
+                    cineEpisodesForId = nz(it.id);
                     if (vids != null) for (int i = 0; i < vids.length(); i++) {
                         JSONObject v = vids.optJSONObject(i);
                         if (v == null) continue;
@@ -27994,11 +35389,32 @@ public class MainActivity extends Activity {
         final List<CineSource> all = Collections.synchronizedList(new ArrayList<CineSource>());
         // Addons + fontes alem dos addons (Archive/RD/Jellyfin/Plex/VOD/Pluto).
         final int[] remaining = {addons.size() + 6};
+        final int[] addonErrors = {0};
+        final long searchT0 = System.currentTimeMillis();
         final boolean[] finished = {false};
         final Runnable finish = new Runnable() { public void run() {
-            synchronized (finished) { if (finished[0]) return; finished[0] = true; }
             // Busca antiga nao abre tela/fonte por cima da nova.
             if (gen != cinePlayGen) return;
+            synchronized (finished) { if (finished[0]) return; }
+            // Saida antecipada so vale com fonte utilizavel no
+            // modo atual. Addon rapido trazendo so legendado/
+            // espanhol nao pode encerrar a busca antes do addon
+            // dublado lento responder (era o "sem fonte dublada"
+            // com fonte existindo). Sem utilizavel e com busca
+            // ainda andando, espera o resto ou o prazo de 9s.
+            {
+                List<CineSource> peek;
+                synchronized (all) { peek = new ArrayList<>(all); }
+                int left;
+                synchronized (remaining) { left = remaining[0]; }
+                if (cineUsableCount(peek) == 0 && left > 0
+                        && System.currentTimeMillis() - searchT0 < 8500
+                        && cineSavedSource(it, season, episode) == null)
+                    return;
+            }
+            synchronized (finished) {
+                if (finished[0]) return; finished[0] = true;
+            }
             List<CineSource> sorted; synchronized (all) { sorted = new ArrayList<>(all); }
             // dedupe por URL (mesma fonte repetida fazia o erro repetir)
             java.util.Set<String> seen = new java.util.HashSet<>();
@@ -28011,24 +35427,42 @@ public class MainActivity extends Activity {
             for (CineSource s2 : dedup) if (s2.dubbed) labeled++;
             android.util.Log.i("LilHub", "lilcine fontes=" + dedup.size() + " rotuladasPT=" + labeled);
             if (dedup.isEmpty()) {
+                // Addon fora do ar nao prova que nao tem fonte:
+                // repete a busca uma vez antes de desistir.
+                if (addonErrors[0] > 0 && cineSearchRetryGen != gen) {
+                    cineSearchRetryGen = gen;
+                    android.util.Log.i("LilHub",
+                        "lilcine busca vazia com erro de addon, repetindo");
+                    showLoading();
+                    ui.postDelayed(new Runnable() { public void run() {
+                        if (gen == cinePlayGen)
+                            cinePlaySearch(it, season, episode,
+                                resumeMs, pickSource, gen);
+                    }}, 1200);
+                    return;
+                }
                 cineDownloadOnly = false;
                 cineSessionActive = false;
-                hideLoading(); toast("Nenhuma fonte disponível no momento.");
+                hideLoading();
+                toast("Sem fonte no momento. Tente de novo em instantes.");
                 return;
             }
             if (cineLegendado) {
                 // Legendado: audio original, fontes genericas separadas
                 // das dubladas (addon so de dublados fica fora).
-                List<CineSource> leg = new ArrayList<>();
-                for (CineSource s2 : dedup) {
-                    if (s2.dubbedOnly || s2.dubbed) continue;
-                    if (cineLabelSpanish((s2.name + " " + s2.title)
-                            .toLowerCase(Locale.ROOT))) continue;
-                    leg.add(s2);
+                List<CineSource> leg = cineLegList(dedup);
+                if (leg.isEmpty() && addonErrors[0] > 0
+                        && cineSearchRetryGen != gen) {
+                    cineSearchRetryGen = gen;
+                    showLoading();
+                    ui.postDelayed(new Runnable() { public void run() {
+                        if (gen == cinePlayGen)
+                            cinePlaySearch(it, season, episode,
+                                resumeMs, pickSource, gen);
+                    }}, 1200);
+                    return;
                 }
-                if (leg.isEmpty())
-                    for (CineSource s2 : dedup) if (!s2.dubbedOnly) leg.add(s2);
-                if (leg.isEmpty()) { cineSessionActive = false; hideLoading(); toast("Nenhuma fonte legendada disponível no momento."); return; }
+                if (leg.isEmpty()) { cineSessionActive = false; hideLoading(); toast("Sem fonte legendada no momento. Tente de novo em instantes."); return; }
                 leg = cinePreferSaved(leg, it, season, episode, resumeMs, pickSource);
                 cineCands = leg; cineSources = leg; cineTotalFound = dedup.size();
                 cineCachePut(it, season, episode, true, leg);
@@ -28042,25 +35476,28 @@ public class MainActivity extends Activity {
                 // depois rotuladas PT-BR (espanhol fora); a trava de
                 // idioma do player confere a faixa real e pula se nao
                 // for portugues. AC3/EAC3/DTS decodifica por software.
-                List<CineSource> phoneList = new ArrayList<>();
-                for (CineSource s2 : dedup) {
-                    if (!s2.dubbedOnly) continue;
-                    if (cineLabelSpanish((s2.name + " " + s2.title)
-                            .toLowerCase(Locale.ROOT))) continue;
-                    phoneList.add(s2);
-                }
-                for (CineSource s2 : dedup) {
-                    if (s2.dubbedOnly || !s2.dubbed) continue;
-                    String low = (s2.name + " " + s2.title).toLowerCase(Locale.ROOT);
-                    if (cineLabelSpanish(low)) continue;
-                    phoneList.add(s2);
-                }
+                List<CineSource> phoneList = cineDubList(dedup);
                 cineTotalFound = dedup.size();
                 cineCands = phoneList;
                 android.util.Log.i("LilHub", "lilcine celular semPC fontes="
                     + phoneList.size() + " de " + dedup.size());
                 phoneList = cinePreferSaved(phoneList, it, season, episode,
                     resumeMs, pickSource);
+                if (phoneList.isEmpty() && addonErrors[0] > 0
+                        && cineSearchRetryGen != gen) {
+                    // O addon dublado pode ter caido nesta rodada:
+                    // repete uma vez antes do "sem fonte dublada".
+                    cineSearchRetryGen = gen;
+                    android.util.Log.i("LilHub",
+                        "lilcine sem dublado com erro de addon, repetindo");
+                    showLoading();
+                    ui.postDelayed(new Runnable() { public void run() {
+                        if (gen == cinePlayGen)
+                            cinePlaySearch(it, season, episode,
+                                resumeMs, pickSource, gen);
+                    }}, 1200);
+                    return;
+                }
                 if (phoneList.isEmpty()) {
                     if (cineDownloadOnly) { cineDownloadOnly = false; hideLoading();
                         showDownloadDone(it.title, false);
@@ -28081,7 +35518,10 @@ public class MainActivity extends Activity {
         for (final JamAddon addon : addons) {
             String url = addon.base + "/stream/" + it.kind2 + "/" + streamId + ".json";
             final long t0 = System.currentTimeMillis();
-            getJson(url, new Cb<JSONObject>() { public void ok(JSONObject o) {
+            final String[] why = {""};
+            getJsonErr(url, new Cb<JSONObject>() { public void ok(JSONObject o) {
+                if (o == null)
+                    synchronized (addonErrors) { addonErrors[0]++; }
                 int found = 0;
                 JSONArray streams = o == null ? null : o.optJSONArray("streams");
                 if (streams != null) for (int i = 0; i < streams.length(); i++) {
@@ -28113,7 +35553,7 @@ public class MainActivity extends Activity {
                 }
                 android.util.Log.i("LilHub", "lilcine addon " + addon.origin
                     + " fontes=" + found + " ms=" + (System.currentTimeMillis() - t0)
-                    + (o == null ? " ERRO/timeout" : ""));
+                    + (o == null ? " ERRO motivo=" + why[0] : ""));
                 if (o == null && addon.origin.equals("FrostStream"))
                     android.util.Log.i("LilHub", "FrostStream nao respondeu (conferir link em Ajustes)");
                 // Caminho rapido de verdade: addon so de dublados (ou
@@ -28123,13 +35563,19 @@ public class MainActivity extends Activity {
                 String orgLow = addon.origin.toLowerCase(Locale.ROOT);
                 if (!pickSource && found > 0
                         && (addon.dubbedOnly || cineDubbedOnlyOrigin(addon.origin)
-                            || orgLow.contains("king") || orgLow.contains("kydra")))
-                    ui.postDelayed(finish, 400);
+                            || orgLow.contains("king") || orgLow.contains("kydra"))) {
+                    List<CineSource> snap;
+                    synchronized (all) { snap = new ArrayList<>(all); }
+                    if (cineUsableCount(snap) > 0)
+                        ui.postDelayed(finish, 400);
+                }
                 synchronized (remaining) {
                     if (--remaining[0] > 0) return;
                 }
                 ui.removeCallbacks(finish);
                 finish.run();
+            }}, new Cb<String>() { public void ok(String w) {
+                why[0] = w;
             }});
         }
         final Runnable extraDone = new Runnable() { public void run() {
@@ -28245,7 +35691,7 @@ public class MainActivity extends Activity {
                 }
                 android.util.Log.i("LilHub", "lilcine archive fontes=" + added);
             } catch (Exception e) {
-                android.util.Log.i("LilHub", "lilcine archive falhou " + e.getMessage());
+                android.util.Log.i("LilHub", "lilcine archive falhou " + httpErr(e));
             }
             ui.post(done);
         }});
@@ -28271,7 +35717,17 @@ public class MainActivity extends Activity {
                     String link = d.optString("download");
                     if (link.isEmpty() || !cineTitleMatchItem(fn, it)) continue;
                     if (!epPat.isEmpty() && !fn.toLowerCase(Locale.ROOT).contains(epPat)) continue;
-                    all.add(cineExtraSource("Meu Real-Debrid", fn, fn, link));
+                    CineSource src = cineExtraSource(
+                        "Meu Real-Debrid", fn, fn, link);
+                    // Biblioteca da propria pessoa, igual
+                    // Jellyfin/Plex: entra como candidata
+                    // dublada mesmo sem rotulo PT no nome do
+                    // arquivo (era o fontes=1 -> semPC 0 de 1).
+                    // Espanhol no nome cai no cineDubList e a
+                    // trava do player barra faixa conhecida
+                    // que nao seja PT-BR.
+                    src.dubbed = true;
+                    all.add(src);
                     added++;
                 }
                 if (added == 0) {
@@ -28290,13 +35746,16 @@ public class MainActivity extends Activity {
                             "POST", h, "link=" + enc(links.optString(0))));
                         String link = un.optString("download");
                         if (link.isEmpty()) continue;
-                        all.add(cineExtraSource("Meu Real-Debrid",
-                            un.optString("filename", fn), fn, link));
+                        CineSource src = cineExtraSource(
+                            "Meu Real-Debrid",
+                            un.optString("filename", fn), fn, link);
+                        src.dubbed = true; // biblioteca propria, ver acima
+                        all.add(src);
                         added++;
                     }
                 }
             } catch (Exception e) {
-                android.util.Log.i("LilHub", "lilcine RD biblioteca falhou " + e.getMessage());
+                android.util.Log.i("LilHub", "lilcine RD biblioteca falhou " + httpErr(e));
             }
             android.util.Log.i("LilHub", "lilcine RD biblioteca fontes=" + added);
             ui.post(done);
@@ -28856,7 +36315,7 @@ public class MainActivity extends Activity {
             list.addView(r);
             if (first == null) first = r;
         }
-        ScrollView sv = new ScrollView(this);
+        ScrollView sv = new FocusScrollView(this, !PHONE);
         sv.setClipChildren(true); sv.setClipToPadding(true);
         sv.addView(list, new ViewGroup.LayoutParams(-1, -2));
         modal.addView(sv, lp(-1, PHONE ? s(1050) : s(640)));
@@ -29379,6 +36838,14 @@ public class MainActivity extends Activity {
         long dur = cineEffectiveDur();
         if (dur > 0) targetMs = Math.max(0, Math.min(targetMs, dur - 5000));
         else targetMs = Math.max(0, targetMs);
+        // Arma a tolerancia pos-seek e zera o relogio de
+        // buffering: travamento anterior ao seek nao pode
+        // disparar failover logo depois dele, e a reconexao
+        // no ponto novo nao e fonte morta. Feedback discreto:
+        // pilula de carregando (com a graca visual de sempre).
+        cineSeekGuard.onSeek(System.currentTimeMillis(), targetMs);
+        cineBufferingSince = 0;
+        showLoading();
         if (!cineTranscoded) { player.seekTo(targetMs); cineRefreshCtrl(); return; }
         // Stream transcodificado: seek reinicia o ffmpeg no ponto pedido.
         CineSource src = cineSourceIdx >= 0 && cineSourceIdx < cineSources.size()
@@ -29389,6 +36856,12 @@ public class MainActivity extends Activity {
     }
     void cineStartSource(final int idx) {
         if (cineSources == null || idx < 0 || idx >= cineSources.size()) return;
+        // Fonte nova (failover, qualidade, escolha manual): a
+        // graca pos-seek era da fonte anterior. O retry na
+        // mesma fonte nao passa por aqui (cinePlayDirect/
+        // cinePlayTranscoded direto), entao nao se desarma.
+        cineSeekGuard.disarm();
+        cineBufferingSince = 0;
         // Fonte que ja falhou nesta sessao nao tenta de novo no
         // automatico (escolher ela na lista limpa a marca).
         if (cineSources.get(idx).failed
@@ -29525,10 +36998,70 @@ public class MainActivity extends Activity {
         showLoading();
         cineOnError();
     }
+    // Erro logo apos seek: rede/timeout dentro da graca
+    // retenta a MESMA fonte na posicao pedida (sem marcar a
+    // fonte como morta nem avancar pra proxima). Erro fatal
+    // (decoder/formato/HTTP morto), graca vencida ou
+    // tentativas esgotadas devolvem false e o failover normal
+    // assume, com a posicao do seek preservada.
+    boolean cineSeekRetry(androidx.media3.common.PlaybackException e) {
+        if (!cineSessionActive || !cinePlayerOpen
+                || !cineSeekGuard.armed()) return false;
+        int code = e == null ? -1 : e.errorCode;
+        boolean transientError =
+            code == androidx.media3.common.PlaybackException
+                .ERROR_CODE_IO_NETWORK_CONNECTION_FAILED
+            || code == androidx.media3.common.PlaybackException
+                .ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT
+            || code == androidx.media3.common.PlaybackException
+                .ERROR_CODE_IO_UNSPECIFIED
+            || code == androidx.media3.common.PlaybackException
+                .ERROR_CODE_TIMEOUT
+            || code == androidx.media3.common.PlaybackException
+                .ERROR_CODE_DISCONNECTED;
+        int decision = cineSeekGuard.onError(
+            System.currentTimeMillis(), transientError);
+        if (decision != PlayerGuardCore.RETRY) {
+            cinePendingSeek = Math.max(cinePendingSeek,
+                cineSeekGuard.targetMs());
+            return false;
+        }
+        final CineSource cur = cineSourceIdx >= 0
+                && cineSourceIdx < cineSources.size()
+            ? cineSources.get(cineSourceIdx) : null;
+        if (cur == null) return false;
+        final long target = cineSeekGuard.targetMs();
+        final int srcIdx = cineSourceIdx;
+        final int retryNo = cineSeekGuard.retries();
+        final boolean transcoded = cineTranscoded;
+        cineBufferingSince = 0;
+        showLoading();
+        android.util.Log.i("LilHub",
+            "lilcine seek: erro transitorio, mesma fonte tentativa "
+                + retryNo);
+        ui.postDelayed(new Runnable() { public void run() {
+            // Saiu do player, trocou de fonte ou um seek novo
+            // armou outra graca no meio da espera: nao retenta
+            // por cima do estado novo.
+            if (!cineSessionActive || !cinePlayerOpen
+                    || !nowKind.equals("cine")
+                    || cineSourceIdx != srcIdx
+                    || !cineSeekGuard.armed()
+                    || cineSeekGuard.retries() != retryNo
+                    || cineSeekGuard.targetMs() != target)
+                return;
+            if (transcoded) cinePlayTranscoded(cur, target);
+            else cinePlayDirect(cur, target);
+        }}, cineSeekGuard.retryDelayMs());
+        return true;
+    }
     void cineOnError() {
         // Erro atrasado depois de sair/cancelar nao reabre player,
         // nao avanca fonte e nao deixa carregamento preso.
         if (!cineSessionActive) { hideLoading(); return; }
+        // Failover de verdade: a graca pos-seek encerra aqui
+        // (a posicao ja foi preservada em cinePendingSeek).
+        cineSeekGuard.disarm();
         cineQualitySwitchNoRemember = false;
         cineSaveProgress();
         CineSource cur = cineSourceIdx >= 0 && cineSourceIdx < cineSources.size()
@@ -29553,9 +37086,11 @@ public class MainActivity extends Activity {
             cur.triedTranscode = true;
             showLoading();
             android.util.Log.i("LilHub", "lilcine ultimo recurso via PC origem=" + cur.origin);
-            cinePlayTranscoded(cur, cineEffectivePos());
+            cinePlayTranscoded(cur,
+                Math.max(cineEffectivePos(), cinePendingSeek));
             return;
         } else {
+            cineInvalidateCache();
             cineSessionActive = false;
             hideLoading(); toast("Não consegui tocar agora. "
                 + "Escolha outra fonte ou outro título.");
@@ -29837,6 +37372,8 @@ public class MainActivity extends Activity {
         items.add("Travar tela"); kinds.add("lock");
         if (PHONE) { items.add("Miniatura (PiP)"); kinds.add("pip"); }
         items.add("Capturar tela"); kinds.add("save");
+        items.add("Compartilhar título"); kinds.add("share");
+        items.add("Adicionar à coleção"); kinds.add("library");
         items.add("Informações"); kinds.add("info");
         if (PHONE) { items.add("Tela cheia"); kinds.add("fullscreen"); }
         items.add("Ocultar controles"); kinds.add("hide");
@@ -29858,6 +37395,12 @@ public class MainActivity extends Activity {
                         else if (it.equals("Travar tela")) cineSetLocked(true);
                         else if (it.startsWith("Miniatura")) cineEnterPip();
                         else if (it.equals("Capturar tela")) { cineScreenshot(); cineShowControls(); }
+                        else if (it.equals("Compartilhar título"))
+                            shareCineItem(cineItem);
+                        else if (it.equals("Adicionar à coleção")
+                                && cineItem != null)
+                            addToCollectionDialog(
+                                collItemFromItem(cineItem));
                         else if (it.equals("Informações")) cineOpenSettings("player");
                         else if (it.equals("Tela cheia")) { toggleFullscreen(); cineShowControls(); }
                         else cineToggleControls();
@@ -29871,6 +37414,11 @@ public class MainActivity extends Activity {
     }
     void buildJamClassic(FrameLayout fr) {
         String title = cinePlayerTitleText();
+        if (cineItem != null) localizeTitleOnly(cineItem,
+            new Runnable() { public void run() {
+                if (cineCtrlTitle != null)
+                    cineCtrlTitle.setText(cinePlayerTitleText());
+            }});
         if (cineItem != null) localizeCineItem(cineItem, false,
             new Runnable() { public void run() {
                 if (cineCtrlTitle != null)
@@ -29940,6 +37488,7 @@ public class MainActivity extends Activity {
         cineSeek.setBackground(roundStroke(0x00000000, 12, 0x00000000, 2));
         cineSeek.setOnFocusChangeListener(new View.OnFocusChangeListener() {
             public void onFocusChange(View v, boolean f) {
+                if (f) ensureClipOff(v);
                 v.setBackground(f ? roundStroke(0x33FFFFFF, 12, Color.WHITE, 3)
                                   : roundStroke(0x00000000, 12, 0x00000000, 2));
                 if (f) cineLastCtrlFocus = v;
@@ -30276,6 +37825,7 @@ public class MainActivity extends Activity {
         cineSeek.setBackground(roundStroke(CARD2, 12, MUT, 2));
         cineSeek.setOnFocusChangeListener(new View.OnFocusChangeListener() {
             public void onFocusChange(View v, boolean f) {
+                if (f) ensureClipOff(v);
                 v.setBackground(f ? roundStroke(CARD2, 12, Color.WHITE, 5)
                                   : roundStroke(CARD2, 12, MUT, 2));
                 if (f) cineLastCtrlFocus = v;
@@ -30528,36 +38078,43 @@ public class MainActivity extends Activity {
         if (l.isEmpty() || l.equals("und")) return "Idioma não informado";
         return lang.toUpperCase(Locale.ROOT);
     }
+    // Estilo da legenda do perfil ativo (externa e embutida
+    // caem na mesma cineSubView): tamanho, cor, fundo com
+    // opacidade e posicao vertical, tudo com clamp.
     void cineApplySubStyle() {
         if (cineSubView == null) return;
-        float size = prefs.getFloat("sub_size", 24f);
-        cineSubView.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, size * S * 1.9f);
-        cineSubView.setTextColor(prefs.getInt("sub_color", TXT));
-        int bg = prefs.getInt("sub_bg", 0);
-        cineSubView.setBackground(bg == 1 ? round(0xCC000000, 10)
-            : bg == 2 ? round(0x66000000, 10) : null);
+        cineSubView.setTextSize(
+            android.util.TypedValue.COMPLEX_UNIT_PX,
+            subSize() * S * 1.9f);
+        cineSubView.setTextColor(subColor());
+        int alpha = SubtitleStyleCore.bgAlpha(subBg());
+        cineSubView.setBackground(alpha == 0 ? null
+            : round((alpha << 24), 10));
         FrameLayout.LayoutParams sp =
             (FrameLayout.LayoutParams) cineSubView.getLayoutParams();
         if (sp != null) {
-            int pos = prefs.getInt("sub_pos", 0); // 0 baixo 1 medio 2 alto
-            sp.bottomMargin = s(pos == 2 ? 520 : pos == 1 ? 340 : 230);
+            int pos = subPos(); // 0 embaixo 1 meio 2 topo
+            sp.bottomMargin = s(pos == 2 ? 520
+                : pos == 1 ? 340 : 230);
             cineSubView.setLayoutParams(sp);
         }
     }
     View cineSettingRow(String label, boolean selected, View.OnClickListener click) {
         TextView v = tv((selected ? "{dot}  " : "{circle}  ") + label, 17,
             selected ? GREEN : TXT, true);
-        pad(v, 22, 14, 22, 14);
+        v.setMaxLines(2);
+        v.setLineSpacing(0, 1.12f);
+        pad(v, 24, 16, 24, 16);
         focusable(v, selected
             ? (SKIN == 1 ? CARD2 : orbMix(CARD, GREEN, 0.35f))
-            : CARD, 12);
+            : CARD2, 18);
         v.setLayoutParams(lpM(-1, -2, 0, 5, 0, 5));
         v.setOnClickListener(click);
         return v;
     }
     View cineSettingHead(String t) {
         TextView v = tv(t, 20, TXT, true);
-        v.setLayoutParams(lpM(-2, -2, 0, 22, 0, 8));
+        v.setLayoutParams(lpM(-2, -2, 2, 28, 0, 10));
         return v;
     }
     void cineCloseSettings() {
@@ -30578,23 +38135,31 @@ public class MainActivity extends Activity {
         cineSettingsOpen = true;
         LinearLayout panel = col();
         panel.setBackground(grad(0xF21C1C1C, 0xF20A0A0A, 0));
-        pad(panel, 36, 30, 36, 36);
+        // Rodape proprio pro Fechar: corpo rola numa area so
+        // dele, com respiro embaixo, sem sobrepor o botao.
+        pad(panel, 36, 30, 36, 24);
         panel.addView(tv("{gear}  Player", 26, TXT, true));
         panel.addView(tv(cineSourceLabel(), 14, MUT, false),
             lpM(-2, -2, 0, 6, 0, 4));
         final LinearLayout body = col();
-        ScrollView sv = new ScrollView(this);
+        pad(body, 0, 0, 0, 28);
+        ScrollView sv = new FocusScrollView(this, !PHONE);
         sv.setClipChildren(true); sv.setClipToPadding(true);
         sv.setVerticalScrollBarEnabled(false);
         sv.addView(body, new ViewGroup.LayoutParams(-1, -2));
         panel.addView(sv, lp(-1, 0));
         ((LinearLayout.LayoutParams) sv.getLayoutParams()).weight = 1;
-        TextView close = tv("{close}  Fechar", 16, TXT, true);
-        pad(close, 24, 13, 24, 13); focusable(close, CARD2, 10);
+        View footerLine = new View(this);
+        footerLine.setBackgroundColor(0x33FFFFFF);
+        panel.addView(footerLine, lpM(-1, Math.max(1, s(1.5f)),
+            0, 14, 0, 0));
+        TextView close = tv("{close}  Fechar", 17, TXT, true);
+        close.setGravity(Gravity.CENTER);
+        pad(close, 24, 16, 24, 16); focusable(close, CARD2, 18);
         close.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) { cineCloseSettings(); }
         });
-        panel.addView(close, lpM(-1, -2, 0, 16, 0, 0));
+        panel.addView(close, lpM(-1, -2, 0, 14, 0, 0));
         FrameLayout.LayoutParams pp = new FrameLayout.LayoutParams(
             PHONE ? Math.min(s(700), getResources().getDisplayMetrics().widthPixels) : s(640), -1);
         pp.gravity = Gravity.RIGHT;
@@ -30784,55 +38349,75 @@ public class MainActivity extends Activity {
             }
         } catch (Exception ignored) {}
         body.addView(cineSettingHead("Configurar legenda"));
-        final float[] sizes = {19f, 24f, 30f, 36f};
-        final String[] sizeNames = {"Pequena", "Média", "Grande", "Extra grande"};
-        int curSize = 1;
-        for (int i = 0; i < sizes.length; i++)
-            if (prefs.getFloat("sub_size", 24f) == sizes[i]) curSize = i;
-        final int nextSize = (curSize + 1) % sizes.length;
-        body.addView(cineSettingRow("Tamanho: " + sizeNames[curSize] + "  (OK muda)", false,
+        // Mesmo estilo de Ajustes > Legendas, por perfil:
+        // mexer aqui grava na chave do perfil ativo e aplica
+        // na hora, sem trocar faixa nem dublagem.
+        body.addView(cineSettingRow("Tamanho: "
+            + SubtitleStyleCore.SIZE_NAMES[
+                SubtitleStyleCore.sizeIndex(subSize())]
+            + "  (OK muda)", false,
             new View.OnClickListener() { public void onClick(View v) {
-                prefs.edit().putFloat("sub_size", sizes[nextSize]).apply();
+                int next = SubtitleStyleCore.nextIndex(
+                    SubtitleStyleCore.sizeIndex(subSize()),
+                    SubtitleStyleCore.SIZES.length);
+                prefs.edit().putFloat(subKey("sub_size"),
+                    SubtitleStyleCore.SIZES[next]).apply();
                 cineApplySubStyle(); cineOpenSettings(section);
             }}));
-        final String[] bgNames = {"Sem fundo", "Fundo preto", "Fundo translúcido"};
-        final int curBg = prefs.getInt("sub_bg", 0);
-        body.addView(cineSettingRow("Fundo: " + bgNames[curBg % 3] + "  (OK muda)", false,
+        body.addView(cineSettingRow("Fundo: "
+            + SubtitleStyleCore.BG_NAMES[subBg()]
+            + "  (OK muda)", false,
             new View.OnClickListener() { public void onClick(View v) {
-                prefs.edit().putInt("sub_bg", (curBg + 1) % 3).apply();
+                prefs.edit().putInt(subKey("sub_bg"),
+                    SubtitleStyleCore.nextIndex(subBg(),
+                        SubtitleStyleCore.BG_NAMES.length))
+                    .apply();
                 cineApplySubStyle(); cineOpenSettings(section);
             }}));
-        final boolean yellow = prefs.getInt("sub_color", TXT) != TXT;
-        body.addView(cineSettingRow("Cor: " + (yellow ? "Amarela" : "Branca") + "  (OK muda)",
-            false, new View.OnClickListener() { public void onClick(View v) {
-                prefs.edit().putInt("sub_color", yellow ? TXT : 0xFFFFEB3B).apply();
+        body.addView(cineSettingRow("Cor: "
+            + SubtitleStyleCore.COLOR_NAMES[
+                SubtitleStyleCore.colorIndex(subColor())]
+            + "  (OK muda)", false,
+            new View.OnClickListener() { public void onClick(View v) {
+                int next = SubtitleStyleCore.nextIndex(
+                    SubtitleStyleCore.colorIndex(subColor()),
+                    SubtitleStyleCore.COLORS.length);
+                prefs.edit().putInt(subKey("sub_color"),
+                    SubtitleStyleCore.COLORS[next]).apply();
                 cineApplySubStyle(); cineOpenSettings(section);
             }}));
-        final String[] posNames = {"Baixa", "Média", "Alta"};
-        final int curPos = prefs.getInt("sub_pos", 0);
-        body.addView(cineSettingRow("Posição: " + posNames[curPos % 3] + "  (OK muda)", false,
+        body.addView(cineSettingRow("Posição: "
+            + SubtitleStyleCore.POS_NAMES[subPos()]
+            + "  (OK muda)", false,
             new View.OnClickListener() { public void onClick(View v) {
-                prefs.edit().putInt("sub_pos", (curPos + 1) % 3).apply();
+                prefs.edit().putInt(subKey("sub_pos"),
+                    SubtitleStyleCore.nextIndex(subPos(),
+                        SubtitleStyleCore.POS_NAMES.length))
+                    .apply();
                 cineApplySubStyle(); cineOpenSettings(section);
             }}));
         LinearLayout sync = row();
         TextView minus = tv("Sincronia -0,5s", 16, TXT, true);
-        pad(minus, 20, 13, 20, 13); focusable(minus, CARD, 10);
+        pad(minus, 20, 15, 20, 15); focusable(minus, CARD2, 18);
         minus.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
-                subOffset -= 500;
-                prefs.edit().putLong("sub_offset", subOffset).apply();
+                subOffset = SubtitleStyleCore
+                    .clampOffset(subOffset - 500);
+                prefs.edit().putLong(subKey("sub_offset"),
+                    subOffset).apply();
                 toast("Legenda " + (subOffset / 1000f) + "s");
                 cineOpenSettings(section);
             }});
         sync.addView(minus, lpM(0, -2, 0, 5, 8, 5));
         ((LinearLayout.LayoutParams) minus.getLayoutParams()).weight = 1;
         TextView plus = tv("Sincronia +0,5s", 16, TXT, true);
-        pad(plus, 20, 13, 20, 13); focusable(plus, CARD, 10);
+        pad(plus, 20, 15, 20, 15); focusable(plus, CARD2, 18);
         plus.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
-                subOffset += 500;
-                prefs.edit().putLong("sub_offset", subOffset).apply();
+                subOffset = SubtitleStyleCore
+                    .clampOffset(subOffset + 500);
+                prefs.edit().putLong(subKey("sub_offset"),
+                    subOffset).apply();
                 toast("Legenda " + (subOffset / 1000f) + "s");
                 cineOpenSettings(section);
             }});
@@ -30841,6 +38426,13 @@ public class MainActivity extends Activity {
         body.addView(sync);
         body.addView(tv("Sincronia atual: " + (subOffset / 1000f) + "s", 14, MUT, false),
             lpM(-2, -2, 4, 2, 0, 0));
+        body.addView(cineSettingRow(
+            "Restaurar legenda padrão deste perfil", false,
+            new View.OnClickListener() { public void onClick(View v) {
+                subRestoreDefaults();
+                toast("Legenda restaurada ao padrão");
+                cineOpenSettings(section);
+            }}));
         // ----- VELOCIDADE -----
         body.addView(cineSettingHead("Velocidade"));
         final float[] speeds = {0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f};
@@ -31299,7 +38891,8 @@ public class MainActivity extends Activity {
     // --- qualidade automática pela internet ---
     int cineQualityBaseCap() {
         int qp = prefs == null ? 0 : prefs.getInt("set_quality", 0);
-        return qp == 2 ? 1080 : qp == 3 ? 720 : 2160;
+        return Bloco2Core.weakMaxVideoHeight(
+            qp == 2 ? 1080 : qp == 3 ? 720 : 2160, weakNet());
     }
     int cineQualityEffectiveCap() {
         int base = cineQualityBaseCap();
@@ -31683,8 +39276,8 @@ public class MainActivity extends Activity {
     void cineFetchSubtitles() {
         if (cineItem != null && nz(cineItem.kind2).startsWith("pluto-")) return;
         subUrls.clear(); subTimes = new ArrayList<>(); subTexts = new ArrayList<>();
-        int subDef = prefs.getInt("set_sub_default", 0);
-        subMode = subDef == 1 ? 0 : subDef == 2 ? 2 : (cineLegendado ? 0 : 2); subOffset = prefs.getLong("sub_offset", 0);
+        int subDef = subDefaultMode();
+        subMode = subDef == 1 ? 0 : subDef == 2 ? 2 : (cineLegendado ? 0 : 2); subOffset = subOffsetPref();
         if (cineItem == null || "archive".equals(cineItem.kind2)) return;
         String id = "series".equals(cineItem.kind2)
             ? cineItem.id + ":" + cineSeason + ":" + cineEpisode : cineItem.id;
@@ -31759,84 +39352,622 @@ public class MainActivity extends Activity {
         String prof = o.optString("profile");
         return prof.isEmpty() || taste == null || prof.equals(taste.profileId());
     }
-    long cineSavedPos(Item it, int season, int episode) {
-        if (it == null || nz(it.id).isEmpty()) return 0;
+    // Mesmo titulo em IDs diferentes: item da Busca pode vir
+    // tmdb:... (imdbId so chega no meta/localizacao) e o
+    // progresso foi salvo com tt..., ou o contrario. Casa por
+    // qualquer alias (id/imdbId dos dois lados); sem alias
+    // comum, titulo normalizado + tipo como ultimo recurso
+    // (entrada antiga sem imdbId guardado).
+    boolean cineContinueMatches(JSONObject o, Item it) {
+        if (o == null || it == null) return false;
+        String oid = o.optString("id"), oimdb = o.optString("imdbId");
+        String id = nz(it.id), imdb = nz(it.imdbId);
+        if (!oid.isEmpty() && (oid.equals(id) || oid.equals(imdb)))
+            return true;
+        if (!oimdb.isEmpty() && (oimdb.equals(id)
+                || oimdb.equals(imdb)))
+            return true;
+        String type = o.optString("type");
+        if (!type.isEmpty() && !type.equals(nz(it.kind2)))
+            return false;
+        String ot = PtMeta.norm(o.optString("origTitle",
+            o.optString("title")));
+        return !ot.isEmpty()
+            && (ot.equals(PtMeta.norm(cineOrigTitle(it)))
+                || ot.equals(PtMeta.norm(it.title)));
+    }
+    // Mesma obra entre duas entradas salvas (ids diferentes,
+    // tmdb x imdb, episodio diferente): alias ou tipo+titulo
+    // original normalizado. E a chave canonica do dedupe.
+    boolean cineContinueSameObra(JSONObject a, JSONObject b) {
+        if (a == null || b == null) return false;
+        String[] aIds = {a.optString("id"), a.optString("imdbId")};
+        String[] bIds = {b.optString("id"), b.optString("imdbId")};
+        for (String x : aIds) if (!x.isEmpty())
+            for (String y : bIds) if (x.equals(y)) return true;
+        String ta = a.optString("type"), tb = b.optString("type");
+        if (!ta.isEmpty() && !tb.isEmpty() && !ta.equals(tb))
+            return false;
+        String na = PtMeta.norm(a.optString("origTitle",
+            a.optString("title")));
+        String nb = PtMeta.norm(b.optString("origTitle",
+            b.optString("title")));
+        return !na.isEmpty() && na.equals(nb);
+    }
+    String cineContinueKey(JSONObject o) {
+        String imdb = o.optString("imdbId");
+        String id = o.optString("id");
+        String base = imdb.startsWith("tt") ? imdb
+            : id.startsWith("tt") ? id
+            : !id.isEmpty() ? id
+            : PtMeta.norm(o.optString("origTitle",
+                o.optString("title")));
+        return o.optString("type") + "|" + base;
+    }
+    // Titulo oficial resolvido volta pro Continuar salvo:
+    // romaji/ingles antigo nao reaparece na proxima abertura.
+    void cinePersistContinueTitle(Item it) {
+        if (it == null || !it.savedTitle
+                || nz(it.title).isEmpty()) return;
         JSONArray a = cineContinueArr();
+        boolean changed = false;
         for (int i = 0; i < a.length(); i++) {
             JSONObject o = a.optJSONObject(i);
-            if (o != null && cineOwnContinue(o) && o.optString("id").equals(it.id)
-                    && o.optInt("season") == season && o.optInt("episode") == episode)
-                return o.optLong("pos", 0);
+            if (o == null || !cineOwnContinue(o)
+                    || !cineContinueMatches(o, it)) continue;
+            if (!nz(it.title).equals(o.optString("title"))) {
+                try { o.put("title", it.title); changed = true; }
+                catch (Exception ignored) {}
+            }
+            if (!nz(it.origTitle).isEmpty()
+                    && o.optString("origTitle").isEmpty()) {
+                try { o.put("origTitle", it.origTitle);
+                    changed = true; } catch (Exception ignored) {}
+            }
+            if (!nz(it.imdbId).isEmpty()
+                    && o.optString("imdbId").isEmpty()) {
+                try { o.put("imdbId", it.imdbId); changed = true; }
+                catch (Exception ignored) {}
+            }
         }
-        return 0;
+        if (changed)
+            prefs.edit().putString("jam_continue",
+                a.toString()).apply();
+    }
+    // Play do card Continuar/Watch Next: retoma direto no
+    // episodio/minuto salvo (dublado padrao) ou, no Watch
+    // Next, abre o proximo episodio do inicio. Sem abrir o
+    // detalhe; a capa continua abrindo as informacoes.
+    void cineContinuePlay(final Item it) {
+        if (it == null) return;
+        if (!kidsAllowed(it)) {
+            toast("Este título não está disponível no "
+                + "perfil infantil.");
+            return;
+        }
+        JSONObject entry = cineProgressEntry(it);
+        if (entry != null && entry.optBoolean("watchNext")) {
+            int season = Math.max(1, entry.optInt("season", 1));
+            int episode = Math.max(1, entry.optInt("episode", 1));
+            if (entry.optBoolean("nextKnown")) {
+                cinePlayWatchNext(it, season, episode);
+            } else {
+                cineResolveWatchNext(it, entry);
+            }
+            return;
+        }
+        cineApplyProgressHint(it);
+        boolean series = "series".equals(it.kind2);
+        int season = series ? Math.max(1, it.seasonHint) : 1;
+        int episode = series ? Math.max(1, it.episodeHint) : 1;
+        long saved = cineSavedPos(it, season, episode);
+        if (saved <= 0) saved = it.continuePos;
+        if (!cineAvailGuard(it, season, episode, false)) return;
+        cineLegendado = false;
+        cinePlay(it, season, episode, saved, false);
+    }
+    void cinePlayWatchNext(Item it, int season, int episode) {
+        if (!cineAvailGuard(it, season, episode, false)) return;
+        toast("Próximo episódio: T" + season + ":E" + episode);
+        cineLegendado = false;
+        if ("pluto-series".equals(it.kind2))
+            plutoPlay(it, season, episode, 0);
+        else cinePlay(it, season, episode, 0, false);
+    }
+    // Proximo episodio com a lista REAL na mao, ou null.
+    // known[0] diz se a lista da obra esta carregada: sem ela
+    // nao se inventa episodio nem se apaga o card.
+    int[] cineKnownNext(Item it, int season, int episode,
+            boolean[] known) {
+        known[0] = false;
+        if (it == null) return null;
+        if ("pluto-series".equals(it.kind2)) {
+            if (plutoEpOrder.isEmpty()) return null;
+            known[0] = true;
+            int[][] eps = new int[plutoEpOrder.size()][2];
+            for (int i = 0; i < plutoEpOrder.size(); i++)
+                eps[i] = plutoEpOrder.get(i);
+            return WatchNextCore.nextAfter(eps, season, episode);
+        }
+        String owner = nz(it.imdbId).isEmpty()
+            ? nz(it.id) : it.imdbId;
+        if (cineEpisodes.isEmpty()
+                || !(owner.equals(cineEpisodesForId)
+                    || nz(it.id).equals(cineEpisodesForId)))
+            return null;
+        known[0] = true;
+        int[][] eps = new int[cineEpisodes.size()][2];
+        for (int i = 0; i < cineEpisodes.size(); i++) {
+            eps[i][0] = cineEpisodes.get(i).season;
+            eps[i][1] = cineEpisodes.get(i).episode;
+        }
+        return WatchNextCore.nextAfter(eps, season, episode);
+    }
+    // Watch Next pendente: busca a lista de episodios do
+    // catalogo e resolve. Sem proximo na lista = serie
+    // concluida (sai do Continuar). Falha de rede mantem o
+    // card: nada de episodio inventado.
+    void cineResolveWatchNext(final Item it, JSONObject entry) {
+        final int fromS = Math.max(1,
+            entry.optInt("fromSeason", entry.optInt("season", 1)));
+        final int fromE = Math.max(1,
+            entry.optInt("fromEpisode",
+                entry.optInt("episode", 1)));
+        boolean[] known = {false};
+        int[] next = cineKnownNext(it, fromS, fromE, known);
+        if (known[0]) {
+            if (next == null) { cineFinishWatchNext(it); return; }
+            cinePersistWatchNext(it, next[0], next[1]);
+            cinePlayWatchNext(it, next[0], next[1]);
+            return;
+        }
+        if ("pluto-series".equals(it.kind2)) {
+            toast("Não consegui confirmar o próximo episódio "
+                + "agora. Tente de novo em instantes.");
+            return;
+        }
+        showLoading();
+        String metaId = nz(it.id).startsWith("tt") ? it.id
+            : !nz(it.imdbId).isEmpty() ? it.imdbId : it.id;
+        String metaUrl = nz(it.id).startsWith("afhd:")
+            ? "https://animesfhd.net/stremio/meta/series/"
+                + it.id + ".json"
+            : "https://v3-cinemeta.strem.io/meta/series/"
+                + metaId + ".json";
+        getJson(metaUrl, new Cb<JSONObject>() {
+            public void ok(JSONObject o) {
+                hideLoading();
+                JSONArray vids = o == null
+                    || o.optJSONObject("meta") == null ? null
+                    : o.optJSONObject("meta")
+                        .optJSONArray("videos");
+                if (vids == null || vids.length() == 0) {
+                    toast("Não consegui confirmar o próximo "
+                        + "episódio agora. Tente de novo em "
+                        + "instantes.");
+                    return;
+                }
+                List<CineEp> eps = new ArrayList<>();
+                int[][] pairs = new int[vids.length()][2];
+                int n = 0;
+                for (int i = 0; i < vids.length(); i++) {
+                    JSONObject v = vids.optJSONObject(i);
+                    if (v == null) continue;
+                    CineEp ep = new CineEp();
+                    ep.season = Math.max(1, v.optInt("season", 1));
+                    ep.episode = v.optInt("episode",
+                        v.optInt("number", 0));
+                    ep.name = v.optString("name",
+                        v.optString("title"));
+                    ep.streamId = v.optString("id");
+                    if (ep.episode <= 0) continue;
+                    eps.add(ep);
+                    pairs[n][0] = ep.season;
+                    pairs[n][1] = ep.episode;
+                    n++;
+                }
+                if (n == 0) {
+                    toast("Não consegui confirmar o próximo "
+                        + "episódio agora. Tente de novo em "
+                        + "instantes.");
+                    return;
+                }
+                int[][] exact = new int[n][2];
+                System.arraycopy(pairs, 0, exact, 0, n);
+                cineEpisodes = eps;
+                cineEpisodesForId = nz(it.imdbId).isEmpty()
+                    ? nz(it.id) : it.imdbId;
+                int[] nx = WatchNextCore.nextAfter(exact,
+                    fromS, fromE);
+                if (nx == null) { cineFinishWatchNext(it); return; }
+                cinePersistWatchNext(it, nx[0], nx[1]);
+                cinePlayWatchNext(it, nx[0], nx[1]);
+            }});
+    }
+    // Serie concluida de verdade: sai do Continuar, marca
+    // concluida e avisa. Nunca sugere episodio inexistente.
+    void cineFinishWatchNext(Item it) {
+        cineRemoveContinue(it);
+        cineMarkFinished(it);
+        toast("Você concluiu " + it.title + ".");
+        if ("lilcine".equals(screen)) showLilCine();
+    }
+    void cineRemoveContinue(Item it) {
+        JSONArray old = cineContinueArr();
+        JSONArray a = new JSONArray();
+        for (int i = 0; i < old.length(); i++) {
+            JSONObject o = old.optJSONObject(i);
+            if (o == null) continue;
+            if (cineOwnContinue(o)
+                    && cineContinueMatches(o, it)) continue;
+            a.put(o);
+        }
+        prefs.edit().putString("jam_continue", a.toString())
+            .apply();
+    }
+    void cinePersistWatchNext(Item it, int season, int episode) {
+        JSONArray a = cineContinueArr();
+        boolean changed = false;
+        for (int i = 0; i < a.length(); i++) {
+            JSONObject o = a.optJSONObject(i);
+            if (o == null || !cineOwnContinue(o)
+                    || !o.optBoolean("watchNext")
+                    || !cineContinueMatches(o, it)) continue;
+            try {
+                o.put("season", season);
+                o.put("episode", episode);
+                o.put("nextKnown", true);
+                o.put("pos", 0);
+                o.put("updatedAt", System.currentTimeMillis());
+                changed = true;
+            } catch (Exception ignored) {}
+        }
+        if (changed)
+            prefs.edit().putString("jam_continue",
+                a.toString()).apply();
+    }
+    // Progresso mais recente do titulo (qualquer episodio):
+    // pela Busca nao ha dica de temporada/episodio, entao o
+    // detalhe precisa descobrir onde a pessoa parou em vez
+    // de procurar so no T1:E1 e nao mostrar Continuar. Card
+    // Watch Next (pos 0) tambem conta.
+    JSONObject cineProgressEntry(Item it) {
+        if (it == null) return null;
+        JSONArray a = cineContinueArr();
+        JSONObject best = null;
+        for (int i = 0; i < a.length(); i++) {
+            JSONObject o = a.optJSONObject(i);
+            if (o == null || !cineOwnContinue(o)
+                    || (o.optLong("pos") <= 60000
+                        && !o.optBoolean("watchNext"))
+                    || !cineContinueMatches(o, it)) continue;
+            if (best == null || o.optLong("updatedAt")
+                    > best.optLong("updatedAt")) best = o;
+        }
+        return best;
+    }
+    // Aponta a dica pro episodio salvo (ou pro proximo, no
+    // Watch Next) quando o item nao traz dica util
+    // (Busca/grade). Devolve a posicao salva.
+    long cineApplyProgressHint(Item it) {
+        JSONObject o = cineProgressEntry(it);
+        if (o == null) return 0;
+        it.watchNext = o.optBoolean("watchNext");
+        it.watchNextKnown = o.optBoolean("nextKnown");
+        if (nz(it.kind2).contains("series")) {
+            int season = Math.max(1, o.optInt("season", 1));
+            int episode = Math.max(1, o.optInt("episode", 1));
+            if (it.watchNext || cineSavedPos(it, it.seasonHint,
+                    it.episodeHint) <= 60000) {
+                it.seasonHint = season;
+                it.episodeHint = episode;
+            }
+        }
+        return o.optLong("pos");
+    }
+    long cineSavedPos(Item it, int season, int episode) {
+        if (it == null) return 0;
+        JSONArray a = cineContinueArr();
+        long bestAt = -1, best = 0;
+        for (int i = 0; i < a.length(); i++) {
+            JSONObject o = a.optJSONObject(i);
+            if (o != null && cineOwnContinue(o)
+                    && cineContinueMatches(o, it)
+                    && o.optInt("season") == season
+                    && o.optInt("episode") == episode
+                    && o.optLong("updatedAt") >= bestAt) {
+                bestAt = o.optLong("updatedAt");
+                best = o.optLong("pos", 0);
+            }
+        }
+        return best;
     }
     long cineSavedDur(Item it, int season, int episode) {
-        if (it == null || nz(it.id).isEmpty()) return 0;
+        if (it == null) return 0;
         JSONArray a = cineContinueArr();
+        long bestAt = -1, best = 0;
         for (int i = 0; i < a.length(); i++) {
             JSONObject o = a.optJSONObject(i);
-            if (o != null && cineOwnContinue(o) && o.optString("id").equals(it.id)
-                    && o.optInt("season") == season && o.optInt("episode") == episode)
-                return o.optLong("dur", 0);
+            if (o != null && cineOwnContinue(o)
+                    && cineContinueMatches(o, it)
+                    && o.optInt("season") == season
+                    && o.optInt("episode") == episode
+                    && o.optLong("updatedAt") >= bestAt) {
+                bestAt = o.optLong("updatedAt");
+                best = o.optLong("dur", 0);
+            }
         }
-        return 0;
+        return best;
+    }
+    // Mostra/atualiza Continuar + barra no detalhe ja aberto
+    // quando o progresso casa (ex.: imdbId chegou no meta).
+    // Sem duplicar botao e sem roubar foco/rolagem.
+    void detailShowContinue(final Item it, final DetailUi ui2) {
+        if (it == null || ui2 == null || ui2.actionsRow == null)
+            return;
+        final boolean isSeries = "series".equals(it.kind2);
+        long pos = cineApplyProgressHint(it);
+        if (it.watchNext) {
+            // Watch Next descoberto so no meta assincrono:
+            // primario existente vira Proximo episodio, sem
+            // criar botao novo nem mexer no foco (item 10).
+            if (ui2.progressLabel != null) {
+                ui2.progressLabel.setText(it.watchNextKnown
+                    ? "Próximo episódio \u2014 T"
+                        + Math.max(1, it.seasonHint) + ":E"
+                        + Math.max(1, it.episodeHint)
+                    : "Próximo episódio");
+                ui2.progressLabel.setVisibility(View.VISIBLE);
+            }
+            if (ui2.primary != null) {
+                ui2.primary.setText(it.watchNextKnown
+                    ? "{play}  Próximo episódio T"
+                        + Math.max(1, it.seasonHint) + ":E"
+                        + Math.max(1, it.episodeHint)
+                    : "{play}  Próximo episódio");
+                ui2.primary.setOnClickListener(
+                    new View.OnClickListener() {
+                        public void onClick(View v) {
+                            cineContinuePlay(it);
+                        }});
+            }
+            return;
+        }
+        if (pos <= 60000) return;
+        final int season = Math.max(1, it.seasonHint);
+        final int episode = Math.max(1, it.episodeHint);
+        final long saved = cineSavedPos(it, season, episode);
+        if (saved <= 60000) return;
+        long dur = cineSavedDur(it, season, episode);
+        if (ui2.progressLabel != null) {
+            ui2.progressLabel.setText(isSeries
+                ? "Continuar de onde parou \u2014 T" + season
+                    + ":E" + episode
+                : "Continuar de onde parou \u2014 "
+                    + fmtTime(saved));
+            ui2.progressLabel.setVisibility(View.VISIBLE);
+        }
+        if (ui2.progressTrack != null && ui2.progressFill != null
+                && dur > 0) {
+            float frac = Math.max(0.03f,
+                Math.min(1f, (float) saved / (float) dur));
+            int trackW = PHONE ? s(688) : s(1696);
+            ui2.progressFill.setLayoutParams(
+                new FrameLayout.LayoutParams(
+                    Math.round(trackW * frac), -1));
+            ui2.progressTrack.setVisibility(View.VISIBLE);
+        }
+        View.OnClickListener click = new View.OnClickListener() {
+            public void onClick(View v) {
+                if (!isSeries) { cineMovieOptions(it, saved); return; }
+                CineEp ep = new CineEp();
+                ep.season = season; ep.episode = episode; ep.name = "";
+                for (CineEp x : cineEpisodes)
+                    if (x.season == season && x.episode == episode) {
+                        ep.name = x.name; break;
+                    }
+                cineEpisodeOptions(it, ep);
+            } };
+        boolean created = false;
+        if (ui2.primary == null) {
+            ui2.primary = tv("{play}  Continuar",
+                PHONE ? 19 : 20, Color.BLACK, true);
+            ui2.primary.setGravity(Gravity.CENTER);
+            ui2.primary.setSingleLine(true);
+            pad(ui2.primary, 36, 0, 36, 0);
+            ui2.primary.setBackground(round(GREEN, 48));
+            focusableLight(ui2.primary, GREEN, 48);
+            if (ui2.primarySpacer != null)
+                ui2.actionsRow.removeView(ui2.primarySpacer);
+            ui2.actionsRow.addView(ui2.primary, 0,
+                lpM(0, PHONE ? s(96) : s(100), 0, 0, 0, 0));
+            ((LinearLayout.LayoutParams)
+                ui2.primary.getLayoutParams()).weight = 1;
+            created = true;
+        } else if (!String.valueOf(ui2.primary.getText())
+                .contains("Continuar")) {
+            ui2.primary.setText("{play}  Continuar");
+            created = true;
+        }
+        ui2.primary.setOnClickListener(click);
+        if (created && !PHONE) {
+            // Continuar descoberto so no meta assincrono: vira
+            // o foco inicial apenas se a pessoa ainda esta no
+            // foco de abertura; quem ja navegou nao e roubado.
+            View cur = getCurrentFocus();
+            boolean inside = cur != null && cur.isAttachedToWindow()
+                && ui2.scroll != null
+                && isDescendant(cur, ui2.scroll);
+            if (detailAsyncMayRefocus(inside,
+                    cur == ui2.initialFocus)) {
+                ui2.initialFocus = ui2.primary;
+                detailAnchorOpen(ui2);
+            }
+        }
+        if (created)
+            cineAvailBindDetail(it, isSeries ? season : 1,
+                isSeries ? episode : 1, isSeries, ui2,
+                "{play}  Continuar", click, false);
     }
     List<Item> cineContinueItems() {
-        List<Item> out = new ArrayList<>();
+        // 1 card por obra: ordena por updatedAt (recente
+        // primeiro) e dedupe por alias/titulo, mesmo com
+        // episodios/ids diferentes vindos do merge da conta.
         JSONArray a = cineContinueArr();
-        for (int i = 0; i < a.length() && out.size() < 15; i++) {
+        List<JSONObject> own = new ArrayList<>();
+        for (int i = 0; i < a.length(); i++) {
             JSONObject o = a.optJSONObject(i);
-            if (o == null || !cineOwnContinue(o)) continue;
+            if (o != null && cineOwnContinue(o)) own.add(o);
+        }
+        Collections.sort(own, new Comparator<JSONObject>() {
+            public int compare(JSONObject x, JSONObject y) {
+                return Long.compare(y.optLong("updatedAt"),
+                    x.optLong("updatedAt"));
+            }});
+        List<JSONObject> kept = new ArrayList<>();
+        for (JSONObject o : own) {
+            boolean dup = false;
+            for (JSONObject k : kept)
+                if (cineContinueSameObra(k, o)) { dup = true; break; }
+            if (!dup) kept.add(o);
+            if (kept.size() >= 15) break;
+        }
+        List<Item> out = new ArrayList<>();
+        for (JSONObject o : kept) {
             Item it = new Item();
             it.id = o.optString("id"); it.kind2 = o.optString("type");
+            it.imdbId = o.optString("imdbId");
             it.title = o.optString("title"); it.image = o.optString("image");
             it.backdrop = o.optString("backdrop");
             it.seasonHint = o.optInt("season"); it.episodeHint = o.optInt("episode");
             long pos = o.optLong("pos"), dur = o.optLong("dur");
-            it.sub = ("series".equals(it.kind2) ? "T" + it.seasonHint + ":E" + it.episodeHint + " · " : "") +
-                "faltam " + fmtTime(Math.max(0, dur - pos));
+            it.continuePos = pos; it.continueDur = dur;
+            it.continueUpdatedAt = o.optLong("updatedAt");
+            it.savedTitle = true;
+            it.watchNext = o.optBoolean("watchNext");
+            it.watchNextKnown = o.optBoolean("nextKnown");
+            it.ageRating = o.optString("ageRating");
+            // Watch Next: card anuncia o proximo episodio (com
+            // numero quando ja resolvido na lista real).
+            it.sub = it.watchNext
+                ? (it.watchNextKnown
+                    ? "Próximo episódio · T" + it.seasonHint
+                        + ":E" + it.episodeHint
+                    : "Próximo episódio")
+                : ("series".equals(it.kind2)
+                    || "pluto-series".equals(it.kind2)
+                    ? "T" + it.seasonHint + ":E" + it.episodeHint
+                        + " \u00b7 " : "")
+                    + "faltam " + fmtTime(Math.max(0, dur - pos));
             it.extra = o.optString("extra"); it.extra2 = o.optString("extra2");
             it.origTitle = o.optString("origTitle", it.title);
             it.origSyn = o.optString("origSyn");
             ptPrepare(it);
+            // Conhecido PT-BR ja troca e persiste na hora.
+            cinePersistContinueTitle(it);
             out.add(it);
         }
-        return out;
+        // Infantil: Continuar so mostra o que passa no filtro
+        // (a entrada guardada nao e apagada).
+        return kidsFilter(out);
     }
     void cineSaveProgress() {
         if (cineItem == null || !nowKind.equals("cine")) return;
         long pos = cineEffectivePos(), dur = cineEffectiveDur();
         JSONArray old = cineContinueArr();
         JSONArray a = new JSONArray();
-        boolean finished = dur > 0 && pos > dur * 0.95;
-        if (pos > 60000 && !finished) {
+        // Watch Next (WatchNextCore): episodio concluido/
+        // avancado vira card do proximo; filme concluido e
+        // serie sem proximo conhecido saem e marcam concluido;
+        // em andamento retoma onde parou.
+        boolean series = cineIsSeries();
+        boolean[] known = {false};
+        int[] next = series
+            ? cineKnownNext(cineItem, cineSeason, cineEpisode,
+                known)
+            : null;
+        int decision = WatchNextCore.decide(series, pos, dur,
+            known[0], next != null);
+        boolean finished = decision == WatchNextCore.FINISHED;
+        if (decision == WatchNextCore.RESUME
+                || decision == WatchNextCore.NEXT) {
             try {
                 JSONObject o = new JSONObject();
                 o.put("id", cineItem.id); o.put("type", cineItem.kind2);
+                o.put("imdbId", nz(cineItem.imdbId));
                 o.put("title", cineItem.title); o.put("image", cineItem.image);
                 o.put("backdrop", cineItem.backdrop == null ? "" : cineItem.backdrop);
-                o.put("season", cineSeason); o.put("episode", cineEpisode);
+                boolean watchNext =
+                    decision == WatchNextCore.NEXT;
+                // No Watch Next, season/episode e o ALVO (proximo
+                // ja resolvido, ou o atual enquanto pendente) e
+                // from* guarda de onde ele vem.
+                o.put("season", watchNext && next != null
+                    ? next[0] : cineSeason);
+                o.put("episode", watchNext && next != null
+                    ? next[1] : cineEpisode);
+                o.put("watchNext", watchNext);
+                o.put("nextKnown", watchNext && next != null);
+                o.put("fromSeason", cineSeason);
+                o.put("fromEpisode", cineEpisode);
                 o.put("profile", taste == null ? "" : taste.profileId());
-                o.put("pos", pos); o.put("dur", dur);
+                o.put("pos", watchNext ? 0 : pos);
+                o.put("dur", dur);
                 o.put("updatedAt", System.currentTimeMillis());
                 o.put("extra", cineItem.extra == null ? "" : cineItem.extra);
                 o.put("extra2", cineItem.extra2 == null ? "" : cineItem.extra2);
                 o.put("origTitle", nz(cineItem.origTitle));
                 o.put("origSyn", nz(cineItem.origSyn));
+                o.put("ageRating", nz(cineItem.ageRating));
                 a.put(o);
             } catch (Exception ignored) {}
+        }
+        // Dedupe da obra inteira (qualquer episodio) so no
+        // perfil atual; entrada de outro perfil fica intacta.
+        JSONObject keepOld = null;
+        if (!finished && decision == WatchNextCore.NONE) {
+            for (int i = 0; i < old.length(); i++) {
+                JSONObject o = old.optJSONObject(i);
+                if (o == null || !cineOwnContinue(o)
+                        || !cineContinueMatches(o, cineItem))
+                    continue;
+                // Fonte falhou antes de tocar (pos ~0): mantem
+                // o continuar antigo. Comecou o episodio que o
+                // Watch Next sugeria e parou no comeco (<60s):
+                // a sugestao continua valendo.
+                boolean keep = pos <= 5000
+                    || (o.optBoolean("watchNext")
+                        && o.optInt("season") == cineSeason
+                        && o.optInt("episode") == cineEpisode);
+                if (keep && (keepOld == null
+                        || o.optLong("updatedAt")
+                            > keepOld.optLong("updatedAt")))
+                    keepOld = o;
+            }
         }
         for (int i = 0; i < old.length() && a.length() < 20; i++) {
             JSONObject o = old.optJSONObject(i);
             if (o == null) continue;
-            if (o.optString("id").equals(cineItem.id)
-                    && o.optInt("season") == cineSeason && o.optInt("episode") == cineEpisode) {
-                // Fonte falhou antes de tocar (pos ~0): mantem o
-                // continuar antigo. Reassistindo do inicio (pos real
-                // mas <60s): apaga o velho, senao o Continuar pula
-                // de volta pra posicao antiga.
-                if (pos <= 5000 && !finished) a.put(o);
+            if (cineOwnContinue(o)
+                    && cineContinueMatches(o, cineItem)) {
+                // Reassistindo do inicio (<60s) ou terminou:
+                // apaga a obra (keepOld e a excecao acima).
+                if (o == keepOld) a.put(o);
                 continue;
+            }
+            // Merge antigo pode ter duplicata da mesma obra de
+            // outro episodio/id: no save, 1 entrada por obra
+            // e perfil (a primeira, mais recente no array).
+            if (cineOwnContinue(o)) {
+                boolean dup = false;
+                for (int j = 0; j < a.length(); j++) {
+                    JSONObject k = a.optJSONObject(j);
+                    if (k != null && cineOwnContinue(k)
+                            && cineContinueSameObra(k, o)) {
+                        dup = true; break;
+                    }
+                }
+                if (dup) continue;
             }
             a.put(o);
         }
@@ -31848,7 +39979,7 @@ public class MainActivity extends Activity {
                 cineItem.kind2, finished ? 2.0 : 0.15);
     }
     void cineOnEnded() {
-        cineSaveProgress(); // >95% sai do continuar
+        cineSaveProgress(); // Watch Next/concluido
         if (sleepEndOfTrack) { sleepFire(); return; }
         // Emenda automática, salvo se a pessoa cancelou no cartão
         // de contagem deste episódio.
@@ -31882,13 +40013,52 @@ public class MainActivity extends Activity {
                 collectPosterRows(g.getChildAt(i), out);
         }
     }
+    View posterPlayOf(View cardV) {
+        if (!(cardV instanceof ViewGroup)) return null;
+        ViewGroup g = (ViewGroup) cardV;
+        for (int i = 0; i < g.getChildCount(); i++) {
+            View ch = g.getChildAt(i);
+            if ("poster_play".equals(ch.getTag())) return ch;
+            if (ch instanceof ViewGroup) {
+                ViewGroup cg = (ViewGroup) ch;
+                for (int j = 0; j < cg.getChildCount(); j++)
+                    if ("poster_play".equals(
+                            cg.getChildAt(j).getTag()))
+                        return cg.getChildAt(j);
+            }
+        }
+        return null;
+    }
     boolean posterNav(View focused, int code) {
-        if (focused == null || !"poster_card".equals(focused.getTag()))
+        if (focused == null) return false;
+        boolean onPlay = "poster_play".equals(focused.getTag());
+        View cardFocused = focused;
+        if (onPlay) {
+            // Play mora dentro da capa, dentro do card.
+            android.view.ViewParent p1 = focused.getParent();
+            android.view.ViewParent p2 = p1 == null ? null
+                : p1.getParent();
+            if (!(p2 instanceof View)) return false;
+            cardFocused = (View) p2;
+            if (code == KeyEvent.KEYCODE_DPAD_UP) {
+                cardFocused.requestFocus();
+                ensureFocusedVisible(cardFocused);
+                return true;
+            }
+        } else if (!"poster_card".equals(focused.getTag()))
             return false;
-        android.view.ViewParent par = focused.getParent();
+        if (!onPlay && code == KeyEvent.KEYCODE_DPAD_DOWN) {
+            View play = posterPlayOf(cardFocused);
+            if (play != null) {
+                play.requestFocus();
+                ensureFocusedVisible(cardFocused);
+                return true;
+            }
+        }
+        android.view.ViewParent par = cardFocused.getParent();
         if (!(par instanceof ViewGroup)) return false;
         ViewGroup rowV = (ViewGroup) par;
-        int colIdx = rowV.indexOfChild(focused);
+        int colIdx = rowV.indexOfChild(cardFocused);
         if (colIdx < 0) return false;
         if (code == KeyEvent.KEYCODE_DPAD_LEFT
                 || code == KeyEvent.KEYCODE_DPAD_RIGHT) {
@@ -31912,8 +40082,23 @@ public class MainActivity extends Activity {
         }
         if (code == KeyEvent.KEYCODE_DPAD_UP
                 || code == KeyEvent.KEYCODE_DPAD_DOWN) {
-            List<ViewGroup> rows = new ArrayList<>();
-            collectPosterRows(content, rows);
+            // Cache das fileiras: varrer a arvore inteira
+            // (milhares de views com o Descobrir infinito) a
+            // cada cima/baixo era custo direto na tecla.
+            // Invalida ao montar fileira nova; fileira que
+            // saiu da tela e podada aqui.
+            List<ViewGroup> rows = posterRowsCache;
+            if (rows != null) {
+                for (int i = rows.size() - 1; i >= 0; i--)
+                    if (!rows.get(i).isAttachedToWindow())
+                        rows.remove(i);
+                if (!rows.contains(rowV)) rows = null;
+            }
+            if (rows == null) {
+                rows = new ArrayList<>();
+                collectPosterRows(content, rows);
+                posterRowsCache = rows;
+            }
             int ri = rows.indexOf(rowV);
             if (ri < 0) return true;
             int next = ri + (code == KeyEvent.KEYCODE_DPAD_UP
@@ -31932,7 +40117,7 @@ public class MainActivity extends Activity {
                 // Ultima fileira carregada: fica aqui e pede mais
                 // fileiras, sem o seletor sumir pra outro canto.
                 if (cineLoadMoreHook != null) cineLoadMoreHook.run();
-                ensureFocusedVisible(focused);
+                ensureFocusedVisible(cardFocused);
             }
             return true;
         }
@@ -31976,6 +40161,35 @@ public class MainActivity extends Activity {
                     || y > overlayHost.getHeight()) return true;
         }
         return super.dispatchTouchEvent(e);
+    }
+    int volumeRemoteKey = 0;
+    // Volume primeiro no Connect: seguidor ajusta o volume do
+    // aparelho ativo e consome a tecla; lider/sem Connect
+    // segue o volume normal do aparelho.
+    @Override public boolean dispatchKeyEvent(KeyEvent e) {
+        int code = e.getKeyCode();
+        if ((code == KeyEvent.KEYCODE_VOLUME_UP
+                || code == KeyEvent.KEYCODE_VOLUME_DOWN)
+                && hub != null && !hub.applyingRemote) {
+            if (e.getAction() == KeyEvent.ACTION_DOWN) {
+                boolean handled = false;
+                try {
+                    handled = hub.connectVolumeKey(
+                        code == KeyEvent.KEYCODE_VOLUME_UP ? 1 : -1);
+                } catch (Throwable ex) {
+                    android.util.Log.e("LilHub",
+                        "connectVolumeKey falhou", ex);
+                    try { handled = hub.musicFollowerFresh(); }
+                    catch (Throwable ignored) {}
+                }
+                if (handled) { volumeRemoteKey = code; return true; }
+            } else if (e.getAction() == KeyEvent.ACTION_UP
+                    && volumeRemoteKey == code) {
+                volumeRemoteKey = 0;
+                return true;
+            }
+        }
+        return super.dispatchKeyEvent(e);
     }
     @Override public boolean onKeyDown(int code, KeyEvent e) {
         // Portao ativo: tecla so age dentro da tela de entrar;
@@ -32024,9 +40238,9 @@ public class MainActivity extends Activity {
                 return true;
             }
             if ((left || right) && role.equals("seek")) {
-                long dur = player.getDuration();
+                long dur = musicDurUi();
                 long base = tvScrubPos >= 0 ? tvScrubPos
-                    : player.getCurrentPosition();
+                    : musicPosUi();
                 long step = 10000L * (1 + Math.min(5,
                     e.getRepeatCount() / 4));
                 tvScrubPos = Math.max(0, Math.min(
@@ -32043,7 +40257,7 @@ public class MainActivity extends Activity {
             if (code == KeyEvent.KEYCODE_DPAD_CENTER
                     || code == KeyEvent.KEYCODE_ENTER) {
                 if (role.equals("seek") && tvScrubPos >= 0) {
-                    player.seekTo(tvScrubPos);
+                    musicSeekTo(tvScrubPos);
                     tvScrubPos = -1;
                     return true;
                 }
@@ -32080,7 +40294,7 @@ public class MainActivity extends Activity {
             }
             if (down && role.equals("seek") && tvLyricsMode) {
                 if (tvScrubPos >= 0) {
-                    player.seekTo(tvScrubPos);
+                    musicSeekTo(tvScrubPos);
                     tvScrubPos = -1;
                 }
                 View info = findExpByRole(expandedRoot, "info");
@@ -32111,7 +40325,7 @@ public class MainActivity extends Activity {
             }
             if (up && role.equals("seek")) {
                 if (tvScrubPos >= 0) {
-                    player.seekTo(tvScrubPos);
+                    musicSeekTo(tvScrubPos);
                     tvScrubPos = -1;
                 }
                 View t = findExpByRole(expandedRoot,
@@ -32127,6 +40341,7 @@ public class MainActivity extends Activity {
             if (down && (role.equals("shuffle") || role.equals("repeat")
                     || role.equals("infinity")
                     || role.equals("lyricsToggle")
+                    || role.equals("devices")
                     || role.equals("clipVideo"))) {
                 View car = findExpByRole(expandedRoot, "carousel");
                 if (car != null) { car.requestFocus(); return true; }
@@ -32134,6 +40349,7 @@ public class MainActivity extends Activity {
             if ((left || right) && (role.equals("clipVideo")
                     || role.equals("shuffle") || role.equals("repeat")
                     || role.equals("infinity")
+                    || role.equals("devices")
                     || role.equals("lyricsToggle"))) {
                 // Fileira do topo deterministica, sem pular pro
                 // album/marca nem voltar circular nas bordas.
@@ -32146,6 +40362,7 @@ public class MainActivity extends Activity {
                     topList.add("clipVideo");
                 topList.add("shuffle"); topList.add("repeat");
                 topList.add("infinity"); topList.add("lyricsToggle");
+                topList.add("devices");
                 String[] top = topList.toArray(new String[0]);
                 int ti = -1;
                 for (int i = 0; i < top.length; i++)
@@ -32163,13 +40380,14 @@ public class MainActivity extends Activity {
             if (up && (role.equals("clipVideo")
                     || role.equals("shuffle") || role.equals("repeat")
                     || role.equals("infinity")
+                    || role.equals("devices")
                     || role.equals("lyricsToggle"))) {
                 tvBump(f, 0, -10);
                 return true;
             }
             if (down && role.equals("seek") && !tvLyricsMode) {
                 if (tvScrubPos >= 0) {
-                    player.seekTo(tvScrubPos);
+                    musicSeekTo(tvScrubPos);
                     tvScrubPos = -1;
                 }
                 tvBump(f, 0, 10);
@@ -32416,10 +40634,10 @@ public class MainActivity extends Activity {
             cineSeekNudge(-1, e.getRepeatCount()); return true;
         }
         if (code == KeyEvent.KEYCODE_MEDIA_FAST_FORWARD && nowKind.equals("music")) {
-            player.seekTo(player.getCurrentPosition() + 10000); return true;
+            musicSeekTo(musicPosUi() + 10000); return true;
         }
         if (code == KeyEvent.KEYCODE_MEDIA_REWIND && nowKind.equals("music")) {
-            player.seekTo(Math.max(0, player.getCurrentPosition() - 10000)); return true;
+            musicSeekTo(musicPosUi() - 10000); return true;
         }
         return super.onKeyDown(code, e);
     }

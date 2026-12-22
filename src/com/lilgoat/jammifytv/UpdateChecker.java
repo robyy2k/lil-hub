@@ -83,6 +83,48 @@ class UpdateChecker {
         long size = -1;
         String digest = "";    // sha256 da API, quando houver
         String notes = "";     // resumo curto, ja limpo
+        boolean signatureMigration = false; // Tempo A
+    }
+
+    // Trava do Tempo A: versao com troca de assinatura so
+    // entra com preparo confirmado (conta sincronizada ou
+    // backup exportado). Vale em todos os caminhos.
+    private boolean migrationBlocked(Release rel) {
+        return rel != null && UpdateCore.signatureMigrationBlocked(
+            rel.signatureMigration,
+            a.hub != null && a.hub.guestMigrationReady());
+    }
+    private boolean downloadedMigrationBlocked() {
+        return a.prefs.getBoolean("upd_downloaded_migration", false)
+            && !(a.hub != null && a.hub.guestMigrationReady());
+    }
+    private void showMigrationBlocked(final Release rel) {
+        String version = rel != null ? rel.version : readyVersion();
+        LinearLayout modal = modal("Antes de atualizar, guarde suas coisas",
+            "A versão " + version + " troca a assinatura do app. "
+            + "Sem conta nem backup, suas coisas podem apagar "
+            + "nessa troca, e downloads offline precisam baixar "
+            + "de novo.\n\n"
+            + "Por isso o app ainda não vai baixar essa versão. "
+            + "Crie uma conta grátis ou guarde um backup agora; "
+            + "depois a atualização libera.");
+        modal.addView(button("Criar conta grátis", true,
+            new View.OnClickListener() {
+            public void onClick(View v) {
+                a.closeOverlay();
+                if (a.hub != null) a.hub.showLoginModal(true);
+            }}), a.lpM(-1, -2, 0, 26, 0, 0));
+        modal.addView(button("Guardar backup agora", false,
+            new View.OnClickListener() {
+            public void onClick(View v) {
+                a.closeOverlay();
+                if (a.hub != null) a.hub.exportBackup();
+            }}), a.lpM(-1, -2, 0, 12, 0, 0));
+        modal.addView(button("Agora não", false,
+            new View.OnClickListener() {
+            public void onClick(View v) { a.closeOverlay(); }
+        }), a.lpM(-1, -2, 0, 12, 0, 0));
+        present(modal, "update-migration");
     }
 
     // ---------- entrada ----------
@@ -102,16 +144,33 @@ class UpdateChecker {
     void checkManual() {
         if (downloading) { showProgress(); return; }
         if (readyFile() != null) { showInstallReady(); return; }
+        if (a.prefs.getBoolean("upd_available_migration", false)
+                && !(a.hub != null && a.hub.guestMigrationReady())
+                && !pendingVersionRaw().isEmpty()) {
+            Release rel = new Release();
+            rel.version = pendingVersionRaw();
+            rel.signatureMigration = true;
+            showMigrationBlocked(rel);
+            return;
+        }
         if (checking) { a.toast("Procurando atualização…"); return; }
         a.toast("Procurando atualização…");
         check(true);
     }
 
     /** Versao nova ja conhecida e ainda nao instalada ("" se nao). */
-    String pendingVersion() {
+    private String pendingVersionRaw() {
         String v = a.prefs.getString("upd_available_version", "");
         if (v == null || v.isEmpty()) return "";
         return UpdateCore.compareVersions(v, a.appVersionName()) > 0 ? v : "";
+    }
+    String pendingVersion() {
+        // Migrada sem preparo nao e empurrada nem pela tela
+        // Sobre: so aparece depois de guardar conta/backup.
+        if (a.prefs.getBoolean("upd_available_migration", false)
+                && !(a.hub != null && a.hub.guestMigrationReady()))
+            return "";
+        return pendingVersionRaw();
     }
 
     /** Atualizacao ja baixada e conferida, esperando instalar. */
@@ -154,7 +213,8 @@ class UpdateChecker {
                 String current = a.appVersionName();
                 if (UpdateCore.compareVersions(found.version, current) <= 0) {
                     a.prefs.edit().remove("upd_available_version")
-                        .remove("upd_available_url").apply();
+                        .remove("upd_available_url")
+                        .remove("upd_available_migration").apply();
                     if (manual) showInfo("Você já está na versão mais nova",
                         "O Lil Hub v" + current + " é a versão mais recente. "
                         + "Quando sair uma nova, o app avisa aqui dentro.");
@@ -164,7 +224,18 @@ class UpdateChecker {
                 a.prefs.edit()
                     .putString("upd_available_version", found.version)
                     .putString("upd_available_url", found.downloadUrl)
+                    .putBoolean("upd_available_migration",
+                        found.signatureMigration)
                     .apply();
+                if (migrationBlocked(found)) {
+                    // Nao anuncia como atualizacao comum: manual
+                    // explica; automatica chama o aviso de
+                    // preparo (cadencia de 7 dias do Tempo A).
+                    if (manual) showMigrationBlocked(found);
+                    else if (a.hub != null)
+                        a.hub.maybeShowGuestMigrationNotice();
+                    return;
+                }
                 if (manual) { showUpdate(found, current); return; }
                 maybeNotify(found, current);
             }});
@@ -173,6 +244,7 @@ class UpdateChecker {
 
     // ---------- aviso (maximo 1x/dia por versao) ----------
     private void maybeNotify(final Release rel, final String current) {
+        if (migrationBlocked(rel)) return;
         String dismissed = a.prefs.getString("upd_dismissed_version", "");
         if (rel.version.equals(dismissed)) return;
         long now = System.currentTimeMillis();
@@ -243,6 +315,17 @@ class UpdateChecker {
 
     /** Arquivo baixado e conferido esperando instalar, ou null. */
     private File readyFile() {
+        if (downloadedMigrationBlocked()) {
+            // Baixada antes da trava/sem preparo: apaga em vez
+            // de oferecer instalar e falhar na assinatura.
+            String stale = a.prefs.getString("upd_downloaded_path", "");
+            if (stale != null && !stale.isEmpty())
+                new File(stale).delete();
+            a.prefs.edit().remove("upd_downloaded_path")
+                .remove("upd_downloaded_version")
+                .remove("upd_downloaded_migration").apply();
+            return null;
+        }
         String path = a.prefs.getString("upd_downloaded_path", "");
         String version = a.prefs.getString("upd_downloaded_version", "");
         if (path == null || path.isEmpty() || version == null
@@ -258,6 +341,9 @@ class UpdateChecker {
     }
 
     private void startDownload(final Release rel) {
+        if (migrationBlocked(rel)) {
+            showMigrationBlocked(rel); return;
+        }
         if (downloading) { showProgress(); return; }
         if (rel.downloadUrl == null || rel.downloadUrl.isEmpty()) {
             showError("Atualização indisponível",
@@ -350,6 +436,8 @@ class UpdateChecker {
                 a.prefs.edit()
                     .putString("upd_downloaded_path", dest.getAbsolutePath())
                     .putString("upd_downloaded_version", rel.version)
+                    .putBoolean("upd_downloaded_migration",
+                        rel.signatureMigration)
                     .apply();
                 // Aparece na tela para instalar, sem interromper
                 // filme/canal nem outra janela: nesse caso avisa e
@@ -440,6 +528,11 @@ class UpdateChecker {
     }
 
     private void tryInstall() {
+        if (downloadedMigrationBlocked()) {
+            readyFile(); // limpa o arquivo incompativel
+            showMigrationBlocked(null);
+            return;
+        }
         final File file = readyFile();
         if (file == null) {
             showError("Atualização não encontrada",
@@ -456,7 +549,8 @@ class UpdateChecker {
                 if (!vr.ok) {
                     file.delete();
                     a.prefs.edit().remove("upd_downloaded_path")
-                        .remove("upd_downloaded_version").apply();
+                        .remove("upd_downloaded_version")
+                        .remove("upd_downloaded_migration").apply();
                     showError("A atualização não passou na conferência",
                         "O arquivo baixado não é a atualização certa "
                         + "deste app, então nada foi instalado. "
@@ -751,6 +845,7 @@ class UpdateChecker {
         Release rel = new Release();
         rel.version = m.version;
         rel.notes = m.notes;
+        rel.signatureMigration = m.signatureMigration;
         boolean phone = a.getPackageName().endsWith(".phone") || a.PHONE;
         UpdateCore.Asset asset = UpdateCore.pickAsset(
             m, Edition.SECURE_ONLY, phone);

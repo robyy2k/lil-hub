@@ -10,11 +10,12 @@ contextBridge.exposeInMainWorld('lilhub', {
   googleLogin: () => ipcRenderer.invoke('account-google'),
   googleCancel: () => ipcRenderer.invoke('account-google-cancel'),
   logout: () => ipcRenderer.invoke('account-logout'),
-  syncDownload: () => ipcRenderer.invoke('sync-download'),
-  syncUpload: data => ipcRenderer.invoke('sync-upload', data),
-  musicNowGet: () => ipcRenderer.invoke('music-now-get'),
-  musicNowPut: (now, queue) =>
-    ipcRenderer.invoke('music-now-put', now, queue),
+  syncDownload: uid => ipcRenderer.invoke('sync-download', uid),
+  syncUpload: (data, uid) =>
+    ipcRenderer.invoke('sync-upload', data, uid),
+  musicNowGet: uid => ipcRenderer.invoke('music-now-get', uid),
+  musicNowPut: (now, queue, uid) =>
+    ipcRenderer.invoke('music-now-put', now, queue, uid),
   ytmSearch: (q, n) => ipcRenderer.invoke('ytm-search', q, n),
   ytmAlbums: (q, n) => ipcRenderer.invoke('ytm-albums', q, n),
   ytmSuggest: q => ipcRenderer.invoke('ytm-suggest', q),
@@ -25,10 +26,26 @@ contextBridge.exposeInMainWorld('lilhub', {
     ipcRenderer.invoke('ytm-discography', id, params),
   ytmResolve: id => ipcRenderer.invoke('ytm-resolve', id),
   downloadStart: job => ipcRenderer.invoke('download-start', job),
-  downloadDelete: file => ipcRenderer.invoke('download-delete', file),
-  downloadClear: () => ipcRenderer.invoke('download-clear'),
+  downloadDelete: (file, scope) =>
+    ipcRenderer.invoke('download-delete', file, scope),
+  downloadClear: scope =>
+    ipcRenderer.invoke('download-clear', scope),
+  downloadPause: (id, scope) =>
+    ipcRenderer.invoke('download-pause', id, scope),
+  downloadResume: (id, scope) =>
+    ipcRenderer.invoke('download-resume', id, scope),
+  downloadCancel: (id, scope) =>
+    ipcRenderer.invoke('download-cancel', id, scope),
   openExternal: url => ipcRenderer.invoke('open-external', url),
+  playlistImportFetch: (provider, kind, id) =>
+    ipcRenderer.invoke('playlist-import-fetch',
+      provider, kind, id),
+  epgGuideFetch: url =>
+    ipcRenderer.invoke('epg-guide-fetch', url),
   version: () => ipcRenderer.invoke('app-version'),
+  diagnostics: () => ipcRenderer.invoke('diagnostics'),
+  diagClearHttpCache: () =>
+    ipcRenderer.invoke('diag-clear-http-cache'),
   updateCheck: () => ipcRenderer.invoke('update-check'),
   updateDownload: () => ipcRenderer.invoke('update-download'),
   onUpdateProgress: cb => ipcRenderer.on('update-progress',
@@ -39,4 +56,8 @@ contextBridge.exposeInMainWorld('lilhub', {
     (_e, p) => cb(p)),
   onDownloadDone: cb => ipcRenderer.on('download-done',
     (_e, p) => cb(p)),
+  mprisState: (state, seeked) =>
+    ipcRenderer.invoke('mpris-state', state, !!seeked),
+  onMprisCommand: cb => ipcRenderer.on('mpris-command',
+    (_e, cmd) => cb(cmd)),
 });

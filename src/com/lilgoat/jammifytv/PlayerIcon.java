@@ -12,12 +12,17 @@ import android.widget.TextView;
 /**
  * Icones proprios desenhados de verdade (vetor em Canvas), no
  * lugar dos emotes: todos na mesma grade 24x24, mesmo traco
- * fino (1.65), pontas arredondadas, respiro interno grande e
- * mesma cor -- linguagem de SF Symbols/Lucide, nitidos do
- * tamanho pequeno do menu ao grande do player. Traco grosso
- * (1.9) fundia as formas em mancha no tamanho de menu
- * (reclamacao dele 19/12); detalhe interno so entra se
+ * (IconGeometry.STROKE, em unidades da grade), pontas
+ * arredondadas, respiro interno grande e mesma cor --
+ * linguagem de SF Symbols/Lucide, nitidos do tamanho pequeno
+ * do menu ao grande do player. Detalhe interno so entra se
  * sobreviver ao tamanho pequeno.
+ *
+ * O Canvas e escalado pela grade (c.scale(u, u)) e essa escala
+ * tambem multiplica o traco: strokeWidth vai em unidades da
+ * grade, sem multiplicar por u nem pela densidade (era
+ * 1.65*u com scale(u) = traco quadratico, estourado em tela
+ * ~450dpi). Densidade entra uma vez so, no tamanho da View.
  */
 public class PlayerIcon extends View {
     private String kind;
@@ -46,7 +51,10 @@ public class PlayerIcon extends View {
         if (!kind.equals(this.kind)) { this.kind = kind; invalidate(); }
     }
     public String getKind() { return kind; }
-    public void setColor(int color) { this.color = color; invalidate(); }
+    public void setColor(int color) {
+        if (this.color == color) return;
+        this.color = color; invalidate();
+    }
 
     // Sem isto, wrap_content herdava o tamanho maximo do pai
     // (View.getDefaultSize em AT_MOST) e o icone virava uma
@@ -62,13 +70,24 @@ public class PlayerIcon extends View {
         super.onDraw(c);
         float size = Math.min(getWidth(), getHeight());
         if (size <= 0) return;
-        // Icone ocupa ~72% da celula, centrado; grade 24x24.
-        float box = size * 0.80f;
+        // Icone ocupa 80% da celula, centrado; grade 24x24.
+        float box = IconGeometry.boxPx(size);
         float ox = (getWidth() - box) / 2f;
         float oy = (getHeight() - box) / 2f;
-        float u = box / 24f;
+        float u = IconGeometry.unit(box);
+        // Reset explicito a cada desenho: nenhum estado de
+        // Paint (estilo/cap/join/alpha) vaza de um icone pro
+        // outro nem de um frame pro seguinte.
+        stroke.reset();
+        stroke.setFlags(Paint.ANTI_ALIAS_FLAG);
+        stroke.setStyle(Paint.Style.STROKE);
+        stroke.setStrokeCap(Paint.Cap.ROUND);
+        stroke.setStrokeJoin(Paint.Join.ROUND);
         stroke.setColor(color);
-        stroke.setStrokeWidth(1.65f * u);
+        stroke.setStrokeWidth(IconGeometry.STROKE);
+        fill.reset();
+        fill.setFlags(Paint.ANTI_ALIAS_FLAG);
+        fill.setStyle(Paint.Style.FILL);
         fill.setColor(color);
         c.save();
         c.translate(ox, oy);
@@ -222,48 +241,51 @@ public class PlayerIcon extends View {
             p.close();
             c.drawPath(p, "heartFill".equals(kind) ? fill : stroke);
         } else if ("shuffle".equals(kind)) {
+            // Caixa comum BOX_*: 3.4..20.6 x 5.2..18.8.
             Path a = new Path();
-            a.moveTo(3.5f, 6.5f); a.cubicTo(8, 6.5f, 9.5f, 17.5f, 14.5f, 17.5f);
-            a.lineTo(18.5f, 17.5f);
+            a.moveTo(3.4f, 7.2f);
+            a.cubicTo(8, 7.2f, 10, 16.8f, 14.6f, 16.8f);
+            a.lineTo(18.8f, 16.8f);
             c.drawPath(a, stroke);
-            poly(c, 15.8f, 14.8f, 18.8f, 17.5f, 15.8f, 20.2f);
+            poly(c, 17.8f, 14.8f, 20.6f, 16.8f, 17.8f, 18.8f);
             Path b = new Path();
-            b.moveTo(3.5f, 17.5f); b.cubicTo(7.2f, 17.5f, 8.7f, 11.8f, 11.2f, 9.2f);
+            b.moveTo(3.4f, 16.8f);
+            b.cubicTo(7, 16.8f, 8.6f, 11, 11, 8.6f);
             c.drawPath(b, stroke);
             Path d = new Path();
-            d.moveTo(14.5f, 6.5f); d.lineTo(18.5f, 6.5f);
+            d.moveTo(13.4f, 7.2f); d.lineTo(18.8f, 7.2f);
             c.drawPath(d, stroke);
-            poly(c, 15.8f, 3.8f, 18.8f, 6.5f, 15.8f, 9.2f);
+            poly(c, 17.8f, 5.2f, 20.6f, 7.2f, 17.8f, 9.2f);
         } else if ("repeat".equals(kind)) {
             Path a = new Path();
-            a.moveTo(7, 5.5f); a.lineTo(16.5f, 5.5f);
-            a.cubicTo(19, 5.5f, 20.5f, 7.3f, 20.5f, 9.8f);
-            a.lineTo(20.5f, 13.5f);
+            a.moveTo(7, 5.2f); a.lineTo(15.6f, 5.2f);
+            a.cubicTo(17.2f, 5.2f, 18.4f, 6.4f, 18.4f, 8);
+            a.lineTo(18.4f, 11);
             c.drawPath(a, stroke);
-            poly(c, 18, 11.2f, 20.5f, 13.8f, 20.5f, 10.4f);
+            poly(c, 16, 8.8f, 18.4f, 11.2f, 20.6f, 8.8f);
             Path b = new Path();
-            b.moveTo(17, 18.5f); b.lineTo(7.5f, 18.5f);
-            b.cubicTo(5, 18.5f, 3.5f, 16.7f, 3.5f, 14.2f);
-            b.lineTo(3.5f, 10.5f);
+            b.moveTo(17, 18.8f); b.lineTo(8.4f, 18.8f);
+            b.cubicTo(6.8f, 18.8f, 5.6f, 17.6f, 5.6f, 16);
+            b.lineTo(5.6f, 13);
             c.drawPath(b, stroke);
-            poly(c, 6, 12.8f, 3.5f, 10.2f, 3.5f, 13.6f);
+            poly(c, 8, 15.2f, 5.6f, 12.8f, 3.4f, 15.2f);
         } else if ("infinity".equals(kind)) {
             Path p = new Path();
             p.moveTo(12, 12);
-            p.cubicTo(9.5f, 8.2f, 7.2f, 6.2f, 5.3f, 6.2f);
-            p.cubicTo(3.2f, 6.2f, 2.2f, 8.7f, 2.2f, 12);
-            p.cubicTo(2.2f, 15.3f, 3.2f, 17.8f, 5.3f, 17.8f);
-            p.cubicTo(7.2f, 17.8f, 9.5f, 15.8f, 12, 12);
-            p.cubicTo(14.5f, 8.2f, 16.8f, 6.2f, 18.7f, 6.2f);
-            p.cubicTo(20.8f, 6.2f, 21.8f, 8.7f, 21.8f, 12);
-            p.cubicTo(21.8f, 15.3f, 20.8f, 17.8f, 18.7f, 17.8f);
-            p.cubicTo(16.8f, 17.8f, 14.5f, 15.8f, 12, 12);
+            p.cubicTo(9.8f, 8.4f, 7.6f, 5.2f, 5.6f, 5.2f);
+            p.cubicTo(4.2f, 5.2f, 3.4f, 8.2f, 3.4f, 12);
+            p.cubicTo(3.4f, 15.8f, 4.2f, 18.8f, 5.6f, 18.8f);
+            p.cubicTo(7.6f, 18.8f, 9.8f, 15.6f, 12, 12);
+            p.cubicTo(14.2f, 8.4f, 16.4f, 5.2f, 18.4f, 5.2f);
+            p.cubicTo(19.8f, 5.2f, 20.6f, 8.2f, 20.6f, 12);
+            p.cubicTo(20.6f, 15.8f, 19.8f, 18.8f, 18.4f, 18.8f);
+            p.cubicTo(16.4f, 18.8f, 14.2f, 15.6f, 12, 12);
             c.drawPath(p, stroke);
         } else if ("queue".equals(kind)) {    // playlist: lista+play
-            line(c, 4, 6.5f, 13.5f, 6.5f);
-            line(c, 4, 11.5f, 13.5f, 11.5f);
-            line(c, 4, 16.5f, 9.5f, 16.5f);
-            triangle(c, 14.5f, 13.5f, 20.5f, 17, 14.5f, 20.5f);
+            line(c, 3.4f, 5.2f, 14.2f, 5.2f);
+            line(c, 3.4f, 9.8f, 14.2f, 9.8f);
+            line(c, 3.4f, 14.4f, 10.6f, 14.4f);
+            triangle(c, 14.6f, 12.4f, 20.6f, 15.6f, 14.6f, 18.8f);
         } else if ("note".equals(kind)) {
             Path p = new Path();
             p.moveTo(9.6f, 17.6f); p.lineTo(9.6f, 5.2f);
@@ -535,6 +557,15 @@ public class PlayerIcon extends View {
                 c.drawArc(new RectF(7.8f, 13.5f, 16.2f, 20), 200, 140, false, stroke);
             else
                 c.drawArc(new RectF(7.8f, 9.5f, 16.2f, 17), 25, 130, false, stroke);
+        } else if ("devices".equals(kind)) { // aparelhos: tela + celular
+            // Mesma caixa comum BOX_* dos outros icones de player.
+            c.drawRoundRect(new RectF(3.4f, 5.2f, 16.8f, 15.4f),
+                2.2f, 2.2f, stroke);
+            line(c, 10.1f, 15.4f, 10.1f, 18.8f);
+            line(c, 6.2f, 18.8f, 14, 18.8f);
+            c.drawRoundRect(new RectF(15.6f, 10.2f, 20.6f, 18.8f),
+                1.8f, 1.8f, stroke);
+            line(c, 17.3f, 16.6f, 18.9f, 16.6f);
         } else if ("radioTower".equals(kind)) {
             line(c, 12, 10, 7, 20.5f); line(c, 12, 10, 17, 20.5f);
             line(c, 9.2f, 16, 14.8f, 16);
@@ -578,6 +609,13 @@ public class PlayerIcon extends View {
 class IconTextView extends TextView {
     private String iconKind;
     private String suffixKind;
+    // Respiro extra icone-texto (fracao do tamanho da fonte),
+    // alem do gap padrao: botoes da barra da TV pedem mais.
+    private float iconGapExtra = 0f;
+    void setIconGapExtra(float f) {
+        iconGapExtra = Math.max(0f, f);
+        requestLayout(); invalidate();
+    }
     private PlayerIcon iconView;
     private PlayerIcon suffixView;
 
@@ -599,10 +637,13 @@ class IconTextView extends TextView {
     }
 
     private float iconBox() { return getTextSize() * 1.18f; }
+    private float iconGap() {
+        return getTextSize() * (0.38f + iconGapExtra);
+    }
     private float iconSpace() {
         float sp = 0;
-        if (iconKind != null) sp += iconBox() + getTextSize() * 0.38f;
-        if (suffixKind != null) sp += iconBox() + getTextSize() * 0.38f;
+        if (iconKind != null) sp += iconBox() + iconGap();
+        if (suffixKind != null) sp += iconBox() + iconGap();
         return sp;
     }
     private boolean labelEmpty() {
@@ -647,7 +688,7 @@ class IconTextView extends TextView {
             super.onDraw(c); return;
         }
         float box = iconBox();
-        float gap = getTextSize() * 0.38f;
+        float gap = iconGap();
         if (labelEmpty()) {
             String kind = iconKind != null ? iconKind : suffixKind;
             iconView = ensure(iconView, kind);

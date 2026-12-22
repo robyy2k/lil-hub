@@ -3,8 +3,8 @@
      Package .phone pra instalar no celular sem conflito com a versao TV. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.lilgoat.jammifytv.phone"
-    android:versionCode="159"
-    android:versionName="2.37.41">
+    android:versionCode="168"
+    android:versionName="2.37.49">
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- Sem isto o WifiLock do WAKE_MODE_NETWORK nunca e adquirido -->
@@ -62,6 +62,14 @@
         android:largeHeap="true"
         android:resizeableActivity="true"
         android:theme="@android:style/Theme.Material.NoActionBar">
+        <!-- Exigido pelo Play Services (login Google em Android
+             ate 13 usa credentials-play-services-auth; sem esta
+             meta-data o cliente do Google recusa iniciar). O
+             valor e o integer google_play_services_version do
+             play-services-basement 18.3.0 empacotado. -->
+        <meta-data
+            android:name="com.google.android.gms.version"
+            android:value="12451000" />
         <activity
             android:name="com.lilgoat.jammifytv.MainActivity"
             android:launchMode="singleTop"

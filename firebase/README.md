@@ -93,7 +93,16 @@ do servidor de login. Pra liberar, uma vez só, no mesmo projeto:
    `com.lilgoat.jammifytv.phone` com o SHA-1 do certificado que assina o
    APK (Firebase Console → Adicionar app → Android, ou Credenciais →
    Criar ID do cliente OAuth → Android). Sem isso o seletor abre mas o
-   Google recusa a entrada.
+   Google recusa a entrada. O APK de celular é assinado com a chave
+   pública AOSP platform, cujo SHA-1 é
+   `27:19:6E:38:6B:87:5E:76:AD:F7:00:E7:EA:84:E4:C6:EE:E3:3D:FA`
+   (conferido no APK publicado da v2.37.48). Pacote sem o `.phone`
+   ou SHA-1 de outra chave = recusa (erro 28444 no log do app).
+3. O `googleWebClientId` precisa ser o cliente do tipo **Web** do
+   **mesmo projeto** (`lil-hub`, conta dona do projeto) — não o
+   cliente Android nem o de TVs. E a tela de consentimento OAuth,
+   enquanto estiver em teste, precisa ter o e-mail da pessoa em
+   **Usuários de teste**, senão o Google recusa aquela conta.
 
 TV/projetor não têm seletor de contas: seguem pelo QR/código com o
 servidor de login.
@@ -137,6 +146,17 @@ e o mesmo caminho.
   consentimento e se Client ID/Secret são do mesmo projeto do Firebase.
 - **Conta criada num aparelho não entra no outro**: confira se os dois
   APKs foram buildados com o mesmo `assets/firebase-config.json`.
+- **Seletor de contas do celular não entra**: a tela de login mostra o
+  motivo em linguagem simples e o log do app (`LilHub`) guarda o tipo
+  da falha. `28444`/`Developer console` = pacote
+  `com.lilgoat.jammifytv.phone` + SHA-1 acima não registrados no
+  projeto, ou `googleWebClientId` que não é o cliente Web do mesmo
+  projeto. "Não achei uma conta Google pronta" = nenhuma conta Google
+  no aparelho ou, em Samsung, serviço de senhas/chaves preferido
+  diferente do Google (Ajustes → Gerenciamento geral → Senhas,
+  chaves de acesso e preenchimento automático → serviço preferido:
+  Google). Conta recusada com seletor abrindo = e-mail fora dos
+  usuários de teste da tela de consentimento.
 
 ## 6. Login funcionando na release pública (GitHub Actions)
 
@@ -149,11 +169,18 @@ a partir de um segredo do repositório — nunca commitada:
 2. Nome: `LILHUB_FIREBASE_CONFIG_JSON`
 3. Valor: o conteúdo inteiro do seu `assets/firebase-config.json`
    (campos públicos: `apiKey`, `projectId`, `googleOAuthClientId`, `googleWebClientId`,
-   `googleAuthBrokerUrl` — **sem** `googleOAuthClientSecret`; o
-   workflow só aceita esses 4 campos por allowlist, exige os 4 com
-   formato válido e a URL do broker em `https://`, descarta qualquer
-   outro campo e cancela a release se algum artefato contiver padrão
-   de segredo).
+   `googleDesktopClientId`, `googleAuthBrokerUrl` e a flag
+   `googleDesktopExchange` — **sem** nenhum client_secret; o
+   workflow só aceita esses campos por allowlist, exige os
+   obrigatórios com formato válido e a URL do broker em `https://`
+   quando presente, descarta qualquer outro campo e cancela a
+   release se algum artefato contiver padrão de segredo.
+   `googleDesktopExchange: true` só depois do auth-broker
+   publicado com `POST /desktop/exchange`. No Lil Hub ele
+   foi publicado em 21/12/2026 em
+   `https://lil-hub-login.robinhoraymond09.workers.dev` e
+   as configs locais já usam essa URL com a flag `true`;
+   o segredo do GitHub precisa receber o mesmo JSON.)
 4. Rode o workflow **Release** (Actions → Release → Run workflow)
    com a tag da versão. Ele injeta o arquivo, confere que os dois
    APKs saíram com login, apaga o arquivo no fim e **falha** se o

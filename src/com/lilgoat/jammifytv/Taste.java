@@ -184,11 +184,11 @@ public class Taste {
                 }
             } catch (Exception ignored) {
                 if (profiles.isEmpty())
-                    profiles.add(new String[]{"perfil1", "Perfil 1", "0", "0", ""});
+                    profiles.add(new String[]{"perfil1", "Perfil 1", "0", "0", "", "0"});
                 profileId = profiles.get(0)[0];
             }
         } else {
-            profiles.add(new String[]{"perfil1", "Perfil 1", "0", "0", ""});
+            profiles.add(new String[]{"perfil1", "Perfil 1", "0", "0", "", "0"});
         }
         load();
     }
@@ -202,11 +202,15 @@ public class Taste {
                 for (int i = 0; i < a.length(); i++) {
                     JSONObject o = a.optJSONObject(i);
                     if (o == null || o.optString("id").isEmpty()) continue;
+                    // Indice 5: perfil infantil ("1"/"0"). A
+                    // flag viaja no sync dentro do perfil; o
+                    // PIN nao (hash local, ver MainActivity).
                     profiles.add(new String[]{o.optString("id"),
                         o.optString("name", "Perfil"),
                         String.valueOf(o.optInt("color", 0)),
                         String.valueOf(o.optLong("updatedAt", 0)),
-                        o.optString("avatar", "")});
+                        o.optString("avatar", ""),
+                        o.optBoolean("kids", false) ? "1" : "0"});
                 }
             } catch (Exception ignored) { profiles.clear(); }
         }
@@ -254,7 +258,7 @@ public class Taste {
             }
             profiles.add(new String[]{newId, "Perfil " + num,
                 String.valueOf((num - 1) % PROFILE_COLORS.length),
-                "0", ""});
+                "0", "", "0"});
             if (taste != null && !taste.isEmpty()
                     && !newId.equals(oldId))
                 ed.putString("taste_" + newId, taste);
@@ -262,7 +266,7 @@ public class Taste {
             if (!newId.equals(oldId)) ed.remove("taste_" + oldId);
         }
         if (profiles.isEmpty())
-            profiles.add(new String[]{"perfil1", "Perfil 1", "0", "0", ""});
+            profiles.add(new String[]{"perfil1", "Perfil 1", "0", "0", "", "0"});
         ed.apply();
         dropGuestProfile();
         saveProfiles();
@@ -278,7 +282,7 @@ public class Taste {
         if (at < 0) return;
         profiles.remove(at);
         if (profiles.isEmpty())
-            profiles.add(new String[]{"perfil1", "Perfil 1", "0", "0", ""});
+            profiles.add(new String[]{"perfil1", "Perfil 1", "0", "0", "", "0"});
         if (GUEST_ID.equals(profileId)) profileId = profiles.get(0)[0];
         saveProfiles();
         if (prefs != null)
@@ -297,6 +301,7 @@ public class Taste {
                 // Foto do perfil viaja no sync dentro do perfil:
                 // "preset:goat" ou data URI jpeg pequeno.
                 o.put("avatar", p.length > 4 && p[4] != null ? p[4] : "");
+                o.put("kids", p.length > 5 && "1".equals(p[5]));
                 a.put(o);
             }
             prefs.edit().putString(PREF_PROFILES, a.toString()).apply();
@@ -323,29 +328,104 @@ public class Taste {
         return PROFILE_COLORS[c];
     }
 
-    /** Lista [id, nome, indiceCor] de todos os perfis (Convidado por ultimo). */
+    /**
+     * Lista [id, nome, indiceCor, avatar, infantil "1"/"0"] de
+     * todos os perfis.
+     */
     public synchronized List<String[]> profiles() {
         List<String[]> out = new ArrayList<String[]>();
         for (String[] p : profiles) out.add(new String[]{p[0], p[1], p[2],
-            p.length > 4 && p[4] != null ? p[4] : ""});
+            p.length > 4 && p[4] != null ? p[4] : "",
+            p.length > 5 && "1".equals(p[5]) ? "1" : "0"});
         return out;
     }
 
     public synchronized boolean isGuest() { return GUEST_ID.equals(profileId); }
 
+    /** Perfil infantil (flag do perfil; PIN e local, fora daqui). */
+    public synchronized boolean isKids(String id) {
+        int i = indexOfProfile(id);
+        return i >= 0 && profiles.get(i).length > 5
+            && "1".equals(profiles.get(i)[5]);
+    }
+
+    public synchronized boolean activeKids() {
+        return isKids(profileId);
+    }
+
+    // Garante os 6 campos internos sem perder os existentes.
+    private String[] ensureShape(int i) {
+        String[] p = profiles.get(i);
+        if (p.length >= 6) return p;
+        String[] np = new String[6];
+        System.arraycopy(p, 0, np, 0, p.length);
+        if (np[4] == null) np[4] = "";
+        np[5] = "0";
+        profiles.set(i, np);
+        return np;
+    }
+
     public synchronized String createProfile(String name, int color) {
+        return createProfile(name, color, "");
+    }
+
+    /**
+     * Cria perfil SEM trocar o ativo: quem esta usando continua
+     * usando (sessao Connect, fila e sync do perfil atual nao sao
+     * tocados). Trocar pro perfil novo e acao explicita na lista
+     * de perfis / "Quem esta assistindo?".
+     */
+    public synchronized String createProfile(String name, int color,
+            String avatar) {
+        return createProfile(name, color, avatar, false);
+    }
+
+    public synchronized String createProfile(String name, int color,
+            String avatar, boolean kids) {
         String clean = name == null ? "" : name.trim();
         if (clean.isEmpty()) clean = "Perfil " + (profiles.size() + 1);
         if (clean.length() > 24) clean = clean.substring(0, 24);
         String id = "p" + System.currentTimeMillis();
+        int suffix = 1;
+        while (indexOfProfile(id) >= 0)
+            id = "p" + System.currentTimeMillis() + "-" + (suffix++);
         int c = color < 0 || color >= PROFILE_COLORS.length
             ? profiles.size() % PROFILE_COLORS.length : color;
         String[] p = new String[]{id, clean, String.valueOf(c),
-            String.valueOf(System.currentTimeMillis()), ""};
+            String.valueOf(System.currentTimeMillis()),
+            avatar == null ? "" : avatar, kids ? "1" : "0"};
         profiles.add(p);
         saveProfiles();
-        setProfile(id);
         return id;
+    }
+
+    /**
+     * Edita nome/cor/avatar de um perfil de uma vez (um unico
+     * save/sync), sem trocar o perfil ativo: editar outro perfil
+     * nao muda quem esta usando agora.
+     */
+    public synchronized boolean updateProfile(String id, String name,
+            int color, String avatar) {
+        return updateProfile(id, name, color, avatar, isKids(id));
+    }
+
+    public synchronized boolean updateProfile(String id, String name,
+            int color, String avatar, boolean kids) {
+        if (GUEST_ID.equals(id)) return false;
+        int i = indexOfProfile(id);
+        String clean = name == null ? "" : name.trim();
+        if (i < 0 || clean.isEmpty()
+                || color < 0 || color >= PROFILE_COLORS.length)
+            return false;
+        if (clean.length() > 24) clean = clean.substring(0, 24);
+        String[] p = ensureShape(i);
+        p[1] = clean;
+        p[2] = String.valueOf(color);
+        p[4] = avatar == null ? "" : avatar;
+        p[5] = kids ? "1" : "0";
+        p[3] = String.valueOf(System.currentTimeMillis());
+        saveProfiles();
+        return true;
     }
 
     public synchronized boolean renameProfile(String id, String name) {
@@ -381,13 +461,7 @@ public class Taste {
     public synchronized boolean setProfileAvatar(String id, String avatar) {
         int i = indexOfProfile(id);
         if (i < 0) return false;
-        String[] p = profiles.get(i);
-        if (p.length <= 4) {
-            String[] np = new String[5];
-            System.arraycopy(p, 0, np, 0, p.length);
-            np[4] = "";
-            profiles.set(i, np); p = np;
-        }
+        String[] p = ensureShape(i);
         p[4] = avatar == null ? "" : avatar;
         if (p.length > 3)
             p[3] = String.valueOf(System.currentTimeMillis());
@@ -414,6 +488,21 @@ public class Taste {
             } catch (Exception ignored) {
                 prefs.edit().remove("taste_" + id).apply();
             }
+            // PIN/recuperacao/tentativas e legenda do perfil
+            // apagado somem junto (nada orfao pra um perfil
+            // futuro com o mesmo id).
+            try {
+                SharedPreferences.Editor ed = prefs.edit();
+                ed.remove("kids_pin_" + id)
+                    .remove("kids_pin_rec_" + id)
+                    .remove("kids_pin_try_" + id);
+                String[] subBases = {"sub_size", "sub_bg",
+                    "sub_color", "sub_pos", "sub_offset",
+                    "set_sub_default"};
+                for (String b : subBases)
+                    ed.remove(b + "_" + id);
+                ed.apply();
+            } catch (Exception ignored) {}
         }
         saveProfiles();
         if (id.equals(profileId)) setProfile(profiles.get(0)[0]);
