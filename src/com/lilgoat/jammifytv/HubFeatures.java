@@ -137,7 +137,15 @@ class HubFeatures {
         new java.util.concurrent.ConcurrentHashMap<>();
     volatile boolean epgLoading = false;
 
-    HubFeatures(MainActivity a) { this.a = a; }
+    // Criptografia de ponta a ponta (etapas 3A/3B): DEK
+    // local, Seguranca da nuvem, aprovacao por QR e
+    // embrulhos em security/e2e_keys (escrita v3 desligada).
+    final E2eHub e2e;
+
+    HubFeatures(MainActivity a) {
+        this.a = a;
+        this.e2e = new E2eHub(this);
+    }
 
     void init() {
         // Conta agora e so Firebase: servidor proprio e pareamento
@@ -161,6 +169,7 @@ class HubFeatures {
     }
     void destroy() {
         accountGeneration++;
+        e2e.cancelApproval(false);
         serverOn = false;
         try { if (server != null) server.close(); } catch (Exception ignored) {}
         try { if (equalizer != null) equalizer.release(); } catch (Exception ignored) {}
@@ -205,6 +214,8 @@ class HubFeatures {
         syncDeferredBg = false;
         synchronized (this) { fbSyncPending = null; }
         cancelQrLogin();
+        // Aprovacao de chave da conta anterior nao atravessa.
+        e2e.cancelApproval(true);
         stopConnectState();
         lastKnownLists.clear();
         epgProgrammes = null; epgChannelNames = null; epgPluto.clear();
@@ -232,6 +243,7 @@ class HubFeatures {
     void stopConnectState() {
         msSnapshot = null; msQueueSnapshot = null;
         msSnapshotAt = 0; msPolledOnce = false;
+        msRemoteV3 = false; msRemoteUnreadable = false;
         msLeader = ""; msMyCommandId = "";
         msMySessionUpdatedAt = 0; msFollowerLabel = "";
         msPendingSession = null; msPendingQueueEntry = null;
@@ -506,6 +518,14 @@ class HubFeatures {
     volatile ConnectCore.QueueDoc msQueueSnapshot;
     volatile long msSnapshotAt = 0;
     volatile boolean msPolledOnce = false;
+    // music_now remoto esta em v3 (cifrado, lido ou nao):
+    // enquanto a escrita v3 estiver desligada (padrao na
+    // 3B), nenhuma escrita legivel pode passar por cima
+    // dele. Campo v3 ilegivel (sem DEK/tag quebrada) trava
+    // qualquer escrita do documento, mesmo com a trava
+    // ligada: sobrescrever apagaria sessao/fila alheia.
+    volatile boolean msRemoteV3 = false;
+    volatile boolean msRemoteUnreadable = false;
     String msProfileSeen = "";
     String msMyCommandId = "";
     long msMySessionUpdatedAt = 0;
@@ -759,6 +779,13 @@ class HubFeatures {
             final boolean presenceOnly,
             final ConnectCore.Command command) {
         if (!connectOn()) return;
+        // Documento remoto em v3 e escrita v3 desligada (ou
+        // campo v3 ilegivel): nao rebaixa pra legivel nem
+        // apaga sessao alheia. A musica local segue tocando;
+        // so o Connect espera.
+        if (msRemoteUnreadable) return;
+        if (msRemoteV3 && (!E2eCore.WRITE_V3_ENABLED
+                || !e2e.hasDekStored())) return;
         // Escrita presa (rede morta na fila do pool) nao trava
         // o Connect pra sempre: passado o teto, libera e a
         // conclusao velha nao limpa a escrita nova (seq).
@@ -823,27 +850,79 @@ class HubFeatures {
                     if (msSnapshot == null
                             || now - msSnapshotAt > 1000)
                         fetched = connectFetch(token, path, gen, uid);
-                    // Comando/presenca sobre snapshot velho sem
-                    // leitura nova apagaria a sessao do ativo:
-                    // pula e tenta de novo no proximo ciclo.
+                    // Escrita so sobre leitura fresca: snapshot
+                    // velho ou busca que falhou nao sabe se o
+                    // documento virou v3 no meio do caminho, e
+                    // gravar legivel rebaixaria a nuvem. Pula e
+                    // tenta de novo no proximo ciclo.
+                    int decision = E2eCore.decideMusicWrite(
+                        msRemoteV3, msRemoteUnreadable,
+                        e2e.hasDekStored(),
+                        E2eCore.WRITE_V3_ENABLED);
                     boolean mayWrite = fetched
-                        || (session != null && command == null);
+                        && decision != E2eCore.WR_BLOCKED;
                     if (mayWrite && stillCurrent(gen, uid)) {
                         ConnectCore.NowDoc merged =
                             ConnectCore.mergeNow(msSnapshot, session,
                                 connectMyDevice(now, pushProfile),
                                 command, now);
-                        JSONObject fields = new JSONObject();
-                        fields.put("now", fsString(
-                            ConnectCore.serializeNow(merged)));
-                        String mask = "?updateMask.fieldPaths=now";
+                        String nowText =
+                            ConnectCore.serializeNow(merged);
                         ConnectCore.QueueDoc mergedQueue = null;
+                        String queueText = null;
                         if (queueEntry != null) {
                             mergedQueue = ConnectCore.mergeQueue(
                                 msQueueSnapshot, queueEntry);
-                            fields.put("queue", fsString(
-                                ConnectCore.serializeQueue(
-                                    mergedQueue)));
+                            queueText = ConnectCore
+                                .serializeQueue(mergedQueue);
+                        } else if (decision == E2eCore.WR_V3) {
+                            // Escrita v3 sela a fila conhecida
+                            // junto: queue legivel orfa nao fica
+                            // no documento protegido.
+                            mergedQueue = msQueueSnapshot != null
+                                ? msQueueSnapshot
+                                : new ConnectCore.QueueDoc();
+                            queueText = ConnectCore
+                                .serializeQueue(mergedQueue);
+                        }
+                        if (decision == E2eCore.WR_V3) {
+                            // Aborta antes do PATCH se embrulho
+                            // nao sincronizou, DEK nao abre ou
+                            // envelope estoura o teto: local e
+                            // nuvem ficam como estavam.
+                            if (!e2e.ensureWrapsSyncedForWrite())
+                                throw new Exception("embrulhos");
+                            byte[] dek = e2e.loadDek();
+                            try {
+                                nowText = E2eCore
+                                    .sealMusicForCloud(nowText,
+                                        E2eCore.SCOPE_NOW, uid,
+                                        dek);
+                                if (queueText != null)
+                                    queueText = E2eCore
+                                        .sealMusicForCloud(
+                                            queueText,
+                                            E2eCore.SCOPE_QUEUE,
+                                            uid, dek);
+                            } finally {
+                                BackupCryptoCore.wipe(dek);
+                            }
+                            if (nowText == null
+                                    || (mergedQueue != null
+                                        && queueText == null)
+                                    || nowText.length()
+                                        + (queueText == null ? 0
+                                            : queueText.length())
+                                        > E2eCore
+                                            .MAX_MUSIC_DOC_CHARS)
+                                throw new Exception("envelope");
+                        }
+                        JSONObject fields = new JSONObject();
+                        fields.put("now", fsString(nowText));
+                        String mask = "?updateMask.fieldPaths=now";
+                        if (queueText != null) {
+                            fields.put("queue",
+                                fsString(queueText));
                             mask += "&updateMask.fieldPaths=queue";
                         }
                         JSONObject doc = new JSONObject();
@@ -858,6 +937,9 @@ class HubFeatures {
                                 System.currentTimeMillis();
                             if (mergedQueue != null)
                                 msQueueSnapshot = mergedQueue;
+                            msRemoteV3 =
+                                decision == E2eCore.WR_V3;
+                            msRemoteUnreadable = false;
                         }
                     }
                 }
@@ -908,19 +990,82 @@ class HubFeatures {
                 msSnapshot = new ConnectCore.NowDoc();
                 msQueueSnapshot = new ConnectCore.QueueDoc();
                 msSnapshotAt = System.currentTimeMillis();
+                msRemoteV3 = false;
+                msRemoteUnreadable = false;
                 return true;
             }
             if (r.code != 200) return false;
             JSONObject doc = new JSONObject(r.body);
             String ns = fsFieldString(doc, "now");
             String qs = fsFieldString(doc, "queue");
+            // v3 (leitura; escrita atras da trava): now/queue
+            // podem vir
+            // como envelope cifrado. Abre com a DEK local;
+            // sem DEK ou tag quebrada, falha limpa: snapshot
+            // antigo nao e aplicado como novo, nada e escrito
+            // por cima (msRemoteV3 trava o connectPush) e o
+            // estado aparece em Seguranca da nuvem.
+            boolean nowV3 = E2eCore.isEnvelope(ns);
+            boolean queueV3 = E2eCore.isEnvelope(qs);
+            if (nowV3 || queueV3) {
+                boolean wasV3 = msRemoteV3;
+                msRemoteV3 = true;
+                msRemoteUnreadable = false;
+                byte[] dek = e2e.loadDek();
+                try {
+                    if (nowV3) {
+                        E2eCore.OpenResult open =
+                            E2eCore.openMusic(ns,
+                                E2eCore.SCOPE_NOW, uid, dek);
+                        if (!open.ok()) {
+                            msRemoteUnreadable = true;
+                            e2e.setCloudState(open.status
+                                == E2eCore.ST_NO_DEK
+                                ? "no_dek" : open.status
+                                == E2eCore.ST_UNSUPPORTED
+                                ? "unsupported" : "bad");
+                            if (!wasV3)
+                                toast(E2eCore.messagePt(
+                                    open.status));
+                            return false;
+                        }
+                        ns = open.plain;
+                    }
+                    if (queueV3) {
+                        E2eCore.OpenResult open =
+                            E2eCore.openMusic(qs,
+                                E2eCore.SCOPE_QUEUE, uid, dek);
+                        // Fila ilegivel nao derruba a leitura do
+                        // now, mas trava qualquer escrita do
+                        // documento (msRemoteUnreadable): gravar
+                        // por cima apagaria a fila protegida.
+                        qs = open.ok() ? open.plain : "";
+                        if (!open.ok()) {
+                            msRemoteUnreadable = true;
+                            e2e.setCloudState(open.status
+                                == E2eCore.ST_NO_DEK
+                                ? "no_dek" : "bad");
+                        }
+                    }
+                } finally {
+                    BackupCryptoCore.wipe(dek);
+                }
+            } else {
+                msRemoteV3 = false;
+                msRemoteUnreadable = false;
+            }
             ConnectCore.NowDoc nowDoc = ConnectCore.parseNow(ns);
             msSnapshot = nowDoc;
             msQueueSnapshot = ConnectCore.parseQueue(qs,
                 nowDoc.fromV1 ? nowDoc.v1Profile : "");
             msSnapshotAt = System.currentTimeMillis();
             return true;
-        } catch (Exception e) { return false; }
+        } catch (Exception e) {
+            // Envelope detectado e leitura quebrou no meio:
+            // conservador, escrita travada ate ler de novo.
+            if (msRemoteV3) msRemoteUnreadable = true;
+            return false;
+        }
     }
     void musicPublish(final boolean released) {
         if (!connectOn() || !"music".equals(a.nowKind)
@@ -954,6 +1099,9 @@ class HubFeatures {
     // released=true mantem o resto; quem ja era o ativo continua
     // sendo, e sessao released nao bloqueia o gate de ninguem.
     void musicRelease() {
+        if (msRemoteUnreadable) return;
+        if (msRemoteV3 && (!E2eCore.WRITE_V3_ENABLED
+                || !e2e.hasDekStored())) return;
         if (!connectOn() || !msLeader.equals(musicDeviceId())
                 || !"music".equals(a.nowKind)
                 || a.currentSong() == null) return;
@@ -970,11 +1118,21 @@ class HubFeatures {
                     String path = "users/" + a.enc(uid)
                         + "/state/music_now";
                     long now = System.currentTimeMillis();
+                    boolean fetched = true;
                     if (msSnapshot == null
                             || now - msSnapshotAt
                                 > ConnectCore.SNAPSHOT_STALE_MS)
-                        connectFetch(token, path, gen, uid);
-                    if (!stillCurrent(gen, uid)) return;
+                        fetched = connectFetch(token, path,
+                            gen, uid);
+                    if (!fetched || !stillCurrent(gen, uid))
+                        return;
+                    // Busca pode ter descoberto v3/ilegivel:
+                    // nao rebaixa nem apaga o documento.
+                    int decision = E2eCore.decideMusicWrite(
+                        msRemoteV3, msRemoteUnreadable,
+                        e2e.hasDekStored(),
+                        E2eCore.WRITE_V3_ENABLED);
+                    if (decision == E2eCore.WR_BLOCKED) return;
                     ConnectCore.Device me = connectMyDevice(now);
                     me.isPlaying = false;
                     // Sai de cena na hora: nao aparece online
@@ -982,15 +1140,53 @@ class HubFeatures {
                     me.lastSeen = now - ConnectCore.ONLINE_MS - 1000;
                     ConnectCore.NowDoc merged = ConnectCore.mergeNow(
                         msSnapshot, session, me, now);
+                    String nowText =
+                        ConnectCore.serializeNow(merged);
+                    String queueText = null;
+                    if (decision == E2eCore.WR_V3) {
+                        if (!e2e.ensureWrapsSyncedForWrite())
+                            return;
+                        ConnectCore.QueueDoc queueDoc =
+                            msQueueSnapshot != null
+                                ? msQueueSnapshot
+                                : new ConnectCore.QueueDoc();
+                        queueText = ConnectCore
+                            .serializeQueue(queueDoc);
+                        byte[] dek = e2e.loadDek();
+                        try {
+                            nowText = E2eCore.sealMusicForCloud(
+                                nowText, E2eCore.SCOPE_NOW, uid,
+                                dek);
+                            queueText = E2eCore
+                                .sealMusicForCloud(queueText,
+                                    E2eCore.SCOPE_QUEUE, uid,
+                                    dek);
+                        } finally {
+                            BackupCryptoCore.wipe(dek);
+                        }
+                        if (nowText == null || queueText == null
+                                || nowText.length()
+                                    + queueText.length()
+                                    > E2eCore.MAX_MUSIC_DOC_CHARS)
+                            return;
+                    }
                     JSONObject fields = new JSONObject();
-                    fields.put("now", fsString(
-                        ConnectCore.serializeNow(merged)));
+                    fields.put("now", fsString(nowText));
+                    String mask = "?updateMask.fieldPaths=now";
+                    if (queueText != null) {
+                        fields.put("queue", fsString(queueText));
+                        mask += "&updateMask.fieldPaths=queue";
+                    }
                     JSONObject doc = new JSONObject();
                     doc.put("fields", fields);
-                    http(firestoreDocUrl(path)
-                        + "?updateMask.fieldPaths=now", "PATCH",
-                        doc.toString(), "application/json",
-                        bearer(token));
+                    Resp r = http(firestoreDocUrl(path) + mask,
+                        "PATCH", doc.toString(),
+                        "application/json", bearer(token));
+                    if (r.code == 200 && stillCurrent(gen, uid)) {
+                        msRemoteV3 =
+                            decision == E2eCore.WR_V3;
+                        msRemoteUnreadable = false;
+                    }
                 } catch (Exception ignored) {}
             }});
             t.start(); t.join(900);
@@ -1040,6 +1236,9 @@ class HubFeatures {
     // Quem era o ativo libera a sessao do perfil antigo antes
     // de sair, sem bloquear a tela.
     public void onProfileSwitching() {
+        // Aprovacao de chave aberta nao atravessa troca de
+        // perfil (perfil infantil exige PIN pra mexer na chave).
+        e2e.cancelApproval(true);
         ConnectCore.Session release = null;
         try {
             if (connectOn() && msLeader.equals(musicDeviceId())
@@ -2875,6 +3074,10 @@ class HubFeatures {
             // aparelho e desta identidade, nunca sincronizam
             // nem entram em backup.
             || k.startsWith("kids_pin_") || k.startsWith("diag_")
+            // Chave da conta e embrulhos (e2e_*): so neste
+            // aparelho e nesta identidade, nunca sobem no
+            // pacote nem entram em backup.
+            || k.startsWith("e2e_")
             || k.startsWith("proxy_") || k.startsWith("upd_")
             || k.startsWith("goodsrc_") || k.startsWith("addons_defaults_")
             || k.startsWith("skip_cache_") || k.startsWith("catcache_")
@@ -5842,7 +6045,10 @@ class HubFeatures {
                     body.toString(), "application/json", null);
                 if (r.code == 200)
                     loginInfo("Enviamos um e-mail para você "
-                        + "trocar a senha.");
+                        + "trocar a senha. Trocar a senha não "
+                        + "apaga suas coisas deste aparelho nem "
+                        + "abre a nuvem protegida: guarde seu "
+                        + "código de recuperação.");
                 else {
                     android.util.Log.w("LilHub", "reset senha: "
                         + firebaseErrorCode(r));
@@ -6391,6 +6597,59 @@ class HubFeatures {
             }
         }});
     }
+    /** Desfaz escrita parcial de pacote: regrava os chunks e
+     *  o meta antigos lidos no inicio do sync. Melhor esforco
+     *  (rede pode estar fora); nunca apaga documento e nunca
+     *  toca no local. Roda mesmo se a conta trocou no meio:
+     *  so restaura a nuvem da conta capturada. */
+    boolean rollbackPackage(String token, String base,
+            String oldGeneration, String oldJoined,
+            long oldChunks, long oldAt, long oldVersion) {
+        try {
+            if (oldGeneration == null || oldGeneration.isEmpty()
+                    || oldJoined == null) return false;
+            int count = (int) Math.max(1, oldChunks);
+            for (int i = 0; i < count; i++) {
+                int from = i * E2eCore.CHUNK_CHARS;
+                if (from > oldJoined.length()) break;
+                int to = Math.min(oldJoined.length(),
+                    from + E2eCore.CHUNK_CHARS);
+                JSONObject fields = new JSONObject();
+                fields.put("generation", fsString(oldGeneration));
+                fields.put("index", fsInt(i));
+                fields.put("data", fsString(
+                    oldJoined.substring(from, to)));
+                JSONObject doc = new JSONObject();
+                doc.put("fields", fields);
+                Resp pr = http(firestoreDocUrl(
+                    base + "/chunks/" + i)
+                    + "?updateMask.fieldPaths=generation"
+                    + "&updateMask.fieldPaths=index"
+                    + "&updateMask.fieldPaths=data",
+                    "PATCH", doc.toString(),
+                    "application/json", bearer(token));
+                if (pr.code != 200) return false;
+            }
+            JSONObject metaFields = new JSONObject();
+            metaFields.put("generation", fsString(oldGeneration));
+            metaFields.put("chunks", fsInt(oldChunks));
+            metaFields.put("updatedAt", fsInt(oldAt));
+            metaFields.put("version", fsInt(
+                oldVersion >= 1 ? oldVersion : 2));
+            JSONObject metaDoc = new JSONObject();
+            metaDoc.put("fields", metaFields);
+            Resp mr = http(firestoreDocUrl(base + "/state/lilhub")
+                + "?updateMask.fieldPaths=generation"
+                + "&updateMask.fieldPaths=chunks"
+                + "&updateMask.fieldPaths=updatedAt"
+                + "&updateMask.fieldPaths=version",
+                "PATCH", metaDoc.toString(),
+                "application/json", bearer(token));
+            return mr.code == 200;
+        } catch (Exception e) {
+            return false;
+        }
+    }
     boolean firebaseSyncBody(final boolean announce,
             final boolean localWins, final long gen,
             final String uid) {
@@ -6417,14 +6676,35 @@ class HubFeatures {
                 JSONObject local = exportAccountData();
                 JSONObject remoteData = null;
                 long remoteAt = 0;
+                // v3 (leitura; escrita atras da trava): pacote
+                // cifrado abre com a DEK local. Sem DEK, tag
+                // quebrada ou versao futura = falha limpa
+                // (remoteBlocked): nada aplicado, nada gravado
+                // por cima e o reparo de generation abaixo NAO
+                // sobe merge legivel sobre a nuvem protegida.
+                boolean remoteV3 = false;
+                boolean remoteEnvelope = false;
+                boolean remoteExists = false;
+                boolean remoteDirect = false;
+                String remoteGeneration = "";
+                String remoteJoined = null;
+                long remoteChunks = 0;
+                int remoteBlocked = 0;
+                long remoteVersion = 0;
                 // Reparo de generation: outro aparelho escrevendo
                 // no meio gera mismatch de chunk; tenta de novo e,
                 // se persistir, repara subindo o merge local (nova
                 // generation inteira) em vez de falhar sempre.
+                // So vale pra pacote legivel v1/v2.
                 for (int attempt = 0; attempt < 3; attempt++) {
                     Resp metaResp = http(firestoreDocUrl(base + "/state/lilhub"),
                         "GET", null, null, bearer(token));
-                    if (metaResp.code == 404) { remoteData = null; break; }
+                    if (metaResp.code == 404) {
+                        remoteData = null;
+                        remoteExists = false;
+                        e2e.setCloudState("");
+                        break;
+                    }
                     if (metaResp.code != 200) {
                         if (announce) toast("Não consegui atualizar agora. Tente de novo.");
                         return false;
@@ -6432,13 +6712,28 @@ class HubFeatures {
                     try {
                         JSONObject meta = new JSONObject(metaResp.body);
                         remoteAt = fsFieldInt(meta, "updatedAt");
+                        remoteVersion = fsFieldInt(meta, "version");
+                        if (E2eCore.classifyMetaVersion(remoteVersion)
+                                == E2eCore.ST_UNSUPPORTED) {
+                            remoteBlocked = E2eCore.ST_UNSUPPORTED;
+                            break;
+                        }
+                        String generation = fsFieldString(meta, "generation");
                         String direct = fsFieldString(meta, "dataJson");
-                        if (!direct.isEmpty()) {
-                            remoteData = new JSONObject(direct);
+                        String joined = null;
+                        remoteExists = true;
+                        remoteGeneration = generation;
+                        remoteChunks = fsFieldInt(meta, "chunks");
+                        remoteDirect = !direct.isEmpty();
+                        if (remoteDirect) {
+                            joined = direct;
                         } else {
-                            String generation = fsFieldString(meta, "generation");
-                            long chunks = fsFieldInt(meta, "chunks");
-                            if (chunks < 0 || chunks > 50) throw new Exception("chunks");
+                            long chunks = remoteChunks;
+                            if (chunks < 0
+                                    || chunks > E2eCore.MAX_CHUNKS)
+                                throw new Exception("chunks");
+                            if (chunks > 0 && generation.isEmpty())
+                                throw new Exception("generation");
                             StringBuilder sb = new StringBuilder();
                             for (int i = 0; i < chunks; i++) {
                                 Resp cr = http(firestoreDocUrl(base + "/chunks/" + i),
@@ -6447,23 +6742,81 @@ class HubFeatures {
                                 JSONObject chunk = new JSONObject(cr.body);
                                 if (!generation.equals(fsFieldString(chunk, "generation")))
                                     throw new Exception("generation");
-                                sb.append(fsFieldString(chunk, "data"));
-                                if (sb.length() > 24 * 1024 * 1024)
+                                if (fsFieldInt(chunk, "index") != i)
+                                    throw new Exception("index");
+                                String part = fsFieldString(chunk, "data");
+                                if (part.length() > E2eCore.CHUNK_CHARS)
+                                    throw new Exception("chunk grande");
+                                if (i == 0 && E2eCore.isEnvelope(part))
+                                    remoteEnvelope = true;
+                                sb.append(part);
+                                if (sb.length() > E2eCore.MAX_PACKAGE_ENVELOPE_CHARS)
                                     throw new Exception("grande demais");
                             }
-                            if (sb.length() > 0) remoteData = new JSONObject(sb.toString());
+                            joined = sb.toString();
+                        }
+                        remoteJoined = joined;
+                        remoteEnvelope = remoteEnvelope
+                            || E2eCore.isEnvelope(joined);
+                        if (remoteVersion == E2eCore.VERSION
+                                || E2eCore.isEnvelope(joined)) {
+                            // Envelope manda: meta rebaixado pra
+                            // v2 nao transforma cifrado em legivel.
+                            remoteV3 = true;
+                            byte[] dek = e2e.loadDek();
+                            E2eCore.OpenResult open;
+                            try {
+                                open = E2eCore.openPackage(joined,
+                                    uid, generation, dek);
+                            } finally {
+                                BackupCryptoCore.wipe(dek);
+                            }
+                            if (!open.ok()) {
+                                remoteBlocked = open.status;
+                                break;
+                            }
+                            remoteData = new JSONObject(open.plain);
+                            e2e.setCloudState("v3_read");
+                        } else {
+                            if (joined != null && !joined.isEmpty())
+                                remoteData = new JSONObject(joined);
+                            e2e.setCloudState("");
                         }
                         break;
                     } catch (Exception e) {
                         remoteData = null;
                         android.util.Log.i("LilHub", "sync leitura tentativa "
                             + (attempt + 1) + " falhou: " + e.getMessage());
+                        if (remoteVersion == E2eCore.VERSION
+                                || remoteEnvelope) {
+                            // Chunk/generation quebrado em v3
+                            // (inclusive envelope sob meta
+                            // rebaixado) nao vira reparo
+                            // legivel: falha limpa, nuvem e
+                            // local intactos.
+                            remoteBlocked = E2eCore.ST_BAD;
+                            break;
+                        }
                         if (attempt < 2) Thread.sleep(700L * (attempt + 1));
                         else android.util.Log.i("LilHub",
                             "sync reparando generation com merge local");
                     }
                 }
                 if (!stillCurrent(gen, uid)) return false;
+                if (remoteBlocked != 0) {
+                    String state = remoteBlocked
+                            == E2eCore.ST_NO_DEK ? "no_dek"
+                        : remoteBlocked
+                            == E2eCore.ST_UNSUPPORTED
+                            ? "unsupported" : "bad";
+                    boolean changed = !state.equals(
+                        e2e.cloudState());
+                    e2e.setCloudState(state);
+                    if (announce || changed)
+                        toast(E2eCore.messagePt(remoteBlocked));
+                    refreshSettings();
+                    return false;
+                }
                 final JSONObject merged = remoteData == null ? local
                     : mergeData(local, remoteData,
                         !localWins && remoteAt > localAt);
@@ -6475,52 +6828,192 @@ class HubFeatures {
                         JSONObject nowLocal = exportAccountData();
                         applyData(mergeData(nowLocal, merged, false), false);
                     }});
+                // Decisao de escrita sem rebaixamento: nuvem
+                // v3/envelope so aceita v3 com trava ligada e
+                // DEK; trava desligada (padrao) leu/mesclou
+                // local e nao envia nada de volta. Nuvem
+                // legivel segue v2 com a trava desligada e
+                // sobe v3 quando ela ligar e houver DEK com
+                // embrulhos sincronizados.
+                boolean hasDek = e2e.hasDekStored();
+                Boolean cloudKeys = null;
+                if (E2eCore.WRITE_V3_ENABLED && !hasDek
+                        && !remoteV3)
+                    cloudKeys = e2e.cloudKeysExist();
+                int decision = E2eCore.decidePackageWrite(
+                    remoteVersion, remoteEnvelope, hasDek,
+                    E2eCore.WRITE_V3_ENABLED,
+                    cloudKeys == null
+                        || cloudKeys.booleanValue());
+                if (decision == E2eCore.WR_BLOCKED) {
+                    if (announce) toast(remoteV3
+                        ? E2eCore.messagePt(
+                            E2eCore.ST_WRITE_BLOCKED)
+                        : "Não consegui enviar protegido "
+                            + "agora. Nada foi apagado nem "
+                            + "enviado por cima.");
+                    refreshSettings();
+                    return false;
+                }
                 String json = merged.toString();
-                int chunkSize = 400000;
-                int chunks = Math.max(1, (json.length() + chunkSize - 1) / chunkSize);
-                if (chunks > 50) { toast("Você tem muita coisa guardada. Não consegui atualizar tudo."); return false; }
-                String generation = Long.toHexString(System.currentTimeMillis())
-                    + Long.toHexString(new SecureRandom().nextLong());
+                String generation = Long.toHexString(
+                        System.currentTimeMillis())
+                    + Long.toHexString(
+                        new SecureRandom().nextLong());
+                String payload = json;
+                int writeVersion = 2;
+                if (decision == E2eCore.WR_V3) {
+                    // Prepara e confere o envelope ANTES de
+                    // tocar a nuvem: embrulho sincronizado,
+                    // AES-256-GCM IV 12, AAD formato/versao/
+                    // tipo/conta/generation/keyId, teto de
+                    // chunks e roundtrip local. Falhou, aborta
+                    // sem gravar nada e sem apagar a nuvem.
+                    if (!e2e.ensureWrapsSyncedForWrite()) {
+                        if (announce) toast("Embrulhos da chave "
+                            + "ainda não sincronizados. Nada "
+                            + "foi enviado.");
+                        refreshSettings();
+                        return false;
+                    }
+                    byte[] dek = e2e.loadDek();
+                    try {
+                        payload = E2eCore.sealPackageForCloud(
+                            json, uid, generation, dek);
+                        if (payload != null) {
+                            E2eCore.OpenResult check = E2eCore
+                                .openPackage(payload, uid,
+                                    generation, dek);
+                            if (!check.ok()
+                                    || !json.equals(check.plain))
+                                payload = null;
+                        }
+                    } finally {
+                        BackupCryptoCore.wipe(dek);
+                    }
+                    if (payload == null) {
+                        if (announce) toast("Não consegui "
+                            + "proteger suas coisas para "
+                            + "enviar. Nada foi enviado nem "
+                            + "apagado.");
+                        refreshSettings();
+                        return false;
+                    }
+                    writeVersion = E2eCore.VERSION;
+                }
+                int chunkSize = E2eCore.CHUNK_CHARS;
+                int chunks = Math.max(1,
+                    (payload.length() + chunkSize - 1)
+                        / chunkSize);
+                int chunkLimit = decision == E2eCore.WR_V3
+                    ? E2eCore.MAX_CHUNKS
+                    : E2eCore.MAX_PLAIN_CHUNKS;
+                if (chunks > chunkLimit) {
+                    toast("Você tem muita coisa guardada. "
+                        + "Não consegui atualizar tudo.");
+                    return false;
+                }
+                // Re-le o meta antes de sobrescrever chunk:
+                // outro aparelho gravou (ou cifrou) no meio,
+                // aborta e a proxima rodada mescla de novo.
+                Resp checkResp = http(firestoreDocUrl(
+                    base + "/state/lilhub"), "GET", null, null,
+                    bearer(token));
+                boolean metaSame = remoteExists
+                    ? checkResp.code == 200
+                        && remoteGeneration.equals(
+                            fsFieldString(new JSONObject(
+                                checkResp.body), "generation"))
+                        && remoteVersion == fsFieldInt(
+                            new JSONObject(checkResp.body),
+                            "version")
+                        && remoteAt == fsFieldInt(
+                            new JSONObject(checkResp.body),
+                            "updatedAt")
+                    : checkResp.code == 404;
+                if (!metaSame || !stillCurrent(gen, uid)) {
+                    if (announce) toast("Suas coisas mudaram "
+                        + "em outro aparelho. Tente de novo.");
+                    refreshSettings();
+                    return false;
+                }
+                int written = 0;
                 for (int i = 0; i < chunks; i++) {
-                    if (!stillCurrent(gen, uid)) return false;
+                    if (!stillCurrent(gen, uid)) {
+                        if (written > 0 && remoteExists
+                                && !remoteDirect)
+                            rollbackPackage(token, base,
+                                remoteGeneration, remoteJoined,
+                                remoteChunks, remoteAt,
+                                remoteVersion);
+                        return false;
+                    }
                     int from = i * chunkSize;
-                    int to = Math.min(json.length(), from + chunkSize);
+                    int to = Math.min(payload.length(),
+                        from + chunkSize);
                     JSONObject fields = new JSONObject();
                     fields.put("generation", fsString(generation));
                     fields.put("index", fsInt(i));
-                    fields.put("data", fsString(json.substring(from, to)));
-                    JSONObject doc = new JSONObject(); doc.put("fields", fields);
-                    Resp pr = http(firestoreDocUrl(base + "/chunks/" + i)
+                    fields.put("data", fsString(
+                        payload.substring(from, to)));
+                    JSONObject doc = new JSONObject();
+                    doc.put("fields", fields);
+                    Resp pr = http(firestoreDocUrl(
+                        base + "/chunks/" + i)
                         + "?updateMask.fieldPaths=generation"
-                        + "&updateMask.fieldPaths=index&updateMask.fieldPaths=data",
-                        "PATCH", doc.toString(), "application/json", bearer(token));
+                        + "&updateMask.fieldPaths=index"
+                        + "&updateMask.fieldPaths=data",
+                        "PATCH", doc.toString(),
+                        "application/json", bearer(token));
                     if (pr.code != 200) {
-                        toast("Não consegui guardar tudo agora. Tente de novo.");
+                        // Meta antigo continua apontando pra
+                        // geracao antiga: restaura os chunks
+                        // dela em vez de deixar a nuvem quebrada.
+                        if (written > 0 && remoteExists
+                                && !remoteDirect)
+                            rollbackPackage(token, base,
+                                remoteGeneration, remoteJoined,
+                                remoteChunks, remoteAt,
+                                remoteVersion);
+                        toast("Não consegui guardar tudo "
+                            + "agora. Tente de novo.");
                         return false;
                     }
+                    written++;
                 }
                 long now = System.currentTimeMillis();
                 JSONObject metaFields = new JSONObject();
                 metaFields.put("generation", fsString(generation));
                 metaFields.put("chunks", fsInt(chunks));
                 metaFields.put("updatedAt", fsInt(now));
-                metaFields.put("version", fsInt(2));
-                JSONObject metaDoc = new JSONObject(); metaDoc.put("fields", metaFields);
+                metaFields.put("version", fsInt(writeVersion));
+                JSONObject metaDoc = new JSONObject();
+                metaDoc.put("fields", metaFields);
                 Resp mr = http(firestoreDocUrl(base + "/state/lilhub")
                     + "?updateMask.fieldPaths=generation&updateMask.fieldPaths=chunks"
                     + "&updateMask.fieldPaths=updatedAt&updateMask.fieldPaths=version",
                     "PATCH", metaDoc.toString(), "application/json", bearer(token));
                 if (mr.code == 200) {
                     success = true;
+                    e2e.setCloudState(
+                        decision == E2eCore.WR_V3
+                            ? "v3_read" : "");
                     if (stillCurrent(gen, uid)) {
                         a.prefs.edit().putLong("fb_sync_updated_at", now).apply();
                         if (a.prefs.getLong("fb_data_changed_at", 0) > syncStartAt
                                 && a.prefs.getBoolean("fb_sync_auto", true))
                             syncPendingAt = System.currentTimeMillis() + 3000;
                     }
-          if (announce) toast("Tudo atualizado");
-                } else if (announce) {
-                    toast("Não consegui concluir agora. Tente de novo.");
+                    if (announce) toast("Tudo atualizado");
+                } else {
+                    if (remoteExists && !remoteDirect)
+                        rollbackPackage(token, base,
+                            remoteGeneration, remoteJoined,
+                            remoteChunks, remoteAt,
+                            remoteVersion);
+                    if (announce) {
+                        toast("Não consegui concluir agora. Tente de novo.");
+                    }
                 }
             } catch (Exception e) {
                 if (announce) toast("Não consegui atualizar. Confira a internet e tente de novo.");
@@ -6612,8 +7105,9 @@ class HubFeatures {
         } catch (Exception ignored) {}
         return "";
     }
-    // Servidor local SO durante o login por QR: duas rotas
-    // (/qr-login e /health). As rotas legadas /sync e /remote
+    // Servidor local SO durante o login por QR e a aprovacao
+    // de chave: tres rotas (/qr-login, /e2e-approve e
+    // /health). As rotas legadas /sync e /remote
     // foram removidas -- pareamento/sync local nao tem mais
     // interface e nao fica escutando na rede. Executor
     // limitado, teto de header/corpo e bind no IP da rede
@@ -6718,6 +7212,31 @@ class HubFeatures {
                     String body = got == len
                         ? new String(buf, "UTF-8") : "";
                     if (!body.isEmpty() && handleQrLogin(body))
+                        out = "{\"ok\":true}";
+                    else {
+                        status = 401;
+                        out = "{\"error\":\"codigo vencido\"}";
+                    }
+                }
+            } else if (route.equals("/e2e-approve")
+                    && method.equals("POST")) {
+                // DEK embrulhada da aprovacao (uso unico,
+                // validade curta; E2eHub confere sessao/conta).
+                if (len <= 0 || len > 16384) {
+                    status = 413;
+                    out = "{\"error\":\"corpo grande demais\"}";
+                } else {
+                    byte[] buf = new byte[len];
+                    int got = 0;
+                    while (got < len) {
+                        int n = raw.read(buf, got, len - got);
+                        if (n < 0) break;
+                        got += n;
+                    }
+                    String body = got == len
+                        ? new String(buf, "UTF-8") : "";
+                    if (!body.isEmpty()
+                            && e2e.handleApprovalBody(body))
                         out = "{\"ok\":true}";
                     else {
                         status = 401;
@@ -6929,6 +7448,16 @@ class HubFeatures {
             final Uri fUri = uri;
             a.ui.postDelayed(new Runnable() { public void run() {
                 showQrApproveModal(fUri);
+            }}, 350);
+            return;
+        }
+        if ("e2e".equals(uri.getHost())) {
+            // Aprovacao de chave: escaneou o QR do aparelho
+            // que pede a DEK. E2eHub confere conta, validade,
+            // codigo curto e PIN infantil antes de enviar.
+            final Uri fUri = uri;
+            a.ui.postDelayed(new Runnable() { public void run() {
+                e2e.showApproveModal(fUri);
             }}, 350);
             return;
         }
@@ -7530,10 +8059,8 @@ class HubFeatures {
         final java.util.List<MainActivity.CineSource> list = new ArrayList<>();
         java.util.Set<String> seen = new java.util.HashSet<>();
         for (MainActivity.CineSource c : candidates) {
-            String low = nz(c.url).toLowerCase(Locale.ROOT);
             if (!NetGuard.isHttpUrl(c.url)
-                    || low.contains(".m3u8")
-                    || low.contains("/m3u8/") || low.contains("master.txt"))
+                    || CineSourceCore.isHlsUrl(c.url))
                 continue;
             if (seen.add(c.url)) list.add(c);
             if (list.size() >= 12) break;
@@ -8844,6 +9371,7 @@ class HubFeatures {
             a.addSettingsRow(page, a.toggleRow("set_music_live",
                 "Música sincronizada entre aparelhos", "sync_music_live",
                 "Mesma música e mesmo minuto no celular, projetor e PC, em tempo real.", true));
+            e2e.addSettingsRows(page);
             a.addSettingsRow(page, action("set_fb_logout", "Sair da conta",
                 "Sair", "Guarda tudo na conta e tira deste aparelho. "
                     + "Ao entrar de novo, volta tudo.",
@@ -8906,6 +9434,7 @@ class HubFeatures {
         a.addSettingsRow(page, action("set_backup_import", "Importar backup",
             "Importar", "Aceita backup cifrado (pede a senha) e backup antigo. Substitui os dados pelos do arquivo (conta/pareamento ficam).",
             new View.OnClickListener() { public void onClick(View v) { importBackup(); } }));
+        e2e.addSettingsRows(page);
         a.settingsSection(page, "Músicas baixadas");
         JSONArray songs = a.musicDownloadIndex();
         if (songs.length() == 0) {

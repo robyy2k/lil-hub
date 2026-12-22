@@ -5700,6 +5700,10 @@ public class MainActivity extends Activity {
             if (overlayKind.equals("settingsMenu")) {
                 closeSettingsMenu(); return;
             }
+            // Voltar na aprovacao de chave cancela a sessao
+            // (uso unico nao fica aberto atras da tela).
+            if (overlayKind.equals("e2eQr") && hub != null)
+                hub.e2e.cancelApproval(true);
             if (overlayKind.equals("queue") && expandedOpen
                     && currentSong() != null) {
                 showExpanded();
@@ -11477,7 +11481,9 @@ public class MainActivity extends Activity {
                 || t.contains("epg") || t.contains("grade")) return "tv";
         if (t.contains("addon") || t.contains("puzzle")) return "puzzle";
         if (t.contains("resolver") || t.contains("token")
-                || t.contains("chave") || t.contains("key")) return "key";
+                || t.contains("chave") || t.contains("key")
+                || t.contains("e2e") || t.contains("segurança")
+                || t.contains("recuperação")) return "key";
         if (t.contains("backup") || t.contains("export")
                 || t.contains("import")) return "save";
         if (t.contains("history") || t.contains("histórico")) return "history";
@@ -12836,6 +12842,18 @@ public class MainActivity extends Activity {
                 "Fileiras e fontes gratuitas integradas, dublado PT "
                 + "(com anúncios do serviço), sem conta. "
                 + "Os canais ficam em Ajustes > TV ao vivo.", true));
+            addSettingsRow(cineCatalog, toggleRow("set_commons",
+                "Acervo livre (Wikimedia Commons)", "set_commons",
+                "Reserva legal sem link pessoal: clássico em domínio "
+                + "público e obra com licença livre, áudio original, "
+                + "só filme e só quando o título casa. Não é catálogo "
+                + "comercial e não entra no perfil infantil.", true));
+            addSettingsRow(cineCatalog, toggleRow("set_archive",
+                "Archive.org nas fontes", "set_archive",
+                "Clássicos do Archive.org na busca de fontes e na "
+                + "fileira de clássicos grátis, sem conta. Dublado só "
+                + "quando o metadado ou o rótulo diz português; não "
+                + "entra no perfil infantil.", true));
             settingsFlatRows = false;
             LinearLayout cineOffline = settingsGroupCard(page,
                 "download", "Offline e Downloads");
@@ -12862,9 +12880,10 @@ public class MainActivity extends Activity {
                 "Chave criada no painel do Jellyfin", null));
             settingsSection(page, "Outras fontes");
             addSettingsRow(page, settingsInfo("Sem addons",
-                "Pluto TV (acima) e Archive.org entram sozinhos na busca de fontes. "
-                + "Abaixo: seu Plex, sua lista VOD e sua biblioteca do Real-Debrid "
-                + "também viram fontes."));
+                "Pluto TV, Archive.org e o acervo livre do Wikimedia Commons "
+                + "entram sozinhos na busca de fontes (liga/desliga em "
+                + "Ajustes > Lil Cine). Abaixo: seu Plex, sua lista VOD e "
+                + "sua biblioteca do Real-Debrid também viram fontes."));
             addSettingsRow(page, settingsRow("Plex (URL do servidor)", "plex_url", false,
                 "Ex.: http://100.x.x.x:32400 (vazio desativa)", null));
             addSettingsRow(page, settingsRow("Plex (token)", "plex_token", true,
@@ -15457,15 +15476,15 @@ public class MainActivity extends Activity {
         androidx.media3.datasource.DataSource.Factory f =
             cachedFactory(new DefaultDataSource.Factory(this, http),
                 musicKey ? musicCache() : mediaCache());
-        String lowUrl = url.toLowerCase(Locale.ROOT);
         MediaItem.Builder mib = new MediaItem.Builder()
             .setUri(android.net.Uri.parse(url));
         if (cacheKey != null && !cacheKey.isEmpty())
             mib.setCustomCacheKey(cacheKey);
         MediaItem item = mib.build();
         MediaSource ms;
-        if (lowUrl.contains(".m3u8") || lowUrl.contains("/m3u8/")
-                || lowUrl.contains("master.txt") || lowUrl.contains("playlist"))
+        // HLS x arquivo pelo caminho (CineSourceCore): MP4 com
+        // "playlist" no caminho/query nao vira HLS.
+        if (CineSourceCore.isHlsUrl(url))
             ms = new HlsMediaSource.Factory(f).createMediaSource(item);
         else
             ms = new ProgressiveMediaSource.Factory(f)
@@ -29933,7 +29952,10 @@ public class MainActivity extends Activity {
                 plutoChannelsBase = "https://service-channels.clusters.pluto.tv";
             long refresh = boot.optLong("refreshInSec", 28800);
             if (refresh <= 0 || refresh > 28800) refresh = 28800;
-            plutoExpiry = System.currentTimeMillis() + refresh * 1000;
+            // Sem token nao marca sessao valida: a proxima
+            // chamada refaz o boot em vez de reusar vazio.
+            plutoExpiry = plutoToken.isEmpty() ? 0
+                : System.currentTimeMillis() + refresh * 1000;
             JSONObject sess = boot.optJSONObject("session");
             android.util.Log.i("LilHub", "pluto sessao pais="
                 + (sess == null ? "?" : sess.optString("countryCode"))
@@ -29967,6 +29989,8 @@ public class MainActivity extends Activity {
     // vai verbatim do boot (ja query-encoded, nao passar por enc()).
     String plutoStitchUrl(String kind, String id) throws Exception {
         plutoSession();
+        if (plutoStitcher.isEmpty())
+            throw new Exception("pluto sem stitcher");
         String q = (plutoStitcherParams.isEmpty() ? ""
                 : plutoStitcherParams + "&")
             + "jwt=" + enc(plutoToken)
@@ -31127,9 +31151,26 @@ public class MainActivity extends Activity {
     final java.util.Set<String> cinePrefetching =
         java.util.Collections.newSetFromMap(
             new java.util.concurrent.ConcurrentHashMap<String, Boolean>());
+    // Acervo livre (Wikimedia Commons) e Archive.org nas
+    // fontes: ligaveis em Ajustes > Lil Cine, ligados por
+    // padrao (mesmo padrao do PC). Fora do perfil infantil:
+    // arquivo sem classificacao etaria confiavel nao entra.
+    boolean commonsOn() {
+        return prefs == null || prefs.getBoolean("set_commons", true);
+    }
+    boolean archiveOn() {
+        return prefs == null || prefs.getBoolean("set_archive", true);
+    }
+    // Segmento das chaves de cache: ligar/desligar (ou entrar
+    // no infantil) nao serve lista velha com a fonte dentro.
+    String cineFreeCacheSeg() {
+        return (commonsOn() && !kidsActive() ? "|commons" : "")
+            + (archiveOn() && !kidsActive() ? "|archive" : "");
+    }
     String cineCacheKey(Item it, int season, int episode, boolean leg) {
         return nz(it == null ? "" : it.kind2) + "|" + nz(it == null ? "" : it.id)
-            + "|" + season + "|" + episode + "|" + (leg ? "leg" : "dub");
+            + "|" + season + "|" + episode + "|" + (leg ? "leg" : "dub")
+            + cineFreeCacheSeg();
     }
     List<CineSource> cineCacheGet(Item it, int season, int episode, boolean leg) {
         String k = cineCacheKey(it, season, episode, leg);
@@ -31333,7 +31374,8 @@ public class MainActivity extends Activity {
         Executors.newCachedThreadPool();
     String cineAvailKey(Item it, int season, int episode) {
         return nz(it == null ? "" : it.kind2) + "|"
-            + nz(it == null ? "" : it.id) + "|" + season + "|" + episode;
+            + nz(it == null ? "" : it.id) + "|" + season + "|" + episode
+            + cineFreeCacheSeg();
     }
     CineAvail cineAvailCached(Item it, int season, int episode) {
         if (it == null) return null;
@@ -31508,7 +31550,7 @@ public class MainActivity extends Activity {
         final List<JamAddon> addons = cineAddons();
         final List<CineSource> all = Collections.synchronizedList(
             new ArrayList<CineSource>());
-        final int total = addons.size() + 6;
+        final int total = addons.size() + 7;
         final int[] remaining = {total};
         final int[] addonErrors = {0};
         final boolean[] finished = {false};
@@ -31599,6 +31641,7 @@ public class MainActivity extends Activity {
             });
         }
         cineExtraArchive(it, season, episode, all, oneDone);
+        cineExtraCommons(it, season, episode, all, oneDone);
         cineExtraRd(it, season, episode, all, oneDone);
         cineExtraJellyfin(it, season, episode, all, oneDone);
         cineExtraPlex(it, season, episode, all, oneDone);
@@ -31608,37 +31651,31 @@ public class MainActivity extends Activity {
     // Mesmo filtro do Assistir: dublado = addon so de dublados ou
     // rotulo PT-BR, espanhol fora. Legendado = o resto sem espanhol.
     boolean cineLabelLegendado(CineSource x) {
-        String low = (x.name + " " + x.title).toLowerCase(Locale.ROOT);
-        return low.contains("legendado") && !low.contains("dublado");
+        return CineSourceCore.isLegendadoLabel(x.name + " " + x.title);
     }
     List<CineSource> cineDubList(List<CineSource> raw) {
         List<CineSource> out = new ArrayList<>();
-        for (CineSource x : raw) {
-            if (!x.dubbedOnly || cineLabelLegendado(x)) continue;
-            if (cineLabelSpanish((x.name + " " + x.title)
-                    .toLowerCase(Locale.ROOT))) continue;
-            out.add(x);
-        }
-        for (CineSource x : raw) {
-            if (x.dubbedOnly || !x.dubbed || cineLabelLegendado(x))
-                continue;
-            if (cineLabelSpanish((x.name + " " + x.title)
-                    .toLowerCase(Locale.ROOT))) continue;
-            out.add(x);
-        }
+        for (int tier = 0; tier <= 1; tier++)
+            for (CineSource x : raw)
+                if (CineSourceCore.dubTier(x.dubbedOnly, x.dubbed,
+                        x.name + " " + x.title) == tier)
+                    out.add(x);
         return out;
     }
     List<CineSource> cineLegList(List<CineSource> raw) {
         List<CineSource> out = new ArrayList<>();
-        for (CineSource x : raw) {
-            if ((x.dubbedOnly || x.dubbed)
-                    && !cineLabelLegendado(x)) continue;
-            if (cineLabelSpanish((x.name + " " + x.title)
-                    .toLowerCase(Locale.ROOT))) continue;
-            out.add(x);
-        }
+        for (CineSource x : raw)
+            if (CineSourceCore.legEligible(x.dubbedOnly, x.dubbed,
+                    x.name + " " + x.title, false))
+                out.add(x);
+        // Fallback sem fonte legendada primaria: entra o resto
+        // fora dos so-dublados, mas espanhol nunca vira
+        // legendado por falta de opcao.
         if (out.isEmpty())
-            for (CineSource x : raw) if (!x.dubbedOnly) out.add(x);
+            for (CineSource x : raw)
+                if (CineSourceCore.legEligible(x.dubbedOnly,
+                        x.dubbed, x.name + " " + x.title, true))
+                    out.add(x);
         return out;
     }
     // Sondagem rapida de uma fonte: pede o comeco do arquivo.
@@ -31648,33 +31685,17 @@ public class MainActivity extends Activity {
     }
     long cineProbeOne(CineSource src, int connectMs, int readMs,
                       boolean markDead) {
-        long t0 = System.currentTimeMillis();
-        try {
-            HttpURLConnection c = (HttpURLConnection)
-                new URL(NetGuard.secure(src.url)).openConnection();
-            c.setConnectTimeout(connectMs); c.setReadTimeout(readMs);
-            c.setRequestProperty("Range", "bytes=0-65535");
-            c.setRequestProperty("User-Agent",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36");
-            if (src.headers != null)
-                for (Map.Entry<String,String> e : src.headers.entrySet())
-                    if (e.getKey() != null && e.getValue() != null)
-                        c.setRequestProperty(e.getKey(), e.getValue());
-            int code = c.getResponseCode();
-            if (code == 200 || code == 206) {
-                java.io.InputStream in = c.getInputStream();
-                byte[] buf = new byte[8192];
-                int got = in.read(buf);
-                try { in.close(); } catch (Exception ignored) {}
-                if (got > 0) {
-                    src.probeOkAt = System.currentTimeMillis();
-                    src.probeDeadAt = 0;
-                    src.probeMs = src.probeOkAt - t0;
-                    return src.probeMs;
-                }
-            }
-            try { c.disconnect(); } catch (Exception ignored) {}
-        } catch (Exception ignored) {}
+        // Sonda no CineSourceCore: segue redirect igual ao
+        // player (cross-protocol na edicao normal) e pagina
+        // HTML/JSON de erro com 200 nao conta como viva.
+        long ms = CineSourceCore.probe(NetGuard.secure(src.url),
+            src.headers, connectMs, readMs, Edition.SECURE_ONLY);
+        if (ms >= 0) {
+            src.probeOkAt = System.currentTimeMillis();
+            src.probeDeadAt = 0;
+            src.probeMs = ms;
+            return ms;
+        }
         // So a verificacao do detalhe (prazo generoso) marca morta;
         // fonte lenta que responde em 3s nao e fonte morta.
         if (markDead) {
@@ -34073,7 +34094,7 @@ public class MainActivity extends Activity {
         }
     }
     void cineArchiveRow(final LinearLayout body) {
-        if (kidsActive()) return;
+        if (kidsActive() || !archiveOn()) return;
         String url = "https://archive.org/advancedsearch.php?q=" +
             enc("collection:feature_films AND mediatype:movies") +
             "&fl[]=identifier&fl[]=title&fl[]=year&sort[]=downloads+desc&rows=15&page=1&output=json";
@@ -34716,34 +34737,22 @@ public class MainActivity extends Activity {
     // vai pelo transcode do resolvedor (audio vira AAC); AAC toca direto.
     boolean cineIsDubbed(String t) {
         // Apenas dica de rotulo p/ priorizar candidatos a sonda. Quem
-        // decide e o ffprobe (faixa por/pt-BR de verdade).
-        String x = " " + t.toLowerCase(Locale.ROOT) + " ";
-        String[] marks = {"dublado", "portuguese", "português", "portugues",
-            "pt-br", "ptbr", "pt br", "\uD83C\uDDE7\uD83C\uDDF7", "áudio português",
-            "audio portugues", "brazilian", "brasileiro"};
-        for (String m : marks) if (x.contains(m)) return true;
-        return false;
+        // decide e a faixa real no player. Regras no CineSourceCore:
+        // PT-PT nao e PT-BR e "legendado PT-BR" nao e audio dublado.
+        return CineSourceCore.isDubbedPtBrLabel(t);
     }
     boolean cineDubbedOnlyOrigin(String origin) {
-        String o = origin == null ? "" : origin.toLowerCase(Locale.ROOT);
-        return o.equals("froststream") || o.equals("fastcine")
-            || o.equals("brazuca") || o.contains("fenix");
+        return CineSourceCore.dubbedOnlyOrigin(origin);
     }
     boolean cineLabelSpanish(String t) {
-        String x = t.toLowerCase(Locale.ROOT);
-        String[] marks = {"latino", "mexican", "castellano", "español",
-            "espanol", "spanish", "dual latino", "audio latino"};
-        for (String m : marks) if (x.contains(m)) return true;
-        return false;
+        return CineSourceCore.isSpanishLabel(t);
     }
     void cineClassify(CineSource src) {
         String x = (src.name + " " + src.title).toLowerCase(Locale.ROOT);
         src.dubbed = cineIsDubbed(x);
         // HLS dos backends PT-BR (King/Kydra/Pluto): audio AAC
         // confirmado na varredura, toca direto sem transcode.
-        String lowUrl = nz(src.url).toLowerCase(Locale.ROOT);
-        if (lowUrl.contains(".m3u8") || lowUrl.contains("/m3u8/")
-                || lowUrl.contains("master.txt")) {
+        if (CineSourceCore.isHlsUrl(src.url)) {
             src.codec = "AAC"; src.compatible = true;
         }
         if (x.contains("aac")) { src.codec = "AAC"; src.compatible = true; }
@@ -34815,14 +34824,10 @@ public class MainActivity extends Activity {
     // manifests extras (Comet, AIOStreams, Jackettio etc. configurados).
     static class JamAddon { String origin, base; boolean enabled = true, dubbedOnly; }
     String cineManifestBase(String manifest) {
-        String u = manifest == null ? "" : manifest.trim();
-        if (u.startsWith("stremio://")) u = "https://" + u.substring("stremio://".length());
-        if (!u.isEmpty() && !u.startsWith("http://") && !u.startsWith("https://"))
-            u = "https://" + u;
-        int q = u.indexOf('?');
-        if (q > 0 && u.substring(0, q).endsWith("/manifest.json")) u = u.substring(0, q);
-        if (u.endsWith("/manifest.json")) u = u.substring(0, u.length() - "/manifest.json".length());
-        return u.replaceAll("/+$", "");
+        // Normalizacao no CineSourceCore: esquema em maiusculas,
+        // quebra de linha do colar e /manifest.json/ com barra
+        // no fim nao podem virar base quebrada.
+        return CineSourceCore.manifestBase(manifest);
     }
 
     // ---------- gerenciador de addons Stremio ----------
@@ -35039,6 +35044,17 @@ public class MainActivity extends Activity {
                         if (rb.length() > 0) rb.append(", ");
                         rb.append(rn);
                     }
+                    // Manifest sem stream/catalog/meta/subtitles
+                    // nao serve pra nada: recusa na instalacao
+                    // em vez de virar fonte morta silenciosa.
+                    String resLow = rb.toString()
+                        .toLowerCase(Locale.ROOT);
+                    if (!resLow.contains("stream")
+                            && !resLow.contains("catalog")
+                            && !resLow.contains("meta")
+                            && !resLow.contains("subtitle")) {
+                        cb.ok(null); return;
+                    }
                     info.put("resources", rb.toString());
                     JSONArray types = m.optJSONArray("types");
                     info.put("types", types == null ? "" : types.toString());
@@ -35119,24 +35135,9 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) {}
         return out;
     }
-    // URL-encode conservador: espaco/aspas/nao-ASCII viram %XX sem
-    // tocar em :/?#&=% ja validos (query assinada nao pode mudar).
+    // URL-encode conservador (CineSourceCore.encodeUrl).
     String cineEncodeUrl(String url) {
-        if (url == null) return "";
-        StringBuilder b = new StringBuilder();
-        for (int i = 0; i < url.length(); i++) {
-            char c = url.charAt(i);
-            if (c <= 32 || c == '"' || c == '<' || c == '>' || c == '\\'
-                    || c == '^' || c == '`' || c == '{' || c == '}' || c == '|') {
-                b.append(String.format(Locale.US, "%%%02X", (int) c));
-            } else if (c > 127) {
-                try {
-                    for (byte by : String.valueOf(c).getBytes("UTF-8"))
-                        b.append(String.format(Locale.US, "%%%02X", by & 0xff));
-                } catch (Exception e) { b.append(c); }
-            } else b.append(c);
-        }
-        return b.toString();
+        return CineSourceCore.encodeUrl(url);
     }
     // Fonte salva por titulo/episodio e perfil: ao continuar, a
     // mesma fonte toca primeiro na posicao salva; se ela nao
@@ -35151,6 +35152,11 @@ public class MainActivity extends Activity {
         if (cineItem == null || src == null || nz(src.url).isEmpty()) return;
         if ("archive".equals(cineItem.kind2)
                 || nz(cineItem.kind2).startsWith("pluto-")) return;
+        // Fonte extra do Pluto e biblioteca com chave na URL:
+        // o endereco carrega credencial e expira; nao grava
+        // como fonte do continuar (a busca fresca resolve).
+        if ("Pluto TV".equals(src.origin)
+                || CineSourceCore.hasSensitiveQuery(src.url)) return;
         try {
             JSONObject o = new JSONObject();
             o.put("name", src.name); o.put("origin", src.origin);
@@ -35188,6 +35194,11 @@ public class MainActivity extends Activity {
                     rawH.put(k, h.optString(k)); }
                 src.headers = NetGuard.sanitizeAddonHeaders(rawH);
             }
+            // Fonte salva antiga com credencial na URL (ex.:
+            // stitch do Pluto gravado antes desta guarda):
+            // ignora e deixa a busca fresca resolver.
+            if (CineSourceCore.hasSensitiveQuery(src.url))
+                return null;
             return src.url.isEmpty() ? null : src;
         } catch (Exception e) { return null; }
     }
@@ -35250,8 +35261,7 @@ public class MainActivity extends Activity {
         for (int pass = 0; pass < 2; pass++) {
             for (CineSource s2 : list) {
                 String low = nz(s2.url).toLowerCase(Locale.ROOT);
-                if (low.contains(".m3u8") || low.contains("/m3u8/")
-                        || low.contains("master.txt")) continue;
+                if (CineSourceCore.isHlsUrl(s2.url)) continue;
                 boolean knownFile = low.contains(".mp4") || low.contains(".mkv")
                     || low.contains(".avi") || low.contains(".webm")
                     || low.contains(".mov");
@@ -35388,7 +35398,7 @@ public class MainActivity extends Activity {
         final List<JamAddon> addons = cineAddons();
         final List<CineSource> all = Collections.synchronizedList(new ArrayList<CineSource>());
         // Addons + fontes alem dos addons (Archive/RD/Jellyfin/Plex/VOD/Pluto).
-        final int[] remaining = {addons.size() + 6};
+        final int[] remaining = {addons.size() + 7};
         final int[] addonErrors = {0};
         final long searchT0 = System.currentTimeMillis();
         final boolean[] finished = {false};
@@ -35587,6 +35597,7 @@ public class MainActivity extends Activity {
             if (!pickSource) ui.postDelayed(finish, 400);
         }};
         cineExtraArchive(it, season, episode, all, extraDone);
+        cineExtraCommons(it, season, episode, all, extraDone);
         cineExtraRd(it, season, episode, all, extraDone);
         cineExtraJellyfin(it, season, episode, all, extraDone);
         cineExtraPlex(it, season, episode, all, extraDone);
@@ -35629,8 +35640,152 @@ public class MainActivity extends Activity {
         src.score += 45; // fonte direta conhecida, sem addon no meio
         return src;
     }
+    // Acervo livre legal (paridade com o PC): Wikimedia
+    // Commons, API publica sem chave e sem link pessoal.
+    // So filme, nunca no perfil infantil e so com licenca
+    // livre declarada (CineSourceCore confere arquivo a
+    // arquivo: licenca, host https, titulo+ano, duracao).
+    // Audio original com nota baixa de reserva: nunca
+    // rotulado dublado sem prova, nunca na frente de
+    // dublado PT-BR. Roda em paralelo com os addons; o
+    // prazo de 9s/saida antecipada da busca corta igual,
+    // e 404/JSON invalido/timeout viram lista vazia.
+    String cineCommonsMeta(JSONObject meta, String key) {
+        JSONObject v = meta == null ? null : meta.optJSONObject(key);
+        String raw = v == null ? "" : v.optString("value");
+        return raw.replaceAll("<[^>]*>", " ")
+            .replaceAll("\\s+", " ").trim();
+    }
+    void cineExtraCommons(final Item it, final int season,
+            final int episode, final List<CineSource> all,
+            final Runnable done) {
+        if (it == null || !"movie".equals(it.kind2)
+                || kidsActive() || !commonsOn()) {
+            ui.post(done); return;
+        }
+        final String title = cineOrigTitle(it)
+            .replaceAll("[\"\\\\]", " ").trim();
+        if (title.length() < 3) { ui.post(done); return; }
+        net.execute(new Runnable() { public void run() {
+            int added = 0;
+            try {
+                int year = 0;
+                java.util.regex.Matcher ym = java.util.regex.Pattern
+                    .compile("(18|19|20)\\d\\d").matcher(nz(it.sub));
+                if (ym.find()) year = Integer.parseInt(ym.group());
+                String search = "filetype:video intitle:\"" + title + "\""
+                    + (year > 0 ? " " + year : "");
+                String url = "https://commons.wikimedia.org/w/api.php"
+                    + "?action=query&format=json&formatversion=2"
+                    + "&generator=search&gsrnamespace=6&gsrlimit=8"
+                    + "&gsrsearch=" + enc(search)
+                    + "&prop=" + enc("imageinfo|videoinfo")
+                    + "&iiprop=" + enc("url|size|mime|mediatype|extmetadata")
+                    + "&viprop=derivatives"
+                    + "&iiextmetadatafilter="
+                    + enc("LicenseShortName|Artist|Restrictions")
+                    + "&origin=" + enc("*");
+                JSONObject o = new JSONObject(httpGet(url));
+                JSONObject query = o.optJSONObject("query");
+                JSONArray pages = query == null ? null
+                    : query.optJSONArray("pages");
+                if (pages != null)
+                    for (int i = 0; i < pages.length() && added < 4; i++) {
+                        JSONObject page = pages.optJSONObject(i);
+                        if (page == null) continue;
+                        JSONArray infos = page.optJSONArray("imageinfo");
+                        JSONObject info = infos == null
+                            || infos.length() == 0 ? null
+                            : infos.optJSONObject(0);
+                        if (info == null) continue;
+                        JSONArray vinfos = page.optJSONArray("videoinfo");
+                        JSONObject vinfo = vinfos == null
+                            || vinfos.length() == 0 ? null
+                            : vinfos.optJSONObject(0);
+                        JSONObject meta = info.optJSONObject("extmetadata");
+                        String license = cineCommonsMeta(
+                            meta, "LicenseShortName");
+                        double dur = info.optDouble("duration", 0);
+                        if (dur <= 0 && vinfo != null)
+                            dur = vinfo.optDouble("duration", 0);
+                        if (!CineSourceCore.commonsCandidateOk(
+                                page.optString("title"),
+                                cineOrigTitle(it), nz(it.title), year,
+                                license,
+                                cineCommonsMeta(meta, "Restrictions"),
+                                info.optString("mime"),
+                                info.optString("url"), dur))
+                            continue;
+                        // Transcode WebM leve primeiro (derivados
+                        // da API); original depois. Mesmo host.
+                        String pickUrl = info.optString("url");
+                        int pickHeight = 0;
+                        JSONArray derivs = vinfo == null ? null
+                            : vinfo.optJSONArray("derivatives");
+                        if (derivs == null)
+                            derivs = info.optJSONArray("derivatives");
+                        String geUrl = null, anyUrl = null;
+                        int geHeight = Integer.MAX_VALUE, anyHeight = -1;
+                        if (derivs != null)
+                            for (int j = 0; j < derivs.length(); j++) {
+                                JSONObject d = derivs.optJSONObject(j);
+                                if (d == null) continue;
+                                String src = d.optString("src");
+                                int h = d.optInt("height", 0);
+                                if (!CineSourceCore.commonsUrlOk(src)
+                                        || !src.toLowerCase(Locale.ROOT)
+                                            .contains(".webm"))
+                                    continue;
+                                if (h >= 360 && h < geHeight) {
+                                    geHeight = h; geUrl = src;
+                                }
+                                if (h > anyHeight) {
+                                    anyHeight = h; anyUrl = src;
+                                }
+                            }
+                        if (geUrl != null) {
+                            pickUrl = geUrl; pickHeight = geHeight;
+                        } else if (anyUrl != null) {
+                            pickUrl = anyUrl;
+                            pickHeight = Math.max(0, anyHeight);
+                        }
+                        String artist = cineCommonsMeta(meta, "Artist");
+                        if (artist.length() > 60)
+                            artist = artist.substring(0, 60).trim();
+                        String artistLow = artist.toLowerCase(Locale.ROOT);
+                        if (artistLow.contains("unknown")
+                                || artistLow.contains("desconhecid")
+                                || CineSourceCore.isSpanishLabel(artist)
+                                || CineSourceCore.isDubbedPtBrLabel(artist))
+                            artist = "";
+                        CineSource src = new CineSource();
+                        src.origin = "Wikimedia Commons";
+                        src.name = "Wikimedia Commons · Acervo livre · "
+                            + license
+                            + (artist.isEmpty() ? "" : " · " + artist)
+                            + (pickHeight > 0
+                                ? " · " + pickHeight + "p" : "");
+                        src.title = "Áudio original";
+                        src.url = pickUrl;
+                        cineClassify(src);
+                        // Reserva legal: audio original, nota
+                        // baixa, nunca dublado sem prova.
+                        src.dubbed = false; src.dubbedOnly = false;
+                        src.score = 5;
+                        all.add(src); added++;
+                    }
+            } catch (Exception e) {
+                android.util.Log.i("LilHub",
+                    "lilcine commons falhou " + httpErr(e));
+            }
+            android.util.Log.i("LilHub", "lilcine commons fontes=" + added);
+            ui.post(done);
+        }});
+    }
     void cineExtraArchive(final Item it, final int season, final int episode,
                          final List<CineSource> all, final Runnable done) {
+        // Sem sinal de classificacao etaria: fora do infantil.
+        if (kidsActive() || !archiveOn()) { ui.post(done); return; }
         net.execute(new Runnable() { public void run() {
             try {
                 String year = "";
@@ -35681,12 +35836,17 @@ public class MainActivity extends Activity {
                         }
                     }
                     if (best == null) continue;
-                    String lang = d.optString("language").toLowerCase(Locale.ROOT);
+                    // Dublado so com portugues no metadado ou
+                    // rotulo explicito (CineSourceCore); o
+                    // classify nao pode promover pelo nome.
+                    boolean dubbedPt = CineSourceCore.archiveDubbed(
+                        d.optString("language"),
+                        ident + " " + dtitle + " " + best);
                     CineSource src = cineExtraSource("Archive.org", dtitle,
-                        best + (lang.contains("por") ? " dublado portugues" : ""),
+                        best + (dubbedPt ? " dublado portugues" : ""),
                         "https://archive.org/download/" + ident + "/"
                             + enc(best).replace("+", "%20"));
-                    if (lang.contains("por") || cineIsDubbed(low)) src.dubbed = true;
+                    src.dubbed = dubbedPt;
                     all.add(src); added++;
                 }
                 android.util.Log.i("LilHub", "lilcine archive fontes=" + added);
@@ -37176,9 +37336,7 @@ public class MainActivity extends Activity {
         hideLoading();
         extKind = kind; extStartedAt = System.currentTimeMillis();
         extStartPos = Math.max(0, posMs);
-        String lowU = url.toLowerCase(Locale.ROOT);
-        boolean hls = lowU.contains(".m3u8") || lowU.contains("/m3u8/")
-            || lowU.contains("master.txt");
+        boolean hls = CineSourceCore.isHlsUrl(url);
         Intent i = new Intent(Intent.ACTION_VIEW);
         i.setDataAndType(Uri.parse(NetGuard.secure(url)), hls ? "application/x-mpegURL" : "video/*");
         i.putExtra("title", title == null ? "" : title);
@@ -38945,10 +39103,7 @@ public class MainActivity extends Activity {
     }
     boolean cineSourceAdaptive(CineSource src) {
         if (src != null) {
-            String u = nz(src.url).toLowerCase(Locale.ROOT);
-            if (u.contains(".m3u8") || u.contains("/m3u8/")
-                    || u.contains("master.txt") || u.contains("playlist"))
-                return true;
+            if (CineSourceCore.isHlsUrl(src.url)) return true;
         }
         java.util.Set<Integer> heights = new java.util.HashSet<>();
         try {
@@ -39285,14 +39440,26 @@ public class MainActivity extends Activity {
             new Cb<JSONObject>() { public void ok(JSONObject o) {
                 JSONArray subs = o == null ? null : o.optJSONArray("subtitles");
                 if (subs == null) return;
+                // Ate 3 candidatas por idioma, na ordem
+                // pob (PT-BR) > por > eng: a primeira pode
+                // estar morta/vazia e a proxima entra sozinha
+                // (cineLoadSub). Codigo de idioma normalizado
+                // (pt/pt-br/pb tambem sao portugues).
                 String[] wanted = {"pob", "por", "eng"};
                 for (String lang : wanted) {
-                    for (int i = 0; i < subs.length(); i++) {
+                    int added = 0;
+                    for (int i = 0; i < subs.length() && added < 3; i++) {
                         JSONObject s = subs.optJSONObject(i);
-                        if (s != null && lang.equals(s.optString("lang"))) {
-                            subUrls.add(new String[]{lang, s.optString("url"), s.optString("SubEncoding", "UTF-8")});
-                            break;
-                        }
+                        if (s == null) continue;
+                        if (!lang.equals(CineSourceCore
+                                .subtitleGroup(s.optString("lang"))))
+                            continue;
+                        String url = s.optString("url");
+                        if (url.isEmpty()
+                                || !NetGuard.isHttpUrl(url)) continue;
+                        subUrls.add(new String[]{lang, url,
+                            s.optString("SubEncoding", "UTF-8")});
+                        added++;
                     }
                 }
                 android.util.Log.i("LilHub", "lilcine legendas=" + subUrls.size());
@@ -39300,33 +39467,57 @@ public class MainActivity extends Activity {
             }});
     }
     void cineLoadSub(final boolean pt) {
-        String[] pick = null;
+        cineLoadSubTry(pt, 0);
+    }
+    // Tenta as candidatas do idioma em ordem: HTTP ruim,
+    // timeout curto ou SRT sem nenhuma linha pula pra
+    // proxima; sem PT de verdade, cai pro EN avisando.
+    void cineLoadSubTry(final boolean pt, final int attempt) {
+        final List<String[]> cands = new ArrayList<>();
         for (String[] u : subUrls) {
-            if (pt && (u[0].equals("pob") || u[0].equals("por"))) { pick = u; break; }
-            if (!pt && u[0].equals("eng")) { pick = u; break; }
+            if (pt && (u[0].equals("pob") || u[0].equals("por")))
+                cands.add(u);
+            if (!pt && u[0].equals("eng")) cands.add(u);
         }
-        if (pick == null && pt) { // sem PT: cai pro EN avisando
-            for (String[] u : subUrls) if (u[0].equals("eng")) { pick = u; break; }
-            if (pick != null) toast("Sem legenda PT nesta fonte, usando EN");
+        if (attempt >= cands.size()) {
+            if (pt) { // sem PT viva: cai pro EN avisando
+                boolean hasEng = false;
+                for (String[] u : subUrls)
+                    if (u[0].equals("eng")) hasEng = true;
+                if (hasEng) {
+                    toast("Sem legenda PT nesta fonte, usando EN");
+                    cineLoadSubTry(false, 0);
+                    return;
+                }
+            }
+            if (cineSubView != null) cineSubView.setText("");
+            return;
         }
-        if (pick == null) { if (cineSubView != null) cineSubView.setText(""); return; }
-        final String[] fp = pick;
+        final String[] fp = cands.get(attempt);
         net.execute(new Runnable() { public void run() {
             try {
                 HttpURLConnection c = (HttpURLConnection) new URL(NetGuard.secure(fp[1])).openConnection();
-                c.setConnectTimeout(12000); c.setReadTimeout(20000);
+                c.setConnectTimeout(5000); c.setReadTimeout(8000);
                 c.setRequestProperty("User-Agent", "Mozilla/5.0 LilHub/1.0");
+                int code = c.getResponseCode();
+                if (code >= 400) throw new java.io.IOException("HTTP " + code);
                 byte[] data = readAll(c.getInputStream());
                 String charset = fp[2] != null && fp[2].toUpperCase(Locale.ROOT).contains("1252")
                     ? "windows-1252" : "UTF-8";
                 final String srt = new String(data, charset);
-                ui.post(new Runnable() { public void run() { parseSrt(srt); } });
+                ui.post(new Runnable() { public void run() {
+                    if (parseSrt(srt) == 0)
+                        cineLoadSubTry(pt, attempt + 1);
+                }});
             } catch (Exception e) {
-                android.util.Log.e("LilHub", "legenda falhou " + e.getMessage());
+                android.util.Log.e("LilHub", "legenda falhou, proxima candidata");
+                ui.post(new Runnable() { public void run() {
+                    cineLoadSubTry(pt, attempt + 1);
+                }});
             }
         }});
     }
-    void parseSrt(String srt) {
+    int parseSrt(String srt) {
         List<long[]> times = new ArrayList<>();
         List<String> texts = new ArrayList<>();
         java.util.regex.Matcher m = java.util.regex.Pattern.compile(
@@ -39341,6 +39532,7 @@ public class MainActivity extends Activity {
         }
         subTimes = times; subTexts = texts;
         android.util.Log.i("LilHub", "lilcine legenda linhas=" + times.size());
+        return times.size();
     }
 
     // ---------- continuar assistindo ----------

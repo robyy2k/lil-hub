@@ -222,8 +222,9 @@ final class BackupCryptoCore {
     }
 
     /** PBKDF2-HMAC-SHA256 com senha em UTF-8, chave de 32 bytes
-     *  (um bloco so: dkLen == hLen). */
-    private static byte[] deriveKey(char[] password, byte[] salt,
+     *  (um bloco so: dkLen == hLen). Package-private: o
+     *  embrulho da DEK (E2eCore) usa a MESMA derivacao. */
+    static byte[] deriveKey(char[] password, byte[] salt,
             int iterations) throws Exception {
         byte[] passwordBytes = new String(password).getBytes(UTF8);
         byte[] u = null;

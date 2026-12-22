@@ -1,6 +1,6 @@
 {
   "name": "lil-hub-pc",
-  "version": "2.0.36",
+  "version": "2.0.37",
   "description": "Lil Hub para PC (Windows e Linux): filmes, series, doramas, musica e TV ao vivo",
   "main": "main.js",
   "author": "Lil Goat",
@@ -44,6 +44,7 @@
       "skip.js",
       "data.js",
       "firebase.js",
+      "e2e.js",
       "session-store.js",
       "ytm.js",
       "firebase-config.json",

@@ -43,12 +43,28 @@ protege os dados são o login e as regras do Firestore abaixo.
    [`firestore.rules`](firestore.rules) deste projeto e clique em
    **Publicar**.
 
-As regras dizem: cada usuário autenticado só lê e escreve os três
+As regras dizem: cada usuário autenticado só lê e escreve os quatro
 documentos que o app realmente usa dentro de `users/{o próprio uid}/`
-(`state/lilhub`, `chunks/{0..49}` e `state/music_now`), com validação
+(`state/lilhub`, `chunks/{0..79}`, `state/music_now` e
+`security/e2e_keys`, os embrulhos da chave da conta), com validação
 de campos, tipos e tamanhos conforme o schema que Android e PC
-gravam. Qualquer outro caminho ou campo é recusado, e ninguém acessa
-os dados de outra pessoa.
+gravam. Qualquer outro caminho ou campo é recusado, ninguém acessa
+os dados de outra pessoa, e não há listagem nem delete em nenhum
+documento.
+
+Desde a etapa 3B as regras aceitam o pacote cifrado v3
+(`state/lilhub` com `version=3`, envelope nos chunks) e o documento
+de embrulhos, com tetos que absorvem o crescimento do base64
+(chunks até 80 partes de 400 mil; `music_now` com `now` até 262144
+e `queue` até 786432 caracteres) e anti-rebaixamento: meta em v3
+não volta pra legível e campo do `music_now` já cifrado não volta
+pra texto aberto. Publicar as regras **não liga** a escrita
+protegida: ela continua desligada no app (`WRITE_V3_ENABLED=false`
+no Android, `WRITE_V3=false` no PC) até uma etapa separada, com
+todos os aparelhos atualizados lendo v3. Baixar embrulhos da nuvem
+é leitura e funciona com a escrita desligada; antes de publicar as
+regras novas, essa conferência é recusada e a tela de Segurança da
+nuvem avisa sem alterar nada.
 
 > **Editar `firestore.rules` no repositório não muda nada sozinho.**
 > Toda alteração precisa ser colada de novo em **Firestore Database →
@@ -130,8 +146,13 @@ Plex, links de addon e a própria configuração Firebase não sobem).
 
 Os dados ficam em `users/{uid}/state/lilhub` + `users/{uid}/chunks/{n}`
 no seu Firestore (o pacote é dividido em partes para respeitar o limite
-de tamanho de documento). A futura versão navegador/PC usa a mesma conta
-e o mesmo caminho.
+de tamanho de documento), a música em tempo real em
+`users/{uid}/state/music_now` e os embrulhos da chave da conta
+(senha/recuperação, nunca a chave aberta) em
+`users/{uid}/security/e2e_keys`. A versão PC usa a mesma conta e os
+mesmos caminhos. O contrato completo do formato cifrado está em
+[`../e2e-v3-contrato.md`](../e2e-v3-contrato.md), incluindo o
+checklist antes de ligar a escrita protegida.
 
 ## Problemas comuns
 

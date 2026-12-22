@@ -1,0 +1,472 @@
+package com.lilgoat.jammifytv;
+
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.text.Normalizer;
+import java.util.Locale;
+import java.util.Map;
+
+/**
+ * Logica pura das fontes do Lil Cine (sem Android): rotulo de
+ * idioma PT-BR/espanhol, deteccao HLS x arquivo, normalizacao
+ * do link de addon, elegibilidade dublado/legendado e a sonda
+ * rapida de resposta da fonte. MainActivity delega pra ca;
+ * o harness em /tmp testa esta classe direto.
+ *
+ * Regras de idioma (varredura fontes PT-BR, 21/12/2026):
+ * - Espanhol nunca entra como dublado nem no fallback do
+ *   legendado: latino/castellano/espanol/doblado/ESP sao
+ *   barrados pelo rotulo, e a trava de faixa do player
+ *   continua sendo a ultima palavra.
+ * - Portugues europeu (PT-PT) nao e dublagem PT-BR.
+ * - "Legendado PT-BR" e legenda, nao audio dublado: so vira
+ *   dublado se o rotulo tambem disser dublado/dublagem.
+ */
+final class CineSourceCore {
+    private CineSourceCore() {}
+
+    /** Minusculas, sem acento, so [a-z0-9] com espacos simples. */
+    static String normLabel(String t) {
+        if (t == null) return "";
+        String x = Normalizer.normalize(t, Normalizer.Form.NFD)
+            .replaceAll("\\p{M}", "");
+        return x.toLowerCase(Locale.ROOT)
+            .replaceAll("[^a-z0-9]+", " ").trim();
+    }
+
+    private static boolean hasToken(String norm, String token) {
+        return (" " + norm + " ").contains(" " + token + " ");
+    }
+
+    private static boolean hasAny(String norm, String[] marks) {
+        for (String m : marks) if (norm.contains(m)) return true;
+        return false;
+    }
+
+    /** Rotulo de legenda (audio original), nao de dublagem. */
+    static boolean isLegendadoLabel(String label) {
+        String x = normLabel(label);
+        return hasAny(x, new String[]{"legendado", "legendada",
+            "subtitled", "subtitles pt", "legenda pt"})
+            && !hasAny(x, new String[]{"dublado", "dublada",
+                "dublagem"});
+    }
+
+    /** Espanhol pelo rotulo: nunca dublagem, nunca fallback. */
+    static boolean isSpanishLabel(String label) {
+        String x = normLabel(label);
+        if (hasAny(x, new String[]{"latino", "latina", "castellano",
+                "espanol", "spanish", "doblado", "doblada",
+                "mexicano", "mexicana", "es la", "es mx",
+                "audio espanol", "sub espanol"}))
+            return true;
+        // Siglas de release como token solto (ESP/SPA), sem
+        // casar dentro de outra palavra.
+        return hasToken(x, "esp") || hasToken(x, "spa");
+    }
+
+    /** Dublagem PT-BR pelo rotulo (dica; faixa real decide). */
+    static boolean isDubbedPtBrLabel(String label) {
+        if (label == null) return false;
+        if (label.contains("\uD83C\uDDE7\uD83C\uDDF7")) return true;
+        String x = normLabel(label);
+        boolean brazil = hasAny(x, new String[]{"pt br", "ptbr",
+            "brazilian", "brasileiro", "brasileira", "portugues br"})
+            || hasToken(x, "pob") || hasToken(x, "bra");
+        // PT-PT/europeu sem sinal brasileiro: nao e PT-BR,
+        // mesmo se disser "dublado".
+        if (!brazil && hasAny(x, new String[]{"pt pt",
+                "portugues europeu", "european portuguese",
+                "portugal"}))
+            return false;
+        boolean dubbedWord = hasAny(x, new String[]{"dublado",
+            "dublada", "dublagem"});
+        // So legenda em portugues nao e audio dublado.
+        if (!dubbedWord && isLegendadoLabel(label)) return false;
+        if (dubbedWord || brazil) return true;
+        if (hasAny(x, new String[]{"portuguese", "portugues"}))
+            return true;
+        // Token solto PT/POR em nome de release ("Filme.PT.1080p",
+        // "[PT]"), sem casar dentro de outra palavra.
+        return hasToken(x, "pt") || hasToken(x, "por");
+    }
+
+    /**
+     * Addon so de dublados PT-BR conhecidos: a fonte entra sem
+     * rotulo de idioma (a trava de faixa do player confere).
+     * Sessao Fechada e Nika ja eram instalados com essa marca
+     * pelo card/embutido; aqui a deteccao por nome acompanha,
+     * pra link colado na mao nao perder a confianca.
+     */
+    static boolean dubbedOnlyOrigin(String origin) {
+        String x = normLabel(origin);
+        if (x.isEmpty()) return false;
+        return x.equals("froststream") || x.equals("fastcine")
+            || x.equals("brazuca") || x.contains("fenix")
+            || x.equals("sessao fechada")
+            || x.equals("sessaofechada")
+            || hasToken(x, "nika");
+    }
+
+    /**
+     * Nivel da fonte na lista dublada: 0 = addon so de
+     * dublados, 1 = rotulo PT-BR, -1 = nao entra. Espanhol e
+     * legendado nunca entram.
+     */
+    static int dubTier(boolean dubbedOnly, boolean dubbed,
+                       String label) {
+        if (isSpanishLabel(label) || isLegendadoLabel(label))
+            return -1;
+        if (dubbedOnly) return 0;
+        return dubbed ? 1 : -1;
+    }
+
+    /**
+     * Fonte serve pro modo legendado. Primaria: generica ou
+     * rotulada legendada. Fallback (nenhuma primaria): qualquer
+     * uma fora dos addons so de dublados -- MENOS espanhol,
+     * que nao vira legendado por falta de opcao.
+     */
+    static boolean legEligible(boolean dubbedOnly, boolean dubbed,
+                               String label, boolean fallback) {
+        if (isSpanishLabel(label)) return false;
+        if (fallback) return !dubbedOnly;
+        if ((dubbedOnly || dubbed) && !isLegendadoLabel(label))
+            return false;
+        return true;
+    }
+
+    /**
+     * HLS de verdade x arquivo progressivo. A extensao do
+     * caminho manda: ".../playlist/filme.mp4?x=playlist" e
+     * arquivo, nao HLS (a deteccao antiga por substring
+     * "playlist" em qualquer lugar quebrava esse caso).
+     * Sem extensao conhecida, segmento playlist/hls/chunklist
+     * ou master.txt indicam HLS.
+     */
+    static boolean isHlsUrl(String url) {
+        if (url == null) return false;
+        String u = url.trim().toLowerCase(Locale.ROOT);
+        int cut = u.length();
+        int q = u.indexOf('?');
+        if (q >= 0) cut = Math.min(cut, q);
+        int f = u.indexOf('#');
+        if (f >= 0) cut = Math.min(cut, f);
+        String path = u.substring(0, cut);
+        String[] progressive = {".mp4", ".mkv", ".webm", ".mov",
+            ".avi", ".m4v", ".mp3", ".aac", ".flac", ".ogg",
+            ".opus", ".ts"};
+        for (String ext : progressive)
+            if (path.endsWith(ext)) return false;
+        if (path.endsWith(".m3u8") || path.endsWith(".m3u")
+                || path.contains("/m3u8/")
+                || path.endsWith("master.txt"))
+            return true;
+        String[] segments = path.split("/");
+        for (String seg : segments) {
+            if (seg.equals("playlist") || seg.equals("hls")
+                    || seg.startsWith("chunklist")
+                    || seg.equals("master.txt"))
+                return true;
+        }
+        return false;
+    }
+
+    /**
+     * Base do addon a partir do link colado: aceita
+     * stremio://, esquema em maiusculas, quebra de linha do
+     * copiar/colar, fragmento e /manifest.json com ou sem
+     * barra no fim. Configuracao no caminho e preservada
+     * (link pessoal); query do manifest e descartada, como
+     * antes, porque a base recebe /stream/... depois.
+     */
+    static String manifestBase(String manifest) {
+        String u = manifest == null ? "" : manifest.trim();
+        u = u.replaceAll("\\s+", "");
+        if (u.isEmpty()) return "";
+        String low = u.toLowerCase(Locale.ROOT);
+        if (low.startsWith("stremio://"))
+            u = "https://" + u.substring("stremio://".length());
+        else if (low.startsWith("https://"))
+            u = "https://" + u.substring("https://".length());
+        else if (low.startsWith("http://"))
+            u = "http://" + u.substring("http://".length());
+        else
+            u = "https://" + u;
+        int frag = u.indexOf('#');
+        if (frag > 0) u = u.substring(0, frag);
+        int q = u.indexOf('?');
+        if (q > 0 && u.substring(0, q).toLowerCase(Locale.ROOT)
+                .endsWith("/manifest.json"))
+            u = u.substring(0, q);
+        u = u.replaceAll("/+$", "");
+        if (u.toLowerCase(Locale.ROOT).endsWith("/manifest.json"))
+            u = u.substring(0, u.length() - "/manifest.json".length());
+        return u.replaceAll("/+$", "");
+    }
+
+    /**
+     * URL-encode conservador: espaco/aspas/nao-ASCII viram %XX
+     * sem tocar em :/?#&=% ja validos (query assinada nao
+     * pode mudar).
+     */
+    static String encodeUrl(String url) {
+        if (url == null) return "";
+        StringBuilder b = new StringBuilder();
+        for (int i = 0; i < url.length(); i++) {
+            char c = url.charAt(i);
+            if (c <= 32 || c == '"' || c == '<' || c == '>'
+                    || c == '\\' || c == '^' || c == '`'
+                    || c == '{' || c == '}' || c == '|') {
+                b.append(String.format(Locale.US, "%%%02X", (int) c));
+            } else if (c > 127) {
+                try {
+                    for (byte by : String.valueOf(c).getBytes("UTF-8"))
+                        b.append(String.format(Locale.US, "%%%02X",
+                            by & 0xff));
+                } catch (Exception e) { b.append(c); }
+            } else b.append(c);
+        }
+        return b.toString();
+    }
+
+    /**
+     * URL com credencial na query (jwt/token/chave de
+     * biblioteca): nao pode virar fonte salva do continuar --
+     * expira, e credencial nao fica gravada em preferencia.
+     */
+    static boolean hasSensitiveQuery(String url) {
+        if (url == null) return false;
+        int q = url.indexOf('?');
+        if (q < 0) return false;
+        String query = url.substring(q + 1).toLowerCase(Locale.ROOT);
+        String[] keys = {"jwt=", "token=", "access_token=",
+            "api_key=", "apikey=", "x-plex-token=", "sig=",
+            "signature=", "auth=", "password=", "secret=",
+            "key="};
+        for (String part : query.split("&")) {
+            for (String k : keys)
+                if (part.startsWith(k)) return true;
+        }
+        return false;
+    }
+
+    /** Grupo da legenda externa: pob (PT-BR) > por > eng. */
+    static String subtitleGroup(String lang) {
+        String x = lang == null ? ""
+            : lang.trim().toLowerCase(Locale.ROOT);
+        if (x.equals("pob") || x.equals("pt-br") || x.equals("pb")
+                || x.equals("por-br"))
+            return "pob";
+        if (x.equals("por") || x.equals("pt") || x.equals("pt-pt"))
+            return "por";
+        if (x.equals("eng") || x.equals("en")) return "eng";
+        return "";
+    }
+
+    /**
+     * Acervo livre (Wikimedia Commons), mesmo crivo do PC
+     * (features.js commonsSources): so arquivo de video com
+     * licenca livre declarada (dominio publico, CC0, CC BY
+     * ou CC BY-SA; NC/ND e restricao declarada fora),
+     * hospedado no upload.wikimedia.org em https, titulo
+     * casando com a obra (ano divergente no nome recusa) e
+     * duracao declarada de filme (clipe curto nao vira
+     * filme). Audio original: quem chama nunca rotula
+     * dublado sem prova e usa nota baixa de reserva.
+     */
+    static boolean commonsLicenseOk(String license,
+                                    String restrictions) {
+        if (restrictions != null
+                && !restrictions.trim().isEmpty()) return false;
+        String lic = license == null ? "" : license.trim();
+        return lic.matches("(?i)public domain|cc0"
+            + "|cc by( \\d\\.\\d)?|cc by-sa( \\d\\.\\d)?");
+    }
+
+    /** URL de arquivo do Commons: https, host exato, video. */
+    static boolean commonsUrlOk(String url) {
+        if (url == null) return false;
+        try {
+            URL u = new URL(url.trim());
+            if (!"https".equalsIgnoreCase(u.getProtocol())
+                    || !"upload.wikimedia.org".equalsIgnoreCase(
+                        u.getHost())
+                    || u.getUserInfo() != null) return false;
+            String path = u.getPath() == null ? ""
+                : u.getPath().toLowerCase(Locale.ROOT);
+            return path.endsWith(".webm") || path.endsWith(".ogv")
+                || path.endsWith(".mp4") || path.endsWith(".mov");
+        } catch (Exception e) { return false; }
+    }
+
+    static boolean commonsCandidateOk(String fileTitle,
+            String origTitle, String title, int year,
+            String license, String restrictions, String mime,
+            String url, double durationSec) {
+        if (!commonsLicenseOk(license, restrictions)
+                || !commonsUrlOk(url)) return false;
+        String m = mime == null ? ""
+            : mime.trim().toLowerCase(Locale.ROOT);
+        if (!m.isEmpty() && !m.startsWith("video/")) return false;
+        if (durationSec > 0 && durationSec < 1200) return false;
+        String file = normLabel(String.valueOf(fileTitle)
+            .replaceFirst("(?i)^file:", "")
+            .replaceFirst("(?i)\\.(webm|ogv|mp4|mov)$", ""));
+        int fileYear = 0;
+        java.util.regex.Matcher ym = java.util.regex.Pattern
+            .compile("\\b(18|19|20)\\d{2}\\b").matcher(file);
+        if (ym.find()) {
+            try { fileYear = Integer.parseInt(ym.group()); }
+            catch (Exception ignored) {}
+        }
+        if (year > 0 && fileYear > 0
+                && Math.abs(fileYear - year) > 1) return false;
+        String bare = file.replaceAll("\\b(18|19|20)\\d{2}\\b", " ")
+            .replaceAll(" +", " ").trim();
+        for (String want : new String[]{origTitle, title}) {
+            String t = normLabel(want);
+            if (t.length() < 3) continue;
+            if (bare.equals(t) || bare.startsWith(t + " ")
+                    || (" " + bare + " ").contains(" " + t + " "))
+                return true;
+        }
+        return false;
+    }
+
+    /**
+     * Archive.org dublado: so com idioma portugues no
+     * metadado (por/pt/portuguese/portugues) ou rotulo
+     * explicito de dublagem em portugues. "Dublado" sozinho
+     * nao prova idioma; espanhol no rotulo veta.
+     */
+    static boolean archiveDubbed(String language, String label) {
+        if (isSpanishLabel(label)) return false;
+        String lang = normLabel(language);
+        if (hasToken(lang, "por") || hasToken(lang, "pt")
+                || hasAny(lang, new String[]{"portuguese",
+                    "portugues", "pt br", "ptbr"}))
+            return true;
+        String x = normLabel(label);
+        boolean ptMark = hasAny(x, new String[]{"pt br", "ptbr",
+            "portugues", "portuguese", "brasileiro", "brasileira"})
+            || hasToken(x, "pob");
+        boolean dubbedWord = hasAny(x, new String[]{"dublado",
+            "dublada", "dublagem", "audio portugues",
+            "audio pt"});
+        return ptMark && (dubbedWord || hasAny(x,
+            new String[]{"pt br", "ptbr"}));
+    }
+
+    private static boolean probeHeaderOk(String name) {
+        if (name == null) return false;
+        String n = name.trim().toLowerCase(Locale.ROOT);
+        return n.equals("referer") || n.equals("referrer")
+            || n.equals("origin") || n.equals("user-agent")
+            || n.equals("accept") || n.equals("accept-language");
+    }
+
+    /**
+     * Sonda rapida da fonte: pede o comeco (Range) seguindo
+     * redirect manualmente, igual ao player (cross-protocol
+     * na edicao normal; na Segura, https nao rebaixa pra
+     * http). Pagina HTML/JSON/XML de erro com HTTP 200 nao
+     * conta como fonte viva -- era ela que ganhava a corrida
+     * e morria no player. Devolve ms se respondeu com dados
+     * de midia/playlist, -1 se nao. Orcamento total de
+     * connect+read: redirect em cadeia nao empilha timeout.
+     */
+    static long probe(String url, Map<String, String> headers,
+                      int connectMs, int readMs,
+                      boolean secureOnly) {
+        long t0 = System.currentTimeMillis();
+        long budget = (long) connectMs + readMs;
+        String current = url == null ? "" : url.trim();
+        for (int hop = 0; hop <= 5; hop++) {
+            long elapsed = System.currentTimeMillis() - t0;
+            long left = budget - elapsed;
+            if (left <= 0) return -1;
+            HttpURLConnection c = null;
+            try {
+                URL u = new URL(current);
+                String scheme = u.getProtocol()
+                    .toLowerCase(Locale.ROOT);
+                if (!scheme.equals("http") && !scheme.equals("https"))
+                    return -1;
+                c = (HttpURLConnection) u.openConnection();
+                c.setInstanceFollowRedirects(false);
+                c.setConnectTimeout((int) Math.max(200,
+                    Math.min(connectMs, left)));
+                c.setReadTimeout((int) Math.max(200,
+                    Math.min(readMs, left)));
+                c.setRequestProperty("Range", "bytes=0-65535");
+                c.setRequestProperty("User-Agent",
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    + "AppleWebKit/537.36 Chrome/120 Safari/537.36");
+                if (headers != null)
+                    for (Map.Entry<String, String> e
+                            : headers.entrySet())
+                        if (probeHeaderOk(e.getKey())
+                                && e.getValue() != null
+                                && !e.getValue().isEmpty())
+                            c.setRequestProperty(e.getKey(),
+                                e.getValue());
+                int code = c.getResponseCode();
+                if (code == 301 || code == 302 || code == 303
+                        || code == 307 || code == 308) {
+                    String loc = c.getHeaderField("Location");
+                    c.disconnect();
+                    if (loc == null || loc.trim().isEmpty())
+                        return -1;
+                    String next = new URL(u, loc.trim()).toString();
+                    String nextScheme = new URL(next).getProtocol()
+                        .toLowerCase(Locale.ROOT);
+                    if (!nextScheme.equals("http")
+                            && !nextScheme.equals("https"))
+                        return -1;
+                    if (secureOnly && scheme.equals("https")
+                            && nextScheme.equals("http"))
+                        return -1;
+                    current = next;
+                    continue;
+                }
+                if (code != 200 && code != 206) {
+                    c.disconnect();
+                    return -1;
+                }
+                String type = c.getContentType();
+                String tl = type == null ? ""
+                    : type.toLowerCase(Locale.ROOT);
+                if (tl.contains("text/html")
+                        || tl.contains("application/xhtml")) {
+                    c.disconnect();
+                    return -1;
+                }
+                InputStream in = c.getInputStream();
+                byte[] buf = new byte[8192];
+                int got = in.read(buf);
+                try { in.close(); } catch (Exception ignored) {}
+                c.disconnect();
+                if (got <= 0) return -1;
+                int i = 0;
+                while (i < got && (buf[i] == ' ' || buf[i] == '\n'
+                        || buf[i] == '\r' || buf[i] == '\t'
+                        || (buf[i] & 0xff) == 0xef
+                        || (buf[i] & 0xff) == 0xbb
+                        || (buf[i] & 0xff) == 0xbf))
+                    i++;
+                // Erro disfarcado de 200: HTML, JSON ou XML nao
+                // e midia nem playlist HLS (#EXTM3U).
+                if (i < got && (buf[i] == '<' || buf[i] == '{'))
+                    return -1;
+                return System.currentTimeMillis() - t0;
+            } catch (Exception e) {
+                if (c != null)
+                    try { c.disconnect(); } catch (Exception ignored) {}
+                return -1;
+            }
+        }
+        return -1;
+    }
+}

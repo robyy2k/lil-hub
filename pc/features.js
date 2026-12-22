@@ -263,11 +263,338 @@
     if (q && /\bhdr\b/.test(s)) q += ' HDR';
     return q;
   }
+  /* Idioma da fonte pelo rotulo do addon. Espanhol NUNCA e
+     dublagem: "Espanol Latino + Legenda Portugues" e audio
+     espanhol com legenda, nao dublado PT-BR (a regra antiga
+     via "portugues" e deixava passar como dublado). So
+     escapa da recusa quem declara audio PT de verdade
+     (dual com portugues/pt-br) sem declarar dublagem
+     espanhola. "espanhol/castelhano" (grafia PT) tambem
+     contam; antes so "espanol/castellano" casavam. */
+  function sourceLang(text, dubbedOnly) {
+    const label = ' ' + normWord(text)
+      .replace(/[^a-z0-9]+/g, ' ').replace(/ +/g, ' ') + ' ';
+    const esDub = /\b(dublado|audio|dub|voz) (em )?(espanol|espanhol|castellano|castelhano|latino|spanish)\b/
+      .test(label)
+      || /\b(espanol|espanhol|castellano|castelhano) (latino )?(dublado|audio)\b/
+        .test(label);
+    const esMark = /\b(espanol|espanhol|castellano|castelhano|latino|spanish|pelicula)\b/
+      .test(label);
+    /* Legenda em portugues nao e audio: tira do caminho
+       antes de procurar audio PT. */
+    const audioLabel = label
+      .replace(/\b(legenda|legendas|legendado|subs?|subtitled) (em )?(portugues|pt br|ptbr)\b/g, ' ')
+      .replace(/\b(portugues|pt br|ptbr) (legenda|legendas|legendado|subs?)\b/g, ' ');
+    const ptAudio = /\b(dublado|audio|dub|voz) (em )?(portugues|pt br|ptbr|brasileiro)\b/
+        .test(audioLabel)
+      || /\b(portugues|pt br|ptbr) (dublado|audio)\b/
+        .test(audioLabel)
+      || /\bdual\b[^.]{0,24}\b(portugues|pt br|ptbr)\b/
+        .test(audioLabel);
+    const ptMark = /\b(portugues|pt br|ptbr)\b/.test(audioLabel);
+    const spanish = esDub || (esMark && !ptAudio);
+    const dubbed = !spanish && (ptAudio
+      || (/\bdublado\b/.test(label) && !esMark)
+      || (ptMark && !esMark)
+      || !!dubbedOnly);
+    const subbed = /\b(legendado|legenda|legendas|subtitled|subs)\b/
+        .test(label)
+      || (!dubbed && !spanish);
+    return { spanish, dubbed, subbed };
+  }
   function spanishOnlySource(s) {
-    const label = normWord(((s && s.origin) || '') + ' '
-      + ((s && s.label) || ''));
-    return /(espanol|castellano|latino|spanish)/.test(label)
-      && !/(portugues|dublado|pt br|ptbr)/.test(label);
+    if (s && s.spanish) return true;
+    return sourceLang(((s && s.origin) || '') + ' '
+      + ((s && s.label) || ''), false).spanish
+      && !(s && s.dubbed && !s.spanish
+        && /\b(portugues|pt br|ptbr)\b/.test(normWord(
+          ((s && s.origin) || '') + ' ' + ((s && s.label) || '')))
+        && !/\b(espanol|espanhol|castellano|castelhano|latino)\b/
+          .test(normWord(((s && s.label) || ''))));
+  }
+  /* Base de addon normalizada: aceita stremio://, tira
+     /manifest.json (com ou sem barra/query/hash) e a query
+     solta, que quebrava o caminho /stream/... montado por
+     cima. Configuracao de addon pessoal vive no caminho,
+     nao na query, entao nada legitimo se perde. */
+  function cleanAddonBase(raw) {
+    let s = String(raw || '').trim()
+      .replace(/^stremio:\/\//i, 'https://');
+    try {
+      const u = new URL(s);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:')
+        return s.replace(/\/+$/, '');
+      u.hash = ''; u.search = '';
+      u.pathname = u.pathname
+        .replace(/\/manifest\.json\/?$/i, '')
+        .replace(/\/+$/, '');
+      return u.href.replace(/\/+$/, '');
+    } catch (e) {
+      return s.replace(/[?#].*$/, '')
+        .replace(/\/manifest\.json\/?$/i, '')
+        .replace(/\/+$/, '');
+    }
+  }
+  /* Headers que um addon pode pedir pra fonte
+     (behaviorHints.proxyHeaders do protocolo Stremio):
+     so Referer/Origin/User-Agent, sem quebra de linha,
+     tamanho com teto e URL http(s) sem credencial. O
+     resto (Cookie/Authorization etc.) nunca entra: addon
+     nao injeta credencial no download nem no player. */
+  function cleanStreamHeaders(raw) {
+    const src = raw && typeof raw === 'object' ? raw : {};
+    const req = src.request && typeof src.request === 'object'
+      ? src.request : src;
+    const out = {};
+    Object.keys(req).forEach(k => {
+      const name = { referer: 'Referer', referrer: 'Referer',
+        origin: 'Origin',
+        'user-agent': 'User-Agent' }[String(k).toLowerCase()];
+      if (!name || out[name]) return;
+      const v = String(req[k] || '')
+        .replace(/[\r\n]+/g, ' ').trim().slice(0, 512);
+      if (!v) return;
+      if (name !== 'User-Agent') {
+        try {
+          const u = new URL(v);
+          if ((u.protocol !== 'http:' && u.protocol !== 'https:')
+              || u.username || u.password) return;
+        } catch (e) { return; }
+      }
+      out[name] = v;
+    });
+    return Object.keys(out).length ? out : null;
+  }
+  /* Linha #EXTINF de lista M3U: o nome vem depois da
+     primeira virgula FORA de aspas (a antiga usava a
+     ultima, cortando canal com virgula no nome e lendo
+     atributo com virgula como nome). Atributos com
+     aspas simples ou sem aspas tambem entram. */
+  function parseExtinf(line) {
+    const s = String(line || '');
+    let inQuote = false, cut = -1;
+    for (let i = 0; i < s.length; i++) {
+      if (s[i] === '"') inQuote = !inQuote;
+      else if (s[i] === ',' && !inQuote) { cut = i; break; }
+    }
+    const head = cut >= 0 ? s.slice(0, cut) : s;
+    const name = cut >= 0 ? s.slice(cut + 1).trim() : '';
+    const attr = key => {
+      const m = head.match(new RegExp(key
+        + '=(?:"([^"]*)"|\'([^\']*)\'|([^\\s]+))', 'i'));
+      return m ? String(m[1] || m[2] || m[3] || '').trim() : '';
+    };
+    return { name, logo: attr('tvg-logo'),
+      group: attr('group-title'), tvgId: attr('tvg-id') };
+  }
+  /* ---------- acervo livre (Wikimedia Commons) ---------- */
+  /* Fonte legal nova do PC: API publica do Wikimedia
+     Commons (sem chave, sem link pessoal). So entra
+     arquivo de video com licenca livre declarada nos
+     metadados (dominio publico, CC0, CC BY ou CC BY-SA;
+     NC/ND e restricao declarada ficam fora), hospedado
+     no upload.wikimedia.org em https e com titulo
+     casando com a obra pedida (ano divergente no nome do
+     arquivo recusa). Nao promete catalogo comercial:
+     cobre classico em dominio publico e obra livre,
+     audio original (nunca rotulado dublado sem prova) e
+     credito da licenca no rotulo da fonte. */
+  const COMMONS_LICENSES = /^(public domain|cc0|cc by( \d\.\d)?|cc by-sa( \d\.\d)?)$/i;
+  function commonsSources(payload, want) {
+    const w = want || {};
+    const titles = [w.origTitle, w.title]
+      .map(t => normWord(t).replace(/[^a-z0-9]+/g, ' ')
+        .replace(/ +/g, ' ').trim())
+      .filter(t => t.length >= 3);
+    if (!titles.length) return [];
+    const year = Number(w.year) || 0;
+    const pages = payload && payload.query
+      && Array.isArray(payload.query.pages)
+      ? payload.query.pages : [];
+    const out = [];
+    pages.forEach(page => {
+      const info = page && Array.isArray(page.imageinfo)
+        ? page.imageinfo[0] : null;
+      if (!info || !info.url) return;
+      let u;
+      try { u = new URL(String(info.url)); } catch (e) { return; }
+      if (u.protocol !== 'https:'
+          || u.hostname !== 'upload.wikimedia.org'
+          || u.username || u.password) return;
+      const mime = String(info.mime || '').toLowerCase();
+      if (mime && !mime.startsWith('video/')) return;
+      if (!/\.(webm|ogv|mp4|mov)$/i.test(u.pathname)) return;
+      const meta = info.extmetadata || {};
+      const metaVal = k => String(
+        (meta[k] && meta[k].value) || '')
+        .replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+      const license = metaVal('LicenseShortName');
+      if (!COMMONS_LICENSES.test(license)) return;
+      if (metaVal('Restrictions')) return;
+      const fileTitle = normWord(String(page.title || '')
+        .replace(/^file:/i, '')
+        .replace(/\.(webm|ogv|mp4|mov)$/i, ''))
+        .replace(/[^a-z0-9]+/g, ' ').replace(/ +/g, ' ').trim();
+      const fileYear = Number(
+        (fileTitle.match(/\b(18|19|20)\d{2}\b/) || [])[0]) || 0;
+      if (year && fileYear && Math.abs(fileYear - year) > 1)
+        return;
+      const bare = fileTitle.replace(/\b(18|19|20)\d{2}\b/g, ' ')
+        .replace(/ +/g, ' ').trim();
+      const match = titles.some(t => bare === t
+        || bare.startsWith(t + ' ')
+        || (' ' + bare + ' ').includes(' ' + t + ' '));
+      if (!match) return;
+      /* Clipe/trailer conhecido nao vira filme: duracao
+         declarada curta recusa; sem duracao, entra com
+         nota baixa e a pessoa ve a origem no rotulo. */
+      const vinfo = page && Array.isArray(page.videoinfo)
+        ? page.videoinfo[0] : null;
+      const dur = Number(info.duration
+        || (vinfo && vinfo.duration)) || 0;
+      if (dur && dur < 1200) return;
+      /* Transcode WebM leve primeiro quando a API lista
+         derivados (prop=videoinfo); original depois.
+         .mov/.ogv so se for o unico caminho (Chromium
+         nem sempre toca). */
+      const derivs = vinfo && Array.isArray(vinfo.derivatives)
+        ? vinfo.derivatives
+        : (Array.isArray(info.derivatives)
+          ? info.derivatives : []);
+      const webm = derivs
+        .filter(d => d && d.src
+          && /^https:\/\/upload\.wikimedia\.org\//.test(d.src)
+          && /\.webm($|\?)/i.test(d.src))
+        .sort((a, b) => (Number(a.height) || 0)
+          - (Number(b.height) || 0));
+      const pick = webm.find(d => (Number(d.height) || 0) >= 360)
+        || webm[webm.length - 1] || null;
+      const artist = sanitizeText(metaVal('Artist'), 60);
+      const credit = artist && !/unknown|desconhecid/i.test(artist)
+        ? ' · ' + artist : '';
+      out.push({
+        url: pick ? pick.src : u.href,
+        origin: 'Wikimedia Commons',
+        label: 'Acervo livre · ' + license + credit
+          + (pick && pick.height ? ' · ' + pick.height + 'p' : ''),
+        score: 5, dubbed: false, subbed: true,
+        spanish: false, legal: true,
+      });
+    });
+    return out.slice(0, 4);
+  }
+  /* ---------- Archive.org (paridade com o Android) ---------- */
+  /* API publica sem chave e sem link pessoal. Mesmo crivo
+     do Android: titulo casa, trailer/sample fora, arquivo
+     de video com tamanho de filme; dublado SO com idioma
+     portugues no metadado ou rotulo explicito de dublagem
+     em portugues ("dublado" sozinho nao prova idioma) e
+     espanhol veta. Sem sinal de classificacao etaria, o
+     app.js nao chama isto no perfil infantil. Nao promete
+     licenca: rotulo mostra a origem, sem selo de acervo
+     livre (isso e do Commons, com licenca declarada). */
+  function archiveLangText(v) {
+    return (Array.isArray(v) ? v.join(' ') : String(v || ''))
+      .toLowerCase();
+  }
+  function archiveDubbedPt(language, label) {
+    const lang = ' ' + normWord(archiveLangText(language))
+      .replace(/[^a-z0-9]+/g, ' ').replace(/ +/g, ' ') + ' ';
+    const x = ' ' + normWord(label)
+      .replace(/[^a-z0-9]+/g, ' ').replace(/ +/g, ' ') + ' ';
+    if (sourceLang(label, false).spanish) return false;
+    if (/ (por|pt|portuguese|portugues|pt br|ptbr) /.test(lang))
+      return true;
+    const ptMark = / (pt br|ptbr|portugues|portuguese|brasileiro|brasileira|pob) /
+      .test(x);
+    const dubbedWord = / (dublado|dublada|dublagem) /.test(x)
+      || / audio (portugues|pt br|pt) /.test(x);
+    return ptMark && (dubbedWord || / (pt br|ptbr) /.test(x));
+  }
+  function archiveTitleMatch(candidate, want) {
+    const titles = [want && want.origTitle, want && want.title]
+      .map(t => normWord(t).replace(/[^a-z0-9]+/g, ' ')
+        .replace(/ +/g, ' ').trim())
+      .filter(t => t.length >= 3);
+    const c = ' ' + normWord(candidate)
+      .replace(/[^a-z0-9]+/g, ' ').replace(/ +/g, ' ') + ' ';
+    return titles.some(t => {
+      const words = t.split(' ').filter(w => w.length >= 3);
+      if (!words.length) return false;
+      const hit = words.filter(w => c.includes(' ' + w)).length;
+      return hit >= Math.max(1, Math.ceil(words.length * 2 / 3));
+    });
+  }
+  function archiveCandidates(payload, want) {
+    const docs = payload && payload.response
+      && Array.isArray(payload.response.docs)
+      ? payload.response.docs : [];
+    const year = Number(want && want.year) || 0;
+    const out = [];
+    docs.forEach(d => {
+      if (!d || out.length >= 4) return;
+      const identifier = String(d.identifier || '');
+      const title = String(d.title || '');
+      const low = (identifier + ' ' + title).toLowerCase();
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(identifier)
+          || identifier.includes('..')
+          || /trailer|sample|featurette/.test(low)
+          || !archiveTitleMatch(title + ' ' + identifier, want))
+        return;
+      const docYear = Number(d.year) || 0;
+      if (year && docYear && Math.abs(docYear - year) > 1) return;
+      out.push({ identifier, title, year: docYear,
+        language: d.language || '' });
+    });
+    return out;
+  }
+  function archiveSource(candidate, meta, want, season, episode) {
+    if (!candidate || !candidate.identifier
+        || !meta || !Array.isArray(meta.files)) return null;
+    const isSeries = want && want.type === 'series';
+    const pat1 = 's' + String(season || 0).padStart(2, '0')
+      + 'e' + String(episode || 0).padStart(2, '0');
+    const pat2 = (season || 0) + 'x' + (episode || 0);
+    const extRank = name => name.endsWith('.mp4') ? 0
+      : name.endsWith('.webm') ? 1 : 2;
+    const files = meta.files.filter(f => {
+      if (!f || !f.name) return false;
+      const nl = String(f.name).toLowerCase();
+      if (!/\.(mp4|webm|mkv)$/.test(nl)
+          || /trailer|sample/.test(nl)) return false;
+      if (isSeries && !nl.includes(pat1) && !nl.includes(pat2))
+        return false;
+      const size = Number(f.size) || 0;
+      return !(size > 0 && size < 30 * 1024 * 1024);
+    }).sort((a, b) => {
+      const over = f => (Number(f.size) || 0)
+        > 4 * 1024 * 1024 * 1024 ? 1 : 0;
+      return over(a) - over(b)
+        || extRank(String(a.name).toLowerCase())
+          - extRank(String(b.name).toLowerCase())
+        || (Number(b.size) || 0) - (Number(a.size) || 0);
+    });
+    if (!files.length) return null;
+    const best = String(files[0].name);
+    const metaLang = meta.metadata && meta.metadata.language;
+    const label = candidate.identifier + ' ' + candidate.title
+      + ' ' + best;
+    if (sourceLang(label, false).spanish) return null;
+    const dubbed = archiveDubbedPt(
+      archiveLangText(candidate.language) + ' '
+        + archiveLangText(metaLang), label);
+    const url = 'https://archive.org/download/'
+      + encodeURIComponent(candidate.identifier) + '/'
+      + best.split('/').map(encodeURIComponent).join('/');
+    return {
+      url, origin: 'Archive.org',
+      label: (sanitizeText(candidate.title, 70)
+          || 'Archive.org')
+        + (dubbed ? ' · dublado PT (metadado)'
+          : ' · áudio original'),
+      score: dubbed ? 45 : 10,
+      dubbed, subbed: !dubbed, spanish: false, legal: false,
+    };
   }
   function movieSourceRows(type, sources) {
     if (type !== 'movie') return [];
@@ -281,7 +608,10 @@
         quality: sourceQuality((s.label || '') + ' '
           + (s.origin || '')),
         lang: s.dubbed ? 'Dublado PT-BR'
-          : (s.subbed ? 'Legendado' : 'Áudio original'),
+          : (s.legal ? 'Áudio original · acervo livre'
+            : (s.origin === 'Archive.org'
+              ? 'Áudio original · Archive.org'
+              : (s.subbed ? 'Legendado' : 'Áudio original'))),
         label: sanitizeText(s.label || '', 90),
       }));
   }
@@ -2001,6 +2331,9 @@
 
   const api = { sanitizeText, diagText, watchNext,
     sourceQuality, spanishOnlySource, movieSourceRows,
+    sourceLang, cleanAddonBase, cleanStreamHeaders,
+    parseExtinf, commonsSources,
+    archiveCandidates, archiveSource,
     seekErrorDecision, seekStallDecision,
     SEEK_TOLERANCE_MS, SEEK_MAX_RECOVERIES,
     nextEpisode, FINISH_RATIO, NEAR_RATIO, NEAR_LEFT_MS,

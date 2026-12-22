@@ -1891,3 +1891,27 @@ html[data-kids="1"] #sub-panel {
     padding: 20px 16px 22px; border-radius: 20px; }
   .profile-row { flex-wrap: wrap; }
 }
+
+/* Seguranca da nuvem (etapa 3B): mesmo padrao Ajustes
+   #111018 / #1B1926 / #8B5CF6, cor solida, sem desfoque. */
+.set-scope .set-e2e { border-color: rgba(139,92,246,.45); }
+.set-scope .e2e-actions { display: flex; flex-wrap: wrap;
+  gap: 10px; margin-top: 14px; }
+.set-scope .e2e-code { font-family: ui-monospace, monospace;
+  font-size: 20px; font-weight: 800; letter-spacing: 1.5px;
+  color: #fff; background: var(--set-bg);
+  border: 1px solid rgba(139,92,246,.55); border-radius: 14px;
+  padding: 16px; text-align: center; overflow-wrap: anywhere; }
+.set-scope textarea { width: 100%; box-sizing: border-box;
+  background: var(--set-bg); border: 1px solid var(--set-line);
+  border-radius: 14px; color: var(--set-txt); padding: 12px;
+  font-family: ui-monospace, monospace; font-size: 12.5px;
+  margin: 6px 0 14px; resize: vertical; }
+.set-scope textarea:focus-visible { outline: none;
+  border-color: var(--set-accent);
+  box-shadow: 0 0 0 3px rgba(139,92,246,.38); }
+
+.set-scope .e2e-actions .btn:disabled {
+  background: #1B1926; color: #9a93b8;
+  border: 1px solid rgba(139,92,246,.35);
+  cursor: not-allowed; opacity: .75; }

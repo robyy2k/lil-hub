@@ -100,6 +100,12 @@ Android) e cada usuário entra com a própria conta.
   player e avanço automático quando uma falha.
   Real-Debrid e addon extra são do usuário (Ajustes); logado,
   ficam guardados só na conta dele, igual ao Android.
+  **Acervo livre (Wikimedia Commons)**: reserva legal sem
+  link pessoal, ligável/desligável em Ajustes > Addons e
+  fontes — clássico em domínio público e obra com licença
+  livre declarada (CC0/CC BY/CC BY-SA), áudio original,
+  só filme e fora do perfil infantil. Não é catálogo
+  comercial e nunca entra na frente de dublado PT-BR.
 - **Player de vídeo próprio**: play/pause, ±10s, volume,
   velocidade, fonte, miniplayer (PiP), tela cheia, controles
   que somem, atalhos (espaço, setas, F, M, Esc),

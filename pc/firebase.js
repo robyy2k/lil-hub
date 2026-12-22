@@ -8,6 +8,7 @@
 const CHUNK = 400000;
 const http = require('http');
 const crypto = require('crypto');
+const E2E = require('./e2e');
 
 function friendlyError(body, code) {
   let msg = '';
@@ -45,7 +46,7 @@ class Firebase {
      googleAuthBrokerUrl}; store: {get(), set(session|null)}
      guarda {uid,email,provider,idToken,refreshToken,expiresAt};
      fetchFn injetavel pros testes. */
-  constructor(config, store, fetchFn) {
+  constructor(config, store, fetchFn, opts) {
     this.cfg = config || {};
     this.store = store;
     this.fetch = fetchFn || ((...a) => fetch(...a));
@@ -56,6 +57,26 @@ class Firebase {
     this.googleCancel = false;
     this._loopbackCancel = null;
     this._googleInFlight = false;
+    /* Etapa 3B E2E: DEK so via provedor do processo
+       principal (e2e.js); leitura v1/v2/v3, embrulhos em
+       users/{uid}/security/e2e_keys e caminho de escrita
+       v3 pronto, mas DESLIGADO por padrao (E2E.WRITE_V3;
+       opts.writeV3 so existe pro harness provar o caminho
+       sem ligar a flag de producao). Ultima versao/keyId
+       vistos por conta: nuvem v3 nunca recebe gravacao
+       legivel nem envelope de outra chave por cima. */
+    this._dekFor = (opts && opts.dekFor) || (() => null);
+    this.writeV3 = !!(opts && opts.writeV3 === true)
+      || E2E.WRITE_V3 === true;
+    this._remoteVersion = {};
+    this._remoteKeyId = {};
+    this._musicVersion = {};
+    this._musicQueue = {};
+    this._musicEmpty = {};
+  }
+  dekFor(uid) {
+    try { return this._dekFor(uid) || null; }
+    catch (e) { return null; }
   }
   configured() {
     return !!(this.cfg.apiKey && this.cfg.projectId
@@ -570,7 +591,14 @@ class Firebase {
       headers: { Authorization: 'Bearer ' + token } });
   }
   async fsPatch(path, fields, token) {
-    const mask = Object.keys(fields)
+    return this.fsPatchMask(path, fields,
+      Object.keys(fields), token);
+  }
+  /* Mascara explicita: campo na mascara e ausente do corpo
+     e apagado no documento (embrulho removido nao fica
+     orfao na nuvem). */
+  async fsPatchMask(path, fields, maskKeys, token) {
+    const mask = maskKeys
       .map(k => 'updateMask.fieldPaths=' + encodeURIComponent(k))
       .join('&');
     return this.req(this.docUrl(path) + '?' + mask, {
@@ -580,8 +608,11 @@ class Firebase {
       body: JSON.stringify({ fields }),
     });
   }
-  /* Baixa o pacote da conta: {data, updatedAt} ou null se ainda
-     nao existe. Lanca em erro de rede/permissao. */
+  /* Baixa o pacote da conta: {data, updatedAt, version} ou
+     null se ainda nao existe. v1/v2 legivel como sempre;
+     v3 cifrado abre com a DEK local (e2e.js). Sem chave,
+     chave errada ou versao mais nova: erro limpo em PT-BR
+     e NADA e aplicado/gravado por quem chama. */
   async download(expectedUid) {
     const id = this.identity(expectedUid);
     if (!id) throw new Error('Sua sessão venceu. Entre de novo.');
@@ -598,45 +629,147 @@ class Firebase {
     const fields = (meta.json && meta.json.fields) || {};
     const updatedAt = Number(
       (fields.updatedAt && fields.updatedAt.integerValue) || 0);
-    const direct = fields.dataJson && fields.dataJson.stringValue;
-    if (direct) return { data: JSON.parse(direct), updatedAt };
+    const version = Number(
+      (fields.version && fields.version.integerValue) || 1);
+    if (!Number.isInteger(version) || version < 1)
+      throw E2E.e2eError('e2e-decrypt-failed');
+    if (version > 3) throw E2E.e2eError('e2e-version-newer');
     const generation = fields.generation
       && fields.generation.stringValue;
-    const chunks = Number(
-      (fields.chunks && fields.chunks.integerValue) || 0);
-    if (chunks < 0 || chunks > 50) throw new Error('chunks');
-    let sb = '';
-    for (let i = 0; i < chunks; i++) {
-      if (!this.identityCurrent(id))
-        throw new Error('Conta trocou durante a atualização.');
-      const cr = await this.fsGet(base + '/chunks/' + i, token);
-      if (cr.code !== 200) throw new Error('chunk ' + i);
-      const cf = (cr.json && cr.json.fields) || {};
-      if (generation !== (cf.generation && cf.generation.stringValue))
-        throw new Error('generation');
-      sb += (cf.data && cf.data.stringValue) || '';
+    let text = fields.dataJson && fields.dataJson.stringValue;
+    if (!text) {
+      const chunks = Number(
+        (fields.chunks && fields.chunks.integerValue) || 0);
+      if (!Number.isInteger(chunks) || chunks < 0
+          || chunks > 80)
+        throw E2E.e2eError('e2e-decrypt-failed');
+      let sb = '';
+      for (let i = 0; i < chunks; i++) {
+        if (!this.identityCurrent(id))
+          throw new Error('Conta trocou durante a atualização.');
+        const cr = await this.fsGet(base + '/chunks/' + i, token);
+        if (cr.code !== 200) throw new Error('chunk ' + i);
+        const cf = (cr.json && cr.json.fields) || {};
+        if (generation !== (cf.generation && cf.generation.stringValue))
+          throw new Error('generation');
+        if (cf.index
+            && Number(cf.index.integerValue) !== i)
+          throw E2E.e2eError('e2e-decrypt-failed');
+        const part = cf.data && cf.data.stringValue;
+        if (typeof part !== 'string'
+            || part.length > CHUNK)
+          throw E2E.e2eError('e2e-decrypt-failed');
+        sb += part;
+        if (sb.length > 80 * CHUNK)
+          throw E2E.e2eError('e2e-decrypt-failed');
+      }
+      text = sb;
     }
-    return { data: sb ? JSON.parse(sb) : null, updatedAt };
+    if (!text) {
+      this._remoteVersion[uid] = version;
+      return { data: null, updatedAt, version,
+        writeV3: this.writeV3 };
+    }
+    /* Envelope dentro de meta v1/v2 (rebaixado) continua
+       v3: nunca cai pro caminho legivel. */
+    let parsed = null;
+    try { parsed = JSON.parse(text); } catch (e) {}
+    if (E2E.isFutureEnvelope(parsed))
+      throw E2E.e2eError('e2e-version-newer');
+    if (version === 3 || E2E.isEnvelope(parsed, 'sync')
+        || (parsed && parsed.format === E2E.FORMAT)) {
+      this._remoteVersion[uid] = 3;
+      E2E.validateEnvelope(parsed, 'sync');
+      this._remoteKeyId[uid] = parsed.keyId;
+      const dek = this.dekFor(uid);
+      if (!dek) throw E2E.e2eError('e2e-key-missing');
+      try {
+        const plain = E2E.decryptEnvelope(dek, uid, 'sync',
+          String(generation || ''), parsed);
+        return { data: JSON.parse(plain), updatedAt,
+          version: 3, writeV3: this.writeV3 };
+      } catch (e) {
+        if (e && e.code) throw e;
+        throw E2E.e2eError('e2e-decrypt-failed');
+      } finally { dek.fill(0); }
+    }
+    this._remoteVersion[uid] = version;
+    return { data: JSON.parse(text), updatedAt, version,
+      writeV3: this.writeV3 };
   }
   /* Sobe o pacote (chunks primeiro, meta por ultimo, igual
-     Android). Devolve o updatedAt gravado. */
-  async upload(data, expectedUid) {
+     Android). Devolve o updatedAt gravado.
+     Etapa 3B: com a escrita v3 LIGADA, o pacote sobe como
+     envelope AES-256-GCM (IV aleatorio de 12 bytes, AAD
+     formato|versao|tipo|conta|generation|keyId) e o meta
+     vai version=3. Sem DEK, com DEK de outra chave que a
+     nuvem v3 vista, ou pacote grande demais pros 50
+     chunks: aborta ANTES do primeiro PATCH, sem gravar
+     legivel, sem apagar a nuvem e sem tocar no local.
+     Com a flag DESLIGADA (padrao): v2 como sempre, e
+     nuvem ja v3 recusa qualquer gravacao por cima. */
+  async upload(data, expectedUid, remoteVersion) {
     const id = this.identity(expectedUid);
     if (!id) throw new Error('Sua sessão venceu. Entre de novo.');
+    const remote = Math.max(Number(remoteVersion) || 0,
+      this._remoteVersion[id.uid] || 0);
+    if (remote > 3) throw E2E.e2eError('e2e-version-newer');
+    if (!this.writeV3 && remote >= 3)
+      throw E2E.e2eError('e2e-write-disabled');
     const token = await this.idToken(id);
     if (!token) throw new Error('Sua sessão venceu. Entre de novo.');
     const uid = id.uid;
+    /* Versao remota desconhecida (app recem-aberto, sem
+       download ainda): confere o meta antes de gravar,
+       pra nunca rebaixar nuvem v3 por desconhecimento. */
+    if (this._remoteVersion[uid] === undefined
+        && !(Number(remoteVersion) > 0)) {
+      const meta = await this.fsGet('users/'
+        + encodeURIComponent(uid) + '/state/lilhub', token);
+      if (!this.identityCurrent(id))
+        throw new Error('Conta trocou durante a atualização.');
+      if (meta.code === 200) {
+        const f = (meta.json && meta.json.fields) || {};
+        const v = Number(
+          (f.version && f.version.integerValue) || 1);
+        if (v > 3) throw E2E.e2eError('e2e-version-newer');
+        this._remoteVersion[uid] = v;
+        if (!this.writeV3 && v >= 3)
+          throw E2E.e2eError('e2e-write-disabled');
+        if (this.writeV3 && v >= 3
+            && !this._remoteKeyId[uid])
+          await this.download(uid);
+      } else if (meta.code === 404) {
+        this._remoteVersion[uid] = 0;
+      }
+    }
     const base = 'users/' + encodeURIComponent(uid);
     const json = JSON.stringify(data || {});
-    const chunks = Math.max(1, Math.ceil(json.length / CHUNK));
-    if (chunks > 50)
-      throw new Error('Você tem muita coisa guardada. Não consegui atualizar tudo.');
     const generation = Date.now().toString(16)
       + Math.random().toString(16).slice(2);
+    let text = json;
+    let version = 2;
+    if (this.writeV3) {
+      const dek = this.dekFor(uid);
+      if (!dek) throw E2E.e2eError('e2e-key-missing');
+      try {
+        if (remote >= 3 && this._remoteKeyId[uid]
+            && this._remoteKeyId[uid] !== E2E.keyIdOf(dek))
+          throw E2E.e2eError('e2e-keys-conflict');
+        text = JSON.stringify(E2E.sealEnvelopeForCloud(
+          dek, uid, 'sync', generation, json, true));
+        version = 3;
+      } finally { dek.fill(0); }
+    }
+    const chunks = Math.max(1, Math.ceil(text.length / CHUNK));
+    /* Legivel ate 50 partes; envelope v3 ate 80 (base64
+       cresce ~33%), igual Android e regras locais. */
+    if (chunks > (version === 3 ? 80 : 50))
+      throw new Error('Você tem muita coisa guardada. Não consegui atualizar tudo.');
     for (let i = 0; i < chunks; i++) {
       if (!this.identityCurrent(id))
         throw new Error('Conta trocou durante a atualização.');
-      const part = json.slice(i * CHUNK, (i + 1) * CHUNK);
+      const part = text.slice(i * CHUNK, (i + 1) * CHUNK);
       const r = await this.fsPatch(base + '/chunks/' + i, {
         generation: { stringValue: generation },
         index: { integerValue: String(i) },
@@ -652,11 +785,68 @@ class Firebase {
       generation: { stringValue: generation },
       chunks: { integerValue: String(chunks) },
       updatedAt: { integerValue: String(now) },
-      version: { integerValue: '2' },
+      version: { integerValue: String(version) },
     }, token);
     if (mr.code !== 200)
       throw new Error('Não consegui concluir agora. Tente de novo.');
+    this._remoteVersion[uid] = version;
+    if (version === 3) {
+      try {
+        this._remoteKeyId[uid] = JSON.parse(text).keyId;
+      } catch (e) {}
+    }
     return now;
+  }
+  /* Embrulhos da chave: users/{uid}/security/e2e_keys.
+     Baixar e leitura: vale com a flag desligada (regra
+     ainda nao publicada devolve recusa limpa, nada muda).
+     Subir e escrita: so com WRITE_V3 ligado; desligado,
+     recusa antes de qualquer pedido. Documento invalido
+     ou de outra chave aborta sem tocar local/nuvem (a
+     conferencia de chave fica no keystore, na importacao;
+     aqui o schema fechado ja e validado). */
+  async e2eKeysGet(expectedUid) {
+    const id = this.identity(expectedUid);
+    if (!id) throw new Error('Sua sessão venceu. Entre de novo.');
+    const token = await this.idToken(id);
+    if (!token) throw new Error('Sua sessão venceu. Entre de novo.');
+    const r = await this.fsGet('users/'
+      + encodeURIComponent(id.uid) + '/security/e2e_keys',
+      token);
+    if (!this.identityCurrent(id))
+      throw new Error('Conta trocou durante a atualização.');
+    if (r.code === 404) return { exists: false, doc: null };
+    if (r.code === 401 || r.code === 403)
+      throw E2E.e2eError('e2e-rules-pending');
+    if (r.code !== 200)
+      throw new Error('Não consegui conferir os embrulhos da chave agora. Nada foi alterado.');
+    const doc = E2E.keysDocFromFields(
+      (r.json && r.json.fields) || {});
+    return { exists: true,
+      doc: E2E.buildKeysDoc(doc) };
+  }
+  async e2eKeysPut(doc, expectedUid) {
+    const id = this.identity(expectedUid);
+    if (!id) throw new Error('Sua sessão venceu. Entre de novo.');
+    if (!this.writeV3)
+      throw E2E.e2eError('e2e-write-disabled');
+    /* Valida antes de qualquer pedido de escrita. */
+    const fields = E2E.keysDocToFields(doc);
+    const token = await this.idToken(id);
+    if (!token) throw new Error('Sua sessão venceu. Entre de novo.');
+    const r = await this.fsPatchMask('users/'
+      + encodeURIComponent(id.uid) + '/security/e2e_keys',
+      fields,
+      ['version', 'keyId', 'updatedAt',
+        'password', 'recovery'],
+      token);
+    if (!this.identityCurrent(id))
+      throw new Error('Conta trocou durante a atualização.');
+    if (r.code === 401 || r.code === 403)
+      throw E2E.e2eError('e2e-rules-pending');
+    if (r.code !== 200)
+      throw new Error('Não consegui enviar os embrulhos da chave agora. Nada foi apagado.');
+    return true;
   }
   /* Musica sincronizada em tempo real: documento pequeno
      users/{uid}/state/music_now, igual ao Android. now = JSON
@@ -671,27 +861,124 @@ class Firebase {
     const r = await this.fsGet('users/' + encodeURIComponent(uid)
       + '/state/music_now', token);
     if (!this.identityCurrent(id)) return null;
-    if (r.code === 404) return { empty: true };
+    if (r.code === 404) {
+      this._musicEmpty[uid] = true;
+      return { empty: true };
+    }
     if (r.code !== 200) return null;
+    this._musicEmpty[uid] = false;
     const f = (r.json && r.json.fields) || {};
-    const parse = x => {
-      try { return x && x.stringValue ? JSON.parse(x.stringValue) : null; }
-      catch (e) { return null; }
+    /* Campo v3 = envelope JSON cifrado; campo legado =
+       JSON legivel v1/v2. Mistura (now v3 + queue antiga)
+       abre cada campo do seu jeito. Sem DEK ou tag
+       invalida: locked, sem aplicar nada e sem gravar
+       legivel por cima (musicNowPut bloqueia). */
+    const openField = (field, name) => {
+      const raw = field && field.stringValue;
+      if (!raw) return { value: null, version: 0 };
+      let parsed = null;
+      try { parsed = JSON.parse(raw); } catch (e) {
+        return { value: null, version: 0 };
+      }
+      if (E2E.isEnvelope(parsed, 'music_now')) {
+        const dek = this.dekFor(uid);
+        if (!dek) throw E2E.e2eError('e2e-key-missing');
+        try {
+          const plain = E2E.decryptEnvelope(dek, uid,
+            'music_now', name, parsed);
+          return { value: JSON.parse(plain), version: 3 };
+        } catch (e) {
+          if (e && e.code) throw e;
+          throw E2E.e2eError('e2e-decrypt-failed');
+        } finally { dek.fill(0); }
+      }
+      if (E2E.isFutureEnvelope(parsed))
+        throw E2E.e2eError('e2e-version-newer');
+      if (parsed && parsed.format === E2E.FORMAT)
+        throw E2E.e2eError('e2e-decrypt-failed');
+      return { value: parsed, version: 2 };
     };
-    const now = parse(f.now);
-    if (!now) return { empty: true };
-    return { now, queue: parse(f.queue) };
+    try {
+      const nowPart = openField(f.now, 'now');
+      const queuePart = openField(f.queue, 'queue');
+      this._musicVersion[uid] = Math.max(nowPart.version,
+        queuePart.version);
+      /* Fila lida fica em memoria pra primeira escrita v3
+         nao deixar queue legivel orfa no documento. */
+      if (queuePart.value)
+        this._musicQueue[uid] = queuePart.value;
+      if (!nowPart.value) return { empty: true };
+      return { now: nowPart.value, queue: queuePart.value,
+        version: this._musicVersion[uid] };
+    } catch (e) {
+      this._musicVersion[uid] = 3;
+      return { locked: true,
+        code: (e && e.code) || 'e2e-decrypt-failed',
+        error: (e && e.message)
+          || E2E.ERRORS['e2e-decrypt-failed'] };
+    }
   }
   async musicNowPut(now, queue, expectedUid) {
     const id = this.identity(expectedUid);
     if (!id) return false;
+    /* Escrita v3 desligada: music_now ja cifrado nao recebe
+       now/queue legivel por cima (Connect fica so local
+       ate a etapa da escrita). */
+    if (!this.writeV3 && this._musicVersion[id.uid] >= 3)
+      return false;
+    const uid = id.uid;
+    /* Versao desconhecida: le antes de gravar, pra nao
+       rebaixar music_now v3 nem deixar queue legivel. */
+    if (this._musicVersion[uid] === undefined) {
+      const seen = await this.musicNowGet(uid);
+      if (seen && seen.locked) return false;
+      if (!this.writeV3 && this._musicVersion[uid] >= 3)
+        return false;
+    }
+    let fields = null;
+    if (this.writeV3) {
+      /* Caminho v3: sem DEK nao grava nada (nem legivel).
+         Queue ausente na chamada mas legivel na nuvem:
+         sela a fila lida; sem fila conhecida, nao grava
+         pra nao deixar queue legivel orfa. */
+      const effectiveQueue = queue
+        || this._musicQueue[uid] || null;
+      if (!effectiveQueue && !this._musicEmpty[uid]
+          && this._musicVersion[uid] !== 3)
+        return false;
+      const dek = this.dekFor(uid);
+      if (!dek) return false;
+      try {
+        fields = { now: { stringValue: JSON.stringify(
+          E2E.sealEnvelopeForCloud(dek, uid, 'music_now',
+            'now', JSON.stringify(now), true)) } };
+        if (effectiveQueue)
+          fields.queue = { stringValue: JSON.stringify(
+            E2E.sealEnvelopeForCloud(dek, uid, 'music_now',
+              'queue', JSON.stringify(effectiveQueue),
+              true)) };
+      } catch (e) { return false; }
+      finally { dek.fill(0); }
+      if (effectiveQueue) this._musicQueue[uid] = effectiveQueue;
+    } else {
+      fields = { now: { stringValue: JSON.stringify(now) } };
+      if (queue)
+        fields.queue = { stringValue: JSON.stringify(queue) };
+      if (queue) this._musicQueue[uid] = queue;
+    }
+    /* Tetos das regras locais: estourar aborta sem gravar. */
+    if (fields.now.stringValue.length > 262144
+        || (fields.queue
+          && fields.queue.stringValue.length > 786432))
+      return false;
     const token = await this.idToken(id);
     if (!token || !this.identityCurrent(id)) return false;
-    const uid = id.uid;
-    const fields = { now: { stringValue: JSON.stringify(now) } };
-    if (queue) fields.queue = { stringValue: JSON.stringify(queue) };
     const r = await this.fsPatch('users/' + encodeURIComponent(uid)
       + '/state/music_now', fields, token);
+    if (r.code === 200) {
+      this._musicVersion[uid] = this.writeV3 ? 3 : 2;
+      this._musicEmpty[uid] = false;
+    }
     return r.code === 200;
   }
   logout() {
@@ -706,4 +993,4 @@ class Firebase {
   }
 }
 
-module.exports = { Firebase, friendlyError, CHUNK };
+module.exports = { Firebase, friendlyError, CHUNK, E2E };

@@ -1,19 +1,37 @@
 rules_version = '2';
 
-// Lil Hub: cada pessoa só lê e escreve os próprios documentos, e só
-// os três documentos que o app realmente usa (Android e PC gravam o
-// mesmo schema via REST, com updateMask):
-//   users/{uid}/state/lilhub    meta do pacote sincronizado
-//   users/{uid}/chunks/{0..49}  pacote dividido em partes de 400 mil
-//   users/{uid}/state/music_now música sincronizada em tempo real
-// Qualquer outro caminho, campo extra ou tipo/tamanho fora do schema
-// é recusado. Sem list/delete: o cliente só faz GET/PATCH de documento
-// conhecido.
+// Lil Hub: cada pessoa só lê e escreve os próprios documentos
+// (request.auth.uid == userId), e só os documentos que o app
+// realmente usa (Android e PC gravam o mesmo schema via REST,
+// com updateMask):
+//   users/{uid}/state/lilhub       meta do pacote sincronizado
+//   users/{uid}/chunks/{0..79}     pacote dividido em partes
+//                                  de 400 mil caracteres
+//   users/{uid}/state/music_now    música em tempo real
+//   users/{uid}/security/e2e_keys  embrulhos da chave da conta
+//                                  (senha/recuperação), nunca
+//                                  a chave aberta
+// Qualquer outro caminho, campo extra ou tipo/tamanho fora do
+// schema é recusado. Sem listagem e sem delete em nenhum
+// documento: o cliente só faz GET/PATCH de documento conhecido,
+// e apagar a nuvem não é caminho do app (recomeçar a chave é
+// só local; exclusão de conta é etapa separada).
 //
-// ATENÇÃO: editar este arquivo NÃO muda nada sozinho. É preciso colar
-// em Firebase Console > Firestore Database > Regras e clicar em
-// Publicar (ver firebase/README.md). Até publicar, valem as regras
-// que estiverem no console.
+// Etapa 3B (E2E v3): o meta aceita version 1, 2 e 3 (v1/v2
+// legível como sempre, v3 = envelope cifrado nos chunks) e o
+// documento de embrulhos passa a existir. Os tetos de chunks e
+// de music_now absorvem o crescimento do base64 do envelope
+// (ciphertext + tag GCM de 16 bytes + IV de 12 bytes), com
+// teto rígido contra abuso. Anti-rebaixamento: meta já em
+// version 3 não volta pra 1/2, e campo do music_now já em
+// envelope não volta pra texto legível — aparelho velho ou
+// com a escrita v3 desligada não apaga a proteção por cima.
+//
+// ATENÇÃO: editar este arquivo NÃO muda nada sozinho. É preciso
+// colar em Firebase Console > Firestore Database > Regras e
+// clicar em Publicar (ver firebase/README.md). Até publicar,
+// valem as regras que estiverem no console — e a escrita v3
+// continua desligada no app mesmo depois de publicar.
 service cloud.firestore {
   match /databases/{database}/documents {
 
@@ -23,40 +41,117 @@ service cloud.firestore {
     function texto(v, max) {
       return v is string && v.size() > 0 && v.size() <= max;
     }
-
-    // Meta do pacote: generation/chunks/updatedAt/version são os
-    // campos que Android e PC gravam. dataJson é legado (versões
-    // antigas gravavam o pacote direto aqui; os clientes atuais só
-    // leem) — precisa continuar permitido porque o PATCH com
-    // updateMask mantém o campo antigo no documento resultante, e
-    // recusá-lo travaria a sincronização dessas contas para sempre.
-    match /users/{userId}/state/lilhub {
-      allow get: if dono(userId);
-      allow create, update: if dono(userId)
-        && request.resource.data.keys().hasOnly(
-             ['generation', 'chunks', 'updatedAt', 'version', 'dataJson'])
-        && request.resource.data.keys().hasAll(
-             ['generation', 'chunks', 'updatedAt', 'version'])
-        && texto(request.resource.data.generation, 128)
-        && request.resource.data.chunks is int
-        && request.resource.data.chunks >= 1
-        && request.resource.data.chunks <= 50
-        && request.resource.data.updatedAt is int
-        && request.resource.data.updatedAt > 0
-        && request.resource.data.updatedAt < 4102444800000
-        && request.resource.data.version is int
-        && request.resource.data.version >= 1
-        && request.resource.data.version <= 2
-        && (!('dataJson' in request.resource.data)
-            || texto(request.resource.data.dataJson, 1000000));
+    // Instante em ms desde a época, dentro de faixa sã
+    // (antes de 2100). Igual ao teto usado nos clientes.
+    function instante(v) {
+      return v is int && v > 0 && v < 4102444800000;
+    }
+    // keyId: primeiros 16 hex do SHA-256 da chave da conta.
+    // Só identifica qual chave o embrulho/envelope espera.
+    function keyIdOk(v) {
+      return v is string && v.matches('^[0-9a-f]{16}$');
+    }
+    // Campo do music_now já é envelope v3? O envelope é JSON
+    // de uma linha só começando com o formato; o texto legível
+    // do Connect nunca começa assim.
+    function envelope(v) {
+      return v is string
+        && v.matches('^\\{"format":"lilhub-e2e".*');
     }
 
-    // Parte do pacote: no máximo 50 partes (índice 0..49), cada uma
-    // com até 400 mil caracteres, igual ao CHUNK dos clientes.
+    // Embrulho da chave da conta, como string JSON no
+    // documento de embrulhos (schema fechado igual ao PC):
+    // campos exatos e ordem canonica do contrato E2E v3.
+    // Só envelope: a chave aberta (DEK) não tem campo onde
+    // caber aqui — data tem tamanho fixo de chave+tag
+    // cifradas (48 bytes em base64 = 64 caracteres), salt de
+    // 16 bytes (24 com padding) e IV de 12 bytes (16), todos
+    // base64 padrão; o cliente confere ainda base64 canônico
+    // e keyId do embrulho igual ao do documento antes de
+    // importar/subir. Iterações na faixa estreita
+    // 100000..2000000: piso contra embrulho fraco, teto
+    // contra derivação de minutos no aparelho que baixar
+    // (o cliente gera 600000 dos dois lados).
+    function embrulhoSenha(v) {
+      return v is string && v.size() <= 512 && v.matches(
+        '^\\{"format":"lilhub-e2e-wrap","version":1,'
+        + '"kind":"password","kdf":"PBKDF2-HMAC-SHA256",'
+        + '"iterations":([1-9][0-9]{5}|1[0-9]{6}|2000000),'
+        + '"salt":"[A-Za-z0-9+/]{22}==",'
+        + '"iv":"[A-Za-z0-9+/]{16}",'
+        + '"keyId":"[0-9a-f]{16}",'
+        + '"data":"[A-Za-z0-9+/]{64}"\\}$');
+    }
+    function embrulhoRecuperacao(v) {
+      return v is string && v.size() <= 512 && v.matches(
+        '^\\{"format":"lilhub-e2e-wrap","version":1,'
+        + '"kind":"recovery","kdf":"PBKDF2-HMAC-SHA256",'
+        + '"iterations":([1-9][0-9]{5}|1[0-9]{6}|2000000),'
+        + '"salt":"[A-Za-z0-9+/]{22}==",'
+        + '"iv":"[A-Za-z0-9+/]{16}",'
+        + '"keyId":"[0-9a-f]{16}",'
+        + '"data":"[A-Za-z0-9+/]{64}"\\}$');
+    }
+
+    function metaOk(d) {
+      return d.keys().hasOnly(
+             ['generation', 'chunks', 'updatedAt', 'version',
+              'dataJson'])
+        && d.keys().hasAll(
+             ['generation', 'chunks', 'updatedAt', 'version'])
+        && texto(d.generation, 128)
+        && d.chunks is int
+        && d.chunks >= 1
+        && d.chunks <= 80
+        && instante(d.updatedAt)
+        && d.version is int
+        && d.version >= 1
+        && d.version <= 3
+        && (!('dataJson' in d)
+            || texto(d.dataJson, 1000000));
+    }
+
+    // Meta do pacote: generation/chunks/updatedAt/version são
+    // os campos que Android e PC gravam. version 3 = chunks
+    // com envelope cifrado (o meta continua legível: geração,
+    // quantidade e carimbo). dataJson é legado (versões
+    // antigas gravavam o pacote direto aqui; os clientes
+    // atuais só leem) — precisa continuar permitido porque o
+    // PATCH com updateMask mantém o campo antigo no documento
+    // resultante, e recusá-lo travaria a sincronização dessas
+    // contas para sempre. Em version 3 o dataJson legado, se
+    // existir de antes, é ignorado pelos clientes (envelope
+    // manda); ele nunca é escrito de novo.
+    // chunks até 80: o pacote legível de até 50 partes de
+    // 400 mil (20M de caracteres) vira ~67 partes depois do
+    // base64 do envelope; 80 absorve IV/tag/margem sem abrir
+    // espaço pra abuso (32M de caracteres por conta, só do
+    // dono). Escrita legível continua em até 50 nos clientes.
+    match /users/{userId}/state/lilhub {
+      allow get: if dono(userId);
+      allow create: if dono(userId)
+        && metaOk(request.resource.data);
+      allow update: if dono(userId)
+        && metaOk(request.resource.data)
+        // Anti-rebaixamento: meta em v3 não volta pra legível.
+        // Trocar a chave continua possível escrevendo v3 novo
+        // (outro keyId nos chunks); voltar pra texto aberto,
+        // não.
+        && (!('version' in resource.data)
+            || resource.data.version != 3
+            || request.resource.data.version == 3);
+    }
+    // Parte do pacote: no máximo 80 partes (índice 0..79),
+    // cada uma com até 400 mil caracteres, igual ao CHUNK dos
+    // clientes. Em v1/v2 a parte é texto do pacote legível;
+    // em v3 é pedaço do envelope (base64), mesmo tamanho de
+    // parte. A geração amarra as partes ao meta: parte de
+    // geração antiga que sobra além da contagem nova é
+    // ignorada na leitura e nunca apagada daqui.
     match /users/{userId}/chunks/{n} {
       allow get: if dono(userId);
       allow create, update: if dono(userId)
-        && n.matches('^(0|[1-9]|[1-4][0-9])$')
+        && n.matches('^(0|[1-9]|[1-7][0-9])$')
         && request.resource.data.keys().hasOnly(
              ['generation', 'index', 'data'])
         && request.resource.data.keys().hasAll(
@@ -64,25 +159,86 @@ service cloud.firestore {
         && texto(request.resource.data.generation, 128)
         && request.resource.data.index is int
         && request.resource.data.index >= 0
-        && request.resource.data.index <= 49
+        && request.resource.data.index <= 79
         && request.resource.data.data is string
         && request.resource.data.data.size() <= 400000;
     }
 
-    // Música em tempo real: now (JSON da música atual) sempre;
-    // queue (JSON da fila, até 80 músicas) só quando muda, por isso
-    // é opcional no documento — o PATCH parcial mantém a anterior.
-    match /users/{userId}/state/music_now {
-      allow get: if dono(userId);
-      allow create, update: if dono(userId)
-        && request.resource.data.keys().hasOnly(['now', 'queue'])
-        && request.resource.data.keys().hasAll(['now'])
-        && texto(request.resource.data.now, 131072)
-        && (!('queue' in request.resource.data)
-            || texto(request.resource.data.queue, 524288));
+    function musicOk(d) {
+      return d.keys().hasOnly(['now', 'queue'])
+        && d.keys().hasAll(['now'])
+        && texto(d.now, 262144)
+        && (!('queue' in d) || texto(d.queue, 786432));
     }
 
-    // Todo o resto (inclusive users/{uid} e listagens) fica negado
-    // por padrão: sem match, sem acesso.
+    // Música em tempo real: now (JSON da música atual) sempre;
+    // queue (JSON da fila, até 80 músicas) só quando muda, por
+    // isso é opcional no documento — o PATCH parcial mantém a
+    // anterior. Em v3 cada campo presente vira envelope
+    // cifrado (kind music_now) na mesma string.
+    // Tetos: legível era now até 131072 e queue até 524288
+    // caracteres; o envelope pede ~4/3 disso (base64 de
+    // ciphertext+tag, mais IV e campos). 262144/786432
+    // absorvem com margem; quem escreve ainda limita a soma
+    // dos dois campos pra caber no documento de 1 MiB do
+    // Firestore e aborta sem gravar se estourar.
+    // Anti-rebaixamento por campo: campo já em envelope só
+    // aceita envelope novo; campo legível pode subir pra
+    // envelope (migração) ou seguir legível enquanto a
+    // escrita v3 estiver desligada nos aparelhos.
+    match /users/{userId}/state/music_now {
+      allow get: if dono(userId);
+      allow create: if dono(userId)
+        && musicOk(request.resource.data);
+      allow update: if dono(userId)
+        && musicOk(request.resource.data)
+        && (!('now' in resource.data)
+            || !envelope(resource.data.now)
+            || envelope(request.resource.data.now))
+        && (!('queue' in resource.data)
+            || !envelope(resource.data.queue)
+            || !('queue' in request.resource.data)
+            || envelope(request.resource.data.queue));
+    }
+
+    // Embrulhos da chave: users/{uid}/security/e2e_keys.
+    // Documento único por conta, só do dono, sem listagem e
+    // sem delete, schema fechado igual ao PC:
+    //   {format:'lilhub-e2e-keys', version:1, keyId,
+    //    passwordWrap:'<JSON do embrulho>' (opcional),
+    //    recoveryWrap:'<JSON do embrulho>' (opcional),
+    //    updatedAt:<ms>}
+    // Pelo menos um método presente (senha e/ou
+    // recuperação); conta Google só tem recuperação. O
+    // cliente confere o keyId antes de subir e não
+    // sobrescreve embrulho de outra chave sem a pessoa
+    // confirmar na tela; aqui o schema garante que, seja
+    // qual for a chave, só embrulho válido dela entra.
+    match /users/{userId}/security/e2e_keys {
+      allow get: if dono(userId);
+      allow create, update: if dono(userId)
+        && request.resource.data.keys().hasOnly(
+             ['format', 'version', 'keyId', 'updatedAt',
+              'passwordWrap', 'recoveryWrap'])
+        && request.resource.data.keys().hasAll(
+             ['format', 'version', 'keyId', 'updatedAt'])
+        && request.resource.data.format == 'lilhub-e2e-keys'
+        && request.resource.data.version is int
+        && request.resource.data.version == 1
+        && keyIdOk(request.resource.data.keyId)
+        && instante(request.resource.data.updatedAt)
+        && (('passwordWrap' in request.resource.data)
+            || ('recoveryWrap' in request.resource.data))
+        && (!('passwordWrap' in request.resource.data)
+            || embrulhoSenha(request.resource.data.passwordWrap))
+        && (!('recoveryWrap' in request.resource.data)
+            || embrulhoRecuperacao(
+                 request.resource.data.recoveryWrap));
+    }
+
+    // Todo o resto (inclusive users/{uid}, security/{outro},
+    // state/{outro} e listagens) fica negado por padrão: sem
+    // match, sem acesso. Delete não é permitido em nenhum
+    // documento acima: sem allow delete, apagar é recusado.
   }
 }

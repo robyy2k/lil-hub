@@ -614,7 +614,15 @@ document.addEventListener('error', e => {
   if (t && t.tagName === 'IMG'
       && t.classList.contains('js-remove-on-error')) t.remove();
 }, true);
-async function fetchTimed(url, ms, signal) {
+/* Busca com prazo cobrindo cabecalho E corpo: antes o
+   relogio parava quando o fetch resolvia e um corpo
+   pingando segurava getJson/getText alem do prazo (addon
+   lento na instalacao, lista de TV, boot da Pluto).
+   Redirect https -> http pra fora da rede local e
+   recusado (downgrade nao carrega fonte/metadado).
+   Header extra so Api-User-Agent (politica do Wikimedia
+   Commons); nenhum outro header sai daqui. */
+async function fetchTimed(url, ms, signal, read, headers) {
   const c = new AbortController();
   /* Internet fraca: espera proporcionalmente mais antes
      de desistir da requisicao. */
@@ -626,24 +634,51 @@ async function fetchTimed(url, ms, signal) {
     if (signal.aborted) c.abort();
     else signal.addEventListener('abort', onAbort, { once: true });
   }
-  try { return await fetch(url, { signal: c.signal }); }
-  finally {
+  try {
+    const opts = { signal: c.signal, redirect: 'follow' };
+    const ua = headers && headers['Api-User-Agent'];
+    if (ua) opts.headers = { 'Api-User-Agent':
+      String(ua).replace(/[\r\n]+/g, ' ').slice(0, 200) };
+    const r = await fetch(url, opts);
+    try {
+      const from = new URL(String(url || ''));
+      const to2 = new URL(r.url || String(url || ''));
+      if (from.protocol === 'https:'
+          && to2.protocol === 'http:'
+          && !isLanHost(to2.hostname)) {
+        try { await r.body.cancel(); } catch (e) {}
+        return null;
+      }
+    } catch (e) { /* URL final ilegivel: segue o fluxo */ }
+    return await read(r);
+  } finally {
     clearTimeout(to);
     if (signal) signal.removeEventListener('abort', onAbort);
   }
 }
-async function getJson(url, ms, signal) {
+async function getJson(url, ms, signal, headers) {
   try {
-    const r = await fetchTimed(url, ms || 15000, signal);
-    if (!r.ok) return null;
-    return await r.json();
+    return await fetchTimed(url, ms || 15000, signal,
+      async r => {
+        if (!r.ok) return null;
+        const len = Number(r.headers.get('content-length')) || 0;
+        if (len > 12 * 1024 * 1024) return null;
+        const text = await r.text();
+        if (!text || text.length > 12 * 1024 * 1024) return null;
+        return JSON.parse(text);
+      }, headers);
   } catch (e) { return null; }
 }
 async function getText(url, ms, signal) {
   try {
-    const r = await fetchTimed(url, ms || 20000, signal);
-    if (!r.ok) return '';
-    return await r.text();
+    return await fetchTimed(url, ms || 20000, signal,
+      async r => {
+        if (!r.ok) return '';
+        const len = Number(r.headers.get('content-length')) || 0;
+        if (len > 24 * 1024 * 1024) return '';
+        const text = await r.text();
+        return text.length > 24 * 1024 * 1024 ? '' : text;
+      }) || '';
   } catch (e) { return ''; }
 }
 const fmtT = s => {
@@ -700,6 +735,7 @@ const ICONS = {
   subs: '<rect x="3.2" y="5.4" width="17.6" height="13.2" rx="3"/><path d="M6.6 10.6h10.8M6.6 14.6h6.8"/>',
   puzzle: '<path d="M9.5 4.2c0 2.2 1.1 3.2 2.5 3.2s2.5-1 2.5-3.2h5.3v5.3c-2.2 0-3.2 1.1-3.2 2.5s1 2.5 3.2 2.5v5.3H4.2V4.2z"/>',
   key: '<circle cx="7.6" cy="16" r="4.6"/><path d="M11.2 12.4L19.8 3.8M16.4 7.2l3.2 3.2"/>',
+  shield: '<path d="M12 3l7 2.6v6.2c0 4.4-2.9 7.4-7 9.2-4.1-1.8-7-4.8-7-9.2V5.6z"/><path d="M9.2 11.8l2 2 3.6-4"/>',
   devices: '<rect x="2.8" y="4.8" width="12.4" height="9.6" rx="2"/><path d="M6.4 18.6h5.6M9.2 14.4v4.2"/><rect x="16.6" y="9.2" width="4.8" height="9.6" rx="1.5"/><path d="M18.4 16.4h1.2"/>',
 };
 const icon = name => '<svg class="icon" viewBox="0 0 24 24">'
@@ -4636,7 +4672,10 @@ async function has4kOnce(it, id) {
     const o = await getJson(addon.base + '/stream/movie/'
       + encodeURIComponent(id) + '.json', 8000, ctl.signal);
     if (o) answered++;
+    /* 4K espanhol nao confirma a categoria: espanhol
+       nunca e a fonte que a pessoa vai assistir. */
     const ok = ((o && o.streams) || []).some(st => st.url
+      && !sourceInfo(st, addon).spanish
       && /(2160p?|4k|uhd)/.test(norm((st.name || '') + ' '
         + (st.title || '') + ' ' + (st.description || ''))));
     if (ok) return true;
@@ -5070,10 +5109,10 @@ const PERSONAL_ADDONS = [
   { name: 'FastCine', desc: 'Filmes e séries dublados PT-BR',
     dubbedOnly: true },
 ];
-function addonBase(u) {
-  return String(u || '').replace(/\/manifest\.json$/, '')
-    .replace(/\/+$/, '');
-}
+/* Normalizacao em features.js (testavel): stremio://,
+   /manifest.json com barra/query/hash e query solta nao
+   quebram mais o caminho /stream/... montado por cima. */
+function addonBase(u) { return F.cleanAddonBase(u); }
 /* Base de addon so http/https parseada e sem credencial.
    Instalado antigo em http continua (grandfather); instalacao
    nova exige https, com excecao consciente pra addon na rede
@@ -5200,16 +5239,14 @@ async function installAddonLink(raw, forced) {
   return true;
 }
 function sourceInfo(st, addon) {
-  const label = norm((st.name || '') + ' ' + (st.title || '')
-    + ' ' + (st.description || ''));
-  const spanish = /(espanol|castellano|latino|spanish)/.test(label)
-    && !/(portugues|dublado|pt br|ptbr)/.test(label);
-  const dubbed = /(dublado|portugues|pt br|ptbr|audio pt)/.test(label)
-    || !!addon.dubbedOnly;
-  const subbed = /(legendado|legenda|subtitled|subs)/.test(label)
-    || (!dubbed && !spanish);
+  const rawLabel = (st.name || '') + ' ' + (st.title || '')
+    + ' ' + (st.description || '');
+  const label = norm(rawLabel);
+  /* Idioma em features.js: espanhol nunca e dublagem,
+     nem com legenda em portugues no rotulo. */
+  const lang = F.sourceLang(rawLabel, !!addon.dubbedOnly);
   let s = 0;
-  if (dubbed) s += 100;
+  if (lang.dubbed) s += 100;
   const org = norm(addon.name || '');
   if (org.includes('king')) s += 30;
   else if (org.includes('animesfhd')) s += 28;
@@ -5221,23 +5258,42 @@ function sourceInfo(st, addon) {
   if (/\.mp4/.test(label)) s += 6;
   if (/\.m3u8|hls/.test(label)) s += 6;
   if (/cam|tsrip|hdcam/.test(label)) s -= 60;
-  return { score: spanish ? -999 : s, dubbed, subbed };
+  return { score: lang.spanish ? -999 : s,
+    dubbed: lang.dubbed, subbed: lang.subbed,
+    spanish: lang.spanish };
 }
+/* Stream de addon -> fonte do player, num lugar so
+   (generico e AnimesFHD): URL http(s) sem credencial,
+   espanhol fora e headers pedidos pelo addon
+   (proxyHeaders) limpos em features.js. Header so e
+   aplicado no download (main); no player o Chromium
+   nao deixa a pagina mandar Referer/Origin/UA. */
+function streamToSource(st, addon) {
+  if (!st || !st.url) return null;
+  let u;
+  try { u = new URL(String(st.url)); } catch (e) { return null; }
+  if ((u.protocol !== 'http:' && u.protocol !== 'https:')
+      || u.username || u.password) return null;
+  const info = sourceInfo(st, addon);
+  if (info.score <= -900) return null;
+  const headers = F.cleanStreamHeaders(
+    st.behaviorHints && st.behaviorHints.proxyHeaders);
+  return { url: u.href, origin: addon.name,
+    label: String(st.name || addon.name).replace(/\n/g, ' ')
+      + (st.title ? ' · ' + String(st.title).split('\n')[0] : ''),
+    score: info.score, dubbed: info.dubbed,
+    subbed: info.subbed, spanish: false,
+    ...(headers ? { headers } : {}) };
+}
+const streamsToSources = (o, addon) =>
+  ((o && o.streams) || [])
+    .map(st => streamToSource(st, addon)).filter(Boolean);
 /* AnimesFHD usa IDs proprios (afhd:): casa o titulo no catalogo
    dele (dublado primeiro), pega o episodio no meta e a fonte. */
 async function animesFhdSources(it, season, episode, mode, signal) {
   const base = 'https://animesfhd.net/stremio';
   const addon = { name: 'AnimesFHD' };
-  const toSrc = o => ((o && o.streams) || [])
-    .filter(st => st.url && /^https?:/.test(st.url))
-    .map(st => {
-      const info = sourceInfo(st, addon);
-      return { url: st.url, origin: 'AnimesFHD',
-        label: String(st.name || 'AnimesFHD').replace(/\n/g, ' ')
-          + (st.title ? ' · ' + String(st.title).split('\n')[0] : ''),
-        score: info.score, dubbed: info.dubbed,
-        subbed: info.subbed };
-    }).filter(x => x.score > -900);
+  const toSrc = o => streamsToSources(o, addon);
   try {
     let metaId = String(it.id || '').startsWith('afhd:')
       ? it.id : null;
@@ -5278,6 +5334,78 @@ async function animesFhdSources(it, season, episode, mode, signal) {
       + encodeURIComponent(ep.id) + '.json', 7000, signal));
   } catch (e) { return []; }
 }
+/* Acervo livre legal (novo no PC): Wikimedia Commons,
+   API publica sem chave e sem link pessoal, ligavel/
+   desligavel em Ajustes > Addons e fontes. So filme,
+   nunca no perfil infantil (arquivo do Commons nao tem
+   classificacao etaria confiavel) e so com licenca
+   livre declarada (features.js confere arquivo a
+   arquivo). Audio original, nota baixa: entra como
+   reserva legal, nunca na frente de dublado PT-BR e
+   sem promessa de catalogo comercial. */
+const commonsOn = () => P.get('set_commons', true) !== false;
+async function commonsSourcesPc(it, signal) {
+  if (!it || it.type !== 'movie' || !commonsOn()
+      || kidsActive()) return [];
+  const title = String(it.origTitle || it.title || '')
+    .replace(/["\\]/g, ' ').trim();
+  if (title.length < 3) return [];
+  const year = Number(it.year) || 0;
+  const q = new URLSearchParams({
+    action: 'query', format: 'json', formatversion: '2',
+    generator: 'search', gsrnamespace: '6', gsrlimit: '8',
+    gsrsearch: 'filetype:video intitle:"' + title + '"'
+      + (year ? ' ' + year : ''),
+    prop: 'imageinfo|videoinfo',
+    iiprop: 'url|size|mime|mediatype|extmetadata',
+    viprop: 'derivatives',
+    iiextmetadatafilter:
+      'LicenseShortName|Artist|Restrictions',
+    origin: '*',
+  });
+  const payload = await getJson(
+    'https://commons.wikimedia.org/w/api.php?' + q,
+    7000, signal,
+    { 'Api-User-Agent': 'LilHub-PC/2.0 (acervo livre)' });
+  return F.commonsSources(payload, it);
+}
+/* Archive.org (paridade com o Android, onde ja existia):
+   API publica sem chave e sem link pessoal, ligavel/
+   desligavel em Ajustes > Addons e fontes. Nunca no
+   perfil infantil (sem sinal de classificacao etaria);
+   dublado so com portugues no metadado/rotulo explicito
+   (features.js confere candidato e arquivo). Busca +
+   metadados dos 4 primeiros candidatos em paralelo, no
+   mesmo deadline das outras fontes: 404/JSON invalido/
+   timeout viram lista vazia, sem travar o Assistir. */
+const archiveOn = () => P.get('set_archive', true) !== false;
+async function archiveSourcesPc(it, season, episode, signal) {
+  if (!it || !archiveOn() || kidsActive()) return [];
+  const title = String(it.origTitle || it.title || '')
+    .replace(/["\\]/g, ' ').trim();
+  if (title.length < 3) return [];
+  const year = Number(it.year) || 0;
+  const q = new URLSearchParams();
+  q.set('q', 'title:("' + title + '") AND mediatype:movies'
+    + (year ? ' AND year:' + year : ''));
+  ['identifier', 'title', 'year', 'language', 'downloads']
+    .forEach(f => q.append('fl[]', f));
+  q.append('sort[]', 'downloads desc');
+  q.set('rows', '8');
+  q.set('output', 'json');
+  const payload = await getJson(
+    'https://archive.org/advancedsearch.php?' + q,
+    7000, signal);
+  const candidates = F.archiveCandidates(payload, it);
+  if (!candidates.length) return [];
+  const metas = await Promise.all(candidates.map(c =>
+    getJson('https://archive.org/metadata/'
+      + encodeURIComponent(c.identifier), 7000, signal)));
+  return candidates
+    .map((c, i) => F.archiveSource(c, metas[i], it,
+      season, episode))
+    .filter(Boolean).slice(0, 3);
+}
 /* Fontes com deadline global de 8s (antes esperava o addon
    mais lento por ate 25s), saida antecipada quando ja tem
    fonte dublada de addon confiavel, cache de 20 min e
@@ -5291,7 +5419,9 @@ function fetchSources(it, season, episode, mode) {
   const gen = window.Account.generation();
   const key = it.type + '|' + it.id + '|' + season + '|'
     + episode + '|' + (mode || 'dubbed')
-    + (weakNetOn() ? '|fraca' : '');
+    + (weakNetOn() ? '|fraca' : '')
+    + (commonsOn() && !kidsActive() ? '|commons' : '')
+    + (archiveOn() && !kidsActive() ? '|archive' : '');
   const hit = sourcesCache.get(key);
   if (hit) {
     if (hit.promise) return hit.promise;
@@ -5381,18 +5511,17 @@ async function fetchSourcesOnce(it, season, episode, mode) {
       const o = await getJson(addon.base + '/stream/' + it.type
         + '/' + encodeURIComponent(streamId) + '.json',
         8000, ctl.signal);
-      return ((o && o.streams) || [])
-        .filter(st => st.url && /^https?:/.test(st.url))
-        .map(st => {
-          const info = sourceInfo(st, addon);
-          return { url: st.url, origin: addon.name,
-            label: String(st.name || addon.name).replace(/\n/g, ' ')
-              + (st.title ? ' · ' + String(st.title).split('\n')[0] : ''),
-            score: info.score, dubbed: info.dubbed,
-            subbed: info.subbed };
-        }).filter(s => s.score > -900);
+      return streamsToSources(o, addon);
     });
     jobs.push(animesFhdSources(it, season, episode, mode,
+      ctl.signal));
+    /* Acervo livre em paralelo, mesmo deadline: se o
+       Commons demorar, a saida antecipada/deadline corta
+       igual aos addons, sem segurar o Assistir. */
+    jobs.push(commonsSourcesPc(it, ctl.signal));
+    /* Archive.org idem: paralelo, mesmo deadline/saida
+       antecipada, sem segurar o Assistir. */
+    jobs.push(archiveSourcesPc(it, season, episode,
       ctl.signal));
     let pending = jobs.length;
     if (!pending) { clearTimeout(deadline); done(); return; }
@@ -6475,10 +6604,11 @@ function parseM3u(text, def) {
       if (/^https:\/\//.test(guide))
         tvEpgStore.guideUrls.add(guide);
     } else if (line.startsWith('#EXTINF')) {
-      name = line.slice(line.lastIndexOf(',') + 1).trim();
-      logo = (line.match(/tvg-logo="([^"]*)"/) || [])[1] || '';
-      group = (line.match(/group-title="([^"]*)"/) || [])[1] || '';
-      tvgId = (line.match(/tvg-id="([^"]*)"/) || [])[1] || '';
+      /* Virgula fora de aspas separa o nome (features.js):
+         canal com virgula no nome nao e mais cortado. */
+      const ext = F.parseExtinf(line);
+      name = ext.name; logo = ext.logo;
+      group = ext.group; tvgId = ext.tvgId;
     } else if (/^https?:/.test(line) && name) {
       const isBr = name.includes('(BR)');
       if (!def.filterBr || isBr) {
@@ -6541,7 +6671,7 @@ async function plutoSessionPc() {
       + Math.min(28800, boot.refreshInSec || 28800) * 1000 };
   return plutoSess;
 }
-async function plutoChannelsPc() {
+async function plutoChannelsPc(retried) {
   const sess = await plutoSessionPc();
   const c = new AbortController();
   const to = setTimeout(() => c.abort(), 20000);
@@ -6549,6 +6679,12 @@ async function plutoChannelsPc() {
     const r = await fetch(sess.channels + '/v2/guide/channels',
       { signal: c.signal,
         headers: { Authorization: 'Bearer ' + sess.token } });
+    /* Sessao vencida antes do prazo guardado: renova uma
+       vez em vez de devolver lista vazia ate expirar. */
+    if ((r.status === 401 || r.status === 403) && !retried) {
+      plutoSess = null;
+      return plutoChannelsPc(true);
+    }
     if (!r.ok) return [];
     const d = await r.json();
     return (d.data || []).filter(o => o.id && o.name).map(o => {
@@ -9156,6 +9292,7 @@ let cnMySessionUpdatedAt = 0, cnMyCommandId = '';
 let cnClaimPending = false, cnAdoptedCommandId = '';
 let cnLastRemoteQueueSig = '', cnAdoptedKey = '';
 let cnPendingPlay = null, cnGateSeq = 0, cnProfileSeen = '';
+let cnE2eLocked = false; /* music_now v3 sem chave: Connect so local */
 let cnOptimistic = null, cnLastAckedCommandId = '';
 let cnPollToken = 0, cnSeekTimer = 0, cnVolumeTimer = 0;
 let cnVolumePending = null; /* {level, at} ainda nao enviado */
@@ -9298,6 +9435,9 @@ function cnWrite(factory, opts) {
     if (opts.localState && cnProfileId() !== profileId)
       return false;
     if (!cnEnabled() && !opts.allowDisabled) return false;
+    /* music_now cifrado sem chave neste PC: nao grava
+       legivel por cima nem adota estado parcial. */
+    if (cnE2eLocked) return false;
     if (CN.snapshotStale(cnSnapshotAt, Date.now())) {
       await msPoll();
       /* Heartbeat/presenca sobre snapshot velho apagaria um
@@ -9428,6 +9568,12 @@ function msPoll() {
     if (gen !== window.Account.generation()
         || uid !== cnUid()) return false;
     if (!r) return false;
+    if (r.locked) {
+      if (!cnE2eLocked && r.error) toast(r.error);
+      cnE2eLocked = true;
+      return false;
+    }
+    cnE2eLocked = false;
     if (r.empty) {
       cnDoc = CN.parseDoc(null, null);
       cnQueueNeedsUpgrade = false;
@@ -11776,6 +11922,553 @@ function confirmModal(title, text, label, cb) {
   $('#cf-cancel').onclick = closeModal;
 }
 
+
+/* ---------- seguranca da nuvem (E2E etapa 3B) ----------
+   Leitura v3, chave da conta e embrulhos sincronizaveis
+   neste PC; escrita cifrada de teste ainda desligada e
+   regras novas nao confirmadas publicadas, e a tela diz
+   isso. A chave
+   aberta nunca chega aqui: so status, codigo de
+   recuperacao uma vez e payload embrulhado. Perfil
+   infantil bloqueia: com PIN, pede o PIN a cada acao
+   sensivel; sem PIN local, manda trocar pra perfil de
+   adulto. Conta/perfil trocou com modal aberto: cancela. */
+function e2eGuard(cb, title) {
+  const prof = activeProfileSafe();
+  if (prof && prof.kids) {
+    if (!pinRecord(prof.id)) {
+      openModal('<div class="set-scope"><h2 class="set-modal-title">'
+        + 'Segurança da nuvem</h2><p class="set-modal-sub">'
+        + 'Perfil infantil ativo e sem PIN neste PC. Um adulto '
+        + 'precisa trocar pra um perfil de adulto pra mexer na '
+        + 'chave da nuvem.</p>'
+        + '<button class="btn green js-close-modal">Entendi</button>'
+        + '</div>');
+      return;
+    }
+    askKidsPin(prof, title || 'Segurança da nuvem', cb);
+    return;
+  }
+  cb();
+}
+async function e2eCopy(text, doneMsg) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast(doneMsg);
+  } catch (e) {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand('copy'); } catch (err) {}
+    ta.remove();
+    toast(doneMsg);
+  }
+}
+function e2eRecoveryModal(code, captured, rerender) {
+  openModal('<div class="set-scope"><h2 class="set-modal-title">'
+    + 'Guarde seu código de recuperação</h2>'
+    + '<p class="set-modal-sub">Este código aparece uma vez só. '
+    + 'Ele abre sua nuvem cifrada se você perder os aparelhos e '
+    + 'a senha da chave. Sem ele, sem a senha e sem um aparelho '
+    + 'já autorizado, ninguém recupera sua nuvem — nem o Lil '
+    + 'Hub. Guarde fora deste PC, num lugar só seu.</p>'
+    + '<p class="e2e-code" id="e2e-recovery-code">'
+    + esc(code) + '</p>'
+    + '<button class="btn" id="e2e-recovery-copy">Copiar código'
+    + '</button> <button class="btn green" id="e2e-recovery-ok">'
+    + 'Guardei o código</button></div>');
+  $('#e2e-recovery-copy').onclick = () =>
+    e2eCopy(code, 'Código de recuperação copiado.');
+  $('#e2e-recovery-ok').onclick = () => {
+    closeModal();
+    if (backupScopeCurrent(captured) && rerender) rerender();
+  };
+}
+function e2ePasswordModal(opts) {
+  /* opts: {title, sub, label, confirm, allowEmpty, captured,
+     run(password)->Promise<result>, onOk(result)} */
+  openModal('<div class="set-scope"><h2 class="set-modal-title">'
+    + esc(opts.title) + '</h2><p class="set-modal-sub">'
+    + esc(opts.sub) + '</p>'
+    + '<label>Senha da chave'
+    + (opts.allowEmpty ? ' (opcional)' : '') + '</label>'
+    + '<input type="password" id="e2e-pass" '
+    + 'autocomplete="new-password" placeholder="Sua senha">'
+    + (opts.confirm
+      ? '<label>Repita a senha</label>'
+        + '<input type="password" id="e2e-pass2" '
+        + 'autocomplete="new-password" placeholder="Repita a senha">'
+      : '')
+    + '<p class="sub" id="e2e-error" role="alert"></p>'
+    + '<button class="btn green" id="e2e-ok">'
+    + esc(opts.label) + '</button>'
+    + '<button class="link" id="e2e-cancel">Cancelar</button>'
+    + '</div>');
+  const pass = $('#e2e-pass'), pass2 = $('#e2e-pass2');
+  const error = $('#e2e-error'), ok = $('#e2e-ok');
+  pass.focus();
+  $('#e2e-cancel').onclick = closeModal;
+  const done = async () => {
+    if (!opts.allowEmpty && !pass.value) {
+      error.textContent = 'Digite a senha da chave.';
+      pass.focus(); return;
+    }
+    if (opts.minLength && pass.value
+        && pass.value.length < 8) {
+      error.textContent =
+        'Use uma senha com pelo menos 8 caracteres.';
+      pass.focus(); return;
+    }
+    if (opts.confirm && pass.value !== pass2.value) {
+      error.textContent = 'As senhas não conferem.';
+      pass2.focus(); return;
+    }
+    if (!backupScopeCurrent(opts.captured)) {
+      closeModal();
+      toast('A conta ou o perfil mudou. Nada foi alterado.');
+      return;
+    }
+    ok.disabled = true;
+    ok.textContent = 'Um instante…';
+    const secret = pass.value;
+    pass.value = '';
+    if (pass2) pass2.value = '';
+    let result = null;
+    try { result = await opts.run(secret); } catch (e) {}
+    if (!backupScopeCurrent(opts.captured)) {
+      closeModal();
+      toast('A conta ou o perfil mudou. Confira em '
+        + 'Segurança da nuvem antes de continuar.');
+      return;
+    }
+    if (!result || !result.ok) {
+      ok.disabled = false;
+      ok.textContent = opts.label;
+      error.textContent = (result && result.error)
+        || 'Não consegui concluir agora. Nada foi alterado.';
+      pass.focus();
+      return;
+    }
+    opts.onOk(result);
+  };
+  ok.onclick = done;
+  pass.onkeydown = e => { if (e.key === 'Enter' && !pass2) done(); };
+  if (pass2) pass2.onkeydown = e => {
+    if (e.key === 'Enter') done();
+  };
+}
+function e2eTextModal(opts) {
+  /* opts: {title, sub, fields:[{id,label,placeholder,
+     textarea,password}], label, captured, run(values),
+     onOk(result)} */
+  openModal('<div class="set-scope"><h2 class="set-modal-title">'
+    + esc(opts.title) + '</h2><p class="set-modal-sub">'
+    + esc(opts.sub) + '</p>'
+    + opts.fields.map(f => '<label>' + esc(f.label) + '</label>'
+      + (f.textarea
+        ? '<textarea id="' + f.id + '" rows="4" '
+          + 'autocomplete="off" placeholder="'
+          + esc(f.placeholder || '') + '"></textarea>'
+        : '<input type="' + (f.password ? 'password' : 'text')
+          + '" id="' + f.id + '" autocomplete="off" '
+          + 'placeholder="' + esc(f.placeholder || '') + '">')
+    ).join('')
+    + '<p class="sub" id="e2e-error" role="alert"></p>'
+    + '<button class="btn green" id="e2e-ok">'
+    + esc(opts.label) + '</button>'
+    + '<button class="link" id="e2e-cancel">Cancelar</button>'
+    + '</div>');
+  const error = $('#e2e-error'), ok = $('#e2e-ok');
+  const first = document.getElementById(opts.fields[0].id);
+  if (first) first.focus();
+  $('#e2e-cancel').onclick = () => {
+    if (opts.onCancel) opts.onCancel();
+    closeModal();
+  };
+  ok.onclick = async () => {
+    const values = {};
+    opts.fields.forEach(f => {
+      values[f.id] = document.getElementById(f.id).value.trim();
+    });
+    if (opts.fields.some(f => !values[f.id])) {
+      error.textContent = 'Preencha todos os campos.';
+      return;
+    }
+    if (!backupScopeCurrent(opts.captured)) {
+      closeModal();
+      toast('A conta ou o perfil mudou. Nada foi alterado.');
+      return;
+    }
+    ok.disabled = true;
+    ok.textContent = 'Um instante…';
+    let result = null;
+    try { result = await opts.run(values); } catch (e) {}
+    if (!backupScopeCurrent(opts.captured)) {
+      closeModal();
+      toast('A conta ou o perfil mudou. Confira em '
+        + 'Segurança da nuvem antes de continuar.');
+      return;
+    }
+    if (!result || !result.ok) {
+      ok.disabled = false;
+      ok.textContent = opts.label;
+      error.textContent = (result && result.error)
+        || 'Não consegui concluir agora. Nada foi alterado.';
+      return;
+    }
+    opts.onOk(result);
+  };
+}
+function e2ePayloadModal(title, sub, payload, captured,
+    rerender) {
+  openModal('<div class="set-scope"><h2 class="set-modal-title">'
+    + esc(title) + '</h2><p class="set-modal-sub">'
+    + esc(sub) + '</p>'
+    + '<textarea id="e2e-payload" rows="5" readonly>'
+    + esc(payload) + '</textarea>'
+    + '<button class="btn green" id="e2e-payload-copy">Copiar'
+    + '</button> <button class="link" id="e2e-payload-ok">'
+    + 'Fechar</button></div>');
+  $('#e2e-payload-copy').onclick = () =>
+    e2eCopy(payload, 'Copiado. Cole no outro aparelho.');
+  $('#e2e-payload-ok').onclick = () => {
+    closeModal();
+    if (backupScopeCurrent(captured) && rerender) rerender();
+  };
+}
+async function fillE2eSection(el, rerender) {
+  const box = el.querySelector('#e2e-lines');
+  const actions = el.querySelector('#e2e-actions');
+  if (!box || !actions) return;
+  const account = window.Account.state();
+  if (!account.logged) {
+    box.innerHTML = '<p>Entre na sua conta pra criar ou '
+      + 'desbloquear a chave da nuvem. Como convidado, suas '
+      + 'coisas ficam só neste PC.</p>';
+    actions.innerHTML = '';
+    return;
+  }
+  let result = null;
+  try { result = await window.lilhub.e2eStatus(); } catch (e) {}
+  if (!box.isConnected) return;
+  const st = result && result.ok ? result.status : null;
+  const cloud = window.Account.e2eState
+    ? window.Account.e2eState() : { remoteVersion: 0 };
+  if (!st) {
+    box.innerHTML = '<p>Não consegui conferir a chave agora.</p>';
+    actions.innerHTML = '';
+    return;
+  }
+  const lines = [];
+  lines.push(st.hasKey
+    ? 'Chave da nuvem presente neste PC'
+      + (st.persistent
+        ? ', guardada no cofre do sistema.'
+        : ', só enquanto o app estiver aberto.')
+    : st.hasRecord
+      ? 'Este PC conhece sua chave, mas ela está bloqueada '
+        + 'aqui. Desbloqueie com a senha da chave, o código '
+        + 'de recuperação ou a aprovação de outro aparelho.'
+      : 'Este PC ainda não tem a chave da sua nuvem. Crie '
+        + 'uma ou entre com a aprovação de um aparelho que '
+        + 'já tenha a chave.');
+  lines.push(cloud.remoteVersion >= 3
+    ? 'Sua nuvem já está cifrada. Este PC lê o que está '
+      + 'cifrado, mas ainda não grava cifrado nesta versão: '
+      + 'nada legível é gravado por cima.'
+    : 'A escrita cifrada ainda está desligada nesta versão: '
+      + 'este PC já lê nuvem cifrada e guarda a chave, mas '
+      + 'continua gravando do jeito atual até a próxima '
+      + 'etapa, com todos os aparelhos atualizados.');
+  lines.push(st.rulesPublishedConfirmed
+    ? 'Regras da nuvem: esquema local pronto e publicação '
+      + 'confirmada.'
+    : 'Regras da nuvem: o esquema local já está pronto '
+      + 'neste PC, mas a publicação das regras novas ainda '
+      + 'não foi confirmada. Por isso a escrita cifrada de '
+      + 'teste fica desligada e nenhum embrulho é enviado '
+      + 'por enquanto; baixar embrulhos já enviados por '
+      + 'outro aparelho continua sendo só leitura.');
+  lines.push(st.keysSync === 'synced'
+    ? 'Embrulhos da chave sincronizados com a nuvem: a '
+      + 'senha da chave e o código de recuperação abrem a '
+      + 'chave num aparelho novo, sem precisar de aprovação.'
+    : st.keysSync === 'pending'
+      ? 'Embrulhos da chave guardados só neste PC por '
+        + 'enquanto, aguardando a escrita cifrada ser '
+        + 'ligada pra sincronizar. Até lá, aparelho novo '
+        + 'entra por aprovação de um aparelho com a chave.'
+      : 'Ainda não há embrulho da chave pra sincronizar.');
+  if (st.warning) lines.push(st.warning);
+  if (cloud.error) lines.push(cloud.error);
+  lines.push('Perder a senha da chave, o código de recuperação '
+    + 'e todos os aparelhos autorizados deixa a nuvem '
+    + 'cifrada ilegível pra todo mundo — nem o Lil Hub '
+    + 'recupera. Redefinir a senha da conta não apaga seus '
+    + 'dados locais nem a chave.');
+  box.innerHTML = lines.map(line =>
+    '<p>' + esc(line) + '</p>').join('')
+    + '<span class="set-pill' + (st.hasKey ? ' on' : '') + '">'
+    + (st.hasKey ? 'Chave neste PC' : 'Sem chave neste PC')
+    + '</span> <span class="set-pill">'
+    + (st.passwordWrap ? 'Senha da chave ativa'
+      : 'Sem senha da chave') + '</span> <span class="set-pill">'
+    + (st.recoveryWrap ? 'Código de recuperação ativo'
+      : 'Sem código de recuperação') + '</span> '
+    + '<span class="set-pill'
+    + (st.keysSync === 'synced' ? ' on' : '') + '">'
+    + (st.keysSync === 'synced'
+      ? 'Embrulhos sincronizados'
+      : st.keysSync === 'pending'
+        ? 'Embrulhos só neste PC'
+        : 'Sem embrulhos') + '</span> '
+    + '<span class="set-pill">'
+    + (st.writeV3 ? 'Escrita cifrada ligada'
+      : 'Escrita de teste desligada') + '</span>';
+  const btn = (id, label, green, disabled) =>
+    '<button class="btn' + (green ? ' green' : '')
+    + '" id="' + id + '"'
+    + (disabled ? ' disabled aria-disabled="true"' : '')
+    + '>' + label + '</button> ';
+  actions.innerHTML =
+    (!st.hasRecord && !st.hasKey
+      ? btn('e2e-create', 'Criar chave da nuvem', true) : '')
+    + (st.hasRecord && !st.hasKey && st.passwordWrap
+      ? btn('e2e-unlock-pass', 'Desbloquear com a senha', true)
+      : '')
+    + (st.hasRecord && !st.hasKey && st.recoveryWrap
+      ? btn('e2e-unlock-code', 'Usar código de recuperação')
+      : '')
+    + (!st.hasKey
+      ? btn('e2e-approve-ask', 'Pedir aprovação a outro aparelho')
+      : '')
+    + (st.hasKey
+      ? btn('e2e-approve-give', 'Aprovar outro aparelho', true)
+        + btn('e2e-set-pass', st.passwordWrap
+            ? 'Trocar senha da chave' : 'Definir senha da chave')
+        + btn('e2e-rotate', 'Novo código de recuperação')
+        + btn('e2e-lock', 'Bloquear neste PC')
+      : '')
+    + (!st.hasKey
+      ? btn('e2e-keys-down', 'Baixar embrulhos da nuvem')
+      : '')
+    + (st.keysSync === 'pending'
+      ? btn('e2e-keys-up',
+          st.writeV3 ? 'Enviar embrulhos pra nuvem'
+            : 'Enviar embrulhos (escrita de teste desligada)',
+          false, !st.writeV3)
+      : '')
+    + btn('e2e-reset', 'Recomeçar a nuvem do zero');
+  const captured = backupScopeNow();
+  const guard = (id, title, cb) => {
+    const b = actions.querySelector('#' + id);
+    if (b) b.onclick = () => e2eGuard(() => {
+      if (!backupScopeCurrent(captured)) { rerender(); return; }
+      cb(backupScopeNow());
+    }, title);
+  };
+  guard('e2e-create', 'Criar chave da nuvem', cap =>
+    e2ePasswordModal({
+      title: 'Criar chave da nuvem',
+      sub: 'A chave nasce neste PC e nunca sobe aberta. '
+        + 'Você recebe um código de recuperação pra guardar. '
+        + 'A senha abaixo é só da chave e pode ser diferente '
+        + 'da senha da conta.',
+      label: 'Criar chave', confirm: true, allowEmpty: true,
+      minLength: true,
+      captured: cap,
+      run: password => window.lilhub.e2eCreate(password),
+      onOk: r => e2eRecoveryModal(r.recoveryCode, cap,
+        rerender),
+    }));
+  guard('e2e-unlock-pass', 'Desbloquear a nuvem', cap =>
+    e2ePasswordModal({
+      title: 'Desbloquear com a senha da chave',
+      sub: 'Digite a senha escolhida pra chave da nuvem. '
+        + 'Ela não é enviada pra nenhum servidor.',
+      label: 'Desbloquear', captured: cap,
+      run: password => window.lilhub.e2eUnlockPassword(password),
+      onOk: () => {
+        closeModal();
+        toast('Chave desbloqueada neste PC.');
+        window.Account.syncNow(false);
+        rerender();
+      },
+    }));
+  guard('e2e-unlock-code', 'Desbloquear a nuvem', cap =>
+    e2eTextModal({
+      title: 'Código de recuperação',
+      sub: 'Digite o código guardado quando a chave foi '
+        + 'criada. Ele não é enviado pra nenhum servidor.',
+      fields: [{ id: 'e2e-code', label: 'Código de recuperação',
+        placeholder: 'XXXX-XXXX-XXXX-XXXX' }],
+      label: 'Desbloquear', captured: cap,
+      run: v => window.lilhub.e2eUnlockRecovery(v['e2e-code']),
+      onOk: () => {
+        closeModal();
+        toast('Chave desbloqueada neste PC.');
+        window.Account.syncNow(false);
+        rerender();
+      },
+    }));
+  guard('e2e-set-pass', 'Senha da chave', cap =>
+    e2ePasswordModal({
+      title: 'Senha da chave da nuvem',
+      sub: 'Esta senha embrulha a chave neste PC. Trocar a '
+        + 'senha da conta depois não apaga a chave nem seus '
+        + 'dados locais.',
+      label: 'Salvar senha da chave', confirm: true,
+      minLength: true,
+      captured: cap,
+      run: password => window.lilhub.e2eSetPassword(password),
+      onOk: () => {
+        closeModal();
+        toast('Senha da chave salva neste PC.');
+        rerender();
+      },
+    }));
+  guard('e2e-rotate', 'Novo código de recuperação', cap =>
+    confirmModal('Gerar novo código de recuperação?',
+      'O código antigo para de abrir a chave neste PC. '
+      + 'Guarde o novo fora deste PC.',
+      'Gerar novo código', async () => {
+        if (!backupScopeCurrent(cap)) return;
+        const r = await window.lilhub.e2eRotateRecovery();
+        if (r && r.ok)
+          e2eRecoveryModal(r.recoveryCode, cap, rerender);
+        else toast((r && r.error)
+          || 'Não consegui gerar agora. Nada foi alterado.');
+      }));
+  guard('e2e-lock', 'Bloquear a chave', cap =>
+    confirmModal('Bloquear a chave neste PC?',
+      'A chave sai deste PC. Seus dados locais e a nuvem '
+      + 'ficam intactos; pra abrir de novo, use a senha da '
+      + 'chave, o código de recuperação ou outro aparelho.',
+      'Bloquear neste PC', async () => {
+        if (!backupScopeCurrent(cap)) return;
+        const r = await window.lilhub.e2eLock();
+        toast(r && r.ok ? 'Chave bloqueada neste PC.'
+          : 'Não consegui bloquear agora.');
+        rerender();
+      }));
+  guard('e2e-approve-ask', 'Pedir aprovação', async cap => {
+    const r = await window.lilhub.e2eApprovalRequest();
+    if (!backupScopeCurrent(cap)) {
+      window.lilhub.e2eApprovalCancel();
+      return;
+    }
+    if (!r || !r.ok) {
+      toast((r && r.error) || 'Não consegui pedir aprovação.');
+      return;
+    }
+    e2eTextModal({
+      title: 'Pedir aprovação a outro aparelho',
+      sub: 'Copie o pedido abaixo pro aparelho que já tem a '
+        + 'chave, confira se o código curto é ' + r.shortCode
+        + ' nos dois, aprove lá e cole a resposta aqui. '
+        + 'Vale por 5 minutos e uma vez só. Cancelar mata '
+        + 'o pedido.',
+      fields: [
+        { id: 'e2e-req', label: 'Pedido (copie pro outro '
+            + 'aparelho): ' + r.shortCode, textarea: true },
+        { id: 'e2e-res', label: 'Resposta do outro aparelho',
+          textarea: true,
+          placeholder: 'Cole a resposta aqui' }],
+      label: 'Concluir aprovação', captured: cap,
+      onCancel: () => window.lilhub.e2eApprovalCancel(),
+      run: v => window.lilhub.e2eApprovalComplete(v['e2e-res']),
+      onOk: () => {
+        closeModal();
+        toast('Aparelho aprovado. Chave guardada neste PC.');
+        window.Account.syncNow(false);
+        rerender();
+      },
+    });
+    const req = $('#e2e-req');
+    if (req) {
+      req.value = r.payload;
+      req.readOnly = true;
+    }
+  });
+  guard('e2e-approve-give', 'Aprovar outro aparelho', cap =>
+    e2eTextModal({
+      title: 'Aprovar outro aparelho',
+      sub: 'Cole o pedido do outro aparelho e confira o '
+        + 'código curto mostrado nele. A chave sai daqui só '
+        + 'embrulhada pra aquele pedido, que vale por 5 '
+        + 'minutos e uma vez só.',
+      fields: [
+        { id: 'e2e-req', label: 'Pedido do outro aparelho',
+          textarea: true, placeholder: 'Cole o pedido aqui' },
+        { id: 'e2e-short', label: 'Código curto dele',
+          placeholder: 'XXXX-XXXX' }],
+      label: 'Aprovar aparelho', captured: cap,
+      run: v => window.lilhub.e2eApprovalApprove(
+        v['e2e-req'], v['e2e-short']),
+      onOk: r => e2ePayloadModal('Resposta de aprovação',
+        'Copie esta resposta e cole no outro aparelho. '
+        + 'Ela só abre naquele pedido e vence em minutos.',
+        r.payload, cap, rerender),
+    }));
+  guard('e2e-keys-down', 'Baixar embrulhos da nuvem',
+    async cap => {
+      const r = await window.lilhub.e2eKeysDown();
+      if (!backupScopeCurrent(cap)) return;
+      toast(r && r.ok
+        ? (r.imported
+          ? 'Embrulhos baixados. Agora desbloqueie com a '
+            + 'senha da chave ou o código de recuperação.'
+          : r.reason === 'none'
+            ? 'A nuvem ainda não tem embrulhos desta conta.'
+            : 'Os embrulhos deste PC já estão em dia.')
+        : (r && r.error)
+          || 'Não consegui baixar agora. Nada foi alterado.');
+      rerender();
+    });
+  guard('e2e-keys-up', 'Enviar embrulhos pra nuvem',
+    async cap => {
+      const r = await window.lilhub.e2eKeysUp();
+      if (!backupScopeCurrent(cap)) return;
+      toast(r && r.ok
+        ? 'Embrulhos sincronizados com a nuvem.'
+        : (r && r.error)
+          || 'Não consegui enviar agora. Nada foi alterado.');
+      rerender();
+    });
+  guard('e2e-reset', 'Recomeçar a nuvem do zero', cap =>
+    confirmModal('Recomeçar a nuvem do zero?',
+      'Uma chave nova nasce neste PC e você recebe um novo '
+      + 'código de recuperação. A nuvem cifrada antiga fica '
+      + 'ilegível pra todo mundo e não é apagada da nuvem. '
+      + 'Seus dados locais deste PC NÃO são apagados; os '
+      + 'embrulhos novos ficam neste PC até a escrita '
+      + 'cifrada ser ligada.',
+      'Continuar', () => {
+        if (!backupScopeCurrent(cap)) return;
+        confirmModal('Tem certeza?',
+          'Sem a chave antiga, a senha antiga, o código '
+          + 'antigo ou um aparelho já autorizado, não tem '
+          + 'volta pra nuvem cifrada antiga. Os dados locais '
+          + 'continuam neste PC.',
+          'Recomeçar do zero', () => {
+            if (!backupScopeCurrent(cap)) return;
+            e2ePasswordModal({
+              title: 'Nova chave da nuvem',
+              sub: 'Escolha a senha da nova chave, ou deixe '
+                + 'em branco e guarde bem o novo código de '
+                + 'recuperação.',
+              label: 'Criar nova chave', confirm: true,
+      minLength: true,
+              allowEmpty: true, captured: cap,
+              run: password => window.lilhub.e2eReset(password),
+              onOk: r => e2eRecoveryModal(r.recoveryCode, cap,
+                rerender),
+            });
+          });
+      }));
+}
+
 /* ---------- backup cifrado com senha ---------- */
 /* Identidade + perfil capturados ao abrir: se a conta ou o
    perfil trocar com o modal aberto, exportar/importar para
@@ -12022,6 +12715,7 @@ function startAppServices() {
    derivados de conta/addons/gosto somem. */
 function resetIdentityMemory() {
   lastDiagText = '';
+  cnE2eLocked = false;
   kidsUnlockedFor = '';
   clearInterval(heroTimer);
   heroTimer = 0;
@@ -13684,6 +14378,12 @@ function renderSettings(el) {
     + (account.logged ? 'Ver conta'
       : guestActive() ? 'Entrar com minha conta' : 'Entrar')
     + '</button></section>'
+    + '<section class="set-row set-wide set-e2e">'
+    + setHead('shield', 'Segurança da nuvem',
+      'Chave da conta e leitura cifrada')
+    + '<div id="e2e-lines"><p>Conferindo a chave…</p></div>'
+    + '<div id="e2e-actions" class="e2e-actions"></div>'
+    + '</section>'
     + '<section class="set-row set-wide set-update">'
     + setHead('download', 'Atualização',
       'Versão nova sem sair do app')
@@ -13822,6 +14522,18 @@ function renderSettings(el) {
     + 'só na sua conta, igual no Android.</p>'
     + '<button class="btn" id="set-addon-add">+ Instalar addon'
     + '</button>'
+    + switchRow('set_commons', true,
+      'Acervo livre (Wikimedia Commons)',
+      'Reserva legal sem link pessoal: clássico em domínio '
+      + 'público e obra com licença livre, áudio original, '
+      + 'só quando o título casa. Não é catálogo comercial '
+      + 'e não entra no perfil infantil.')
+    + switchRow('set_archive', true,
+      'Archive.org nas fontes',
+      'Clássicos do Archive.org na busca de fontes, sem '
+      + 'conta e sem link pessoal. Dublado só quando o '
+      + 'metadado ou o rótulo diz português; não entra no '
+      + 'perfil infantil.')
     + '<h4 class="set-sub">Addons de link pessoal</h4><p>'
     + 'Esses precisam do seu link pessoal: pegue no site, cole '
     + 'aqui e pronto.</p>'
@@ -13909,6 +14621,9 @@ function renderSettings(el) {
   if (uniBtn) uniBtn.onclick = () =>
     renderUniversalSearch('');
   fillDiag(el).catch(() => {});
+  fillE2eSection(el, () =>
+    rerenderPreservingScroll(el, () => renderSettings(el)))
+    .catch(() => {});
   const diagTextNow = async () => {
     lastDiagText = F.diagText(await collectDiagSections());
     return lastDiagText;

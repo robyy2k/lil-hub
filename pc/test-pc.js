@@ -1430,6 +1430,179 @@ assert.deepStrictEqual(restored.map(s => s.id),
     assert.deepStrictEqual(F.movieSourceRows('series', srcs), [],
       'serie nao mostra fontes no detalhe');
     assert.deepStrictEqual(F.movieSourceRows('movie', []), []);
+    /* idioma da fonte: espanhol nunca e dublagem, nem com
+       legenda PT; dual com audio PT entra; grafia PT
+       (espanhol/castelhano) tambem recusa */
+    assert.strictEqual(F.sourceLang(
+      'Filme 1080p Espanol Latino Legenda Portugues').spanish,
+      true, 'espanhol com legenda PT nao vira dublado');
+    assert.strictEqual(F.sourceLang(
+      'Filme Dublado Espanhol').spanish, true);
+    assert.strictEqual(F.sourceLang(
+      'Filme Audio Castelhano').spanish, true);
+    assert.strictEqual(F.sourceLang(
+      'Filme Dual Audio Portugues Espanol').spanish, false,
+      'dual com audio PT nao e recusado');
+    assert.strictEqual(F.sourceLang(
+      'Filme Dual Audio Portugues Espanol').dubbed, true);
+    assert.strictEqual(F.sourceLang(
+      'Filme 720p Dublado').dubbed, true);
+    assert.strictEqual(F.sourceLang(
+      'Movie 720p Legendado').dubbed, false);
+    assert.strictEqual(F.sourceLang(
+      'Pelicula 720p', true).spanish, true,
+      'addon dubbedOnly nao salva rotulo espanhol');
+    assert.ok(F.spanishOnlySource({ origin: 'Reserva',
+      label: 'Espanol Latino, legenda portugues',
+      dubbed: true }), 'defesa da lista recusa espanhol');
+    /* base de addon: manifest/query/hash/stremio normalizam */
+    assert.strictEqual(F.cleanAddonBase(
+      'stremio://exemplo.invalid/cfg/manifest.json?x=1#y'),
+      'https://exemplo.invalid/cfg');
+    assert.strictEqual(F.cleanAddonBase(
+      'https://exemplo.invalid/cfg/'),
+      'https://exemplo.invalid/cfg');
+    assert.strictEqual(F.cleanAddonBase(
+      'https://exemplo.invalid/manifest.json/'),
+      'https://exemplo.invalid');
+    /* headers de addon: so Referer/Origin/UA limpos */
+    assert.deepStrictEqual(F.cleanStreamHeaders({ request: {
+      Referer: 'https://exemplo.invalid/pagina',
+      'User-Agent': 'Agente\r\nX-Inject: 1',
+      Cookie: 'segredo', Authorization: 'Bearer segredo',
+      Origin: 'javascript:alert(1)' } }),
+      { Referer: 'https://exemplo.invalid/pagina',
+        'User-Agent': 'Agente X-Inject: 1' },
+      'cookie/auth/origin invalido fora, CRLF limpo');
+    assert.strictEqual(F.cleanStreamHeaders(null), null);
+    /* EXTINF: virgula em atributo e no nome */
+    const ext = F.parseExtinf('#EXTINF:-1 tvg-id="a.br" '
+      + 'group-title="Filmes, Series" tvg-logo="https://x.invalid/l.png",'
+      + 'Canal, Ao Vivo');
+    assert.strictEqual(ext.name, 'Canal, Ao Vivo');
+    assert.strictEqual(ext.group, 'Filmes, Series');
+    assert.strictEqual(ext.tvgId, 'a.br');
+    /* acervo livre Commons: licenca livre + titulo + ano;
+       NC/ano divergente/clipe/host estranho fora */
+    const commonsPage = (title, license, extra) => ({
+      title,
+      videoinfo: [{ duration: 3600,
+        derivatives: [{ src: 'https://upload.wikimedia.org/wikipedia/commons/transcoded/a/ab/Filme.webm/Filme.webm.360p.vp9.webm',
+          height: 360 }] }],
+      imageinfo: [Object.assign({
+        url: 'https://upload.wikimedia.org/wikipedia/commons/a/ab/Filme.webm',
+        mime: 'video/webm', duration: 3600,
+        extmetadata: {
+          LicenseShortName: { value: license },
+          Artist: { value: '<a href="#">Humberto Mauro</a>' },
+          Restrictions: { value: '' } } }, extra || {})] });
+    const commonsOk = F.commonsSources({ query: { pages: [
+      commonsPage('File:O Descobrimento do Brasil (1937).webm',
+        'Public domain')] } },
+      { title: 'O Descobrimento do Brasil', year: 1937 });
+    assert.strictEqual(commonsOk.length, 1,
+      'classico PD brasileiro entra');
+    assert.strictEqual(commonsOk[0].origin,
+      'Wikimedia Commons');
+    assert.strictEqual(commonsOk[0].dubbed, false,
+      'acervo livre nunca rotulado dublado sem prova');
+    assert.ok(commonsOk[0].label.includes('Public domain')
+      && commonsOk[0].label.includes('Humberto Mauro'),
+      'credito da licenca no rotulo');
+    assert.ok(commonsOk[0].url.endsWith('.360p.vp9.webm'),
+      'transcode webm leve primeiro');
+    assert.deepStrictEqual(F.commonsSources({ query: { pages: [
+      commonsPage('File:O Descobrimento do Brasil (1937).webm',
+        'CC BY-NC 4.0')] } },
+      { title: 'O Descobrimento do Brasil', year: 1937 }), [],
+      'licenca NC fora');
+    assert.deepStrictEqual(F.commonsSources({ query: { pages: [
+      commonsPage('File:O Descobrimento do Brasil (1980).webm',
+        'Public domain')] } },
+      { title: 'O Descobrimento do Brasil', year: 1937 }), [],
+      'ano divergente fora');
+    assert.deepStrictEqual(F.commonsSources({ query: { pages: [
+      commonsPage('File:O Descobrimento do Brasil (1937).webm',
+        'Public domain', { duration: 90 })] } },
+      { title: 'O Descobrimento do Brasil', year: 1937 }), [],
+      'clipe curto nao vira filme');
+    assert.deepStrictEqual(F.commonsSources(null,
+      { title: 'X' }), []);
+    assert.deepStrictEqual(F.commonsSources(
+      { query: { pages: 'lixo' } }, { title: 'X' }), [],
+      'JSON invalido do Commons nao quebra');
+    /* Archive.org no PC: mesmo crivo do Android; dublado
+       so com PT no metadado/rotulo, espanhol fora, arquivo
+       de filme e JSON invalido vira lista vazia */
+    const archWant = { type: 'movie',
+      origTitle: 'O Descobrimento do Brasil',
+      title: 'O Descobrimento do Brasil', year: 1937 };
+    const archSearch = docs => ({ response: { docs } });
+    const archMeta = files => ({ files,
+      metadata: { language: 'por' } });
+    const archFiles = [
+      { name: 'filme_512kb.mp4', size: '400000000' },
+      { name: 'filme.mkv', size: '900000000' },
+      { name: 'trailer.mp4', size: '900000000' },
+      { name: 'amostra.mp4', size: '1000000' }];
+    const archCands = F.archiveCandidates(archSearch([
+      { identifier: 'descobrimento_1937',
+        title: 'O Descobrimento do Brasil', year: 1937,
+        language: 'por' },
+      { identifier: 'descobrimento_trailer',
+        title: 'O Descobrimento do Brasil trailer',
+        year: 1937, language: 'por' },
+      { identifier: '../descobrimento',
+        title: 'O Descobrimento do Brasil', year: 1937 },
+      { identifier: 'outro_1980',
+        title: 'O Descobrimento do Brasil', year: 1980 }]),
+      archWant);
+    assert.strictEqual(archCands.length, 1,
+      'archive: trailer/identificador/ano divergente fora');
+    const archDub = F.archiveSource(archCands[0],
+      archMeta(archFiles), archWant, 0, 0);
+    assert.strictEqual(archDub.dubbed, true,
+      'archive: metadado por vira dublado');
+    assert.ok(archDub.url.startsWith(
+      'https://archive.org/download/descobrimento_1937/')
+      && archDub.url.endsWith('filme_512kb.mp4'),
+      'archive: mp4 primeiro, host archive.org https');
+    assert.ok(archDub.score < 100,
+      'archive: nota abaixo de dublado de addon');
+    const archOrig = F.archiveSource(
+      { identifier: 'descobrimento_1937',
+        title: 'O Descobrimento do Brasil Dublado',
+        language: 'eng' },
+      { files: archFiles, metadata: { language: 'eng' } },
+      archWant, 0, 0);
+    assert.strictEqual(archOrig.dubbed, false,
+      'archive: dublado sem PT nao vira dublado');
+    assert.strictEqual(F.movieSourceRows('movie',
+      [archOrig])[0].lang, 'Áudio original · Archive.org',
+      'archive original nao finge legendado/acervo livre');
+    assert.strictEqual(F.archiveSource(
+      { identifier: 'descobrimento_1937',
+        title: 'O Descobrimento do Brasil Espanol Latino',
+        language: 'spa' },
+      archMeta(archFiles), archWant, 0, 0), null,
+      'archive espanhol fora, sem fallback');
+    assert.deepStrictEqual(F.archiveCandidates(null,
+      archWant), [], 'JSON invalido do Archive nao quebra');
+    assert.strictEqual(F.archiveSource(archCands[0], null,
+      archWant, 0, 0), null, 'metadata 404 vira sem fonte');
+    const archEp = F.archiveSource(
+      { identifier: 'serie_classica', title: 'Serie Classica',
+        language: 'por' },
+      { files: [
+        { name: 'Serie.Classica.S01E02.mp4',
+          size: '300000000' },
+        { name: 'Serie.Classica.S01E03.mp4',
+          size: '300000000' }],
+        metadata: {} },
+      { type: 'series', origTitle: 'Serie Classica',
+        title: 'Serie Classica', year: 1960 }, 1, 2);
+    assert.ok(archEp.url.includes('S01E02'),
+      'archive serie: episodio certo pelo padrao');
     /* tolerancia de seek: erro/stall pos-seek recupera na
        mesma fonte; fora do seek ou esgotado, troca */
     assert.strictEqual(F.seekErrorDecision(
@@ -2570,6 +2743,786 @@ assert.deepStrictEqual(restored.map(s => s.id),
       assert.ok(mainBk.includes('createSessionStore'));
       assert.ok(!mainBk.includes('Buffer.from(text)'),
         'sem reserva em texto puro no main');
+    }
+
+    /* Seguranca etapa 3A E2E: leitura v1/v2/v3, DEK no
+       cofre ou so memoria, embrulho senha/recuperacao,
+       aprovacao uso unico com expiracao, escrita v3
+       desligada sem gravar legivel por cima, interop de
+       formato simulando o Android (Node cru, AAD exato). */
+    {
+      const fsE = require('fs');
+      const osE = require('os');
+      const pathE = require('path');
+      const ncE = require('crypto');
+      const E2E = require('./e2e');
+      assert.strictEqual(E2E.WRITE_V3, false,
+        'escrita v3 desligada nesta etapa');
+      const fakeVault = {
+        isEncryptionAvailable: () => true,
+        getSelectedStorageBackend: () => 'gnome_libsecret',
+        encryptString: text => Buffer.concat([
+          Buffer.from('vault:'), Buffer.from(
+            Buffer.from(text, 'utf8').map(b => b ^ 0x5a))]),
+        decryptString: raw => Buffer.from(
+          raw.subarray(6).map(b => b ^ 0x5a)).toString('utf8'),
+      };
+      const noVaultE = { isEncryptionAvailable: () => false,
+        getSelectedStorageBackend: () => 'basic_text' };
+      const dirE = fsE.mkdtempSync(
+        pathE.join(osE.tmpdir(), 'lilhub-e2e-'));
+      let clockE = 1700000000000;
+      const keysE = E2E.createKeyStore({ dir: dirE,
+        safeStorage: fakeVault, platform: 'linux',
+        now: () => clockE });
+      keysE.setActiveUid('uidE');
+      const createdE = keysE.create('uidE', 'senha-da-chave');
+      assert.ok(/^[0-9A-HJKMNP-TV-Z]{4}(-[0-9A-HJKMNP-TV-Z]{4}){5}-[0-9A-HJKMNP-TV-Z]{2}$/
+        .test(createdE.recoveryCode),
+        'codigo de recuperacao 128 bits legivel: '
+        + createdE.recoveryCode);
+      assert.ok(createdE.status.hasKey
+        && createdE.status.persistent
+        && createdE.status.passwordWrap
+        && createdE.status.recoveryWrap
+        && createdE.status.writeV3 === false);
+      assert.throws(() => keysE.create('uidE', 'outra-senha'),
+        /já tem uma chave/);
+      const dekE = keysE.dekFor('uidE');
+      assert.strictEqual(dekE.length, 32, 'DEK 256 bits');
+      /* DEK aberta nao aparece em nenhum arquivo do diretorio
+         (nem base64, nem hex, nem crua). */
+      fsE.readdirSync(dirE).forEach(name => {
+        const raw = fsE.readFileSync(pathE.join(dirE, name));
+        assert.ok(!raw.includes(dekE), 'DEK crua fora do disco');
+        assert.ok(!raw.toString('utf8')
+          .includes(dekE.toString('base64')),
+          'DEK base64 fora do disco');
+        assert.ok(!raw.toString('utf8')
+          .includes(dekE.toString('hex')),
+          'DEK hex fora do disco');
+      });
+      /* Reabrir com cofre: DEK volta do arquivo cifrado. */
+      const reopenedE = E2E.createKeyStore({ dir: dirE,
+        safeStorage: fakeVault, platform: 'linux',
+        now: () => clockE });
+      assert.ok(reopenedE.status('uidE').hasKey);
+      assert.ok(reopenedE.dekFor('uidE').equals(dekE));
+      /* Bloquear: sai do cofre; senha errada nao abre;
+         senha certa e codigo (com separadores/minusculas)
+         abrem a mesma DEK. */
+      keysE.lock('uidE');
+      assert.ok(!keysE.status('uidE').hasKey);
+      assert.ok(keysE.status('uidE').hasRecord);
+      assert.throws(
+        () => keysE.unlockWithPassword('uidE', 'errada123'),
+        e => e.code === 'e2e-decrypt-failed');
+      assert.ok(!keysE.status('uidE').hasKey,
+        'senha errada nao grava lixo');
+      keysE.unlockWithPassword('uidE', 'senha-da-chave');
+      assert.ok(keysE.dekFor('uidE').equals(dekE));
+      keysE.lock('uidE');
+      keysE.unlockWithRecovery('uidE',
+        createdE.recoveryCode.toLowerCase());
+      assert.ok(keysE.dekFor('uidE').equals(dekE));
+      /* Novo codigo: antigo morre, novo abre. */
+      const rotatedE = keysE.rotateRecovery('uidE');
+      keysE.lock('uidE');
+      assert.throws(() => keysE.unlockWithRecovery('uidE',
+        createdE.recoveryCode),
+        e => e.code === 'e2e-decrypt-failed');
+      keysE.unlockWithRecovery('uidE', rotatedE.recoveryCode);
+      /* Sem cofre: DEK so memoria, nenhum arquivo de DEK;
+         embrulho (texto cifrado) permite reabrir com senha
+         depois de reiniciar o processo. */
+      const dirMem = fsE.mkdtempSync(
+        pathE.join(osE.tmpdir(), 'lilhub-e2e-mem-'));
+      const memKeys = E2E.createKeyStore({ dir: dirMem,
+        safeStorage: noVaultE, platform: 'linux',
+        now: () => clockE });
+      memKeys.setActiveUid('uidM');
+      memKeys.create('uidM', 'senha-memoria');
+      const memStatus = memKeys.status('uidM');
+      assert.ok(memStatus.hasKey && !memStatus.persistent
+        && memStatus.warning.includes('só enquanto o app'));
+      assert.ok(!fsE.readdirSync(dirMem)
+        .some(n => n.startsWith('e2e-dek-')),
+        'sem cofre, DEK nao vai pro disco');
+      const memReopen = E2E.createKeyStore({ dir: dirMem,
+        safeStorage: noVaultE, platform: 'linux',
+        now: () => clockE });
+      assert.ok(!memReopen.status('uidM').hasKey);
+      memReopen.unlockWithPassword('uidM', 'senha-memoria');
+      assert.ok(memReopen.status('uidM').hasKey);
+
+      /* Envelope sync/music_now: ida e volta, AAD amarra
+         uid/generation/campo, tag adulterada recusa, chave
+         errada recusa, sem chave falha limpa. */
+      const plainE = JSON.stringify(
+        { liked: S([{ id: 'x', title: 'Segredo' }]) });
+      const envE = E2E.encryptEnvelope(dekE, 'uidE', 'sync',
+        'gen1', plainE);
+      assert.strictEqual(E2E.decryptEnvelope(dekE, 'uidE',
+        'sync', 'gen1', envE), plainE);
+      assert.ok(!JSON.stringify(envE).includes('Segredo'));
+      assert.throws(() => E2E.decryptEnvelope(dekE, 'uidE',
+        'sync', 'gen2', envE),
+        e => e.code === 'e2e-decrypt-failed', 'AAD generation');
+      assert.throws(() => E2E.decryptEnvelope(dekE, 'outro',
+        'sync', 'gen1', envE),
+        e => e.code === 'e2e-decrypt-failed', 'AAD uid');
+      const envNow = E2E.encryptEnvelope(dekE, 'uidE',
+        'music_now', 'now', '{"v":2}');
+      assert.throws(() => E2E.decryptEnvelope(dekE, 'uidE',
+        'music_now', 'queue', envNow),
+        e => e.code === 'e2e-decrypt-failed', 'AAD campo');
+      const tamperedE = Object.assign({}, envE, {
+        data: Buffer.from(
+          Buffer.from(envE.data, 'base64')
+            .map((b, i) => i === 0 ? b ^ 1 : b))
+          .toString('base64') });
+      assert.throws(() => E2E.decryptEnvelope(dekE, 'uidE',
+        'sync', 'gen1', tamperedE),
+        e => e.code === 'e2e-decrypt-failed', 'tag GCM');
+      assert.throws(() => E2E.decryptEnvelope(
+        ncE.randomBytes(32), 'uidE', 'sync', 'gen1', envE),
+        e => e.code === 'e2e-decrypt-failed', 'chave errada');
+      assert.throws(() => E2E.decryptEnvelope(null, 'uidE',
+        'sync', 'gen1', envE),
+        e => e.code === 'e2e-key-missing'
+          && /Segurança da nuvem/.test(e.message)
+          && /Nada foi apagado/.test(e.message));
+
+      /* Interop Android simulado: envelope e embrulho
+         montados com Node cru (Cipher AES/GCM + PBKDF2 do
+         Java fazem igual) abrem no e2e.js; e o envelope do
+         e2e.js abre com Node cru usando o AAD do contrato. */
+      {
+        const saltA = Buffer.from('0123456789abcdef');
+        const ivA = Buffer.from('0123456789ab');
+        const wrapKeyA = ncE.pbkdf2Sync(
+          Buffer.from('senha-android', 'utf8'), saltA,
+          600000, 32, 'sha256');
+        const keyIdA = E2E.keyIdOf(dekE);
+        const cipherA = ncE.createCipheriv('aes-256-gcm',
+          wrapKeyA, ivA);
+        cipherA.setAAD(Buffer.from(
+          'lilhub-e2e-wrap|1|password|uidE|600000|'
+          + saltA.toString('base64') + '|'
+          + ivA.toString('base64') + '|' + keyIdA, 'utf8'));
+        const wrapA = { format: 'lilhub-e2e-wrap', version: 1,
+          kind: 'password', kdf: 'PBKDF2-HMAC-SHA256',
+          iterations: 600000,
+          salt: saltA.toString('base64'),
+          iv: ivA.toString('base64'), keyId: keyIdA,
+          data: Buffer.concat([cipherA.update(dekE),
+            cipherA.final(), cipherA.getAuthTag()])
+            .toString('base64') };
+        assert.ok(E2E.unwrapDek(wrapA, 'uidE', 'password',
+          'senha-android').equals(dekE),
+          'embrulho Android abre no PC');
+        const ivB = Buffer.from(envE.iv, 'base64');
+        const rawB = Buffer.from(envE.data, 'base64');
+        const decipherB = ncE.createDecipheriv('aes-256-gcm',
+          dekE, ivB);
+        decipherB.setAAD(Buffer.from(
+          'lilhub-e2e|3|sync|uidE|gen1|' + envE.keyId,
+          'utf8'));
+        decipherB.setAuthTag(rawB.subarray(rawB.length - 16));
+        assert.strictEqual(Buffer.concat([
+          decipherB.update(rawB.subarray(0, rawB.length - 16)),
+          decipherB.final()]).toString('utf8'), plainE,
+          'envelope PC abre com AAD do contrato');
+      }
+
+      /* Firebase: download v1 (dataJson), v2 (chunks) e v3
+         (chunks cifrados); sem DEK v3 falha limpa; upload
+         sobre v3 bloqueado sem tocar nos documentos;
+         music_now v3 abre, sem DEK locked e put bloqueado. */
+      {
+        const docsE = {};
+        let sessionE = { uid: 'uidE', email: 'a@b.c',
+          idToken: 'id1', refreshToken: 'ref1',
+          expiresAt: Date.now() + 3600000 };
+        const fetchE = async (url, opts) => {
+          const reply = (code, obj) => ({ status: code,
+            text: async () => JSON.stringify(obj) });
+          const path = url.split('/documents/')[1].split('?')[0];
+          if ((opts.method || 'GET') === 'PATCH') {
+            docsE[path] = JSON.parse(opts.body).fields;
+            return reply(200, {});
+          }
+          if (!docsE[path]) return reply(404, {});
+          return reply(200, { fields: docsE[path] });
+        };
+        const storeE = { get: () => sessionE,
+          set: s => { sessionE = s; } };
+        const fbE = new Firebase(
+          { apiKey: 'k', projectId: 'proj' }, storeE, fetchE,
+          { dekFor: uid => uid === 'uidE'
+              ? keysE.dekFor(uid) : null });
+        const dataE = { liked: S([{ id: 'a', title: 'A' }]) };
+        docsE['users/uidE/state/lilhub'] = {
+          generation: { stringValue: 'g1' },
+          chunks: { integerValue: '1' },
+          updatedAt: { integerValue: '100' },
+          version: { integerValue: '1' },
+          dataJson: { stringValue: JSON.stringify(dataE) } };
+        let downE = await fbE.download('uidE');
+        assert.strictEqual(downE.version, 1);
+        assert.deepStrictEqual(downE.data, dataE);
+        const v2Text = JSON.stringify(dataE);
+        docsE['users/uidE/state/lilhub'] = {
+          generation: { stringValue: 'g2' },
+          chunks: { integerValue: '1' },
+          updatedAt: { integerValue: '200' },
+          version: { integerValue: '2' } };
+        docsE['users/uidE/chunks/0'] = {
+          generation: { stringValue: 'g2' },
+          index: { integerValue: '0' },
+          data: { stringValue: v2Text } };
+        downE = await fbE.download('uidE');
+        assert.strictEqual(downE.version, 2);
+        assert.deepStrictEqual(downE.data, dataE);
+        /* v3 em 2 chunks (envelope dividido no meio) */
+        const envV3 = JSON.stringify(E2E.encryptEnvelope(
+          dekE, 'uidE', 'sync', 'g3', v2Text));
+        const halfE = Math.ceil(envV3.length / 2);
+        docsE['users/uidE/state/lilhub'] = {
+          generation: { stringValue: 'g3' },
+          chunks: { integerValue: '2' },
+          updatedAt: { integerValue: '300' },
+          version: { integerValue: '3' } };
+        docsE['users/uidE/chunks/0'] = {
+          generation: { stringValue: 'g3' },
+          index: { integerValue: '0' },
+          data: { stringValue: envV3.slice(0, halfE) } };
+        docsE['users/uidE/chunks/1'] = {
+          generation: { stringValue: 'g3' },
+          index: { integerValue: '1' },
+          data: { stringValue: envV3.slice(halfE) } };
+        downE = await fbE.download('uidE');
+        assert.strictEqual(downE.version, 3);
+        assert.deepStrictEqual(downE.data, dataE);
+        assert.ok(!envV3.includes('"liked"'),
+          'chunk v3 nao leva texto legivel');
+        const beforeE = JSON.stringify(docsE);
+        await assert.rejects(() => fbE.upload(dataE, 'uidE', 3),
+          e => e.code === 'e2e-write-disabled');
+        await assert.rejects(() => fbE.upload(dataE, 'uidE'),
+          e => e.code === 'e2e-write-disabled',
+          'bloqueio lembra a versao vista');
+        assert.strictEqual(JSON.stringify(docsE), beforeE,
+          'upload bloqueado nao toca na nuvem');
+        /* Sem DEK: v3 falha limpa em PT-BR. */
+        const fbNoKey = new Firebase(
+          { apiKey: 'k', projectId: 'proj' }, storeE, fetchE,
+          { dekFor: () => null });
+        await assert.rejects(() => fbNoKey.download('uidE'),
+          e => e.code === 'e2e-key-missing'
+            && /ainda não tem a chave/.test(e.message));
+        /* Versao futura: erro limpo, sem sobrescrever. */
+        docsE['users/uidE/state/lilhub'].version =
+          { integerValue: '4' };
+        await assert.rejects(() => fbE.download('uidE'),
+          e => e.code === 'e2e-version-newer');
+        docsE['users/uidE/state/lilhub'].version =
+          { integerValue: '3' };
+        /* music_now v3: now+queue cifrados abrem; sem DEK
+           locked; put sobre v3 bloqueado. */
+        const nowE = { v: 2, updatedAt: 1, sessions: {},
+          devices: {} };
+        const queueE = { v: 2, byProfile: {} };
+        docsE['users/uidE/state/music_now'] = {
+          now: { stringValue: JSON.stringify(
+            E2E.encryptEnvelope(dekE, 'uidE', 'music_now',
+              'now', JSON.stringify(nowE))) },
+          queue: { stringValue: JSON.stringify(
+            E2E.encryptEnvelope(dekE, 'uidE', 'music_now',
+              'queue', JSON.stringify(queueE))) } };
+        const mnE = await fbE.musicNowGet('uidE');
+        assert.deepStrictEqual(mnE.now, nowE);
+        assert.deepStrictEqual(mnE.queue, queueE);
+        assert.strictEqual(mnE.version, 3);
+        const mnBefore = JSON.stringify(
+          docsE['users/uidE/state/music_now']);
+        assert.strictEqual(await fbE.musicNowPut(
+          nowE, queueE, 'uidE'), false,
+          'put legivel sobre music_now v3 bloqueado');
+        assert.strictEqual(JSON.stringify(
+          docsE['users/uidE/state/music_now']), mnBefore);
+        const mnLocked = await fbNoKey.musicNowGet('uidE');
+        assert.ok(mnLocked.locked
+          && mnLocked.code === 'e2e-key-missing');
+        assert.strictEqual(await fbNoKey.musicNowPut(
+          nowE, queueE, 'uidE'), false);
+        /* music_now legado v2 continua lendo/gravando. */
+        docsE['users/uidE/state/music_now'] = {
+          now: { stringValue: JSON.stringify(nowE) },
+          queue: { stringValue: JSON.stringify(queueE) } };
+        const mnLegacy = await fbE.musicNowGet('uidE');
+        assert.deepStrictEqual(mnLegacy.now, nowE);
+        assert.strictEqual(await fbE.musicNowPut(
+          nowE, queueE, 'uidE'), true);
+      }
+
+      /* Aprovacao: pedido curto, codigo confere, resposta
+         abre uma vez so; replay, cancelamento, expiracao,
+         codigo errado e troca de conta recusam. */
+      {
+        const dirAsk = fsE.mkdtempSync(
+          pathE.join(osE.tmpdir(), 'lilhub-e2e-ask-'));
+        const askKeys = E2E.createKeyStore({ dir: dirAsk,
+          safeStorage: fakeVault, platform: 'linux',
+          now: () => clockE });
+        askKeys.setActiveUid('uidE');
+        const reqE = askKeys.createApprovalRequest('uidE');
+        assert.ok(/^[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}$/
+          .test(reqE.shortCode));
+        assert.ok(!reqE.payload.includes(
+          dekE.toString('base64')), 'pedido sem DEK');
+        assert.throws(() => keysE.approveRequest('uidE',
+          reqE.payload, 'AAAA-AAAA'),
+          e => e.code === 'e2e-decrypt-failed',
+          'codigo curto errado recusa');
+        const resE = keysE.approveRequest('uidE',
+          reqE.payload, reqE.shortCode);
+        assert.ok(!resE.payload.includes(
+          dekE.toString('base64')), 'resposta so embrulhada');
+        const askStatus = askKeys.completeApproval('uidE',
+          resE.payload);
+        assert.ok(askStatus.hasKey);
+        assert.ok(askKeys.dekFor('uidE').equals(dekE));
+        assert.throws(() => askKeys.completeApproval('uidE',
+          resE.payload),
+          e => e.code === 'e2e-decrypt-failed',
+          'uso unico: replay recusa');
+        /* Cancelar mata o pedido. */
+        const reqCancel = askKeys.createApprovalRequest('uidE');
+        const resCancel = keysE.approveRequest('uidE',
+          reqCancel.payload, reqCancel.shortCode);
+        askKeys.cancelApproval();
+        assert.throws(() => askKeys.completeApproval('uidE',
+          resCancel.payload),
+          e => e.code === 'e2e-decrypt-failed');
+        /* Expiracao (5 min) mata pedido e resposta. */
+        const reqExp = askKeys.createApprovalRequest('uidE');
+        const resExp = keysE.approveRequest('uidE',
+          reqExp.payload, reqExp.shortCode);
+        clockE += E2E.APPROVAL_TTL_MS + 1000;
+        assert.throws(() => askKeys.completeApproval('uidE',
+          resExp.payload),
+          e => e.code === 'e2e-decrypt-failed', 'expirado');
+        assert.throws(() => keysE.approveRequest('uidE',
+          reqExp.payload, reqExp.shortCode),
+          e => e.code === 'e2e-decrypt-failed',
+          'aprovar pedido expirado recusa');
+        clockE -= E2E.APPROVAL_TTL_MS + 1000;
+        /* Troca de conta mata pedido e tira DEK da memoria. */
+        const reqSwitch = askKeys.createApprovalRequest('uidE');
+        const resSwitch = keysE.approveRequest('uidE',
+          reqSwitch.payload, reqSwitch.shortCode);
+        askKeys.setActiveUid('outraConta');
+        assert.throws(() => askKeys.completeApproval('uidE',
+          resSwitch.payload),
+          e => e.code === 'e2e-decrypt-failed');
+        askKeys.setActiveUid('uidE');
+      }
+
+      /* Reset: chave nova, codigo novo, dado local intacto
+         (modulo nao conhece preferencias) e nuvem antiga
+         nao abre com a chave nova. */
+      {
+        const localBefore = JSON.stringify(
+          { liked: S([{ id: 'local' }]) });
+        const resetE = keysE.reset('uidE', 'senha-nova');
+        assert.ok(resetE.recoveryCode !== rotatedE.recoveryCode);
+        const newDek = keysE.dekFor('uidE');
+        assert.ok(!newDek.equals(dekE));
+        assert.throws(() => E2E.decryptEnvelope(newDek,
+          'uidE', 'sync', 'gen1', envE),
+          e => e.code === 'e2e-decrypt-failed');
+        assert.strictEqual(localBefore, JSON.stringify(
+          { liked: S([{ id: 'local' }]) }),
+          'reset nao apaga dado local');
+        keysE.lock('uidE');
+        keysE.unlockWithRecovery('uidE', resetE.recoveryCode);
+        assert.ok(keysE.dekFor('uidE').equals(newDek));
+      }
+
+      /* Etapa 3B: documento security/e2e_keys (schema
+         fechado, limites, payload invalido), subir/baixar
+         embrulhos, caminho de escrita v3 provado com flag
+         injetada no harness (padrao continua desligado),
+         sem rebaixamento e falha sem tocar local/nuvem. */
+      {
+        assert.strictEqual(E2E.WRITE_V3, false,
+          'padrao WRITE_V3=false na 3B');
+        assert.strictEqual(
+          E2E.RULES_PUBLISHED_CONFIRMED, false);
+        const code3b = keysE.rotateRecovery('uidE')
+          .recoveryCode;
+        const dek3b = keysE.dekFor('uidE');
+        const st3b = keysE.status('uidE');
+        assert.strictEqual(st3b.stage, '3B');
+        assert.strictEqual(st3b.writeV3, false);
+        assert.strictEqual(st3b.rulesLocalSchema, true);
+        assert.strictEqual(
+          st3b.rulesPublishedConfirmed, false);
+        assert.strictEqual(st3b.keysSync, 'pending',
+          'embrulho novo aguardando sincronizar');
+        /* Selo pra nuvem: flag desligada recusa; ligada
+           (harness) ida e volta com AAD completo. */
+        assert.throws(() => E2E.sealEnvelopeForCloud(
+          dek3b, 'uidE', 'sync', 'gen3b', plainE, false),
+          e => e.code === 'e2e-write-disabled');
+        assert.throws(() => E2E.sealEnvelopeForCloud(
+          dek3b, 'uidE', 'sync', 'gen3b', plainE),
+          e => e.code === 'e2e-write-disabled',
+          'sem flag explicita nao sela pra nuvem');
+        const sealed3b = E2E.sealEnvelopeForCloud(
+          dek3b, 'uidE', 'sync', 'gen3b', plainE, true);
+        assert.strictEqual(Buffer.from(sealed3b.iv,
+          'base64').length, 12, 'IV de 12 bytes');
+        assert.strictEqual(E2E.decryptEnvelope(dek3b,
+          'uidE', 'sync', 'gen3b', sealed3b), plainE);
+        assert.throws(() => E2E.decryptEnvelope(dek3b,
+          'uidE', 'sync', 'outraGen', sealed3b),
+          e => e.code === 'e2e-decrypt-failed',
+          'AAD generation na escrita v3');
+        /* Schema do envelope: campo extra, IV curto, tipo
+           trocado e keyId invalido recusam. */
+        [Object.assign({}, sealed3b, { extra: 1 }),
+         Object.assign({}, sealed3b, {
+           iv: Buffer.alloc(8).toString('base64') }),
+         Object.assign({}, sealed3b, { kind: 'music_now' }),
+         Object.assign({}, sealed3b, { keyId: 'ZZZZ' }),
+         Object.assign({}, sealed3b, { data: '!!!' }),
+         Object.assign({}, sealed3b, { version: 2 }),
+        ].forEach(bad => assert.throws(
+          () => E2E.validateEnvelope(bad, 'sync'),
+          e => e.code === 'e2e-decrypt-failed',
+          'envelope invalido recusa'));
+        assert.ok(E2E.isFutureEnvelope(
+          Object.assign({}, sealed3b, { version: 4 })));
+        /* Schema do embrulho: limites e amarras. */
+        const doc3b = keysE.exportKeysDoc('uidE');
+        assert.ok(doc3b
+          && doc3b.version === 1
+          && doc3b.keyId === E2E.keyIdOf(dek3b)
+          && doc3b.password && doc3b.recovery
+          && doc3b.password.updatedAt > 0
+          && doc3b.recovery.updatedAt > 0,
+          'schema e2e_keys igual Android: mapa por metodo');
+        const parsed3b = E2E.parseKeysDoc(doc3b);
+        assert.ok(parsed3b.passwordWrap
+          && parsed3b.recoveryWrap);
+        assert.deepStrictEqual(
+          E2E.keysDocFromFields(
+            E2E.keysDocToFields(doc3b)), parsed3b,
+          'campos tipados ida e volta');
+        const wrap3b = Object.assign({},
+          parsed3b.passwordWrap);
+        delete wrap3b.updatedAt;
+        [Object.assign({}, wrap3b, { extra: 1 }),
+         Object.assign({}, wrap3b, { iterations: 10 }),
+         Object.assign({}, wrap3b, {
+           iterations: 99999999 }),
+         Object.assign({}, wrap3b, { kind: 'recovery' }),
+         Object.assign({}, wrap3b, {
+           salt: Buffer.alloc(4).toString('base64') }),
+         Object.assign({}, wrap3b, {
+           data: Buffer.alloc(10).toString('base64') }),
+        ].forEach(bad => assert.throws(
+          () => E2E.validateWrap(bad, 'password',
+            doc3b.keyId),
+          e => e.code === 'e2e-keys-invalid',
+          'embrulho invalido recusa'));
+        assert.throws(() => E2E.validateWrap(wrap3b,
+          'password', '0000000000000000'),
+          e => e.code === 'e2e-keys-invalid',
+          'keyId do embrulho amarrado ao documento');
+        /* Documento invalido: extra, sem embrulho, keyId
+           trocado, updatedAt fora, embrulho gigante/tipo
+           errado nos campos tipados. */
+        [Object.assign({}, doc3b, { extra: 'x' }),
+         Object.assign({}, doc3b,
+           { password: undefined, recovery: undefined }),
+         Object.assign({}, doc3b,
+           { keyId: '0000000000000000' }),
+         Object.assign({}, doc3b, { updatedAt: 0 }),
+         Object.assign({}, doc3b, { version: 2 }),
+         Object.assign({}, doc3b,
+           { password: 'x'.repeat(3000) }),
+         Object.assign({}, doc3b,
+           { password: { format: 'x' } }),
+         Object.assign({}, doc3b, { password:
+           Object.assign({}, doc3b.password,
+             { iterations: 1000 }) }),
+         Object.assign({}, doc3b, { password:
+           Object.assign({}, doc3b.password,
+             { salt: Buffer.alloc(32)
+                 .toString('base64') }) }),
+        ].forEach(bad => assert.throws(
+          () => E2E.parseKeysDoc(bad),
+          e => e.code === 'e2e-keys-invalid',
+          'documento e2e_keys invalido recusa'));
+        assert.throws(() => E2E.keysDocFromFields(
+          Object.assign({}, E2E.keysDocToFields(doc3b),
+            { password: { integerValue: '1' } })),
+          e => e.code === 'e2e-keys-invalid',
+          'campo tipado errado recusa');
+        assert.throws(() => E2E.keysDocFromFields(
+          Object.assign({}, E2E.keysDocToFields(doc3b),
+            { outro: { stringValue: 'x' } })),
+          e => e.code === 'e2e-keys-invalid',
+          'campo extra nos tipados recusa');
+        /* Baixar embrulhos num PC novo: importa validado,
+           nao desbloqueia sozinho, senha e codigo abrem. */
+        const dirNew = fsE.mkdtempSync(
+          pathE.join(osE.tmpdir(), 'lilhub-e2e-new-'));
+        const newKeys = E2E.createKeyStore({ dir: dirNew,
+          safeStorage: fakeVault, platform: 'linux',
+          now: () => clockE });
+        newKeys.setActiveUid('uidE');
+        const imported3b = newKeys.importKeysDoc('uidE',
+          doc3b);
+        assert.ok(imported3b.imported
+          && imported3b.status.keysSync === 'synced'
+          && !imported3b.status.hasKey,
+          'importar nao desbloqueia');
+        newKeys.unlockWithPassword('uidE', 'senha-nova');
+        assert.ok(newKeys.dekFor('uidE').equals(dek3b),
+          'senha abre embrulho baixado');
+        newKeys.lock('uidE');
+        newKeys.unlockWithRecovery('uidE', code3b);
+        assert.ok(newKeys.dekFor('uidE').equals(dek3b),
+          'codigo abre embrulho baixado');
+        assert.strictEqual(
+          newKeys.importKeysDoc('uidE', doc3b).reason,
+          'same');
+        /* Conflito de chave: aborta sem tocar no local. */
+        const dirOther = fsE.mkdtempSync(
+          pathE.join(osE.tmpdir(), 'lilhub-e2e-other-'));
+        const otherKeys = E2E.createKeyStore(
+          { dir: dirOther, safeStorage: fakeVault,
+            platform: 'linux', now: () => clockE });
+        otherKeys.setActiveUid('uidE');
+        otherKeys.create('uidE', 'senha-outra-chave');
+        const otherBefore = JSON.stringify(
+          otherKeys.exportKeysDoc('uidE'));
+        assert.throws(
+          () => otherKeys.importKeysDoc('uidE', doc3b),
+          e => e.code === 'e2e-keys-conflict');
+        assert.strictEqual(JSON.stringify(
+          otherKeys.exportKeysDoc('uidE')), otherBefore,
+          'conflito nao corrompe registro local');
+        /* Local mais novo fica pendente, nao e rebaixado. */
+        clockE += 60000;
+        keysE.setPassword('uidE', 'senha-mais-nova');
+        const newerDoc = keysE.exportKeysDoc('uidE');
+        assert.ok(newerDoc.updatedAt > doc3b.updatedAt);
+        assert.strictEqual(
+          keysE.importKeysDoc('uidE', doc3b).reason,
+          'local-newer');
+        keysE.markKeysSynced('uidE', newerDoc);
+        assert.strictEqual(keysE.status('uidE').keysSync,
+          'synced');
+        clockE -= 60000;
+
+        /* Transporte: subir com flag desligada recusa sem
+           nenhum pedido; baixar 404/403/valido; subir com
+           flag do harness grava schema fechado. */
+        const docs3b = {};
+        let patches3b = 0;
+        let session3b = { uid: 'uidE', email: 'a@b.c',
+          idToken: 'id1', refreshToken: 'ref1',
+          expiresAt: Date.now() + 3600000 };
+        const fetch3b = async (url, opts) => {
+          const reply = (code, obj) => ({ status: code,
+            text: async () => JSON.stringify(obj) });
+          const path = url.split('/documents/')[1]
+            .split('?')[0];
+          if ((opts.method || 'GET') === 'PATCH') {
+            patches3b++;
+            docs3b[path] = JSON.parse(opts.body).fields;
+            docs3b[path + '?mask'] = url.split('?')[1];
+            return reply(200, {});
+          }
+          if (docs3b[path] === 'FORBIDDEN')
+            return reply(403, {});
+          if (!docs3b[path]) return reply(404, {});
+          return reply(200, { fields: docs3b[path] });
+        };
+        const store3b = { get: () => session3b,
+          set: s => { session3b = s; } };
+        const fbOff = new Firebase(
+          { apiKey: 'k', projectId: 'proj' }, store3b,
+          fetch3b, { dekFor: () => keysE.dekFor('uidE') });
+        assert.strictEqual(fbOff.writeV3, false);
+        await assert.rejects(
+          () => fbOff.e2eKeysPut(newerDoc, 'uidE'),
+          e => e.code === 'e2e-write-disabled');
+        assert.strictEqual(patches3b, 0,
+          'flag desligada: nenhum PATCH de embrulho');
+        assert.deepStrictEqual(
+          await fbOff.e2eKeysGet('uidE'),
+          { exists: false, doc: null });
+        docs3b['users/uidE/security/e2e_keys'] = 'FORBIDDEN';
+        await assert.rejects(() => fbOff.e2eKeysGet('uidE'),
+          e => e.code === 'e2e-rules-pending',
+          'regra nao publicada: recusa limpa');
+        delete docs3b['users/uidE/security/e2e_keys'];
+        const fbOn = new Firebase(
+          { apiKey: 'k', projectId: 'proj' }, store3b,
+          fetch3b, { dekFor: () => keysE.dekFor('uidE'),
+            writeV3: true });
+        assert.strictEqual(fbOn.writeV3, true,
+          'flag so no harness');
+        assert.strictEqual(
+          await fbOn.e2eKeysPut(newerDoc, 'uidE'), true);
+        assert.ok(docs3b[
+          'users/uidE/security/e2e_keys?mask']
+          .includes('password')
+          && docs3b['users/uidE/security/e2e_keys?mask']
+            .includes('recovery'),
+          'mascara cobre os dois metodos (remocao apaga)');
+        const gotKeys = await fbOff.e2eKeysGet('uidE');
+        assert.ok(gotKeys.exists);
+        assert.deepStrictEqual(
+          E2E.parseKeysDoc(gotKeys.doc),
+          E2E.parseKeysDoc(newerDoc),
+          'embrulhos sobem e baixam iguais');
+        assert.ok(!JSON.stringify(
+          docs3b['users/uidE/security/e2e_keys'])
+          .includes(dek3b.toString('base64')),
+          'DEK aberta nunca sobe');
+        /* Escrita v3 do pacote: meta version=3, chunks sem
+           texto legivel, download abre de volta. */
+        const data3b = { liked: S([{ id: 'z',
+          title: 'SegredoV3' }]) };
+        await fbOn.upload(data3b, 'uidE', 2);
+        assert.strictEqual(docs3b['users/uidE/state/lilhub']
+          .version.integerValue, '3');
+        assert.ok(!docs3b['users/uidE/chunks/0']
+          .data.stringValue.includes('SegredoV3'),
+          'chunk v3 sem texto legivel');
+        const down3b = await fbOn.download('uidE');
+        assert.strictEqual(down3b.version, 3);
+        assert.deepStrictEqual(down3b.data, data3b);
+        /* Sem rebaixamento: flag desligada nao grava sobre
+           a nuvem v3 recem-escrita, nem pacote nem musica. */
+        const cloudBefore3b = JSON.stringify(docs3b);
+        await assert.rejects(
+          () => fbOff.upload(data3b, 'uidE', 3),
+          e => e.code === 'e2e-write-disabled');
+        assert.strictEqual(JSON.stringify(docs3b),
+          cloudBefore3b, 'sem rebaixamento na nuvem');
+        /* Envelope dentro de meta rebaixado pra v2 continua
+           v3 na leitura. */
+        docs3b['users/uidE/state/lilhub'].version =
+          { integerValue: '2' };
+        const downDowngraded = await fbOn.download('uidE');
+        assert.strictEqual(downDowngraded.version, 3);
+        assert.deepStrictEqual(downDowngraded.data, data3b);
+        docs3b['users/uidE/state/lilhub'].version =
+          { integerValue: '3' };
+        /* Escrita v3 sem DEK aborta antes de qualquer
+           PATCH; com DEK de outra chave idem. */
+        const fbNoDek3b = new Firebase(
+          { apiKey: 'k', projectId: 'proj' }, store3b,
+          fetch3b, { dekFor: () => null, writeV3: true });
+        const patchesBefore3b = patches3b;
+        await assert.rejects(
+          () => fbNoDek3b.upload(data3b, 'uidE', 3),
+          e => e.code === 'e2e-key-missing');
+        const fbWrongDek = new Firebase(
+          { apiKey: 'k', projectId: 'proj' }, store3b,
+          fetch3b, { dekFor: () => ncE.randomBytes(32),
+            writeV3: true });
+        await fbOn.download('uidE');
+        fbWrongDek._remoteVersion.uidE = 3;
+        fbWrongDek._remoteKeyId.uidE =
+          fbOn._remoteKeyId.uidE;
+        await assert.rejects(
+          () => fbWrongDek.upload(data3b, 'uidE', 3),
+          e => e.code === 'e2e-keys-conflict');
+        assert.strictEqual(patches3b, patchesBefore3b,
+          'falha de escrita v3 nao toca na nuvem');
+        /* music_now v3: sela now+queue, le de volta; flag
+           desligada nao grava legivel por cima. */
+        const now3b = { v: 2, updatedAt: 2, sessions: {},
+          devices: {} };
+        const queue3b = { v: 2, byProfile: {} };
+        assert.strictEqual(await fbOn.musicNowPut(
+          now3b, queue3b, 'uidE'), true);
+        const mnRaw3b = JSON.stringify(
+          docs3b['users/uidE/state/music_now']);
+        assert.ok(mnRaw3b.includes('lilhub-e2e'));
+        const mn3b = await fbOn.musicNowGet('uidE');
+        assert.deepStrictEqual(mn3b.now, now3b);
+        assert.deepStrictEqual(mn3b.queue, queue3b);
+        assert.strictEqual(mn3b.version, 3);
+        assert.strictEqual(await fbOff.musicNowPut(
+          now3b, queue3b, 'uidE'), false,
+          'music_now v3 sem rebaixamento');
+        /* Envelope futuro no music_now: locked com aviso de
+           versao, sem aplicar nada. */
+        docs3b['users/uidE/state/music_now'] = {
+          now: { stringValue: JSON.stringify(
+            Object.assign({}, sealed3b, { version: 4,
+              kind: 'music_now' })) } };
+        const mnFuture = await fbOn.musicNowGet('uidE');
+        assert.ok(mnFuture.locked
+          && mnFuture.code === 'e2e-version-newer');
+        dek3b.fill(0);
+      }
+
+      /* Ligacao UI/main/preload/sync + infantil bloqueia +
+         sem emoji/segredo em log na parte nova. */
+      const appE = fsE.readFileSync(__dirname + '/app.js', 'utf8');
+      const mainE = fsE.readFileSync(__dirname + '/main.js', 'utf8');
+      const preE = fsE.readFileSync(__dirname + '/preload.js', 'utf8');
+      const syncE = fsE.readFileSync(__dirname + '/sync.js', 'utf8');
+      const e2eSrc = fsE.readFileSync(__dirname + '/e2e.js', 'utf8');
+      ['Segurança da nuvem', 'e2eGuard', 'askKidsPin',
+        'Perfil infantil ativo e sem PIN',
+        'Guarde seu código de recuperação',
+        'Recomeçar a nuvem do zero',
+        'NÃO são apagados', 'cnE2eLocked',
+        'escrita cifrada ainda está desligada',
+        'Regras da nuvem: o esquema local já está pronto',
+        'publicação das regras novas ainda',
+        'Embrulhos sincronizados',
+        'Embrulhos só neste PC',
+        'Escrita de teste desligada',
+        'Baixar embrulhos da nuvem',
+        'e2eKeysDown', 'e2eKeysUp',
+        'fillE2eSection'].forEach(needle =>
+        assert.ok(appE.includes(needle), 'app liga ' + needle));
+      ['createKeyStore', 'e2e-status', 'e2e-create',
+        'e2e-approval-complete', 'setActiveUid',
+        'e2e-keys-down', 'e2e-keys-up',
+        'security/e2e_keys'].forEach(
+        needle => assert.ok(mainE.includes(needle),
+          'main liga ' + needle));
+      ['e2eStatus', 'e2eCreate', 'e2eApprovalApprove',
+        'e2eKeysDown', 'e2eKeysUp']
+        .forEach(needle => assert.ok(preE.includes(needle),
+          'preload liga ' + needle));
+      assert.ok(syncE.includes('e2e-write-disabled')
+        && syncE.includes('remote.version'),
+        'sync nao grava legivel sobre v3');
+      assert.ok(!/console\.(log|error|warn)/.test(e2eSrc),
+        'e2e.js sem log');
+      const emojiReE = /[\u{1F000}-\u{1FAFF}]/u;
+      assert.ok(!emojiReE.test(e2eSrc), 'sem emoji no e2e');
+      const cssE = fsE.readFileSync(__dirname + '/style.css', 'utf8');
+      assert.ok(cssE.includes('.set-e2e')
+        && cssE.includes('#111018')
+        && cssE.includes('#8b5cf6'));
+      assert.ok(!cssE.includes('backdrop-filter'),
+        'sem blur novo');
     }
 
   console.log('test-pc: tudo certo');

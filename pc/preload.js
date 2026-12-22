@@ -11,8 +11,31 @@ contextBridge.exposeInMainWorld('lilhub', {
   googleCancel: () => ipcRenderer.invoke('account-google-cancel'),
   logout: () => ipcRenderer.invoke('account-logout'),
   syncDownload: uid => ipcRenderer.invoke('sync-download', uid),
-  syncUpload: (data, uid) =>
-    ipcRenderer.invoke('sync-upload', data, uid),
+  syncUpload: (data, uid, remoteVersion) =>
+    ipcRenderer.invoke('sync-upload', data, uid, remoteVersion),
+  e2eStatus: () => ipcRenderer.invoke('e2e-status'),
+  e2eCreate: password =>
+    ipcRenderer.invoke('e2e-create', password),
+  e2eUnlockPassword: password =>
+    ipcRenderer.invoke('e2e-unlock-password', password),
+  e2eUnlockRecovery: code =>
+    ipcRenderer.invoke('e2e-unlock-recovery', code),
+  e2eSetPassword: password =>
+    ipcRenderer.invoke('e2e-set-password', password),
+  e2eRotateRecovery: () =>
+    ipcRenderer.invoke('e2e-rotate-recovery'),
+  e2eReset: password => ipcRenderer.invoke('e2e-reset', password),
+  e2eLock: () => ipcRenderer.invoke('e2e-lock'),
+  e2eApprovalRequest: () =>
+    ipcRenderer.invoke('e2e-approval-request'),
+  e2eApprovalCancel: () =>
+    ipcRenderer.invoke('e2e-approval-cancel'),
+  e2eApprovalApprove: (payload, shortCode) =>
+    ipcRenderer.invoke('e2e-approval-approve', payload, shortCode),
+  e2eApprovalComplete: payload =>
+    ipcRenderer.invoke('e2e-approval-complete', payload),
+  e2eKeysDown: () => ipcRenderer.invoke('e2e-keys-down'),
+  e2eKeysUp: () => ipcRenderer.invoke('e2e-keys-up'),
   musicNowGet: uid => ipcRenderer.invoke('music-now-get', uid),
   musicNowPut: (now, queue, uid) =>
     ipcRenderer.invoke('music-now-put', now, queue, uid),

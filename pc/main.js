@@ -16,6 +16,8 @@ const { parseHttpUrl, GITHUB_HOSTS, cmpVer, isNewerPc } =
   require('./security');
 const { Firebase } = require('./firebase');
 const { createSessionStore } = require('./session-store');
+const { createKeyStore, WRITE_V3: E2E_WRITE_V3 } =
+  require('./e2e');
 const { MprisService } = require('./mpris');
 const { Ytm, UA } = require('./ytm');
 const LilFeatures = require('./features');
@@ -60,7 +62,70 @@ const sessionStore = createSessionStore({
 });
 
 let win = null;
-const firebase = new Firebase(loadConfig(), sessionStore);
+/* Etapa 3B E2E: DEK da conta so aqui (memoria + cofre do
+   sistema); sem cofre, nada sensivel no disco. A interface
+   so recebe status/codigo de recuperacao uma vez/payload
+   embrulhado. Embrulhos sobem/baixam por
+   users/{uid}/security/e2e_keys; subir e gravar v3 so com
+   WRITE_V3 ligado (padrao desligado, e2e.js). */
+const e2eKeys = createKeyStore({
+  dir: () => app.getPath('userData'),
+  safeStorage,
+});
+const firebase = new Firebase(loadConfig(), sessionStore, null, {
+  dekFor: uid => e2eKeys.dekFor(uid),
+});
+function e2eUid() {
+  const st = firebase.state();
+  const uid = st.logged ? st.uid : '';
+  e2eKeys.setActiveUid(uid);
+  return uid;
+}
+function e2eCall(fn) {
+  const uid = e2eUid();
+  if (!uid) return { ok: false, code: 'e2e-key-missing',
+    error: 'Entre na sua conta pra mexer na segurança '
+      + 'da nuvem.' };
+  try { return Object.assign({ ok: true }, fn(uid)); }
+  catch (e) {
+    return { ok: false, code: (e && e.code) || '',
+      error: (e && e.message)
+        || 'Não consegui concluir agora. Nada foi alterado.' };
+  }
+}
+async function e2eCallAsync(fn) {
+  const uid = e2eUid();
+  if (!uid) return { ok: false, code: 'e2e-key-missing',
+    error: 'Entre na sua conta pra mexer na segurança '
+      + 'da nuvem.' };
+  try { return Object.assign({ ok: true }, await fn(uid)); }
+  catch (e) {
+    return { ok: false, code: (e && e.code) || '',
+      error: (e && e.message)
+        || 'Não consegui concluir agora. Nada foi alterado.' };
+  }
+}
+/* Subir embrulhos (so com a escrita v3 ligada): exporta
+   validado, envia, marca sincronizado. Falha nao desfaz a
+   acao local que chamou; vira aviso de pendencia. */
+async function e2eUploadKeys(uid) {
+  if (!E2E_WRITE_V3)
+    return { keysSynced: false, code: 'e2e-write-disabled' };
+  const doc = e2eKeys.exportKeysDoc(uid);
+  if (!doc) return { keysSynced: false, code: 'e2e-keys-none' };
+  await firebase.e2eKeysPut(doc, uid);
+  e2eKeys.markKeysSynced(uid, doc);
+  return { keysSynced: true };
+}
+async function e2eMaybeUploadKeys(result, uid) {
+  try {
+    return Object.assign({}, result,
+      await e2eUploadKeys(uid));
+  } catch (e) {
+    return Object.assign({}, result, { keysSynced: false,
+      keysError: (e && e.message) || '' });
+  }
+}
 const netFetch = (...a) => session.defaultSession.fetch(...a);
 const ytm = new Ytm(netFetch);
 
@@ -142,7 +207,12 @@ async function downloadOne(url, dest, minBytes, onProgress, opts) {
     else o.signal.addEventListener('abort',
       onExternalAbort, { once: true });
   }
-  const headers = { 'User-Agent': UA, Accept: '*/*' };
+  /* Headers pedidos pelo addon (Referer/Origin/UA) so
+     aqui, revalidados no main: fonte que exige referrer
+     baixa; Cookie/Authorization nunca entram. */
+  const extra = LilFeatures.cleanStreamHeaders(o.headers);
+  const headers = { 'User-Agent': UA, Accept: '*/*',
+    ...(extra || {}) };
   if (have > 0) headers.Range = 'bytes=' + have + '-';
   let r;
   try {
@@ -268,7 +338,10 @@ async function startDownload(job) {
       || 0)),
     urls: job.urls.slice(0, 12)
       .filter(cand => cand && strArg(cand.url, 8192)
-        && parseHttpUrl(cand.url)) };
+        && parseHttpUrl(cand.url))
+      .map(cand => ({ url: cand.url,
+        headers: LilFeatures.cleanStreamHeaders(
+          cand.headers) })) };
   if (!job.urls.length)
     return { ok: false, error: 'nenhuma fonte valida' };
   const key = downloadKey(job.id, job.scope);
@@ -299,7 +372,7 @@ async function startDownload(job) {
           (pct, done, total) => send('download-progress',
             { id: job.id, title: job.title, pct, done, total }),
           { signal: ctl.signal, keepPartOnAbort: true,
-            resume: true,
+            resume: true, headers: cand.headers,
             maxBytes: job.kind === 'music'
               ? 200 * 1024 * 1024
               : 16 * 1024 * 1024 * 1024 });
@@ -557,11 +630,15 @@ function registerIpc() {
       if (!isMainSender(e)) throw new Error('remetente invalido');
       return fn(...args);
     });
-  handle('account-state', () => firebase.state());
+  handle('account-state', () => { e2eUid(); return firebase.state(); });
   handle('account-login', async (email, pass, register) => {
     if (!strArg(email, 320) || !strArg(pass, 1024))
       return { ok: false, error: 'Preencha e-mail e senha.' };
-    try { return { ok: true, state: await firebase.emailAuth(email, pass, !!register) }; }
+    try {
+      const state = await firebase.emailAuth(email, pass, !!register);
+      e2eUid();
+      return { ok: true, state };
+    }
     catch (e) { return { ok: false, error: e.message }; }
   });
   handle('account-reset', async email => {
@@ -600,6 +677,7 @@ function registerIpc() {
           } catch (e) { return false; }
         },
       });
+      e2eUid();
       return { ok: true, state };
     } catch (e) {
       return { ok: false, error: e.message,
@@ -610,21 +688,46 @@ function registerIpc() {
     firebase.googleCancelAuth(); return true;
   });
   handle('account-logout', () => {
-    firebase.logout(); return firebase.state();
+    firebase.logout();
+    /* Troca de conta: aprovacao pendente morre e a DEK da
+       conta anterior sai da memoria (cofre dela fica). */
+    e2eKeys.setActiveUid('');
+    return firebase.state();
   });
   handle('sync-download', async uid => {
     try {
+      e2eUid();
       return { ok: true,
         remote: await firebase.download(strArg(uid, 200) || '') };
-    } catch (e) { return { ok: false, error: e.message }; }
+    } catch (e) {
+      return { ok: false, error: e.message,
+        code: (e && e.code) || '' };
+    }
   });
-  handle('sync-upload', async (data, uid) => {
+  handle('sync-upload', async (data, uid, remoteVersion) => {
     const size = jsonSize(data);
     if (!data || typeof data !== 'object' || Array.isArray(data)
         || size < 0 || size > 24 * 1024 * 1024)
       return { ok: false, error: 'dados grandes demais' };
-    try { return { ok: true, updatedAt: await firebase.upload(data, strArg(uid, 200) || '') }; }
-    catch (e) { return { ok: false, error: e.message }; }
+    try {
+      const activeUid = e2eUid();
+      /* Escrita v3 ligada: embrulhos sobem antes do pacote
+         cifrado; se falhar, o pacote nao sobe (nuvem v3 sem
+         embrulho deixaria aparelho novo sem caminho). */
+      if (E2E_WRITE_V3 && activeUid) {
+        const sent = await e2eUploadKeys(activeUid);
+        if (!sent.keysSynced)
+          throw new Error('Defina a senha da chave ou gere '
+            + 'um código de recuperação antes de gravar '
+            + 'cifrado. Nada foi enviado.');
+      }
+      return { ok: true, updatedAt: await firebase.upload(
+        data, strArg(uid, 200) || '',
+        Number(remoteVersion) || 0) };
+    } catch (e) {
+      return { ok: false, error: e.message,
+        code: (e && e.code) || '' };
+    }
   });
   handle('music-now-get', async uid => {
     try { return await firebase.musicNowGet(strArg(uid, 200) || ''); }
@@ -637,6 +740,89 @@ function registerIpc() {
     try { return await firebase.musicNowPut(now, queue, strArg(uid, 200) || ''); }
     catch (e) { return false; }
   });
+  /* Seguranca da nuvem (etapa 3B): uid sempre da sessao do
+     processo principal, nunca do renderer. Senha/codigo
+     entram, DEK aberta nunca sai. */
+  const e2eSecret = v => strArg(v, 1024);
+  handle('e2e-status', () => e2eCall(uid =>
+    ({ status: e2eKeys.status(uid) })));
+  handle('e2e-create', password => {
+    if (password && !e2eSecret(password))
+      return { ok: false, error: 'Senha longa demais.' };
+    return e2eCallAsync(async uid =>
+      e2eMaybeUploadKeys(
+        e2eKeys.create(uid, password || ''), uid));
+  });
+  handle('e2e-unlock-password', password =>
+    e2eSecret(password)
+      ? e2eCall(uid =>
+          ({ status: e2eKeys.unlockWithPassword(uid, password) }))
+      : { ok: false, error: 'Digite a senha da chave.' });
+  handle('e2e-unlock-recovery', code =>
+    strArg(code, 128)
+      ? e2eCall(uid =>
+          ({ status: e2eKeys.unlockWithRecovery(uid, code) }))
+      : { ok: false, error: 'Digite o código de recuperação.' });
+  handle('e2e-set-password', password => {
+    if (password && !e2eSecret(password))
+      return { ok: false, error: 'Senha longa demais.' };
+    return e2eCallAsync(async uid =>
+      e2eMaybeUploadKeys(
+        { status: e2eKeys.setPassword(uid, password || '') },
+        uid));
+  });
+  handle('e2e-rotate-recovery', () =>
+    e2eCallAsync(async uid =>
+      e2eMaybeUploadKeys(e2eKeys.rotateRecovery(uid), uid)));
+  handle('e2e-reset', password => {
+    if (password && !e2eSecret(password))
+      return { ok: false, error: 'Senha longa demais.' };
+    return e2eCallAsync(async uid =>
+      e2eMaybeUploadKeys(
+        e2eKeys.reset(uid, password || ''), uid));
+  });
+  /* Embrulhos na nuvem: baixar e leitura (vale com a flag
+     desligada; importa validado, sem desbloquear); subir
+     e escrita de teste, desligada com WRITE_V3=false. */
+  handle('e2e-keys-down', () => e2eCallAsync(async uid => {
+    const remote = await firebase.e2eKeysGet(uid);
+    if (!remote.exists)
+      return { imported: false, reason: 'none',
+        status: e2eKeys.status(uid) };
+    return e2eKeys.importKeysDoc(uid, remote.doc);
+  }));
+  handle('e2e-keys-up', () => e2eCallAsync(async uid => {
+    const sent = await e2eUploadKeys(uid);
+    if (!sent.keysSynced) {
+      const e = new Error(sent.code === 'e2e-keys-none'
+        ? 'Este PC ainda não tem embrulho pra enviar. '
+          + 'Defina a senha da chave ou gere um código de '
+          + 'recuperação primeiro.'
+        : 'A escrita cifrada de teste ainda está desligada '
+          + 'nesta versão, então nenhum embrulho foi enviado. '
+          + 'Eles ficam guardados neste PC.');
+      e.code = sent.code || 'e2e-write-disabled';
+      throw e;
+    }
+    return { keysSynced: true, status: e2eKeys.status(uid) };
+  }));
+  handle('e2e-lock', () => e2eCall(uid =>
+    ({ status: e2eKeys.lock(uid) })));
+  handle('e2e-approval-request', () =>
+    e2eCall(uid => e2eKeys.createApprovalRequest(uid)));
+  handle('e2e-approval-cancel', () =>
+    e2eCall(() => ({ cancelled: e2eKeys.cancelApproval() })));
+  handle('e2e-approval-approve', (payload, shortCode) =>
+    strArg(payload, 8192) && strArg(shortCode, 32)
+      ? e2eCall(uid =>
+          e2eKeys.approveRequest(uid, payload, shortCode))
+      : { ok: false, error: 'Cole o pedido do outro '
+          + 'aparelho e confira o código curto.' });
+  handle('e2e-approval-complete', payload =>
+    strArg(payload, 8192)
+      ? e2eCall(uid =>
+          ({ status: e2eKeys.completeApproval(uid, payload) }))
+      : { ok: false, error: 'Cole a resposta do outro aparelho.' });
   const ytmArg = (v, max) => strArg(v, max || 500) || '';
   const ytmCount = n => Math.max(1,
     Math.min(100, Number(n) || 20));

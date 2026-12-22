@@ -3,8 +3,8 @@
      Package .phone pra instalar no celular sem conflito com a versao TV. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.lilgoat.jammifytv.phone"
-    android:versionCode="168"
-    android:versionName="2.37.49">
+    android:versionCode="169"
+    android:versionName="2.37.50">
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- Sem isto o WifiLock do WAKE_MODE_NETWORK nunca e adquirido -->
@@ -87,6 +87,12 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="lilhub" android:host="login" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="lilhub" android:host="e2e" />
             </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

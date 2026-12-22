@@ -26,6 +26,11 @@
     sessionStorage: '', sessionWarningCode: '',
     sessionWarning: '' };
   let syncingGen = 0, syncTimer = 0, autoTimer = 0;
+  /* Etapa 3B E2E: ultimo estado da nuvem cifrada pra UI
+     (Seguranca da nuvem). Sem chave/erro de abertura, o
+     sync para antes de gravar: nada legivel por cima de
+     nuvem v3 e nenhum lixo aplicado local. */
+  let e2eState = { remoteVersion: 0, code: '', error: '' };
   let onSyncUi = () => {};
   let onRemoteApplied = () => {};
   let onIdentitySwitch = () => {};
@@ -72,6 +77,7 @@
         && identityGen > 0) return false;
     const prev = identity;
     identityGen++;
+    e2eState = { remoteVersion: 0, code: '', error: '' };
     clearTimeout(syncTimer);
     identity = next;
     loadScope(next);
@@ -452,8 +458,16 @@
     try {
       const down = await window.lilhub.syncDownload(uid);
       if (gen !== identityGen) return false;
-      if (!down.ok) throw new Error(down.error);
+      if (!down.ok) {
+        const err = new Error(down.error);
+        err.code = down.code || '';
+        throw err;
+      }
       const remote = down.remote;
+      e2eState = { remoteVersion: remote
+          ? Number(remote.version) || 0 : 0,
+        writeV3: !!(remote && remote.writeV3),
+        code: '', error: '' };
       const local = exportAccount();
       const localAt = get('fb_data_changed_at', 0);
       const merged = !remote || !remote.data ? local
@@ -462,9 +476,31 @@
       if (gen !== identityGen) return false;
       if (!localWins) applyMerged(merged);
       if (gen !== identityGen) return false;
-      const up = await window.lilhub.syncUpload(merged, uid);
+      /* Nuvem v3 + escrita cifrada desligada: leu e aplicou
+         local, mas nao grava legivel por cima. Logout com
+         localWins tambem nao sobrescreve a nuvem cifrada:
+         avisa e a pessoa decide (dados locais intactos). */
+      if (remote && Number(remote.version) >= 3
+          && !remote.writeV3) {
+        e2eState = { remoteVersion: 3, writeV3: false,
+          code: 'e2e-write-disabled',
+          error: 'Sua nuvem já está cifrada. Nesta versão '
+            + 'o PC lê, mas ainda não grava cifrado, então '
+            + 'não gravei nada em texto legível por cima. '
+            + 'Suas coisas locais ficaram guardadas neste PC.' };
+        onSyncUi(account, 'error');
+        if (announce && window.toast)
+          window.toast(e2eState.error);
+        return !localWins;
+      }
+      const up = await window.lilhub.syncUpload(merged, uid,
+        remote ? Number(remote.version) || 0 : 0);
       if (gen !== identityGen) return false;
-      if (!up.ok) throw new Error(up.error);
+      if (!up.ok) {
+        const err = new Error(up.error);
+        err.code = up.code || '';
+        throw err;
+      }
       prefs.fb_sync_updated_at = { t: 'l', v: up.updatedAt };
       persist();
       onSyncUi(account, 'ok');
@@ -472,6 +508,9 @@
       return true;
     } catch (e) {
       if (gen !== identityGen) return false;
+      if (e && e.code && String(e.code).startsWith('e2e-'))
+        e2eState = { remoteVersion: 3, code: e.code,
+          error: e.message || '' };
       await refreshAccount();
       if (gen !== identityGen) return false;
       /* Sessao revogada: sai do namespace da conta na hora
@@ -509,8 +548,13 @@
       const ok = await syncNow(false, true);
       if (!ok) {
         if (window.toast) window.toast(
-          'Não consegui guardar na conta. Confira a internet '
-          + 'e tente sair de novo.');
+          e2eState.code === 'e2e-write-disabled'
+            ? 'Sua nuvem está cifrada e esta versão ainda '
+              + 'não grava cifrado: sair agora não guardaria '
+              + 'as mudanças locais na conta. Nada foi '
+              + 'apagado; suas coisas seguem neste PC.'
+            : 'Não consegui guardar na conta. Confira a '
+              + 'internet e tente sair de novo.');
         return false;
       }
     }
@@ -622,6 +666,7 @@
     generation: () => identityGen,
     scope: () => scopeOf(identity),
     isGuest: () => identity.kind === 'guest',
+    e2eState: () => Object.assign({}, e2eState),
     enterGuest, exitGuest, stopTimers,
     switchToAnon: () => switchIdentity({ kind: 'anon' }) };
   window.Profiles = { list: profiles, active: activeProfile,
