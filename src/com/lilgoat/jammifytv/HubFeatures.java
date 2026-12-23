@@ -3624,7 +3624,8 @@ class HubFeatures {
     void toast(final String m) { a.ui.post(new Runnable() { public void run() { a.toast(m); } }); }
     void refreshSettings() {
         a.ui.post(new Runnable() { public void run() {
-            if ("settings".equals(a.screen)) a.showSettings();
+            if ("settings".equals(a.screen))
+                a.showSettingsFromBackground();
         }});
     }
 
@@ -4195,7 +4196,8 @@ class HubFeatures {
             // assistindo?" pode aparecer (so na abertura).
             a.maybeShowProfilePickerAfterSync();
         }
-        if ("settings".equals(a.screen)) a.showSettings();
+        if ("settings".equals(a.screen))
+            a.showSettingsFromBackground();
         else if (skinChanged || profilesChanged) {
             // Player expandido aberto: nao remonta a tela por
             // sync (perdia foco D-pad e engasgava o projetor);

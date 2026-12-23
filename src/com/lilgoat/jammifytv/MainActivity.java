@@ -393,6 +393,18 @@ public class MainActivity extends Activity {
     View lastContentFocus, focusBeforeOverlay;
     String screen = "home";
     String overlayKind = "";
+    int overlayGen = 0;
+    // Ajustes TV: memoria de foco/rolagem e rebuild pendente.
+    // Listener/tick em segundo plano nunca reconstrói a tela
+    // por cima de um modal nem joga o seletor pro topo.
+    String settingsLastFocusTag = null;
+    int settingsLastScrollY = 0;
+    boolean settingsRebuildPending = false;
+    View settingsPanelRoot = null;
+    ScrollView settingsPanelScroll = null;
+    boolean suppressSettingsReturnOnce = false;
+    int settingsBackgroundGen = 0;
+    long settingsLastNavAt = 0;
     // Celular fraco (Galaxy A17): segundo plano so com musica
     // libera o que nao e audio; pressao de memoria encolhe
     // lookahead/capas antes de o sistema matar o processo.
@@ -1112,6 +1124,15 @@ public class MainActivity extends Activity {
                         lastNavAt = nowNav;
                         runLazyAround(newF);
                     }
+                    if (!PHONE && newF != null
+                            && screen.equals("settings")
+                            && newF.getTag() instanceof String
+                            && ((String) newF.getTag())
+                                .startsWith("set_"))
+                        settingsLastFocusTag =
+                            (String) newF.getTag();
+                        settingsLastNavAt =
+                            System.currentTimeMillis();
                     if (newF != null && isDescendant(newF, content)) {
                         lastContentFocus = newF;
                         if (screen.equals("lilcine")
@@ -2348,7 +2369,21 @@ public class MainActivity extends Activity {
         // sumia (destaque da home, capa do player, posters).
         // Anel com inset de 1: nao cola/corta na borda do
         // componente nem na capa; raio acompanha o inset.
-        final android.graphics.drawable.Drawable ring = strongRing
+        final boolean settingsRing = !PHONE
+            && v.getTag() instanceof String
+            && ((String) v.getTag()).startsWith("set_");
+        final android.graphics.drawable.Drawable ring = settingsRing
+            ? new android.graphics.drawable.LayerDrawable(
+                new android.graphics.drawable.Drawable[]{
+                    new android.graphics.drawable.InsetDrawable(
+                        roundStroke(0x00000000,
+                            Math.max(0, radius - 1),
+                            SettingsStyleCore.ACCENT, 7), s(1)),
+                    new android.graphics.drawable.InsetDrawable(
+                        roundStroke(0x00000000,
+                            Math.max(0, radius - 7),
+                            Color.WHITE, 2), s(7))})
+            : strongRing
             ? new android.graphics.drawable.LayerDrawable(
                 new android.graphics.drawable.Drawable[]{
                     new android.graphics.drawable.InsetDrawable(
@@ -6634,6 +6669,28 @@ public class MainActivity extends Activity {
         if (mainLayout != null) mainLayout.setDescendantFocusability(mode);
         if (playerBarHost != null) playerBarHost.setDescendantFocusability(mode);
     }
+    // Modal filho de Ajustes (atualizacao) fecha voltando ao
+    // painel da categoria, no item exato que o abriu -- nao
+    // pra grade nem pro topo.
+    void returnFromSettingsChildOverlay() {
+        if (!screen.equals("settings") || !settingsDetailOpen) {
+            closeOverlay();
+            return;
+        }
+        settingsRebuildPending = false;
+        settingsFocusTag = TvSettingsUpdateCore.restoreFocusTag(
+            null, settingsLastFocusTag, "set_update");
+        overlayKind = "";
+        overlayGen++;
+        overlayHost.setVisibility(View.GONE);
+        overlayHost.removeAllViews();
+        setBehindFocusBlocked(false);
+        showSettings();
+    }
+    void closeOverlayForAction() {
+        suppressSettingsReturnOnce = true;
+        closeOverlay();
+    }
     void closeOverlay() {
         // Portao de login nao fecha sem sessao: nenhum caminho
         // (toque fora, Voltar, codigo de outra tela) derruba a
@@ -6681,7 +6738,16 @@ public class MainActivity extends Activity {
             updateBottomNav();
         }
         orbOriginScreen = "";
+        String closedKind = overlayKind;
+        if (closedKind.startsWith("update")
+                && screen.equals("settings") && settingsDetailOpen
+                && !suppressSettingsReturnOnce) {
+            returnFromSettingsChildOverlay();
+            return;
+        }
+        suppressSettingsReturnOnce = false;
         overlayKind = "";
+        overlayGen++;
         overlayHost.setVisibility(View.GONE); overlayHost.removeAllViews(); expandedOpen = false;
         expandedRoot = null;
         orbPlayerOpen = false; orbRoot = null; orbSheet = null;
@@ -6693,8 +6759,21 @@ public class MainActivity extends Activity {
         if (orbArtAnim != null) { orbArtAnim.cancel(); orbArtAnim = null; }
         if (PHONE) refreshPlayerBar();
         setBehindFocusBlocked(false);
+        final int gen = overlayGen;
+        // Rebuild de Ajustes adiado enquanto modal estava por
+        // cima: aplica agora, preservando item/rolagem, em vez
+        // de ter substituido o modal no meio do caminho.
+        if (settingsRebuildPending && screen.equals("settings")
+                && !"settingsMenu".equals(closedKind)) {
+            settingsRebuildPending = false;
+            showSettings();
+            return;
+        }
         // Voltar devolve o foco pra onde estava (sem perder a musica).
         ui.post(new Runnable() { public void run() {
+            if (gen != overlayGen) return;
+            if (overlayHost.getVisibility() == View.VISIBLE)
+                return;
             if (focusBeforeOverlay != null && focusBeforeOverlay.isAttachedToWindow())
                 focusBeforeOverlay.requestFocus();
             else if (lastContentFocus != null && lastContentFocus.isAttachedToWindow())
@@ -6722,6 +6801,7 @@ public class MainActivity extends Activity {
         }
         View cur = getCurrentFocus();
         if (cur != null && !isDescendant(cur, overlayHost)) focusBeforeOverlay = cur;
+        final int gen = ++overlayGen;
         overlayHost.removeAllViews();
         overlayHost.addView(v, new FrameLayout.LayoutParams(-1, -1));
         overlayHost.setVisibility(View.VISIBLE);
@@ -6734,7 +6814,8 @@ public class MainActivity extends Activity {
         // com requestFocus num item especifico, tambem de dentro).
         for (final long delay : new long[]{0, 300}) {
             ui.postDelayed(new Runnable() { public void run() {
-                if (overlayHost.getVisibility() != View.VISIBLE)
+                if (gen != overlayGen
+                        || overlayHost.getVisibility() != View.VISIBLE)
                     return;
                 View f = getCurrentFocus();
                 boolean inside = f != null
@@ -14550,6 +14631,8 @@ public class MainActivity extends Activity {
                     : "Tem uma versão nova esperando. Toque para baixar dentro "
                       + "do app e instalar por cima, sem perder suas coisas.",
                 new View.OnClickListener() { public void onClick(View v) {
+                    settingsLastFocusTag = "set_update";
+                    captureSettingsFocus();
                     if (updater != null) updater.checkManual();
                 }}));
             addSettingsRow(page, settingsInfo("Seus dados ficam aqui",
@@ -14732,6 +14815,8 @@ public class MainActivity extends Activity {
         settingsCategory = idx;
         settingsDetailOpen = true;
         settingsFocusTag = focusTag;
+        settingsLastFocusTag = focusTag;
+        settingsLastScrollY = 0;
         showSettings();
     }
     TextView settingsAccountButton(String tag, String label, boolean primary,
@@ -15082,60 +15167,238 @@ public class MainActivity extends Activity {
             ((LinearLayout.LayoutParams) right.getLayoutParams()).weight = 1;
             home = rootRow;
         }
-        // D-pad: esquerda da primeira coluna cai nos botoes da
-        // conta, direita dos botoes volta pra grade/banner.
+        wireSettingsHomeFocus(home);
+        return home;
+    }
+
+    void collectFocusables(View v, java.util.List<View> out) {
+        if (v == null || v.getVisibility() != View.VISIBLE) return;
+        if (v.isFocusable() && v.isClickable()) out.add(v);
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++)
+                collectFocusables(g.getChildAt(i), out);
+        }
+    }
+    // Cadeia explicita do painel de Ajustes: cima/baixo segue
+    // a ordem visual montada; esquerda/direita idem (chips e
+    // botoes -/+). Borda fica no item, nunca volta ao topo.
+    void wireSettingsPanelFocus(View panel, View close) {
+        if (PHONE || panel == null) return;
+        java.util.List<View> items = new java.util.ArrayList<>();
+        if (close != null) items.add(close);
+        collectFocusables(panel, items);
+        for (int i = 0; i < items.size(); i++) {
+            View v = items.get(i);
+            if (v.getId() == View.NO_ID)
+                v.setId(View.generateViewId());
+            int up = TvSettingsUpdateCore.chainNeighbor(
+                i, items.size(), -1);
+            int down = TvSettingsUpdateCore.chainNeighbor(
+                i, items.size(), 1);
+            v.setNextFocusUpId(items.get(up).getId());
+            v.setNextFocusDownId(items.get(down).getId());
+            v.setNextFocusLeftId(items.get(up).getId());
+            v.setNextFocusRightId(items.get(down).getId());
+        }
+        if (panel instanceof ViewGroup)
+            ((ViewGroup) panel).setDescendantFocusability(
+                ViewGroup.FOCUS_AFTER_DESCENDANTS);
+    }
+    // Grade de categorias deterministica (4 colunas TV):
+    // esquerda da 1a coluna cai na conta, direita da ultima
+    // fica no card, cima/baixo mantem a coluna.
+    void wireSettingsHomeFocus(View home) {
+        if (PHONE || home == null) return;
+        int[] order = {0, 1, 6, 7, 4, 5, 2, 3, 10, 11, 12, 8};
+        View[] cards = new View[order.length];
+        for (int i = 0; i < order.length; i++) {
+            cards[i] = home.findViewWithTag("set_cat" + order[i]);
+            if (cards[i] != null
+                    && cards[i].getId() == View.NO_ID)
+                cards[i].setId(View.generateViewId());
+        }
         View primary = home.findViewWithTag("set_acct_primary");
         View secondary = home.findViewWithTag("set_acct_secondary");
+        View avatar = home.findViewWithTag("set_acct_avatar");
         View banner = home.findViewWithTag("set_banner");
-        View firstCard = home.findViewWithTag("set_cat0");
-        View secondRowCard = home.findViewWithTag("set_cat4");
-        View bottomCard = home.findViewWithTag("set_cat10");
-        if (primary != null && banner != null) {
-            primary.setNextFocusRightId(banner.getId());
-            banner.setNextFocusLeftId(primary.getId());
+        for (int i = 0; i < cards.length; i++) {
+            View v = cards[i];
+            if (v == null) continue;
+            int left = TvSettingsUpdateCore.gridNeighbor(
+                i, cards.length, 4, -1, 0);
+            int right = TvSettingsUpdateCore.gridNeighbor(
+                i, cards.length, 4, 1, 0);
+            int up = TvSettingsUpdateCore.gridNeighbor(
+                i, cards.length, 4, 0, -1);
+            int down = TvSettingsUpdateCore.gridNeighbor(
+                i, cards.length, 4, 0, 1);
+            View leftTarget = left < 0
+                ? (i >= 8 && secondary != null ? secondary : primary)
+                : cards[left];
+            if (leftTarget != null)
+                v.setNextFocusLeftId(leftTarget.getId());
+            if (cards[right] != null)
+                v.setNextFocusRightId(cards[right].getId());
+            View upTarget = up == i && banner != null
+                ? banner : cards[up];
+            if (upTarget != null)
+                v.setNextFocusUpId(upTarget.getId());
+            if (cards[down] != null)
+                v.setNextFocusDownId(cards[down].getId());
         }
-        if (primary != null && firstCard != null)
-            firstCard.setNextFocusLeftId(primary.getId());
-        if (primary != null && secondRowCard != null)
-            secondRowCard.setNextFocusLeftId(primary.getId());
-        if (secondary != null && bottomCard != null) {
-            secondary.setNextFocusRightId(bottomCard.getId());
-            bottomCard.setNextFocusLeftId(secondary.getId());
+        if (banner != null && cards[0] != null) {
+            banner.setNextFocusDownId(cards[0].getId());
+            banner.setNextFocusUpId(banner.getId());
+            if (primary != null)
+                banner.setNextFocusLeftId(primary.getId());
         }
-        return home;
+        if (avatar != null && primary != null) {
+            avatar.setNextFocusDownId(primary.getId());
+            avatar.setNextFocusUpId(avatar.getId());
+            if (banner != null)
+                avatar.setNextFocusRightId(banner.getId());
+        }
+        if (primary != null) {
+            if (avatar != null)
+                primary.setNextFocusUpId(avatar.getId());
+            if (secondary != null)
+                primary.setNextFocusDownId(secondary.getId());
+            if (banner != null)
+                primary.setNextFocusRightId(banner.getId());
+            primary.setNextFocusLeftId(primary.getId());
+        }
+        if (secondary != null) {
+            if (primary != null)
+                secondary.setNextFocusUpId(primary.getId());
+            secondary.setNextFocusDownId(secondary.getId());
+            if (cards[8] != null)
+                secondary.setNextFocusRightId(cards[8].getId());
+            secondary.setNextFocusLeftId(secondary.getId());
+        }
+        if (home instanceof ViewGroup)
+            ((ViewGroup) home).setDescendantFocusability(
+                ViewGroup.FOCUS_AFTER_DESCENDANTS);
+    }
+    void captureSettingsFocus() {
+        View f = getCurrentFocus();
+        if (f != null && f.getTag() instanceof String
+                && ((String) f.getTag()).startsWith("set_"))
+            settingsLastFocusTag = (String) f.getTag();
+        if (settingsPanelScroll != null
+                && settingsPanelScroll.isAttachedToWindow())
+            settingsLastScrollY =
+                settingsPanelScroll.getScrollY();
+    }
+    void restoreSettingsFocus(final View root, final String tag,
+            final ScrollView scroll, final int scrollY,
+            final int gen) {
+        ui.post(new Runnable() { public void run() {
+            if (gen != overlayGen) return;
+            if (!screen.equals("settings")) return;
+            if (scroll != null && scrollY > 0)
+                scroll.scrollTo(0, scrollY);
+            View f = tag == null || tag.isEmpty() || root == null
+                ? null : root.findViewWithTag(tag);
+            if (f == null && settingsLastFocusTag != null
+                    && root != null)
+                f = root.findViewWithTag(settingsLastFocusTag);
+            if (f == null) f = firstFocusable(root);
+            if (f != null) {
+                f.requestFocus();
+                ensureFocusedVisible(f);
+            }
+        }});
     }
     void closeSettingsMenu() {
         settingsDetailOpen = false;
-        settingsFocusTag = "set_cat" + settingsCategory;
+        settingsRebuildPending = false;
+        settingsPanelRoot = null;
+        settingsPanelScroll = null;
+        final String tag = "set_cat" + settingsCategory;
+        settingsFocusTag = tag;
+        settingsLastFocusTag = tag;
         closeOverlay();
-        final String tag = settingsFocusTag;
         settingsFocusTag = null;
+        final int gen = overlayGen;
         ui.post(new Runnable() { public void run() {
-            View f = content == null ? null : content.findViewWithTag(tag);
-            if (f != null) { f.requestFocus(); ensureFocusedVisible(f); }
+            if (gen != overlayGen
+                    || overlayHost.getVisibility() == View.VISIBLE)
+                return;
+            View f = content == null ? null
+                : content.findViewWithTag(tag);
+            if (f != null) {
+                f.requestFocus();
+                ensureFocusedVisible(f);
+            }
         }});
     }
+
+    // Rebuild vindo de sync/listener/tick: coalesce e espera
+    // a pessoa parar de navegar. Nunca reconstrói no meio de
+    // uma sequencia de setas nem por cima de modal filho.
+    void showSettingsFromBackground() {
+        if (!screen.equals("settings")) return;
+        if (TvSettingsUpdateCore.deferSettingsRebuild(
+                overlayHost != null
+                    && overlayHost.getVisibility() == View.VISIBLE,
+                overlayKind)) {
+            settingsRebuildPending = true;
+            return;
+        }
+        final int gen = ++settingsBackgroundGen;
+        ui.postDelayed(new Runnable() { public void run() {
+            if (gen != settingsBackgroundGen
+                    || !screen.equals("settings")) return;
+            if (!PHONE && System.currentTimeMillis()
+                    - settingsLastNavAt < 700) {
+                showSettingsFromBackground();
+                return;
+            }
+            showSettings();
+        }}, 350);
+    }
     void showSettings() {
+        if (TvSettingsUpdateCore.deferSettingsRebuild(
+                overlayHost != null
+                    && overlayHost.getVisibility() == View.VISIBLE,
+                overlayKind)) {
+            settingsRebuildPending = true;
+            return;
+        }
+        captureSettingsFocus();
         if (!settingsDetailOpen) {
             if ("settingsMenu".equals(overlayKind)) {
                 overlayKind = "";
+                overlayGen++;
                 overlayHost.setVisibility(View.GONE);
                 overlayHost.removeAllViews();
                 setBehindFocusBlocked(false);
             }
+            settingsPanelRoot = null;
+            settingsPanelScroll = null;
             // Tela principal dos Ajustes no desenho da referencia:
             // conta a esquerda, banner + grade de cards a direita.
             final View home = settingsHome();
             setContent(home, "settings");
-            final String tag = settingsFocusTag;
+            final String tag = TvSettingsUpdateCore.restoreFocusTag(
+                settingsFocusTag, settingsLastFocusTag,
+                "set_cat" + settingsCategory);
             settingsFocusTag = null;
+            final int gen = overlayGen;
             ui.post(new Runnable() { public void run() {
-                if (!screen.equals("settings") || settingsDetailOpen) return;
-                View f = tag == null ? null : home.findViewWithTag(tag);
+                if (gen != overlayGen
+                        || !screen.equals("settings")
+                        || settingsDetailOpen) return;
+                View f = home.findViewWithTag(tag);
                 if (f == null)
-                    f = home.findViewWithTag("set_cat" + settingsCategory);
+                    f = home.findViewWithTag(
+                        "set_cat" + settingsCategory);
                 if (f == null) f = firstFocusable(home);
-                if (f != null) { f.requestFocus(); ensureFocusedVisible(f); }
+                if (f != null) {
+                    f.requestFocus();
+                    ensureFocusedVisible(f);
+                }
             }});
             return;
         }
@@ -15171,7 +15434,13 @@ public class MainActivity extends Activity {
         top.addView(close, lp(s(76), s(76)));
         modal.addView(top, lpM(-1, -2, 0, 0, 0, 18));
         final LinearLayout panel = settingsPanel(settingsCategory);
-        ScrollView scroll = new FocusScrollView(this, !PHONE);
+        final ScrollView scroll = new FocusScrollView(this, !PHONE);
+        scroll.setDescendantFocusability(
+            ViewGroup.FOCUS_AFTER_DESCENDANTS);
+        modal.setDescendantFocusability(
+            ViewGroup.FOCUS_AFTER_DESCENDANTS);
+        fr.setDescendantFocusability(
+            ViewGroup.FOCUS_AFTER_DESCENDANTS);
         scroll.setFillViewport(true);
         scroll.setClipChildren(true); scroll.setClipToPadding(true);
         scroll.setVerticalScrollBarEnabled(false);
@@ -15183,16 +15452,29 @@ public class MainActivity extends Activity {
         if (PHONE) mp.setMargins(s(24), s(24), s(24), s(24));
         mp.gravity = Gravity.CENTER;
         fr.addView(modal, mp);
+        wireSettingsPanelFocus(panel, close);
+        settingsPanelRoot = panel;
+        settingsPanelScroll = scroll;
         overlayKind = "settingsMenu";
         showOverlay(fr);
-        final String tag = settingsFocusTag;
+        final String tag = TvSettingsUpdateCore.restoreFocusTag(
+            settingsFocusTag, settingsLastFocusTag, null);
         settingsFocusTag = null;
+        final int gen = overlayGen;
+        final int scrollY = settingsLastScrollY;
         ui.post(new Runnable() { public void run() {
-            if (!"settingsMenu".equals(overlayKind)) return;
-            View f = tag == null ? null : panel.findViewWithTag(tag);
+            if (gen != overlayGen
+                    || !"settingsMenu".equals(overlayKind)) return;
+            if (scrollY > 0) scroll.scrollTo(0, scrollY);
+            View f = tag == null || tag.isEmpty() ? null
+                : panel.findViewWithTag(tag);
+            if (f == null && "set_back".equals(tag)) f = close;
             if (f == null) f = firstFocusable(panel);
-            if (f == null) f = fr.findViewWithTag("set_back");
-            if (f != null) { f.requestFocus(); ensureFocusedVisible(f); }
+            if (f == null) f = close;
+            if (f != null) {
+                f.requestFocus();
+                ensureFocusedVisible(f);
+            }
         }});
     }
 

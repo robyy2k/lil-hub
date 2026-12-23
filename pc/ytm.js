@@ -9,6 +9,7 @@
    mandar Origin/Referer/User-Agent. Metrica/saude sem dado
    pessoal: so fonte, classe de rede, tempo e tipo de falha. */
 const SR = require('./stream-race');
+const F = require('./features');
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
   + 'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 '
   + 'Safari/537.36';
@@ -62,7 +63,9 @@ function thumbOf(row) {
     && t.musicThumbnailRenderer.thumbnail
     && t.musicThumbnailRenderer.thumbnail.thumbnails)
     || (t.thumbnails) || [];
-  return list.length ? list[list.length - 1].url || '' : '';
+  /* Maior do metadado (nao a ultima) ja subida pra 544:
+     lista/card nitidos sem decodificar maxres em tudo. */
+  return F.coverFromThumbs(list, 544);
 }
 function parseSearchRow(row) {
   let id = (row.playlistItemData || {}).videoId || '';
@@ -203,9 +206,7 @@ function bigThumb(node) {
     && t.musicThumbnailRenderer.thumbnail
     && t.musicThumbnailRenderer.thumbnail.thumbnails)
     || t.thumbnails || [];
-  if (!list.length) return '';
-  return list.slice().sort((a, b) =>
-    (b.width || 0) - (a.width || 0))[0].url || '';
+  return F.coverFromThumbs(list, 1200);
 }
 function sectionsOf(o) {
   const c = (o && o.contents) || {};

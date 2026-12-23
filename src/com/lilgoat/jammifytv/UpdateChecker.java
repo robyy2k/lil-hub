@@ -69,6 +69,10 @@ class UpdateChecker {
     private volatile long downloadTotal = -1;
     private Release downloadingRelease = null;
     private boolean waitingPermission = false;
+    private int updateState = TvSettingsUpdateCore.UPDATE_IDLE;
+    private int updateSession = 0;
+    private boolean updatePanelDismissed = false;
+    private String lastFetchError = "";
     // Views da janela de progresso (atualizadas sem reabrir).
     private TextView progressText = null;
     private View progressFill = null;
@@ -111,13 +115,13 @@ class UpdateChecker {
         modal.addView(button("Criar conta grátis", true,
             new View.OnClickListener() {
             public void onClick(View v) {
-                a.closeOverlay();
+                a.closeOverlayForAction();
                 if (a.hub != null) a.hub.showLoginModal(true);
             }}), a.lpM(-1, -2, 0, 26, 0, 0));
         modal.addView(button("Guardar backup agora", false,
             new View.OnClickListener() {
             public void onClick(View v) {
-                a.closeOverlay();
+                a.closeOverlayForAction();
                 if (a.hub != null) a.hub.exportBackup();
             }}), a.lpM(-1, -2, 0, 12, 0, 0));
         modal.addView(button("Agora não", false,
@@ -145,14 +149,33 @@ class UpdateChecker {
             if (readyFile() != null) { maybeShowInstallReady(); return; }
             long last = a.prefs.getLong("upd_last_check_at", 0);
             if (System.currentTimeMillis() - last < CHECK_EVERY_MS) return;
-            check(false);
+            check(false, updateSession);
         }}, 4000);
     }
 
     /** Botao "Procurar atualizacao" (Ajustes -> Sobre). */
     void checkManual() {
-        if (downloading) { showProgress(); return; }
-        if (readyFile() != null) { showInstallReady(); return; }
+        if (downloading) {
+            updatePanelDismissed = false;
+            showProgress();
+            return;
+        }
+        if (readyFile() != null) {
+            updatePanelDismissed = false;
+            showInstallReady();
+            return;
+        }
+        if (checking) {
+            updatePanelDismissed = false;
+            showChecking();
+            return;
+        }
+        if (!TvSettingsUpdateCore.canStartCheck(updateState)
+                && updateState
+                    == TvSettingsUpdateCore.UPDATE_INSTALLING) {
+            showInstalling();
+            return;
+        }
         if (a.prefs.getBoolean("upd_available_migration", false)
                 && !(a.hub != null && a.hub.guestMigrationReady())
                 && !pendingVersionRaw().isEmpty()) {
@@ -162,9 +185,11 @@ class UpdateChecker {
             showMigrationBlocked(rel);
             return;
         }
-        if (checking) { a.toast("Procurando atualização…"); return; }
-        a.toast("Procurando atualização…");
-        check(true);
+        updateSession++;
+        updatePanelDismissed = false;
+        updateState = TvSettingsUpdateCore.UPDATE_CHECKING;
+        showChecking();
+        check(true, updateSession);
     }
 
     /** Versao nova ja conhecida e ainda nao instalada ("" se nao). */
@@ -193,27 +218,46 @@ class UpdateChecker {
         if (!waitingPermission) return;
         if (!canInstall()) return;
         waitingPermission = false;
-        if (readyFile() != null && !a.isFinishing()) showInstallReady();
+        updatePanelDismissed = false;
+        if (readyFile() != null && !a.isFinishing())
+            showInstallReady();
     }
 
-    private void check(final boolean manual) {
+    private void check(final boolean manual, final int session) {
         if (checking) return;
         checking = true;
+        if (manual)
+            updateState = TvSettingsUpdateCore.UPDATE_CHECKING;
         a.net.execute(new Runnable() { public void run() {
             Release rel = null;
-            try { rel = fetchLatest(); } catch (Throwable ignored) {}
+            lastFetchError = "";
+            try { rel = fetchLatest(); }
+            catch (Throwable e) {
+                lastFetchError = String.valueOf(e.getMessage());
+            }
             final Release found = rel;
+            final String fetchError = lastFetchError;
             a.ui.post(new Runnable() { public void run() {
                 checking = false;
                 if (a.isFinishing()) return;
+                boolean accept = !manual
+                    || TvSettingsUpdateCore.acceptUpdateResult(
+                        session, updateSession,
+                        updatePanelDismissed);
                 if (found == null) {
-                    // Automatica: silencio. Manual: resposta honesta
-                    // com caminho de tentar de novo.
-                    if (manual) showError("Não consegui procurar agora",
-                        "Confira sua internet e tente de novo.",
-                        new Runnable() { public void run() {
-                            checkManual();
-                        }});
+                    if (manual && accept) {
+                        updateState =
+                            TvSettingsUpdateCore.UPDATE_ERROR;
+                        showError("Não consegui procurar agora",
+                            TvSettingsUpdateCore
+                                .friendlyUpdateError(fetchError),
+                            new Runnable() { public void run() {
+                                checkManual();
+                            }});
+                    } else if (manual) {
+                        updateState =
+                            TvSettingsUpdateCore.UPDATE_IDLE;
+                    }
                     return;
                 }
                 a.prefs.edit()
@@ -236,9 +280,16 @@ class UpdateChecker {
                     a.prefs.edit().remove("upd_available_version")
                         .remove("upd_available_url")
                         .remove("upd_available_migration").apply();
-                    if (manual) showInfo("Você já está na versão mais nova",
+                    if (manual && accept) {
+                        updateState =
+                            TvSettingsUpdateCore.UPDATE_CURRENT;
+                        showInfo("Versão atual já instalada",
                         "O Lil Hub v" + current + " é a versão mais recente. "
                         + "Quando sair uma nova, o app avisa aqui dentro.");
+                    } else if (manual) {
+                        updateState =
+                            TvSettingsUpdateCore.UPDATE_IDLE;
+                    }
                     return;
                 }
                 // Versao nova existe: guarda p/ a tela Sobre mostrar.
@@ -252,12 +303,26 @@ class UpdateChecker {
                     // Nao anuncia como atualizacao comum: manual
                     // explica; automatica chama o aviso de
                     // preparo (cadencia de 7 dias do Tempo A).
-                    if (manual) showMigrationBlocked(found);
+                    if (manual && accept) {
+                        updateState =
+                            TvSettingsUpdateCore.UPDATE_IDLE;
+                        showMigrationBlocked(found);
+                    }
                     else if (a.hub != null)
                         a.hub.maybeShowGuestMigrationNotice();
                     return;
                 }
-                if (manual) { showUpdate(found, current); return; }
+                if (manual) {
+                    if (accept) {
+                        updateState =
+                            TvSettingsUpdateCore.UPDATE_AVAILABLE;
+                        showUpdate(found, current);
+                    } else {
+                        updateState =
+                            TvSettingsUpdateCore.UPDATE_IDLE;
+                    }
+                    return;
+                }
                 maybeNotify(found, current);
             }});
         }});
@@ -374,16 +439,29 @@ class UpdateChecker {
 
     private void startDownload(final Release rel) {
         if (migrationBlocked(rel)) {
+            updateState = TvSettingsUpdateCore.UPDATE_IDLE;
             showMigrationBlocked(rel); return;
         }
-        if (downloading) { showProgress(); return; }
+        if (downloading) {
+            updatePanelDismissed = false;
+            showProgress();
+            return;
+        }
+        if (!TvSettingsUpdateCore.canStartDownload(updateState)
+                && updateState
+                    != TvSettingsUpdateCore.UPDATE_IDLE)
+            return;
         if (rel.downloadUrl == null || rel.downloadUrl.isEmpty()) {
+            updateState = TvSettingsUpdateCore.UPDATE_ERROR;
             showError("Atualização indisponível",
-                "Não achei o arquivo da versão " + rel.version
-                + " para este aparelho. Tente de novo mais tarde.",
+                TvSettingsUpdateCore.friendlyUpdateError(
+                    "arquivo da edicao ausente"),
                 new Runnable() { public void run() { checkManual(); }});
             return;
         }
+        updateSession++;
+        updatePanelDismissed = false;
+        updateState = TvSettingsUpdateCore.UPDATE_DOWNLOADING;
         downloading = true;
         cancelRequested = false;
         downloadDone = 0;
@@ -448,25 +526,41 @@ class UpdateChecker {
                 boolean progressOpen = "update-download".equals(a.overlayKind)
                     && a.overlayHost.getVisibility() == View.VISIBLE;
                 if (wasCancelled) {
+                    updateState = TvSettingsUpdateCore.UPDATE_AVAILABLE;
                     if (progressOpen) a.closeOverlay();
                     a.toast("Download cancelado");
                     return;
                 }
                 if (fail != null) {
+                    updateState = TvSettingsUpdateCore.UPDATE_ERROR;
                     boolean conference = fail instanceof IllegalStateException;
+                    if (updatePanelDismissed
+                            && !progressOpen) {
+                        a.toast("Não consegui baixar a atualização. "
+                            + "Abra Ajustes, Sobre, para tentar "
+                            + "novamente.");
+                        return;
+                    }
                     showError(conference
                             ? "A atualização não passou na conferência"
                             : "Não consegui baixar a atualização",
                         conference
                             ? conferenceMessage(fail)
-                              + " Nada foi instalado. Tente de novo."
-                            : "Confira sua internet e tente de novo. "
-                              + "Nada foi instalado.",
+                              + " Nada foi instalado. "
+                              + "Tente novamente."
+                            : TvSettingsUpdateCore
+                                .friendlyUpdateError(
+                                    String.valueOf(
+                                        fail.getMessage())),
                         new Runnable() { public void run() {
+                            updateState =
+                                TvSettingsUpdateCore
+                                    .UPDATE_AVAILABLE;
                             startDownload(rel);
                         }});
                     return;
                 }
+                updateState = TvSettingsUpdateCore.UPDATE_READY;
                 a.prefs.edit()
                     .putString("upd_downloaded_path", dest.getAbsolutePath())
                     .putString("upd_downloaded_version",
@@ -498,10 +592,17 @@ class UpdateChecker {
     }
 
     private void cancelDownload() {
-        if (!downloading) return;
+        if (!downloading || cancelRequested) return;
         cancelRequested = true;
         if (progressText != null)
             progressText.setText("Cancelando…");
+    }
+    private void dismissUpdatePanel() {
+        updatePanelDismissed = true;
+        updateSession++;
+        if (!downloading && !checking)
+            updateState = TvSettingsUpdateCore.UPDATE_IDLE;
+        a.closeOverlay();
     }
 
     private String conferenceMessage(Throwable fail) {
@@ -602,25 +703,55 @@ class UpdateChecker {
     }
 
     private void tryInstall() {
+        if (updateState
+                == TvSettingsUpdateCore.UPDATE_INSTALLING) {
+            showInstalling();
+            return;
+        }
+        if (!TvSettingsUpdateCore.canStartInstall(updateState)
+                && updateState
+                    != TvSettingsUpdateCore.UPDATE_IDLE)
+            return;
         if (downloadedMigrationBlocked()) {
+            updateState = TvSettingsUpdateCore.UPDATE_IDLE;
             readyFile(); // limpa o arquivo incompativel
             showMigrationBlocked(null);
             return;
         }
         final File file = readyFile();
         if (file == null) {
+            updateState = TvSettingsUpdateCore.UPDATE_ERROR;
             showError("Atualização não encontrada",
                 "O arquivo baixado sumiu. Procure a atualização de novo.",
                 new Runnable() { public void run() { checkManual(); }});
             return;
         }
-        if (!canInstall()) { showPermission(); return; }
-        // Confere de novo na hora de chamar o instalador.
+        if (!canInstall()) {
+            updateState = TvSettingsUpdateCore.UPDATE_PERMISSION;
+            showPermission();
+            return;
+        }
+        updateSession++;
+        final int session = updateSession;
+        updatePanelDismissed = false;
+        updateState = TvSettingsUpdateCore.UPDATE_INSTALLING;
+        showInstalling();
+        // Confere de novo na hora de chamar o instalador,
+        // fora da thread principal.
         a.net.execute(new Runnable() { public void run() {
             final UpdateCore.VerifyResult vr = verifyApk(file);
             a.ui.post(new Runnable() { public void run() {
                 if (a.isFinishing()) return;
+                if (!TvSettingsUpdateCore.acceptUpdateResult(
+                        session, updateSession,
+                        updatePanelDismissed)) {
+                    updateState =
+                        TvSettingsUpdateCore.UPDATE_READY;
+                    return;
+                }
                 if (!vr.ok) {
+                    updateState =
+                        TvSettingsUpdateCore.UPDATE_ERROR;
                     file.delete();
                     a.prefs.edit().remove("upd_downloaded_path")
                         .remove("upd_downloaded_version")
@@ -638,6 +769,18 @@ class UpdateChecker {
             }});
         }});
     }
+    private void showInstalling() {
+        LinearLayout modal = modal(
+            TvSettingsUpdateCore.updateStateTitle(
+                TvSettingsUpdateCore.UPDATE_INSTALLING),
+            "Conferindo o arquivo baixado e abrindo a tela "
+            + "de instalação do aparelho. Aguarde nesta tela.");
+        modal.addView(button("Voltar", false,
+            new View.OnClickListener() {
+            public void onClick(View v) { dismissUpdatePanel(); }
+        }), a.lpM(-1, -2, 0, 26, 0, 0));
+        present(modal, "update-installing");
+    }
 
     private void launchInstaller(File file) {
         try {
@@ -649,11 +792,17 @@ class UpdateChecker {
             intent.setDataAndType(uri, spec.mime);
             intent.addFlags(spec.flags);
             a.startActivity(intent);
+            updateState = TvSettingsUpdateCore.UPDATE_READY;
         } catch (Throwable e) {
+            updateState = TvSettingsUpdateCore.UPDATE_ERROR;
             showError("Não consegui abrir o instalador",
-                "O aparelho não abriu a tela de instalação. "
-                + "Tente de novo.",
-                new Runnable() { public void run() { tryInstall(); }});
+                TvSettingsUpdateCore.friendlyUpdateError(
+                    "instalador fileprovider"),
+                new Runnable() { public void run() {
+                    updateState =
+                        TvSettingsUpdateCore.UPDATE_READY;
+                    tryInstall();
+                }});
         }
     }
 
@@ -681,6 +830,19 @@ class UpdateChecker {
     }
 
     // ---------- janelas ----------
+    private void showChecking() {
+        LinearLayout modal = modal(
+            TvSettingsUpdateCore.updateStateTitle(
+                TvSettingsUpdateCore.UPDATE_CHECKING),
+            "Procurando a versão mais recente do Lil Hub. "
+            + "Aguarde nesta tela; nada é baixado sem você "
+            + "confirmar.");
+        modal.addView(button("Voltar", false,
+            new View.OnClickListener() {
+            public void onClick(View v) { dismissUpdatePanel(); }
+        }), a.lpM(-1, -2, 0, 26, 0, 0));
+        present(modal, "update-checking");
+    }
     private void showUpdate(final Release rel, String current) {
         String body = "Saiu a versão " + rel.version + " do Lil Hub. "
             + "Você está na versão " + current + ".\n\n"
@@ -689,18 +851,24 @@ class UpdateChecker {
             + "na tela para instalar. Suas coisas continuam salvas.";
         if (!rel.notes.isEmpty()) body += "\n\nNovidades:\n" + rel.notes;
         LinearLayout modal = modal("Nova versão disponível", body);
-        modal.addView(button("Atualizar agora", true, new View.OnClickListener() {
-            public void onClick(View v) { startDownload(rel); }}),
-            a.lpM(-1, -2, 0, 26, 0, 0));
-        modal.addView(button("Lembrar depois", false, new View.OnClickListener() {
-            public void onClick(View v) { a.closeOverlay(); }
+        final TextView[] action = new TextView[1];
+        action[0] = button("Baixar e instalar", true,
+            new View.OnClickListener() {
+            public void onClick(View v) {
+                disableButton(action[0]);
+                startDownload(rel);
+            }});
+        modal.addView(action[0], a.lpM(-1, -2, 0, 26, 0, 0));
+        modal.addView(button("Voltar", false,
+            new View.OnClickListener() {
+            public void onClick(View v) { dismissUpdatePanel(); }
         }), a.lpM(-1, -2, 0, 12, 0, 0));
         modal.addView(button("Não lembrar desta versão", false,
             new View.OnClickListener() {
             public void onClick(View v) {
                 a.prefs.edit().putString("upd_dismissed_version", rel.version)
                     .apply();
-                a.closeOverlay();
+                dismissUpdatePanel();
             }}), a.lpM(-1, -2, 0, 12, 0, 0));
         present(modal, "update");
     }
@@ -708,27 +876,33 @@ class UpdateChecker {
     private void showProgress() {
         String version = downloadingRelease != null
             ? downloadingRelease.version : "";
-        LinearLayout modal = modal("Baixando atualização",
-            "Baixando a versão " + version + " em segundo plano. "
-            + "Você pode continuar usando o app: quando terminar, "
-            + "aparece na tela para instalar.");
+        LinearLayout modal = modal("Baixando…",
+            "Baixando a versão " + version + ". "
+            + "Você pode voltar e continuar usando o app: "
+            + "quando terminar, aparece na tela para instalar.");
         progressTrack = new FrameLayout(a);
         progressTrack.setBackground(a.round(MainActivity.CARD2, 8));
         progressFill = new View(a);
-        progressFill.setBackground(a.round(MainActivity.GREEN, 8));
+        progressFill.setBackground(a.round(
+            SettingsStyleCore.ACCENT, 8));
         progressTrack.addView(progressFill,
             new FrameLayout.LayoutParams(0, -1));
         modal.addView(progressTrack, a.lpM(-1, a.s(14), 0, 22, 0, 0));
         progressText = a.tv(progressLabel(), 16, MainActivity.MUT, false);
         modal.addView(progressText, a.lpM(-1, -2, 0, 12, 0, 0));
-        modal.addView(button("Continuar usando o app", true,
+        modal.addView(button("Voltar", true,
             new View.OnClickListener() {
-            public void onClick(View v) { a.closeOverlay(); }
+            public void onClick(View v) { dismissUpdatePanel(); }
         }), a.lpM(-1, -2, 0, 24, 0, 0));
-        modal.addView(button("Cancelar download", false,
+        final TextView[] cancel = new TextView[1];
+        cancel[0] = button("Cancelar download", false,
             new View.OnClickListener() {
-            public void onClick(View v) { cancelDownload(); }
-        }), a.lpM(-1, -2, 0, 12, 0, 0));
+            public void onClick(View v) {
+                disableButton(cancel[0]);
+                cancelDownload();
+            }
+        });
+        modal.addView(cancel[0], a.lpM(-1, -2, 0, 12, 0, 0));
         present(modal, "update-download");
         refreshProgress();
     }
@@ -776,22 +950,29 @@ class UpdateChecker {
 
     private void showInstallReady() {
         String version = readyVersion();
-        LinearLayout modal = modal("Atualização pronta",
+        updateState = TvSettingsUpdateCore.UPDATE_READY;
+        LinearLayout modal = modal("Pronto para instalar",
             "A versão " + version + " já baixou e foi conferida. "
             + "Toque em Instalar agora e confirme na tela do "
             + "aparelho. Suas coisas continuam salvas.");
-        modal.addView(button("Instalar agora", true,
+        final TextView[] install = new TextView[1];
+        install[0] = button("Instalar agora", true,
             new View.OnClickListener() {
-            public void onClick(View v) { tryInstall(); }
-        }), a.lpM(-1, -2, 0, 26, 0, 0));
-        modal.addView(button("Instalar depois", false,
+            public void onClick(View v) {
+                disableButton(install[0]);
+                tryInstall();
+            }
+        });
+        modal.addView(install[0], a.lpM(-1, -2, 0, 26, 0, 0));
+        modal.addView(button("Voltar", false,
             new View.OnClickListener() {
-            public void onClick(View v) { a.closeOverlay(); }
+            public void onClick(View v) { dismissUpdatePanel(); }
         }), a.lpM(-1, -2, 0, 12, 0, 0));
         present(modal, "update-install");
     }
 
     private void showPermission() {
+        updateState = TvSettingsUpdateCore.UPDATE_PERMISSION;
         LinearLayout modal = modal("Falta uma permissão do aparelho",
             "Para instalar a atualização, o aparelho pede sua "
             + "permissão para o Lil Hub instalar aplicativos.\n\n"
@@ -818,8 +999,9 @@ class UpdateChecker {
 
     private void showInfo(String title, String body) {
         LinearLayout modal = modal(title, body);
-        modal.addView(button("Fechar", true, new View.OnClickListener() {
-            public void onClick(View v) { a.closeOverlay(); }
+        modal.addView(button("Voltar", true,
+            new View.OnClickListener() {
+            public void onClick(View v) { dismissUpdatePanel(); }
         }), a.lpM(-1, -2, 0, 26, 0, 0));
         present(modal, "update");
     }
@@ -828,18 +1010,27 @@ class UpdateChecker {
             final Runnable retry) {
         LinearLayout modal = modal(title, body);
         if (retry != null) {
-            modal.addView(button("Tentar de novo", true,
+            final TextView[] again = new TextView[1];
+            again[0] = button("Tentar novamente", true,
                 new View.OnClickListener() {
-                public void onClick(View v) { retry.run(); }
-            }), a.lpM(-1, -2, 0, 26, 0, 0));
+                public void onClick(View v) {
+                    disableButton(again[0]);
+                    retry.run();
+                }
+            });
+            modal.addView(again[0], a.lpM(-1, -2, 0, 26, 0, 0));
             modal.addView(button("Fechar", false,
                 new View.OnClickListener() {
-                public void onClick(View v) { a.closeOverlay(); }
+                public void onClick(View v) {
+                    dismissUpdatePanel();
+                }
             }), a.lpM(-1, -2, 0, 12, 0, 0));
         } else {
             modal.addView(button("Fechar", true,
                 new View.OnClickListener() {
-                public void onClick(View v) { a.closeOverlay(); }
+                public void onClick(View v) {
+                    dismissUpdatePanel();
+                }
             }), a.lpM(-1, -2, 0, 26, 0, 0));
         }
         present(modal, "update-error");
@@ -848,7 +1039,10 @@ class UpdateChecker {
     private LinearLayout modal(String title, String body) {
         LinearLayout modal = a.col();
         modal.setBackground(a.PHONE ? a.glassDark(28)
-            : a.round(0xFF181818, 16));
+            : a.roundStroke(SettingsStyleCore.CARD, 16,
+                SettingsStyleCore.BORDER, 1.5f));
+        modal.setDescendantFocusability(
+            android.view.ViewGroup.FOCUS_AFTER_DESCENDANTS);
         a.pad(modal, 44, 36, 44, 36);
         modal.addView(a.tv(title, 27, MainActivity.TXT, true));
         TextView text = a.tv(body, 16, MainActivity.MUT, false);
@@ -859,38 +1053,70 @@ class UpdateChecker {
 
     private TextView button(String label, boolean primary,
             View.OnClickListener click) {
-        TextView b = a.tv(label, 18, primary ? Color.BLACK : MainActivity.TXT, true);
+        TextView b = a.tv(label, 18,
+            primary ? Color.WHITE : MainActivity.TXT, true);
+        b.setTag("set_update_action");
+        b.setId(View.generateViewId());
         b.setGravity(Gravity.CENTER);
         a.pad(b, 36, 17, 36, 17);
-        if (primary) b.setBackground(a.round(MainActivity.GREEN, 12));
-        a.focusable(b, primary ? MainActivity.GREEN : MainActivity.CARD2, 12);
+        if (primary) b.setBackground(a.round(
+            SettingsStyleCore.ACCENT, 12));
+        a.focusable(b, primary ? SettingsStyleCore.ACCENT
+            : SettingsStyleCore.CARD, 12);
         b.setOnClickListener(click);
         return b;
+    }
+    private void disableButton(TextView b) {
+        if (b == null) return;
+        b.setEnabled(false);
+        b.setClickable(false);
+        b.setAlpha(0.55f);
     }
 
     private void present(LinearLayout modal, String kind) {
         FrameLayout fr = new FrameLayout(a);
-        fr.setBackgroundColor(0xCC000000);
+        fr.setBackgroundColor(0xCC111018);
+        fr.setDescendantFocusability(
+            android.view.ViewGroup.FOCUS_AFTER_DESCENDANTS);
         FrameLayout.LayoutParams mp = new FrameLayout.LayoutParams(
             a.PHONE ? -1 : a.s(880), -2);
         if (a.PHONE) mp.setMargins(a.s(36), 0, a.s(36), 0);
         mp.gravity = Gravity.CENTER;
         fr.addView(modal, mp);
+        // Cadeia explicita dos botoes: cima/baixo previsivel,
+        // borda fica no botao (nunca pula pra tras do modal).
+        java.util.List<View> buttons =
+            new java.util.ArrayList<View>();
+        a.collectFocusables(modal, buttons);
+        for (int i = 0; i < buttons.size(); i++) {
+            View v = buttons.get(i);
+            int up = TvSettingsUpdateCore.chainNeighbor(
+                i, buttons.size(), -1);
+            int down = TvSettingsUpdateCore.chainNeighbor(
+                i, buttons.size(), 1);
+            v.setNextFocusUpId(buttons.get(up).getId());
+            v.setNextFocusDownId(buttons.get(down).getId());
+            v.setNextFocusLeftId(buttons.get(up).getId());
+            v.setNextFocusRightId(buttons.get(down).getId());
+        }
         a.overlayKind = kind;
         a.showOverlay(fr);
-        // Foco nasce no primeiro botao (D-pad alcanca todos).
+        final int gen = a.overlayGen;
         final View first = a.firstFocusable(modal);
-        if (first != null) a.ui.post(new Runnable() { public void run() {
-            first.requestFocus();
-        }});
+        if (first != null) a.ui.post(new Runnable() {
+            public void run() {
+                if (gen == a.overlayGen) first.requestFocus();
+            }});
     }
 
     // ---------- rede / leitura da versao publicada ----------
     private Release fetchLatest() throws Exception {
         // Manifesto so da fonte permitida (https + host da
         // lista), redirect idem, teto de 1 MB.
-        if (!UpdateCore.allowedUpdateUrl(UpdateEndpoint.LATEST_URL))
+        if (!UpdateCore.allowedUpdateUrl(UpdateEndpoint.LATEST_URL)) {
+            lastFetchError = "https fonte recusada";
             return null;
+        }
         HttpURLConnection c = NetGuard.openFollowing(
             UpdateEndpoint.LATEST_URL, "GET", null, null, null,
             "LilHub/" + a.appVersionName(),
@@ -901,21 +1127,31 @@ class UpdateChecker {
                 }
             });
         try {
-        if (!UpdateCore.allowedUpdateUrl(c.getURL().toString()))
+        if (!UpdateCore.allowedUpdateUrl(c.getURL().toString())) {
+            lastFetchError = "https fonte recusada";
             return null;
-        if (c.getResponseCode() != 200) return null;
+        }
+        if (c.getResponseCode() != 200) {
+            lastFetchError = "http " + c.getResponseCode();
+            return null;
+        }
         InputStream in = c.getInputStream();
         BufferedReader r = new BufferedReader(new InputStreamReader(in, "UTF-8"));
         StringBuilder sb = new StringBuilder();
         char[] buf = new char[16384]; int n;
         while ((n = r.read(buf)) > 0) {
-            if (sb.length() + n > UpdateCore.MAX_MANIFEST_BYTES)
+            if (sb.length() + n > UpdateCore.MAX_MANIFEST_BYTES) {
+                lastFetchError = "manifesto grande demais";
                 return null;
+            }
             sb.append(buf, 0, n);
         }
         r.close();
         UpdateCore.Manifest m = UpdateCore.parseManifest(sb.toString());
-        if (m.draft || m.prerelease || m.version.isEmpty()) return null;
+        if (m.draft || m.prerelease || m.version.isEmpty()) {
+            lastFetchError = "manifesto sem versao publica";
+            return null;
+        }
         Release rel = new Release();
         rel.version = m.version;
         rel.notes = m.notes;
@@ -930,6 +1166,9 @@ class UpdateChecker {
             rel.downloadUrl = asset.url;
             rel.size = asset.size;
             rel.digest = asset.digest;
+        } else if (UpdateCore.compareVersions(
+                rel.version, a.appVersionName()) > 0) {
+            lastFetchError = "arquivo da edicao ausente";
         }
         return rel;
         } finally { c.disconnect(); }

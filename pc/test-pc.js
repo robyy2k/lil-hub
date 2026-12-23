@@ -595,7 +595,7 @@ assert.deepStrictEqual(restored.map(s => s.id),
   assert.strictEqual(alb.title, 'Scorpion');
   assert.strictEqual(alb.songs.length, 1);
   assert.strictEqual(alb.songs[0].duration, 199);
-  assert.strictEqual(alb.songs[0].image, 'http://img/capa');
+  assert.strictEqual(alb.songs[0].image, 'https://img/capa');
   assert.strictEqual(alb.year, '2018');
   assert.strictEqual(alb.type, 'Álbum');
   assert.strictEqual(alb.totalDuration, 199);
@@ -4394,6 +4394,37 @@ assert.deepStrictEqual(restored.map(s => s.id),
       image: 'https://img.exemplo/p.jpg?sig=abc' } }));
     assert.ok(!F.castPayloadClean({ item: { id: 'x',
       kind2: 'movie', extra: { url: 'https://x' } } }));
+    /* Capas HQ: player maxres com fallback, card 544 sem
+       distorcer 16:9, lista menor, Saavn 500, assinada
+       limpa e maior thumbnail do metadado. */
+    assert.deepStrictEqual(F.coverCandidates(
+      'https://i.ytimg.com/vi/abcdefghijk/hqdefault.jpg',
+      1200), [
+      'https://i.ytimg.com/vi/abcdefghijk/maxresdefault.jpg',
+      'https://i.ytimg.com/vi/abcdefghijk/sddefault.jpg',
+      'https://i.ytimg.com/vi/abcdefghijk/hqdefault.jpg']);
+    assert.strictEqual(F.coverPick(
+      'https://lh3.googleusercontent.com/x=w120-h120-l90-rj',
+      544),
+      'https://lh3.googleusercontent.com/x=w544-h544-l90-rj');
+    assert.strictEqual(F.coverPick(
+      'https://lh3.googleusercontent.com/x=w544-h306-l90-rj',
+      1200),
+      'https://lh3.googleusercontent.com/x=w1200-h675-l90-rj');
+    assert.strictEqual(F.coverPick(
+      'https://c.saavncdn.com/x/150x150.jpg', 544),
+      'https://c.saavncdn.com/x/500x500.jpg');
+    assert.strictEqual(F.coverPick(
+      'https://img.exemplo/p.jpg?token=segredo', 544),
+      'https://img.exemplo/p.jpg');
+    assert.strictEqual(F.coverFromThumbs([
+      { url: 'https://lh3.googleusercontent.com/x=w120-h120',
+        width: 120, height: 120 },
+      { url: 'https://lh3.googleusercontent.com/x=w544-h544',
+        width: 544, height: 544 }], 544),
+      'https://lh3.googleusercontent.com/x=w544-h544');
+    assert.strictEqual(F.PRECACHE_CAP_BYTES,
+      512 * 1024 * 1024);
     /* Comando pendente mais novo: merge avisa skipped pra
        quem mandou nao esperar ack do que nao escreveu. */
     const cmdNovo = CNcast.buildCommand({

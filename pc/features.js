@@ -2201,8 +2201,9 @@
   function cleanImportedSong(raw) {
     if (!raw || typeof raw !== 'object' || !raw.id
         || !raw.title) return null;
-    const image = /^https:\/\//.test(String(raw.image || ''))
-      ? String(raw.image).slice(0, 600) : '';
+    const image = coverPick(
+      /^https:\/\//.test(String(raw.image || ''))
+        ? String(raw.image) : '', 544);
     return { id: String(raw.id).slice(0, 80),
       title: cleanShareText(raw.title, 180),
       artist: cleanShareText(raw.artist, 180),
@@ -3068,6 +3069,142 @@
     return 'recent-login';
   }
 
+  /* Capas de musica em alta qualidade (paridade Android):
+     a URL guardada costuma ser pequena (=w120 do YTM,
+     hqdefault 480, 150x150 do Saavn) e esticada no player
+     virava borrao. coverCandidates devolve a maior versao
+     publica que cabe no alvo da superficie (lista 226,
+     card 544, player 1200) e os fallbacks em ordem, sem
+     distorcer proporcao. URL assinada/credencial nunca
+     atravessa: perde query/fragmento como no castSafeImage.
+     So https (http de host publico conhecido sobe pra
+     https); data/blob local fica como esta. */
+  const COVER_KNOWN_HOSTS = /(^|\.)(ytimg\.com|googleusercontent\.com|ggpht\.com|jiosaavn\.com|saavncdn\.com|mzstatic\.com|scdn\.co|dzcdn\.net|wikimedia\.org)$/i;
+  function coverBase(raw) {
+    const s = String(raw || '').trim();
+    if (!s) return '';
+    if (/^(data|blob):/i.test(s)) return s.slice(0, 600);
+    let u;
+    try { u = new URL(s); } catch (e) { return ''; }
+    if (u.protocol === 'http:'
+        && COVER_KNOWN_HOSTS.test(u.hostname))
+      u.protocol = 'https:';
+    if (u.protocol !== 'https:' && u.protocol !== 'http:')
+      return '';
+    if (u.username || u.password
+        || CAST_SIGNED_RE.test(u.search)) {
+      u.username = ''; u.password = '';
+      u.search = ''; u.hash = '';
+    }
+    return u.href.slice(0, 600);
+  }
+  function coverCandidates(raw, targetPx) {
+    const base = coverBase(raw);
+    if (!base) return [];
+    if (/^(data|blob):/i.test(base)) return [base];
+    if (base.startsWith('http://')) {
+      const secure = 'https://' + base.slice(7);
+      return [secure, base];
+    }
+    const target = Math.max(64,
+      Math.min(1600, Math.round(num(targetPx)) || 544));
+    const out = [];
+    const push = u => {
+      if (u && !out.includes(u)) out.push(u.slice(0, 600));
+    };
+    let host = '';
+    try { host = new URL(base).hostname; } catch (e) {}
+    const yt = base.match(
+      /^(https:\/\/i\.ytimg\.com\/vi\/[^/]+\/)(?:default|mqdefault|hqdefault|sddefault|maxresdefault)(\.jpg.*)$/i);
+    if (yt) {
+      const tiers = target > 640
+        ? ['maxresdefault', 'sddefault', 'hqdefault']
+        : target > 480 ? ['sddefault', 'hqdefault']
+        : target > 320 ? ['hqdefault', 'mqdefault']
+        : ['mqdefault', 'hqdefault'];
+      tiers.forEach(t => push(yt[1] + t + '.jpg'));
+      push(base);
+      return out;
+    }
+    if (/(^|\.)(googleusercontent\.com|ggpht\.com)$/i
+        .test(host)) {
+      const wh = base.match(/=w(\d+)-h(\d+)/);
+      if (wh) {
+        const ow = Number(wh[1]), oh = Number(wh[2]);
+        if (ow > 0 && oh > 0
+            && Math.max(ow, oh) < target) {
+          const k = target / Math.max(ow, oh);
+          push(base.replace(/=w\d+-h\d+[^&]*/,
+            '=w' + Math.max(1, Math.round(ow * k))
+            + '-h' + Math.max(1, Math.round(oh * k))
+            + '-l90-rj'));
+        }
+      } else {
+        const sq = base.match(/=s(\d+)/);
+        if (sq && Number(sq[1]) < target)
+          push(base.replace(/=s\d+[^&]*/, '=s' + target));
+        else if (!sq && !base.includes('='))
+          push(base + '=s' + target);
+      }
+      push(base);
+      return out;
+    }
+    if (/(^|\.)(jiosaavn\.com|saavncdn\.com)$/i.test(host)
+        || /(?:^|\/)(?:50x50|150x150)(?:\/|\.)/.test(base)) {
+      if (target > 150)
+        push(base.replace(/150x150/g, '500x500')
+          .replace(/50x50/g, '500x500'));
+      push(base);
+      return out;
+    }
+    if (/(^|\.)mzstatic\.com$/i.test(host)) {
+      const m = base.match(/\/(\d+)x(\d+)(bb)?\.(jpg|png|webp)/i);
+      if (m && Number(m[1]) < target)
+        push(base.replace(/\/\d+x\d+(bb)?\.(jpg|png|webp)/i,
+          '/' + target + 'x' + target + 'bb.$2'));
+      push(base);
+      return out;
+    }
+    if (/(^|\.)dzcdn\.net$/i.test(host)) {
+      const m = base.match(/\/(\d+)x(\d+)-/);
+      if (m && Number(m[1]) < target)
+        push(base.replace(/\/\d+x\d+-/,
+          '/' + Math.min(1000, target) + 'x'
+          + Math.min(1000, target) + '-'));
+      push(base);
+      return out;
+    }
+    /* Generico com parametro de largura conhecido: sobe so
+       o numero, sem inventar caminho novo. */
+    try {
+      const u = new URL(base);
+      let changed = false;
+      ['w', 'width'].forEach(k => {
+        const v = Number(u.searchParams.get(k));
+        if (v > 0 && v < target) {
+          u.searchParams.set(k, String(target));
+          changed = true;
+        }
+      });
+      if (changed) push(u.href);
+    } catch (e) {}
+    push(base);
+    return out;
+  }
+  const coverPick = (raw, targetPx) =>
+    coverCandidates(raw, targetPx)[0] || '';
+  /* Maior thumbnail do metadado (nao a ultima da lista):
+     ordena por largura/area e ja devolve no alvo. */
+  function coverFromThumbs(list, targetPx) {
+    const arr = (Array.isArray(list) ? list : [])
+      .filter(t => t && (t.url || t.src));
+    if (!arr.length) return '';
+    const best = arr.slice().sort((a, b) =>
+      ((Number(b.width) || 0) * (Number(b.height) || 1))
+      - ((Number(a.width) || 0)
+        * (Number(a.height) || 1)))[0];
+    return coverPick(best.url || best.src, targetPx);
+  }
 
   const api = { sanitizeText, diagText, watchNext,
     profileInitials, linuxDesktopEntry, linuxInstallCommand,
@@ -3075,7 +3212,8 @@
     precachePlan, precacheEvict,
     CAST_TV_PLATFORMS, CAST_TIMEOUT_MS, castTargets,
     castDecision, castKindOk, castPayloadClean, castSafeImage,
-    castState,
+    castState, coverBase, coverCandidates, coverPick,
+    coverFromThumbs,
     privacyNoticeLines, deletionConfirmationOk,
     deletionReauthKind,
     sourceQuality, spanishOnlySource, movieSourceRows,

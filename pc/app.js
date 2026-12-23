@@ -3215,7 +3215,7 @@ function renderHistory(el) {
               + esc(e.kind === 'movie' || e.kind === 'series'
                   ? posterSmall(e.image)
                   : e.kind === 'music'
-                    ? songImage(e.ref) : e.image)
+                    ? songImage(e.ref, 226) : e.image)
               + '" alt="" class="js-remove-on-error">'
             : '<div class="chan-noimg">'
               + esc(e.title.slice(0, 1).toUpperCase())
@@ -4017,7 +4017,7 @@ async function runUniversalSearch(rawQ) {
             + (bestAlbum.image
               ? '<img loading="lazy" decoding="async" '
                 + 'style="border-radius:8px" src="'
-                + esc(bestAlbum.image) + '" alt="">' : '')
+                + esc(F.coverPick(bestAlbum.image, 544)) + '" alt="">' : '')
             + '<span><b>' + esc(bestAlbum.title) + '</b>'
             + '<small>Melhor resultado · '
             + esc(bestAlbum.subtitle
@@ -4027,7 +4027,7 @@ async function runUniversalSearch(rawQ) {
         + (artistHit
           ? '<button class="artist-hit" id="uni-artist-open">'
             + '<img loading="lazy" decoding="async" src="'
-            + esc(songImage(artistHit)) + '" alt="">'
+            + esc(songImage(artistHit, 544)) + '" alt="">'
             + '<span><b>'
             + esc(R.cleanArtist(artistHit.artist)) + '</b>'
             + '<small>Artista · álbuns e populares</small>'
@@ -4227,7 +4227,7 @@ async function runSearch(rawQ, cineOnly) {
       html += '<button class="artist-hit" id="s-album-open">'
         + (bestAlbum.image
           ? '<img loading="lazy" decoding="async" style="border-radius:8px" src="'
-            + esc(bestAlbum.image) + '" alt="">' : '')
+            + esc(F.coverPick(bestAlbum.image, 544)) + '" alt="">' : '')
         + '<span><b>' + esc(bestAlbum.title) + '</b>'
         + '<small>Melhor resultado · '
         + esc(bestAlbum.subtitle
@@ -4235,7 +4235,7 @@ async function runSearch(rawQ, cineOnly) {
         + '</small></span>' + icon('fwd') + '</button>';
     if (artistHit)
       html += '<button class="artist-hit" id="s-artist-open">'
-        + '<img loading="lazy" decoding="async" src="' + esc(songImage(artistHit)) + '" alt="">'
+        + '<img loading="lazy" decoding="async" src="' + esc(songImage(artistHit, 544)) + '" alt="">'
         + '<span><b>' + esc(R.cleanArtist(artistHit.artist))
         + '</b><small>Artista · ver página com álbuns, '
         + 'populares e história</small></span>'
@@ -7123,13 +7123,99 @@ function clipEnded(clip) {
   nextSong(true);
 }
 const currentSong = () => queue[queueAt] || null;
-const songImage = s => s.image || s.cover
-  || 'https://i.ytimg.com/vi/' + s.id + '/hqdefault.jpg';
+/* Capa por superficie (paridade celular): lista/fila 226,
+   card/biblioteca 544, painel 816, player 1200/maxres.
+   A URL guardada nao muda (sync/Connect intactos); so a
+   exibicao sobe. Fallback em cadeia via data-cover-*
+   (maxres inexistente cai pra sd/hq sem quebrar) e cache
+   do resolvido com teto, pra hover/troca nao redecodificar
+   nem repetir tentativa que ja falhou. */
+const coverResolved = new Map();
+const COVER_RESOLVED_MAX = 300;
+const coverBaseOf = s => (s && (s.image || s.cover))
+  || ('https://i.ytimg.com/vi/' + (s && s.id)
+    + '/hqdefault.jpg');
+function coverCands(raw, target) {
+  const key = String(raw || '') + '|' + (target || 544);
+  const hit = coverResolved.get(key);
+  if (hit) return [hit];
+  return F.coverCandidates(raw, target || 544);
+}
+const songImage = (s, target) =>
+  coverCands(coverBaseOf(s), target)[0] || '';
+function coverAttr(raw, target) {
+  const cands = coverCands(raw, target);
+  if (cands.length < 2) return '';
+  return ' data-cover-key="'
+    + esc(encodeURIComponent(String(raw || '')
+      + '|' + (target || 544)))
+    + '" data-cover-fallbacks="'
+    + esc(cands.slice(1).map(encodeURIComponent).join('|'))
+    + '"';
+}
+const songCoverAttr = (s, target) =>
+  coverAttr(coverBaseOf(s), target);
+function coverRemember(key, url) {
+  if (!key || !url) return;
+  if (coverResolved.size >= COVER_RESOLVED_MAX)
+    coverResolved.delete(coverResolved.keys().next().value);
+  coverResolved.set(key, url);
+}
+document.addEventListener('error', e => {
+  const img = e.target;
+  if (!img || img.tagName !== 'IMG'
+      || !img.dataset.coverFallbacks) return;
+  const rest = img.dataset.coverFallbacks.split('|')
+    .map(x => { try { return decodeURIComponent(x); }
+      catch (err) { return ''; } }).filter(Boolean);
+  const key = (() => { try {
+    return decodeURIComponent(img.dataset.coverKey || '');
+  } catch (err) { return ''; } })();
+  if (!rest.length) {
+    delete img.dataset.coverFallbacks;
+    return;
+  }
+  const next = rest.shift();
+  if (rest.length)
+    img.dataset.coverFallbacks =
+      rest.map(encodeURIComponent).join('|');
+  else {
+    delete img.dataset.coverFallbacks;
+    coverRemember(key, next);
+  }
+  img.src = next;
+}, true);
+document.addEventListener('load', e => {
+  const img = e.target;
+  if (!img || img.tagName !== 'IMG'
+      || !img.dataset.coverKey) return;
+  try {
+    coverRemember(
+      decodeURIComponent(img.dataset.coverKey), img.src);
+  } catch (err) {}
+  delete img.dataset.coverFallbacks;
+}, true);
+function setCoverEl(el, song, target) {
+  if (!el) return;
+  const raw = coverBaseOf(song);
+  const cands = coverCands(raw, target);
+  if (cands.length > 1) {
+    el.dataset.coverKey = encodeURIComponent(
+      String(raw) + '|' + (target || 544));
+    el.dataset.coverFallbacks =
+      cands.slice(1).map(encodeURIComponent).join('|');
+  } else {
+    delete el.dataset.coverKey;
+    delete el.dataset.coverFallbacks;
+  }
+  if (cands[0] && el.src !== cands[0]) el.src = cands[0];
+}
 function songRow(s, i) {
   const playing = currentSong() && currentSong().id === s.id;
   return '<div class="song' + (playing ? ' playing' : '')
     + '" data-i="' + i + '" data-song-id="' + esc(s.id) + '"><img loading="lazy" decoding="async" src="'
-    + esc(songImage(s)) + '" alt=""><div><div class="st">'
+    + esc(songImage(s, 226)) + '"' + songCoverAttr(s, 226)
+    + ' alt=""><div><div class="st">'
     + esc(s.title) + '</div><div class="sa">' + esc(s.artist)
     + (s.album ? ' · ' + esc(s.album) : '') + '</div></div>'
     + '<div class="acts">'
@@ -7303,19 +7389,24 @@ function gradFor(name) {
   return GRADS[n % GRADS.length];
 }
 function coverHtml(songs, name, cls) {
+  const target = (cls || '').includes('big') ? 816 : 544;
   const imgs = [];
   (songs || []).forEach(s => {
-    const u = songImage(s);
+    const u = coverBaseOf(s);
     if (u && !imgs.includes(u)) imgs.push(u);
   });
   if (imgs.length >= 4 && !(cls || '').includes('tile'))
     return '<div class="mcov collage ' + (cls || '') + '">'
       + imgs.slice(0, 4).map(u => '<img loading="lazy" '
-        + 'decoding="async" src="' + esc(u) + '" alt="">').join('')
+        + 'decoding="async" src="'
+        + esc(F.coverPick(u, 226)) + '"'
+        + coverAttr(u, 226) + ' alt="">').join('')
       + '</div>';
   if (imgs.length)
     return '<div class="mcov ' + (cls || '') + '"><img loading="lazy" '
-      + 'decoding="async" src="' + esc(imgs[0]) + '" alt=""></div>';
+      + 'decoding="async" src="'
+      + esc(F.coverPick(imgs[0], target)) + '"'
+      + coverAttr(imgs[0], target) + ' alt=""></div>';
   return '<div class="mcov grad ' + (cls || '')
     + '" style="background:linear-gradient(140deg,'
     + gradFor(name) + ',#0b0b10)"><span class="mcov-ico">'
@@ -7372,7 +7463,7 @@ function artistCard(a, i) {
     + '<div class="mcov-wrap round">'
     + (a.image
       ? '<div class="mcov round"><img loading="lazy" decoding="async" '
-        + 'src="' + esc(a.image) + '" alt=""></div>'
+        + 'src="' + esc(F.coverPick(a.image, 544)) + '" alt=""></div>'
       : '<div class="mcov grad round" style="background:'
         + 'linear-gradient(140deg,' + gradFor(a.name)
         + ',#0b0b10)"><span class="mcov-ico">' + icon('mic')
@@ -9440,7 +9531,7 @@ async function musicInto(q, autoplay) {
         ? '<button class="artist-hit" id="m-album-open">'
           + (bestAlbum.image
             ? '<img loading="lazy" decoding="async" style="border-radius:8px" src="'
-              + esc(bestAlbum.image) + '" alt="">' : '')
+              + esc(F.coverPick(bestAlbum.image, 544)) + '" alt="">' : '')
           + '<span><b>' + esc(bestAlbum.title) + '</b>'
           + '<small>Melhor resultado · '
           + esc(bestAlbum.subtitle
@@ -9448,7 +9539,7 @@ async function musicInto(q, autoplay) {
           + '</small></span>' + icon('fwd') + '</button>' : '')
       + (artistHit
         ? '<button class="artist-hit" id="m-artist-open">'
-          + '<img loading="lazy" decoding="async" src="' + esc(songImage(artistHit)) + '" alt="">'
+          + '<img loading="lazy" decoding="async" src="' + esc(songImage(artistHit, 544)) + '" alt="">'
           + '<span><b>' + esc(R.cleanArtist(artistHit.artist))
           + '</b><small>Artista · ver página com álbuns, '
           + 'populares e história</small></span>'
@@ -9526,7 +9617,8 @@ function trackRow(s, i, showPlays) {
     + '" data-i="' + i + '" data-song-id="' + esc(s.id) + '">'
     + '<span class="track-n">' + (i + 1) + '</span>'
     + '<img loading="lazy" decoding="async" src="'
-    + esc(songImage(s)) + '" alt=""><div class="track-main">'
+    + esc(songImage(s, 226)) + '"' + songCoverAttr(s, 226)
+    + ' alt=""><div class="track-main">'
     + '<div class="st">' + esc(s.title) + '</div>'
     + '<div class="sa">' + esc(s.artist)
     + (s.album ? ' · ' + esc(s.album) : '') + '</div></div>'
@@ -9548,7 +9640,7 @@ function browseCard(item, i) {
     + (item.image
       ? '<div class="mcov' + (round ? ' round' : '')
         + '"><img loading="lazy" decoding="async" src="'
-        + esc(item.image) + '" alt=""></div>'
+        + esc(F.coverPick(item.image, 544)) + '" alt=""></div>'
       : '<div class="mcov grad' + (round ? ' round' : '')
         + '" style="background:linear-gradient(140deg,'
         + gradFor(item.title) + ',#0b0b10)">'
@@ -9658,7 +9750,7 @@ function renderArtistPage(page, backFn) {
       + '<p>Não consegui carregar as músicas deste artista '
       + 'agora. Confira a internet e tente de novo.</p></div>';
   out.innerHTML = html;
-  setCssBg($('#ar-hero'), page.image,
+  setCssBg($('#ar-hero'), F.coverPick(page.image, 1200),
     'linear-gradient(180deg,rgba(10,10,15,.25),'
     + 'rgba(10,10,15,.92))');
   $('#m-back').onclick = back;
@@ -9793,14 +9885,14 @@ function renderCollectionPage(page, item, backFn) {
     + '<div class="mcoll-head album-head">'
     + '<div class="mcov big">'
     + ((page && page.image) || item.image
-      ? '<img decoding="async" src="' + esc((page && page.image) || item.image)
+      ? '<img decoding="async" src="' + esc(F.coverPick((page && page.image) || item.image, 816))
         + '" alt="">' : '')
     + '</div><div class="mcoll-info"><div class="mcoll-kind">'
     + esc(kind) + '</div><h1>' + esc(title) + '</h1>'
     + (artist
       ? '<p class="album-artist">'
         + (page && page.artistImage
-          ? '<img loading="lazy" decoding="async" src="' + esc(page.artistImage) + '" alt="">' : '')
+          ? '<img loading="lazy" decoding="async" src="' + esc(F.coverPick(page.artistImage, 226)) + '" alt="">' : '')
         + '<button class="album-artist-name" id="m-album-artist">'
         + esc(artist) + '</button>'
         + (meta ? '<span> · ' + esc(meta) + '</span>' : '')
@@ -12787,7 +12879,7 @@ async function playSong(opts) {
 }
 function showMusicBar(s) {
   $('#musicbar').classList.remove('hidden');
-  $('#mb-cover').src = songImage(s);
+  setCoverEl($('#mb-cover'), s, 226);
   $('#mb-title').textContent = s.title;
   $('#mb-artist').textContent = s.artist;
   $('#mb-dur').textContent = fmtT(s.duration || s.dur);
@@ -15479,7 +15571,7 @@ function applyNpPalette(song) {
         npSetPalette(out);
     } catch (e) {}
   };
-  img.src = songImage(song);
+  img.src = songImage(song, 226);
 }
 function drawNowPlaying() {
   const s = currentSong();
@@ -15546,7 +15638,8 @@ function drawNowPlaying() {
         + '">Videoclipe</button></div>' : '')
     + '</div><div id="np-main"><div id="np-left">'
     + (clipMode ? '' : '<img id="np-cover" decoding="async" src="'
-      + esc(songImage(s)) + '" alt="">')
+      + esc(songImage(s, 1200)) + '"' + songCoverAttr(s, 1200)
+      + ' alt="">')
     + '<div id="np-info"><div id="np-title">' + esc(s.title)
     + '</div><div class="np-meta-row"><div id="np-artist">'
     + esc(s.artist)
@@ -15736,8 +15829,8 @@ function queueDrawerHtml() {
         + '" data-at="' + at + '"'
         + (upcoming ? ' draggable="true"' : '')
         + '><img loading="lazy" decoding="async" src="'
-        + esc(songImage(s))
-        + '" alt="" draggable="false"><div><div class="st">'
+        + esc(songImage(s, 226)) + '"' + songCoverAttr(s, 226)
+        + ' alt="" draggable="false"><div><div class="st">'
         + esc(s.title)
         + '</div><div class="sa">' + esc(s.artist) + '</div></div>'
         + (upcoming
@@ -15923,7 +16016,8 @@ function drawSidePanel() {
     + 'aria-label="Fechar painel">' + icon('x') + '</button></div>'
     + '<div class="side-body">'
     + '<img class="side-cover" decoding="async" src="'
-    + esc(songImage(s)) + '" alt="">'
+    + esc(songImage(s, 816)) + '"' + songCoverAttr(s, 816)
+    + ' alt="">'
     + '<div class="side-meta"><div class="side-title">'
     + esc(s.title) + '</div><div class="side-artist">'
     + esc(s.artist) + (s.album ? ' · ' + esc(s.album) : '')
@@ -15959,7 +16053,8 @@ function drawSidePanel() {
       ? next.map((n, i) => '<div class="side-next" data-at="'
         + (queueAt + 1 + i)
         + '"><img loading="lazy" decoding="async" src="'
-        + esc(songImage(n)) + '" alt=""><div><div class="st">'
+        + esc(songImage(n, 226)) + '"' + songCoverAttr(n, 226)
+        + ' alt=""><div><div class="st">'
         + esc(n.title) + '</div><div class="sa">' + esc(n.artist)
         + '</div></div><span class="dur">'
         + fmtT(n.duration || n.dur) + '</span></div>').join('')
@@ -17253,7 +17348,7 @@ function mprisState() {
   const durSec = audio().duration || s.duration || s.dur || 0;
   return {
     songId: s.id, title: s.title || '', artist: s.artist || '',
-    album: s.album || '', artUrl: songImage(s),
+    album: s.album || '', artUrl: songImage(s, 544),
     durationMs: Math.round(durSec * 1000),
     positionMs: Math.round(effectivePosSec() * 1000),
     playing: cnEffectivePlaying(),
