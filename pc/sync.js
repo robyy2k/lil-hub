@@ -24,8 +24,10 @@
     googleReady: false, googlePending: '', logged: false,
     uid: '', email: '', provider: '',
     sessionStorage: '', sessionWarningCode: '',
-    sessionWarning: '' };
+    sessionWarning: '', sessionNoticeCode: '',
+    sessionNotice: '' };
   let syncingGen = 0, syncTimer = 0, autoTimer = 0;
+  let deletingAccount = false;
   /* Etapa 3B E2E: ultimo estado da nuvem cifrada pra UI
      (Seguranca da nuvem). Sem chave/erro de abertura, o
      sync para antes de gravar: nada legivel por cima de
@@ -196,8 +198,8 @@
     prefs.lilhub_key_at = { t: 's', v: JSON.stringify(keyAt) };
     prefs.fb_data_changed_at = { t: 'l', v: Date.now() };
     persist();
-    if (identity.kind === 'uid' && account.logged
-        && account.uid === identity.uid
+    if (!deletingAccount && identity.kind === 'uid'
+        && account.logged && account.uid === identity.uid
         && get('fb_sync_auto', true)) {
       clearTimeout(syncTimer);
       const gen = identityGen;
@@ -449,8 +451,8 @@
     onRemoteApplied();
   }
   async function syncNow(announce, localWins) {
-    if (identity.kind !== 'uid' || !account.logged
-        || account.uid !== identity.uid
+    if (deletingAccount || identity.kind !== 'uid'
+        || !account.logged || account.uid !== identity.uid
         || syncingGen === identityGen) return false;
     const gen = identityGen, uid = identity.uid;
     syncingGen = gen;
@@ -572,6 +574,60 @@
       'Você saiu. Suas coisas ficaram guardadas na conta.');
     return true;
   }
+/* Exclusao de conta: processo principal reautentica,
+     limpa a nuvem permitida e apaga a conta; so com o
+     sucesso confirmado o namespace local DESTA conta,
+     downloads/pre-cache dela e o legado sem dono somem, e
+     nasce um convidado novo zerado. Falha (inclusive
+     limpeza parcial na nuvem) nao apaga nada local e nao
+     troca de identidade. Outro namespace (convidado ou
+     outra conta) nunca e tocado. */
+  async function deleteAccount(password) {
+    if (deletingAccount)
+      return { ok: false, error: 'A exclusão já está '
+        + 'em andamento.' };
+    if (identity.kind !== 'uid' || !account.logged
+        || account.uid !== identity.uid)
+      return { ok: false, error: 'Entre na sua conta '
+        + 'pra excluir.' };
+    deletingAccount = true;
+    clearTimeout(syncTimer);
+    try {
+      /* Upload em andamento poderia recriar dado depois da
+         limpeza: espera terminar ou desiste honesto. */
+      const deadline = Date.now() + 15000;
+      while (syncingGen && Date.now() < deadline)
+        await new Promise(r => setTimeout(r, 100));
+      if (syncingGen)
+        return { ok: false, error: 'Uma atualização da '
+          + 'conta ainda está em andamento. Espere um '
+          + 'pouco e tente excluir de novo. '
+          + 'Nada foi excluído.' };
+      const oldIdentity = identity;
+      const oldScope = scopeOf(oldIdentity);
+      const result = await window.lilhub.deleteAccount(
+        password || '');
+      if (!result || !result.ok) return result
+        || { ok: false, error: 'Não consegui excluir '
+          + 'agora. Nada foi apagado neste PC.' };
+      let localClearFailed = false;
+      try {
+        localClearFailed = !(await window.lilhub
+          .downloadClear(oldScope));
+      } catch (e) { localClearFailed = true; }
+      enterGuest(true);
+      profiles();
+      snapshotLists();
+      try {
+        localStorage.removeItem(scopeKey(oldIdentity));
+      } catch (e) {}
+      dropLegacy();
+      await refreshAccount();
+      onSyncUi(account);
+      onRemoteApplied();
+      return Object.assign({}, result, { localClearFailed });
+    } finally { deletingAccount = false; }
+  }
   async function init(opts) {
     onSyncUi = (opts && opts.onSyncUi) || onSyncUi;
     onRemoteApplied = (opts && opts.onRemoteApplied)
@@ -637,6 +693,15 @@
     snapshotLists();
     if (identity.kind === 'uid'
         && get('fb_sync_auto', true)) syncNow(false);
+    if (!init._onlineBound && window.addEventListener) {
+      init._onlineBound = true;
+      window.addEventListener('online', async () => {
+        await refreshAccount();
+        if (identity.kind === 'uid' && account.logged
+            && account.uid === identity.uid
+            && get('fb_sync_auto', true)) syncNow(false);
+      });
+    }
     clearInterval(autoTimer);
     autoTimer = setInterval(() => {
       if (identity.kind === 'uid'
@@ -661,7 +726,8 @@
   window.Prefs = { get, getJson, set, setQuiet, del,
     all: () => prefs, onChange: fn => listeners.push(fn) };
   window.Account = { init, state: () => account, refreshAccount,
-    syncNow, afterLogin, logout, exportAccount,
+    syncNow, afterLogin, logout, deleteAccount,
+    exportAccount,
     identity: () => Object.assign({}, identity),
     generation: () => identityGen,
     scope: () => scopeOf(identity),

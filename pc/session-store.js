@@ -1,32 +1,37 @@
 'use strict';
-/* Sessao da conta no PC: cifrada com o safeStorage do sistema
-   ou so na memoria do processo principal. NUNCA em texto puro
-   no disco (refresh token legivel no arquivo era a reserva
-   antiga). Sem cofre disponivel — inclusive Linux com backend
-   "basic_text", que e texto puro disfarcado — a sessao vive so
-   enquanto o app estiver aberto e a interface avisa que ao
-   fechar entra de novo. Arquivo legado em texto puro e
-   apagado e recusado (nunca aceito nem migrado em silencio);
-   arquivo cifrado com o cofre temporariamente fora do ar e
-   recusado sem apagar, pra sessao voltar quando o cofre
-   voltar. Logica pura com fs/safeStorage injetaveis: main.js
-   liga no Electron e o test-pc.js confere sem Electron. */
+/* Sessao da conta no PC.
+   1) Com safeStorage real do sistema (DPAPI/Keychain/
+      GNOME/KWallet), a sessao e cifrada por ele.
+   2) Sem chaveiro real — caso comum no Linux/Hyprland, onde
+      o Electron cai em basic_text — a sessao NAO fica so em
+      memoria: vai cifrada com AES-256-GCM num arquivo 0600
+      dentro do userData, com chave aleatoria separada tambem
+      0600. Isso mantem o login ao fechar/reabrir e nunca
+      grava refresh token em texto puro. Limite honesto: nao
+      equivale a um chaveiro do sistema contra outro processo
+      rodando como o mesmo usuario; protege o arquivo solto,
+      backup/copia acidental e outros usuarios do PC.
+   Arquivo legado em texto puro e apagado e recusado.
+   Fechar janela/processo nunca apaga: so set(null), chamado
+   por Sair da conta, exclusao ou revogacao confirmada. */
 const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
 
 const WARNINGS = {
-  'session-memory-only':
+  'session-protected-file':
     'O cofre do sistema não está disponível neste PC, então '
-    + 'sua sessão fica só enquanto o app estiver aberto. '
-    + 'Ao fechar, você entra de novo. Nada foi salvo em '
-    + 'texto puro.',
+    + 'sua sessão fica guardada cifrada só neste usuário. '
+    + 'Fechar o app não desloga; use Sair da conta pra apagar.',
   'session-legacy-removed':
     'Uma sessão antiga salva sem proteção foi apagada deste '
     + 'PC por segurança. Entre de novo pra continuar.',
   'session-not-saved':
-    'Não consegui guardar sua sessão no cofre do sistema, '
-    + 'então ela fica só enquanto o app estiver aberto. '
-    + 'Ao fechar, você entra de novo.',
+    'Não consegui guardar sua sessão neste PC, então ela '
+    + 'fica só enquanto o app estiver aberto. Ao fechar, '
+    + 'você entra de novo.',
 };
+const FILE_KIND = 'lilhub-session-file-v1';
 
 function looksLikePlainSession(raw) {
   try {
@@ -39,17 +44,31 @@ function looksLikePlainSession(raw) {
         || 'uid' in parsed || 'email' in parsed));
   } catch (e) { return false; }
 }
+function parseEnvelope(raw) {
+  try {
+    const parsed = JSON.parse(Buffer.from(raw).toString('utf8'));
+    if (!parsed || parsed.kind !== FILE_KIND
+        || parsed.alg !== 'AES-256-GCM'
+        || typeof parsed.iv !== 'string'
+        || typeof parsed.tag !== 'string'
+        || typeof parsed.data !== 'string')
+      return null;
+    return parsed;
+  } catch (e) { return null; }
+}
 
 function createSessionStore(opts) {
-  /* file pode ser funcao: main.js so resolve o caminho do
-     userData quando o Electron ja esta pronto. */
   const fileOf = () => (opts && typeof opts.file === 'function'
     ? opts.file() : opts && opts.file);
+  const keyFileOf = () => fileOf() + '.key';
   const safeStorage = (opts && opts.safeStorage) || null;
   const fsys = (opts && opts.fs) || fs;
+  const randomBytes = (opts && opts.randomBytes)
+    || crypto.randomBytes;
   let memory = null;
   let legacyRemoved = false;
   let saveFailed = false;
+  let lastStorage = '';
 
   function encryptionAvailable() {
     try {
@@ -57,12 +76,6 @@ function createSessionStore(opts) {
           || typeof safeStorage.isEncryptionAvailable !== 'function'
           || !safeStorage.isEncryptionAvailable())
         return false;
-      /* Linux sem chaveiro (GNOME/KWallet): o Electron cai
-         pro backend basic_text, que nao cifra de verdade
-         (senha fixa no codigo). A funcao e so do Linux;
-         Windows/macOS usam DPAPI/Keychain e nao sao
-         consultados aqui. 'unknown' (antes do ready ou
-         ambiente nao reconhecido) tambem nao e cofre. */
       const platform = (opts && opts.platform)
         || process.platform;
       if (platform === 'linux') {
@@ -78,33 +91,105 @@ function createSessionStore(opts) {
       return true;
     } catch (e) { return false; }
   }
+  function ensureDir(file) {
+    const dir = path.dirname(file);
+    fsys.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    try { fsys.chmodSync(dir, 0o700); } catch (e) {}
+  }
+  function writeAtomic(file, data) {
+    ensureDir(file);
+    const tmp = file + '.tmp';
+    fsys.writeFileSync(tmp, data, { mode: 0o600 });
+    try { fsys.chmodSync(tmp, 0o600); } catch (e) {}
+    fsys.renameSync(tmp, file);
+    try { fsys.chmodSync(file, 0o600); } catch (e) {}
+  }
   function removeFile() {
-    try { fsys.rmSync(fileOf(), { force: true }); } catch (e) {}
-    try { fsys.rmSync(fileOf() + '.tmp', { force: true }); }
-    catch (e) {}
+    for (const file of [fileOf(), fileOf() + '.tmp',
+      keyFileOf(), keyFileOf() + '.tmp']) {
+      try { fsys.rmSync(file, { force: true }); } catch (e) {}
+    }
+    lastStorage = '';
+  }
+  function readKey(create) {
+    try {
+      const raw = fsys.readFileSync(keyFileOf(), 'utf8').trim();
+      const key = Buffer.from(raw, 'base64');
+      if (key.length === 32
+          && key.toString('base64') === raw) {
+        try { fsys.chmodSync(keyFileOf(), 0o600); }
+        catch (e) {}
+        return key;
+      }
+      return null;
+    } catch (e) {
+      if (!create || (e && e.code !== 'ENOENT')) return null;
+    }
+    const key = Buffer.from(randomBytes(32));
+    if (key.length !== 32) return null;
+    writeAtomic(keyFileOf(), key.toString('base64') + '\n');
+    return key;
+  }
+  function encryptFile(session) {
+    const key = readKey(true);
+    if (!key) throw new Error('session key unavailable');
+    const iv = Buffer.from(randomBytes(12));
+    const cipher = crypto.createCipheriv(
+      'aes-256-gcm', key, iv);
+    cipher.setAAD(Buffer.from(FILE_KIND, 'utf8'));
+    const data = Buffer.concat([
+      cipher.update(JSON.stringify(session), 'utf8'),
+      cipher.final(),
+    ]);
+    return JSON.stringify({
+      kind: FILE_KIND,
+      alg: 'AES-256-GCM',
+      iv: iv.toString('base64'),
+      tag: cipher.getAuthTag().toString('base64'),
+      data: data.toString('base64'),
+    });
+  }
+  function decryptFile(envelope) {
+    const key = readKey(false);
+    if (!key) return null;
+    const iv = Buffer.from(envelope.iv, 'base64');
+    const tag = Buffer.from(envelope.tag, 'base64');
+    const data = Buffer.from(envelope.data, 'base64');
+    if (iv.length !== 12 || tag.length !== 16 || !data.length)
+      return null;
+    const decipher = crypto.createDecipheriv(
+      'aes-256-gcm', key, iv);
+    decipher.setAAD(Buffer.from(FILE_KIND, 'utf8'));
+    decipher.setAuthTag(tag);
+    const parsed = JSON.parse(Buffer.concat([
+      decipher.update(data), decipher.final(),
+    ]).toString('utf8'));
+    return parsed && typeof parsed === 'object'
+      && !Array.isArray(parsed) ? parsed : null;
   }
   function warning() {
     if (legacyRemoved)
       return { code: 'session-legacy-removed',
         message: WARNINGS['session-legacy-removed'] };
-    if (!encryptionAvailable())
-      return { code: 'session-memory-only',
-        message: WARNINGS['session-memory-only'] };
     if (saveFailed)
       return { code: 'session-not-saved',
         message: WARNINGS['session-not-saved'] };
+    if (!encryptionAvailable())
+      return { code: 'session-protected-file',
+        message: WARNINGS['session-protected-file'] };
     return null;
   }
   function status() {
-    const persistent = encryptionAvailable();
+    const vault = encryptionAvailable();
     const warn = warning();
+    const storage = saveFailed ? 'memory-only'
+      : lastStorage || (vault ? 'encrypted'
+        : 'encrypted-file');
     return {
-      /* 'encrypted' = cofre do sistema; 'memory-only' =
-         sessao so neste processo, nada sensivel no disco. */
-      storage: persistent && !saveFailed
-        ? 'encrypted' : 'memory-only',
-      persistent: persistent && !saveFailed,
-      memoryOnly: !persistent || saveFailed,
+      storage,
+      persistent: !saveFailed,
+      memoryOnly: saveFailed,
+      vault,
       warningCode: warn ? warn.code : '',
       warning: warn ? warn.message : '',
     };
@@ -115,17 +200,23 @@ function createSessionStore(opts) {
     try { raw = fsys.readFileSync(fileOf()); }
     catch (e) { return null; }
     if (!raw || !raw.length) return null;
-    if (!encryptionAvailable()) {
-      /* Sem cofre nao da pra abrir o arquivo: se ele parece
-         sessao em texto puro (legado), apaga e recusa; se
-         parece cifrado, recusa sem apagar. Nunca devolve
-         sessao lida em claro. */
-      if (looksLikePlainSession(raw)) {
-        removeFile();
-        legacyRemoved = true;
-      }
+    if (looksLikePlainSession(raw)) {
+      removeFile();
+      legacyRemoved = true;
       return null;
     }
+    const envelope = parseEnvelope(raw);
+    if (envelope) {
+      try {
+        const parsed = decryptFile(envelope);
+        if (!parsed) return null;
+        memory = parsed;
+        lastStorage = 'encrypted-file';
+        saveFailed = false;
+        return Object.assign({}, memory);
+      } catch (e) { return null; }
+    }
+    if (!encryptionAvailable()) return null;
     try {
       const parsed = JSON.parse(
         safeStorage.decryptString(raw));
@@ -133,53 +224,42 @@ function createSessionStore(opts) {
           || Array.isArray(parsed))
         return null;
       memory = parsed;
+      lastStorage = 'encrypted';
+      saveFailed = false;
       return Object.assign({}, memory);
-    } catch (e) {
-      /* Cofre disponivel mas nao abriu: legado em texto puro
-         e apagado/recusado; cifrado de outra chave/conta do
-         sistema tambem nao e aceito nem exposto. */
-      if (looksLikePlainSession(raw)) {
-        removeFile();
-        legacyRemoved = true;
-      }
-      return null;
-    }
+    } catch (e) { return null; }
   }
   function set(session) {
     if (!session) {
       memory = null;
       saveFailed = false;
+      legacyRemoved = false;
       removeFile();
       return true;
     }
-    /* A sessao vale neste processo mesmo sem cofre: login,
-       refresh e sync funcionam; so nao sobrevive ao fechar. */
     memory = Object.assign({}, session);
     legacyRemoved = false;
-    if (!encryptionAvailable()) {
-      /* Nada sensivel no disco: inclusive apaga um arquivo
-         antigo (legado em claro ou cifrado de outra conta),
-         pra sessao velha nao ressuscitar no proximo abrir. */
-      removeFile();
-      return true;
-    }
     try {
-      const data = safeStorage.encryptString(
-        JSON.stringify(session));
-      /* Escrita atomica + 600 sempre (mode so vale na
-         criacao; arquivo antigo com permissao larga e
-         corrigido). */
-      const tmp = fileOf() + '.tmp';
-      fsys.writeFileSync(tmp, data, { mode: 0o600 });
-      try { fsys.chmodSync(tmp, 0o600); } catch (e) {}
-      fsys.renameSync(tmp, fileOf());
+      if (encryptionAvailable()) {
+        writeAtomic(fileOf(), safeStorage.encryptString(
+          JSON.stringify(session)));
+        try {
+          fsys.rmSync(keyFileOf(), { force: true });
+          fsys.rmSync(keyFileOf() + '.tmp',
+            { force: true });
+        } catch (e) {}
+        lastStorage = 'encrypted';
+      } else {
+        writeAtomic(fileOf(), encryptFile(session));
+        lastStorage = 'encrypted-file';
+      }
       saveFailed = false;
       return true;
     } catch (e) {
-      /* Cofre falhou na hora de gravar: sessao so em memoria
-         com aviso, nunca reserva em texto puro. */
+      /* Falha de disco/cofre: sessao segue neste processo,
+         com aviso honesto. Nao apaga uma sessao anterior
+         valida por uma gravacao que falhou no meio. */
       saveFailed = true;
-      removeFile();
       return true;
     }
   }

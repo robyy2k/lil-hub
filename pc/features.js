@@ -1754,7 +1754,7 @@
     'next', 'prev', 'seek', 'shuffle', 'repeat', 'infinity',
     'select', 'playSong', 'queue', 'queueAdd',
     'queueRemove', 'queueMove', 'queueClearUpcoming',
-    'queueShuffle', 'volume'];
+    'queueShuffle', 'volume', 'castVideo'];
   function remotePayloadSongs(cmd) {
     const p = (cmd && cmd.payload) || {};
     const out = [];
@@ -1810,6 +1810,11 @@
     else if (type === 'repeat')
       ok = Number(p.repeat) === 0 || currentOk;
     else if (type === 'infinity') ok = p.enabled === false;
+    else if (type === 'castVideo')
+      /* Titulo recebido: mesma regra do player infantil
+         (idade/genero do item do payload allowlist). */
+      ok = castPayloadClean(p)
+        && kidsAllowed(p.item, kidsMaxAge(profile));
     return { ok, reason: ok ? 'kids-ok' : 'kids-blocked',
       ack: !ok };
   }
@@ -2307,26 +2312,484 @@
     });
     return out.slice(0, 30);
   }
-  /* Reimportar o mesmo link atualiza a mesma playlist em
-     vez de duplicar; manual sempre entra como nova. */
-  function mergeImportedPlaylist(list, playlist) {
-    const current = cleanImportedPlaylists(list, null);
+  /* Reimportar o mesmo link MESCLA na mesma playlist em
+     vez de duplicar ou apagar: uniao por videoId (faixa
+     pronta) e por videoId/artista+titulo (pendente), com
+     o nome novo da previa editavel. Manual sempre entra
+     como nova. Playlist vazia nunca substitui a existente
+     nem entra na lista (nunca cria vazia). */
+  function mergeImportedPlaylist(list, playlist, profile) {
+    /* Com perfil infantil, a uniao tambem filtra: faixa
+       bloqueada guardada de antes nao ressuscita. */
+    const current = cleanImportedPlaylists(
+      list, profile || null);
     if (!playlist || !playlist.id) return current;
-    const src = playlist.source || {};
+    const cleanNew = cleanImportedPlaylists(
+      [playlist], profile || null)[0];
+    if (!cleanNew
+        || (!cleanNew.songs.length && !cleanNew.pending.length))
+      return current;
+    const src = cleanNew.source || {};
     const sameSource = p => src.provider
       && src.provider !== 'manual' && src.id
       && p.source && p.source.provider === src.provider
       && p.source.kind === src.kind
       && p.source.id === src.id;
     const kept = current.filter(p =>
-      p.id !== playlist.id && !sameSource(p));
+      p.id !== cleanNew.id && !sameSource(p));
     const previous = current.find(sameSource);
-    const merged = previous
-      ? Object.assign({}, playlist,
-          { id: previous.id,
-            createdAt: previous.createdAt || playlist.createdAt })
-      : playlist;
+    if (!previous)
+      return [cleanNew].concat(kept).slice(0, 30);
+    const seenSongs = new Set();
+    const songs = cleanNew.songs.concat(previous.songs)
+      .filter(s => {
+        if (seenSongs.has(s.id)) return false;
+        seenSongs.add(s.id); return true;
+      }).slice(0, IMPORT_MAX_TRACKS);
+    const seenPending = new Set();
+    const pending = cleanNew.pending.concat(previous.pending)
+      .filter(t => {
+        const key = t.videoId ? 'id|' + t.videoId
+          : importTrackKey(t);
+        if (seenPending.has(key)
+            || (t.videoId && seenSongs.has(t.videoId)))
+          return false;
+        seenPending.add(key); return true;
+      }).slice(0, IMPORT_MAX_TRACKS);
+    const merged = Object.assign({}, cleanNew, {
+      id: previous.id,
+      createdAt: previous.createdAt || cleanNew.createdAt,
+      songs, pending });
     return [merged].concat(kept).slice(0, 30);
+  }
+
+  /* ---------- Importar do YouTube (explicito) ----------
+     Aceita URL publica/nao listada do YouTube/YouTube
+     Music (playlist?list=, watch?list=, youtu.be?list=,
+     browse/VL...) ou o ID puro da playlist (PL..., UU...,
+     OLAK5uy_..., RD...). Sem login, sem cookie e sem
+     token: WL/LL/LM sao listas privadas da conta e sao
+     recusadas antes de qualquer rede. A busca continua
+     no endereco publico fixo de playlistFetchPlan. */
+  const YT_PRIVATE_LISTS = ['WL', 'LL', 'LM'];
+  function youtubePlaylistIdOk(id) {
+    const s = String(id || '');
+    if (YT_PRIVATE_LISTS.includes(s)) return false;
+    if (!/^[A-Za-z0-9_-]+$/.test(s)) return false;
+    /* Prefixos conhecidos de playlist/album/radio. */
+    if (/^(PL|UU|OL|RD|FL|LP|EC|PU|LLAK|OLAK5uy_)/.test(s))
+      return s.length >= 10 && s.length <= 64;
+    /* ID puro generico: longo o bastante pra nao ser um
+       videoId solto (11) nem palavra qualquer. */
+    return s.length >= 13 && s.length <= 64;
+  }
+  function parseYoutubePlaylistInput(raw) {
+    const fail = reason => ({ ok: false, reason });
+    const text = String(raw || '').trim();
+    if (!text || text.length > 2048) return fail('empty');
+    /* ID puro (com ou sem o VL do browseId do YTM). */
+    if (!/[\s/:?#]/.test(text)) {
+      const id = text.startsWith('VL') ? text.slice(2) : text;
+      if (YT_PRIVATE_LISTS.includes(id))
+        return fail('youtube-private');
+      if (youtubePlaylistIdOk(id))
+        return { ok: true, provider: 'youtube',
+          kind: 'playlist', id, fromId: true,
+          canonicalUrl: 'https://music.youtube.com/playlist?list='
+            + id };
+      return fail('youtube-id');
+    }
+    const parsed = parsePlaylistLink(text);
+    if (!parsed.ok) return parsed;
+    if (parsed.provider !== 'youtube')
+      return fail('youtube-kind');
+    if (!youtubePlaylistIdOk(parsed.id)
+        && !/^[A-Za-z0-9_-]{10,64}$/.test(parsed.id))
+      return fail('youtube-id');
+    return Object.assign({}, parsed, { fromId: false });
+  }
+  /* Erro da importacao em PT-BR, sem URL/token na tela.
+     Privada/removida/vazia/rede sao casos distintos e
+     nenhum deles cria playlist vazia. */
+  function youtubeImportFailure(reason) {
+    const map = {
+      empty: 'Cole o link ou o ID da playlist do YouTube.',
+      malformed: 'Isso não parece um link ou ID válido.',
+      'not-https': 'Só link https público entra.',
+      credentials: 'Link com usuário/senha embutido não entra.',
+      port: 'Link com porta estranha não entra.',
+      private: 'Link local ou de rede privada não entra.',
+      host: 'Isso não é um link do YouTube ou YouTube Music.',
+      'youtube-kind': 'Cole o link de uma playlist do '
+        + 'YouTube (com list=) ou o ID puro dela.',
+      'youtube-id': 'Esse ID de playlist não parece completo. '
+        + 'Confira e cole de novo.',
+      'youtube-private': 'Essa é uma lista privada da conta '
+        + 'do YouTube. Use uma playlist pública ou não '
+        + 'listada, ou cole a lista em texto.',
+      'not-found': 'Não achei essa playlist: ela pode ter '
+        + 'sido removida ou estar privada. Confira o link '
+        + 'ou cole a lista em texto.',
+      'empty-playlist': 'Essa playlist abriu, mas está vazia '
+        + 'ou só tem vídeos removidos. Nada foi importado.',
+      network: 'Sem conexão pra ler a playlist agora. '
+        + 'Confira a internet e tente de novo; nada foi '
+        + 'importado.',
+      'kids-blocked': 'Nenhuma faixa dessa playlist entra '
+        + 'no perfil infantil. Nada foi importado neste '
+        + 'perfil.',
+    };
+    return map[reason] || map['not-found'];
+  }
+  /* Previa antes de importar: nome editavel na tela,
+     quantidades honestas (total, unicas por videoId,
+     duplicadas, bloqueadas no infantil, prontas e
+     pendentes) e nova x mesclar com a playlist que ja
+     existe da mesma origem neste perfil. Amostra so com
+     faixa permitida: bloqueada no infantil nao mostra
+     nem o titulo. canImport=false nunca cria vazia. */
+  function importPreviewPlan(opts) {
+    const o = opts || {};
+    const profile = o.profile || null;
+    const source = o.source || {};
+    const existing = cleanImportedPlaylists(
+      o.existing || [], null).find(p => source.provider
+        && source.provider !== 'manual' && source.id
+        && p.source && p.source.provider === source.provider
+        && p.source.kind === source.kind
+        && p.source.id === source.id) || null;
+    const existingKeys = new Set();
+    if (existing) {
+      existing.songs.forEach(s => existingKeys.add('id|' + s.id));
+      existing.pending.forEach(t => existingKeys.add(
+        t.videoId ? 'id|' + t.videoId : importTrackKey(t)));
+    }
+    const seen = new Set(), sample = [];
+    let total = 0, duplicates = 0, blocked = 0;
+    let ready = 0, pending = 0, newCount = 0, already = 0;
+    (Array.isArray(o.entries) ? o.entries : [])
+      .forEach(entry => {
+        const track = cleanImportTrack(entry && entry.track);
+        if (!track) return;
+        total++;
+        const songId = entry.song && entry.song.id
+          ? String(entry.song.id) : '';
+        const key = track.videoId ? 'id|' + track.videoId
+          : songId ? 'id|' + songId : importTrackKey(track);
+        if (seen.has(key)) { duplicates++; return; }
+        seen.add(key);
+        const probe = Object.assign({}, track,
+          entry.song ? {
+            explicit: track.explicit != null
+              ? track.explicit : entry.song.explicit,
+            genres: track.genres.length ? track.genres
+              : entry.song.genres,
+            kidsSafe: track.kidsSafe || entry.song.kidsSafe,
+            ageRating: track.ageRating
+              || entry.song.ageRating } : {});
+        if (!kidsMusicAllowed(probe, profile)) {
+          blocked++; return;
+        }
+        if (songId || track.videoId) ready++;
+        else pending++;
+        if (existingKeys.has(key)
+            || (track.videoId
+              && existingKeys.has('id|' + track.videoId)))
+          already++;
+        else newCount++;
+        if (sample.length < 8)
+          sample.push({ title: track.title,
+            artist: track.artist });
+      });
+    const allowed = ready + pending;
+    return {
+      mode: existing ? 'merge' : 'new',
+      existingId: existing ? existing.id : '',
+      existingName: existing ? existing.name : '',
+      keptCount: existing
+        ? existing.songs.length + existing.pending.length : 0,
+      total, unique: seen.size, duplicates, blocked,
+      ready, pending, allowed, newCount, alreadyCount: already,
+      sample,
+      canImport: allowed > 0,
+      reason: allowed > 0 ? ''
+        : blocked > 0 && total > 0 ? 'kids-blocked'
+        : 'empty-playlist',
+    };
+  }
+
+  /* ---------- Trakt (opcional, por perfil) ----------
+     Sem segredo embutido: client ID e token pessoal sao
+     colados pela pessoa e ficam so no armazenamento
+     deste perfil neste PC (chave pc_* do app, fora do
+     sync, do backup e do music_now). Padrao desligado.
+     Aqui so logica pura: plano de requisicao com host
+     fixo https, normalizacao, cache limpo sem token e
+     payload de assistido/progresso. */
+  const TRAKT_API_BASE = 'https://api.trakt.tv';
+  function cleanTraktConfig(raw, profileId) {
+    const r = raw && typeof raw === 'object' ? raw : {};
+    const clientId = /^[A-Za-z0-9_-]{8,128}$/
+      .test(String(r.clientId || '').trim())
+      ? String(r.clientId).trim() : '';
+    const tokenRaw = String(r.accessToken || '').trim();
+    const accessToken = tokenRaw.length >= 8
+      && tokenRaw.length <= 512 && !/\s/.test(tokenRaw)
+      ? tokenRaw : '';
+    return {
+      enabled: r.enabled === true,
+      clientId, accessToken,
+      profileId: cleanShareText(r.profileId || profileId
+        || '', 80),
+      username: cleanShareText(r.username || '', 60),
+      connectedAt: num(r.connectedAt),
+      lastSyncAt: num(r.lastSyncAt),
+      lastError: cleanShareText(r.lastError || '', 40),
+    };
+  }
+  /* Pronto = ligado + credenciais deste perfil. Config
+     copiada de outro perfil (backup/import) nao liga
+     aqui: isolamento adulto x infantil. */
+  function traktReady(config, profile) {
+    const cfg = cleanTraktConfig(config,
+      profile && profile.id);
+    if (!cfg.enabled || !cfg.clientId || !cfg.accessToken)
+      return false;
+    if (profile && cfg.profileId
+        && cfg.profileId !== String(profile.id || ''))
+      return false;
+    return true;
+  }
+  function maskSecret(value) {
+    const s = String(value || '');
+    if (!s) return '';
+    return '••••' + s.slice(-4);
+  }
+  const TRAKT_ACTIONS = {
+    me: ['GET', '/users/me'],
+    watchlistMovies: ['GET', '/sync/watchlist/movies'],
+    watchlistShows: ['GET', '/sync/watchlist/shows'],
+    historyMovies: ['GET', '/sync/history/movies'],
+    historyShows: ['GET', '/sync/history/shows'],
+    playbackMovies: ['GET', '/sync/playback/movies'],
+    playbackShows: ['GET', '/sync/playback/shows'],
+    lists: ['GET', '/users/me/lists'],
+    scrobblePause: ['POST', '/scrobble/pause'],
+    scrobbleStop: ['POST', '/scrobble/stop'],
+    historyAdd: ['POST', '/sync/history'],
+  };
+  function traktRequestPlan(action, opts) {
+    const o = opts || {};
+    if (action === 'listItems') {
+      const id = String(o.listId || '');
+      if (!/^[A-Za-z0-9_-]{1,80}$/.test(id)) return null;
+      return { method: 'GET',
+        url: TRAKT_API_BASE + '/users/me/lists/'
+          + encodeURIComponent(id)
+          + '/items?extended=full&limit=100' };
+    }
+    const found = TRAKT_ACTIONS[action];
+    if (!found) return null;
+    const isList = found[0] === 'GET' && action !== 'me'
+      && action !== 'lists';
+    const limit = Math.max(1, Math.min(100,
+      num(o.limit) || 50));
+    return { method: found[0],
+      url: TRAKT_API_BASE + found[1]
+        + (isList ? '?extended=full&limit=' + limit : '') };
+  }
+  function traktIds(raw) {
+    const ids = raw && typeof raw === 'object' ? raw : {};
+    const imdb = /^tt\d{5,10}$/.test(String(ids.imdb || ''))
+      ? String(ids.imdb) : '';
+    const tmdb = num(ids.tmdb) > 0
+      ? Math.round(num(ids.tmdb)) : 0;
+    const trakt = num(ids.trakt) > 0
+      ? Math.round(num(ids.trakt)) : 0;
+    return { imdb, tmdb, trakt };
+  }
+  /* Item do Trakt (watchlist/historico/playback/lista)
+     no formato de titulo do app. Sem poster do Trakt:
+     capa pelo IMDb no metahub, igual ao catalogo. */
+  function traktItem(raw, kindHint) {
+    if (!raw || typeof raw !== 'object') return null;
+    let kind = kindHint || '';
+    let media = null;
+    if (raw.movie) { kind = 'movie'; media = raw.movie; }
+    else if (raw.show) { kind = 'series'; media = raw.show; }
+    else if (raw.type === 'movie' || raw.type === 'show') {
+      kind = raw.type === 'show' ? 'series' : 'movie';
+      media = raw;
+    } else if (raw.title && raw.ids) {
+      media = raw;
+      kind = kind === 'series' ? 'series' : 'movie';
+    }
+    if (!media || !media.title) return null;
+    const ids = traktIds(media.ids);
+    if (!ids.imdb && !ids.tmdb) return null;
+    const ep = raw.episode && typeof raw.episode === 'object'
+      ? raw.episode : null;
+    const progress = num(raw.progress);
+    return {
+      id: ids.imdb || ('tmdb:' + ids.tmdb),
+      type: kind === 'series' ? 'series' : 'movie',
+      title: cleanShareText(media.title, 180),
+      origTitle: cleanShareText(media.title, 180),
+      year: num(media.year) > 0
+        ? String(Math.round(num(media.year))) : '',
+      poster: ids.imdb
+        ? 'https://images.metahub.space/poster/medium/'
+          + ids.imdb + '/img' : '',
+      backdrop: '',
+      syn: cleanShareText(media.overview || '', 600),
+      genres: epgGenres(media.genres),
+      rating: Math.max(0, Math.min(10, num(media.rating))),
+      ageRating: cleanShareText(media.certification || '', 24),
+      imdbId: ids.imdb, tmdbId: ids.tmdb,
+      traktId: ids.trakt,
+      season: ep ? Math.round(num(ep.season)) : 0,
+      episode: ep ? Math.round(num(ep.number)) : 0,
+      progressPct: progress > 0
+        ? Math.max(0, Math.min(100, progress)) : 0,
+      at: Date.parse(raw.watched_at || raw.listed_at
+        || raw.paused_at || '') || 0,
+      runtimeMin: Math.max(0, Math.round(num(media.runtime))),
+    };
+  }
+  function traktDedupe(items) {
+    const byKey = new Map();
+    (Array.isArray(items) ? items : []).forEach(raw => {
+      const it = raw && raw.id && raw.title && raw.type
+        ? raw : traktItem(raw);
+      if (!it) return;
+      const key = it.type + '|' + (it.imdbId || it.id)
+        + (it.season || it.episode
+          ? '|' + it.season + ':' + it.episode : '');
+      const prev = byKey.get(key);
+      if (!prev || num(it.at) >= num(prev.at)) byKey.set(key, it);
+    });
+    return [...byKey.values()]
+      .sort((a, b) => num(b.at) - num(a.at));
+  }
+  /* Cache local limpo: so titulos normalizados e listas,
+     nenhum campo de credencial atravessa, infantil
+     filtra na leitura e tetos por secao. */
+  /* Item ja normalizado relido do cache: so campos
+     conhecidos atravessam (token/cookie/URL de fonte
+     injetados no cache morrem aqui). */
+  function traktCachedItem(x) {
+    if (!x || typeof x !== 'object') return null;
+    const fromApi = traktItem(x, x.type === 'series'
+      ? 'series' : 'movie');
+    if (fromApi) return fromApi;
+    const ids = traktMediaIds(x);
+    if (!ids || !x.title) return null;
+    const imdb = ids.imdb || '';
+    return {
+      id: imdb || ('tmdb:' + ids.tmdb),
+      type: x.type === 'series' ? 'series' : 'movie',
+      title: cleanShareText(x.title, 180),
+      origTitle: cleanShareText(x.origTitle || x.title, 180),
+      year: /^(19|20)\d\d$/.test(String(x.year || ''))
+        ? String(x.year) : '',
+      poster: imdb
+        ? 'https://images.metahub.space/poster/medium/'
+          + imdb + '/img' : '',
+      backdrop: '',
+      syn: cleanShareText(x.syn || '', 600),
+      genres: epgGenres(x.genres),
+      rating: Math.max(0, Math.min(10, num(x.rating))),
+      ageRating: cleanShareText(x.ageRating || '', 24),
+      imdbId: imdb, tmdbId: ids.tmdb || 0,
+      traktId: Math.max(0, Math.round(num(x.traktId))),
+      season: Math.max(0, Math.round(num(x.season))),
+      episode: Math.max(0, Math.round(num(x.episode))),
+      progressPct: Math.max(0, Math.min(100,
+        num(x.progressPct))),
+      at: num(x.at),
+      runtimeMin: Math.max(0, Math.round(num(x.runtimeMin))),
+    };
+  }
+  function traktCacheClean(raw, profile) {
+    const r = raw && typeof raw === 'object' ? raw : {};
+    const section = list => traktDedupe(
+      (Array.isArray(list) ? list : []).map(traktCachedItem)
+        .filter(Boolean))
+      .filter(it => it && it.id && it.title)
+      .filter(it => !profile || !profile.kids
+        || kidsAllowed(it, kidsMaxAge(profile)))
+      .slice(0, 100);
+    const lists = (Array.isArray(r.lists) ? r.lists : [])
+      .filter(l => l && /^[A-Za-z0-9_-]{1,80}$/
+        .test(String(l.id || '')))
+      .slice(0, 12)
+      .map(l => ({ id: String(l.id),
+        name: cleanShareText(l.name || 'Lista', 80),
+        items: section(l.items) }));
+    return { at: num(r.at),
+      watchlist: section(r.watchlist),
+      continue: section(r.continue),
+      history: section(r.history),
+      lists };
+  }
+  function traktMediaIds(item) {
+    if (!item || typeof item !== 'object') return null;
+    const imdb = /^tt\d{5,10}$/.test(String(
+      item.imdbId || (String(item.id || '').startsWith('tt')
+        ? item.id : '')))
+      ? String(item.imdbId || item.id) : '';
+    const tmdbFromId = String(item.id || '')
+      .startsWith('tmdb:') ? num(String(item.id).slice(5)) : 0;
+    const tmdb = num(item.tmdbId) > 0
+      ? Math.round(num(item.tmdbId))
+      : tmdbFromId > 0 ? Math.round(tmdbFromId) : 0;
+    if (!imdb && !tmdb) return null;
+    const ids = {};
+    if (imdb) ids.imdb = imdb;
+    if (tmdb) ids.tmdb = tmdb;
+    return ids;
+  }
+  /* Progresso/assistido pro Trakt: so ids da obra,
+     temporada/episodio e percentual. Nunca URL de
+     fonte, cookie ou token no corpo. */
+  function traktScrobblePayload(item, season, episode, pct) {
+    const ids = traktMediaIds(item);
+    const progress = Math.max(0, Math.min(100, num(pct)));
+    if (!ids || !(progress > 0)) return null;
+    const rounded = Math.round(progress * 100) / 100;
+    if (item.type === 'series') {
+      const s = Math.round(num(season));
+      const e = Math.round(num(episode));
+      if (s < 1 || e < 1) return null;
+      return { show: { ids },
+        episode: { season: s, number: e },
+        progress: rounded };
+    }
+    return { movie: { ids }, progress: rounded };
+  }
+  function traktErrorMessage(status) {
+    if (status === 401 || status === 403)
+      return 'O Trakt recusou a conexão: o token pode ter '
+        + 'expirado. Cole um token novo em Ajustes > '
+        + 'Addons e fontes.';
+    if (status === 404)
+      return 'O Trakt não achou esse conteúdo agora.';
+    if (status === 429)
+      return 'O Trakt pediu pra esperar um pouco. Tente '
+        + 'de novo em alguns minutos.';
+    if (status === 'network' || !status)
+      return 'Sem conexão com o Trakt agora.';
+    return 'O Trakt respondeu com erro agora. Tente de '
+      + 'novo daqui a pouco.';
+  }
+  function traktFallbackNotice(hasCache) {
+    return hasCache
+      ? 'Sem conexão com o Trakt agora: mostrando o que já '
+        + 'estava salvo neste perfil neste PC. Sua '
+        + 'biblioteca local continua normal.'
+      : 'Sem conexão com o Trakt agora e ainda não há nada '
+        + 'salvo dele neste perfil. Sua biblioteca local '
+        + 'continua normal.';
   }
 
   /* ---------- consolidação PC: avatar, Linux, pré-cache --
@@ -2438,10 +2901,183 @@
       capBytes: cap };
   }
 
+  /* ---------- Cast pra TV + conta/privacidade ----------
+     Mesmo comando castVideo do Android, dentro de
+     sessions[perfil].command do documento music_now (sem
+     campo novo): payload allowlist so com identidade do
+     titulo, temporada, episodio, posicao e playing --
+     nunca URL/token/cabecalho; quem recebe resolve a
+     fonte dele. Ack da TV (lastCommandId) confirma em
+     ate 20s; timeout/falha cai pro Continuar assistindo
+     sincronizado. Musica transfere a sessao existente;
+     TV ao vivo nao transmite (sem canal no payload).
+     Alvo so TV/projetor (platform tv/androidtv) online na
+     presenca do MESMO perfil; outro perfil/conta e
+     convidado nunca entram. Infantil: conteudo fora da
+     restricao nao sai daqui nem entra aqui. */
+  const CAST_TV_PLATFORMS = ['tv', 'androidtv'];
+  function castTargets(devices, opts) {
+    const o = opts || {};
+    const nowMs = num(o.nowMs) || Date.now();
+    const onlineMs = num(o.onlineMs) || 35000;
+    return (Array.isArray(devices) ? devices : [])
+      .filter(d => d && d.deviceId
+        && String(d.deviceId) !== String(o.myDeviceId || '')
+        && String(d.profileId || '') === String(o.profileId || '')
+        && CAST_TV_PLATFORMS.includes(
+          String(d.platform || '').toLowerCase())
+        && num(d.lastSeen) > 0
+        && nowMs - num(d.lastSeen) <= onlineMs
+        /* Relogio da TV adiantado nao vira presenca eterna:
+           futuro alem da janela online nao conta. */
+        && num(d.lastSeen) - nowMs <= onlineMs)
+      .map(d => ({ deviceId: String(d.deviceId),
+        deviceName: sanitizeText(d.deviceName || 'TV', 60)
+          || 'TV',
+        platform: String(d.platform).toLowerCase(),
+        lastSeen: num(d.lastSeen),
+        isPlaying: !!d.isPlaying }))
+      .sort((a, b) => b.lastSeen - a.lastSeen)
+      .filter((d, i, list) => list.findIndex(
+        x => x.deviceId === d.deviceId) === i);
+  }
+  function castDecision(opts) {
+    const o = opts || {};
+    const targets = Array.isArray(o.targets) ? o.targets : [];
+    const kind = String(o.mediaKind || '');
+    if (o.guest || !o.enabled)
+      return { ok: false, action: 'none', reason: 'no-account',
+        message: o.guest
+          ? 'Como convidado, a reprodução fica só neste PC. '
+            + 'Entre na sua conta pra transmitir pra TV.'
+          : 'Entre na sua conta e ligue a sincronização pra '
+            + 'transmitir pra TV. Neste PC toca só aqui.' };
+    if (o.profile && o.profile.kids && o.contentAllowed !== true)
+      return { ok: false, action: 'none', reason: 'kids',
+        message: 'Este título não entra no perfil infantil, '
+          + 'então também não vai pra TV.' };
+    if (kind !== 'music' && kind !== 'cine')
+      return { ok: false, action: 'none', reason: 'live-tv',
+        message: 'Canal ao vivo ainda não transmite pra TV '
+          + 'pelo Lil Hub. Abra o mesmo canal na TV, no '
+          + 'mesmo perfil.' };
+    if (!targets.length)
+      return { ok: false, action: 'none', reason: 'no-tv',
+        message: 'Nenhuma TV ou projetor online neste perfil '
+          + 'agora. Abra o Lil Hub na TV com o mesmo perfil '
+          + 'e tente de novo.' };
+    if (kind === 'music')
+      return { ok: true, action: 'transfer-music',
+        reason: 'music', message: '' };
+    if (kind === 'cine')
+      return { ok: true, action: 'cast-video',
+        reason: 'cast-video',
+        message: 'O vídeo continua na TV do mesmo minuto. '
+          + 'Este PC fica livre.' };
+    return { ok: false, action: 'none', reason: 'live-tv',
+      message: 'Canal ao vivo ainda não transmite pra TV '
+        + 'pelo Lil Hub. Abra o mesmo canal na TV, no '
+        + 'mesmo perfil.' };
+  }
+  const CAST_TIMEOUT_MS = 20000;
+  /* Conteudo que pode ir pra TV sem URL assinada/token no
+     payload (igual Android): so identidade do titulo. */
+  function castKindOk(kind) {
+    return kind === 'movie' || kind === 'series'
+      || kind === 'archive';
+  }
+  /* Payload limpo: nenhum campo de URL/token/cabecalho
+     atravessa, mesmo se quem monta errar. */
+  const CAST_SIGNED_RE = /[?&](token|sig|signature|expires|expiry|key-pair-id|policy|auth|credential|x-amz-[^=&]*|x-goog-[^=&]*)=/i;
+  /* Poster/backdrop do Cast: so http(s) publico. URL
+     assinada perde query/fragmento e credencial embutida;
+     data/blob/file (foto local) nao atravessa. */
+  function castSafeImage(raw) {
+    const s = String(raw || '').trim();
+    if (!s || /^(data|blob|file):/i.test(s)) return '';
+    try {
+      const u = new URL(s);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:')
+        return '';
+      if (u.username || u.password
+          || CAST_SIGNED_RE.test(u.search)) {
+        u.username = ''; u.password = '';
+        u.search = ''; u.hash = '';
+      }
+      return u.href.slice(0, 600);
+    } catch (e) {
+      return CAST_SIGNED_RE.test(s) ? '' : s.slice(0, 600);
+    }
+  }
+  function castPayloadClean(payload) {
+    if (!payload || typeof payload !== 'object'
+        || Array.isArray(payload)) return false;
+    const banned = ['url', 'stream', 'token', 'headers',
+      'authorization', 'cookie', 'password', 'dek'];
+    const dirty = (obj, depth) => {
+      if (!obj || typeof obj !== 'object' || depth > 4)
+        return !!obj && typeof obj === 'object';
+      return Object.keys(obj).some(k =>
+        banned.some(b => k.toLowerCase().includes(b))
+        || (typeof obj[k] === 'string'
+          && (CAST_SIGNED_RE.test(obj[k])
+            || /^https?:\/\/[^/@\s]+@/i.test(obj[k])))
+        || dirty(obj[k], depth + 1));
+    };
+    if (dirty(payload, 0)) return false;
+    const item = payload.item;
+    if (!item || typeof item !== 'object'
+        || Array.isArray(item)) return false;
+    return castKindOk(String(item.kind2 || ''))
+      && !!String(item.id || '');
+  }
+  /* Confirmacao: ack do alvo confirma; silencio vira
+     timeout honesto (recusa nao tem campo no schema). */
+  function castState(commandId, ackedId, sentAt, nowMs,
+      timeoutMs) {
+    if (commandId && commandId === ackedId)
+      return 'confirmed';
+    if (nowMs - sentAt >= Math.max(1000, timeoutMs || 0))
+      return 'timeout';
+    return 'waiting';
+  }
+  /* Aviso curto de privacidade (Ajustes/Conta): o que fica
+     neste PC, o que sincroniza e o limite honesto da
+     escrita cifrada desligada. Sem e-mail/UID/token. */
+  function privacyNoticeLines() {
+    return [
+      'Neste PC: downloads, pré-cache, PIN infantil, tema '
+        + 'e legendas ficam só aqui, separados por conta e '
+        + 'perfil. Convidado não sincroniza.',
+      'Na nuvem da sua conta: perfis, curtidas, playlists, '
+        + 'continuar assistindo, fila e a música entre '
+        + 'aparelhos sincronizam entre PC, celular e '
+        + 'projetor.',
+      'Limite atual: a escrita cifrada E2E v3 ainda está '
+        + 'desligada nesta versão. Não trate a nuvem como '
+        + 'cifrada de ponta a ponta até ela ser ligada e '
+        + 'confirmada nos seus aparelhos.',
+    ];
+  }
+  const deletionConfirmationOk = text =>
+    String(text || '').trim().toUpperCase() === 'EXCLUIR';
+  function deletionReauthKind(provider) {
+    const p = String(provider || '').toLowerCase();
+    if (p === 'password') return 'password';
+    if (p.includes('google')) return 'google-recent';
+    return 'recent-login';
+  }
+
+
   const api = { sanitizeText, diagText, watchNext,
     profileInitials, linuxDesktopEntry, linuxInstallCommand,
     PRECACHE_CAP_BYTES, PRECACHE_FILE_MAX_BYTES,
     precachePlan, precacheEvict,
+    CAST_TV_PLATFORMS, CAST_TIMEOUT_MS, castTargets,
+    castDecision, castKindOk, castPayloadClean, castSafeImage,
+    castState,
+    privacyNoticeLines, deletionConfirmationOk,
+    deletionReauthKind,
     sourceQuality, spanishOnlySource, movieSourceRows,
     sourceLang, cleanAddonBase, cleanStreamHeaders,
     parseExtinf, commonsSources,
@@ -2478,7 +3114,14 @@
     cleanImportTrack, dedupeImportTracks, parseSpotifyEmbed,
     parseYoutubeFeed, parseManualTracks, matchImportTrack,
     cleanImportedSong, buildImportedPlaylist,
-    cleanImportedPlaylists, mergeImportedPlaylist };
+    cleanImportedPlaylists, mergeImportedPlaylist,
+    parseYoutubePlaylistInput, youtubePlaylistIdOk,
+    youtubeImportFailure, importPreviewPlan,
+    TRAKT_API_BASE, cleanTraktConfig, traktReady,
+    maskSecret, traktRequestPlan, traktItem, traktDedupe,
+    traktCachedItem, traktCacheClean, traktMediaIds,
+    traktScrobblePayload, traktErrorMessage,
+    traktFallbackNotice };
   if (typeof module !== 'undefined' && module.exports)
     module.exports = api;
   root.LilFeatures = api;

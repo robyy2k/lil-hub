@@ -1019,6 +1019,23 @@ function createKeyStore(opts) {
     return status(uid);
   }
 
+  /* Exclusao de conta: DEK e embrulhos locais desta conta
+     somem deste PC (memoria + arquivos do cofre). Outra
+     conta nao e tocada; WRITE_V3 nao muda. */
+  function forget(uid) {
+    if (!uid) return false;
+    pendingApproval = null;
+    if (memoryUid === uid) {
+      if (memoryDek) memoryDek.fill(0);
+      memoryDek = null;
+      memoryUid = '';
+    }
+    if (activeUid === uid) activeUid = '';
+    removeFile(dekFile(uid));
+    removeFile(wrapFile(uid));
+    return true;
+  }
+
   /* ----- aprovacao: lado que pede ----- */
   function createApprovalRequest(uid) {
     if (!uid) throw e2eError('e2e-key-missing');
@@ -1138,6 +1155,7 @@ function createKeyStore(opts) {
 
   return { status, create, reset, unlockWithPassword,
     unlockWithRecovery, setPassword, rotateRecovery, lock,
+    forget,
     setActiveUid, dekFor: loadDek, createApprovalRequest,
     cancelApproval, completeApproval, approveRequest,
     exportKeysDoc, importKeysDoc, markKeysSynced };

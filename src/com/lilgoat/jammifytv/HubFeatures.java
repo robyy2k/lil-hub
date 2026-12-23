@@ -156,6 +156,12 @@ class HubFeatures {
         // Conta agora e so Firebase: servidor proprio e pareamento
         // local sairam da interface e nao sobem mais em segundo plano.
         reconcileIdentityOnInit();
+        // Exclusao parcial de antes do reinicio: sync continua
+        // travado (upload ressuscitaria a parte apagada) ate
+        // terminar de apagar em Ajustes > Conta.
+        if (a.prefs.getBoolean("acct_delete_partial", false)
+                && firebaseLogged())
+            deletingAccount = true;
         reconcileDownloads();
         applyEqualizer();
         snapshotLists();
@@ -448,6 +454,8 @@ class HubFeatures {
                 transitionToOwner("uid:" + uid, false);
         } catch (Exception ignored) {}
     }
+    volatile boolean bgMusicOnly = false;
+    void setBgMusicOnly(boolean on) { bgMusicOnly = on; }
     void tick() {
         try { musicSyncTick(); } catch (Exception ignored) {}
         try { sleepTick(); } catch (Exception ignored) {}
@@ -462,7 +470,8 @@ class HubFeatures {
         // Sync grande espera a tela voltar se a musica esta
         // tocando em segundo plano no celular (music_now, o
         // tempo real, continua a cada 2,5s).
-        boolean bgMusic = a.PHONE && !a.activityResumed
+        boolean bgMusic = (a.PHONE || Edition.SECURE_ONLY)
+            && !a.activityResumed
             && "music".equals(a.nowKind) && a.musicWantPlay;
         if (firebaseLogged() && a.prefs.getBoolean("fb_sync_auto", true)
                 && now - lastAutoSyncAt > 2 * 60 * 1000) {
@@ -477,7 +486,9 @@ class HubFeatures {
                 firebaseSyncNow(false);
             }
         }
-        if (now - lastReminderCheck > 30000) {
+        // Segundo plano so com musica: lembrete/grade nao sao
+        // essenciais pro audio; Connect e sleep continuam.
+        if (!bgMusicOnly && now - lastReminderCheck > 30000) {
             lastReminderCheck = now;
             try { reminderTick(); } catch (Exception ignored) {}
         }
@@ -570,6 +581,11 @@ class HubFeatures {
     boolean msPushAgain = false, msPushAgainPresence = false;
     ConnectCore.Command msPushAgainCommand;
     long msPushGen = -1, msPollGen = -1;
+    // Backoff de rede do music_now/Connect: falha nao vira
+    // rajada de poll/push nem mata servico/tela; sucesso zera.
+    int msPollFail = 0, msPushFail = 0;
+    long msNextPollAt = 0;
+    boolean msAdoptGenOk = true;
     // Comando remoto: dedupe local + ack publicado na sessao.
     final java.util.Set<String> msSeenCommandIds =
         new java.util.LinkedHashSet<String>();
@@ -632,6 +648,7 @@ class HubFeatures {
         return a.prefs.getString("taste_profile", "");
     }
     boolean connectOn() {
+        if (deletingAccount) return false;
         String p = connectProfileId();
         return musicLiveOn() && !p.isEmpty()
             && !Taste.GUEST_ID.equals(p);
@@ -747,7 +764,14 @@ class HubFeatures {
         StringBuilder sb = new StringBuilder();
         sb.append(a.qIndex).append('|').append(a.shuffle)
             .append('|').append(a.repeat);
-        for (MainActivity.Song x : a.queue) sb.append('|').append(x.id);
+        // Titulo/artista/capa entram: metadado enriquecido
+        // depois republica a fila, e a TV redesenha capa e
+        // titulo "a seguir" sem esperar trocar de faixa.
+        for (MainActivity.Song x : a.queue)
+            sb.append('|').append(x.id).append('~')
+                .append(nz(x.title)).append('~')
+                .append(nz(x.artist)).append('~')
+                .append(nz(x.image));
         return sb.toString();
     }
     ConnectCore.QueueEntry musicQueueEntry() {
@@ -1025,6 +1049,7 @@ class HubFeatures {
             } catch (Exception ignored) {}
             if (msPushSeq == pushSeq) msPublishing = false;
             if (!stillCurrent(gen, uid)) return;
+            if (ok) msPushFail = 0;
             if (!ok && command != null
                     && !command.commandId.equals(msCommandRetried)) {
                 msCommandRetried = command.commandId;
@@ -1032,7 +1057,8 @@ class HubFeatures {
                 a.ui.postDelayed(new Runnable() {
                     public void run() {
                         connectPush(null, null, false, retry);
-                    }}, 1200);
+                    }}, AndroidBlocksCore.backoffMs(
+                        msPushFail++, 1200, 20000));
             }
             if (!ok && session != null
                     && !msHandoffTargetId.isEmpty()
@@ -1050,7 +1076,11 @@ class HubFeatures {
             if (ok && queueSig != null)
                 msPublishedQueueSig = queueSig;
             if (!ok && session != null)
-                msLastPublishAt = System.currentTimeMillis() - 5000;
+                // Republicar com backoff, sem rajada: o
+                // heartbeat de 8s tenta de novo ja espacado.
+                msLastPublishAt = System.currentTimeMillis()
+                    - 8000 + AndroidBlocksCore.backoffMs(
+                        msPushFail++, 1000, 15000);
             if (msPushAgain) {
                 msPushAgain = false;
                 final ConnectCore.Session s2 = msPushAgainSession;
@@ -1354,7 +1384,14 @@ class HubFeatures {
                 }
             } catch (Exception ignored) {}
             if (msPollGen == gen) msPolling = false;
-            if (!ok || !stillCurrent(gen, uid)) return;
+            if (!stillCurrent(gen, uid)) return;
+            if (!ok) {
+                msNextPollAt = System.currentTimeMillis()
+                    + AndroidBlocksCore.backoffMs(msPollFail++,
+                        2500, 30000);
+                return;
+            }
+            msPollFail = 0; msNextPollAt = 0;
             msPolledOnce = true;
             a.ui.post(new Runnable() { public void run() {
                 if (!stillCurrent(gen, uid)) return;
@@ -1470,7 +1507,11 @@ class HubFeatures {
             || !msHandoffTargetId.isEmpty()
             || (msLeader.equals(musicDeviceId())
                 && "music".equals(a.nowKind) && a.musicWantPlay);
-        if (now - msLastPollAt >= (fastPoll ? 1200 : 2500))
+        // Backoff de falha vale tambem no poll rapido: sem
+        // isto, lider tocando batia no servidor a cada 1,2s
+        // mesmo com a rede caindo sem parar.
+        if (now - msLastPollAt >= (fastPoll ? 1200 : 2500)
+                && now >= msNextPollAt)
             musicPoll();
         // Presenca: mesmo ocioso, pra ser alvo de transferencia.
         // Celular em segundo plano sem musica nao anuncia: o
@@ -1615,6 +1656,9 @@ class HubFeatures {
                 return;
             }
             long age = now - s.updatedAt;
+            // Cast pra esta TV: alvo nao precisa ser o ativo da
+            // musica; aplica uma vez e confirma (ack).
+            if (maybeApplyCastCommand(s, now)) return;
             // Comando remoto enderecado a mim: aplico uma vez
             // e publico o confirmado; o snapshot velho nao
             // continua daqui pra nao reverter o que apliquei.
@@ -1653,6 +1697,11 @@ class HubFeatures {
             boolean genNew = ConsolidacaoCore.generationNewer(
                 s.sessionUpdatedAt, s.seq, s.updatedAt,
                 msSeenSessionAt, msSeenSeq, msSeenUpdatedAt);
+            // Snapshot de geracao mais velha que a ja vista nao
+            // redesenha a fila por cima da nova (connectAdopt).
+            msAdoptGenOk = ConsolidacaoCore.compareGeneration(
+                s.sessionUpdatedAt, s.seq, s.updatedAt,
+                msSeenSessionAt, msSeenSeq, msSeenUpdatedAt) >= 0;
             boolean ownerIsMe = s.activeDeviceId.equals(me);
             MainActivity.Song curBefore = a.currentSong();
             boolean songChanged = curBefore != null
@@ -1818,13 +1867,23 @@ class HubFeatures {
                 a.refreshPlayerBar();
             }
         } else {
+            // Fila mudou no PC/celular com a mesma faixa: adota
+            // e redesenha lista + capa/titulo "a seguir" na
+            // hora, sem pular faixa nem reabrir o player.
+            // Geracao velha nao redesenha por cima da nova.
+            int queueUi = entry == null
+                ? AndroidBlocksCore.QUEUE_UI_NONE
+                : AndroidBlocksCore.queueUiDecision(
+                    musicUpcomingSig(), remoteQueueSig(entry),
+                    msAdoptGenOk, true);
             if (entry != null && !holdOptimisticQueue(entry)
-                    && !musicUpcomingSig().equals(
-                    remoteQueueSig(entry))) {
+                    && queueUi
+                        == AndroidBlocksCore.QUEUE_UI_REBIND) {
                 adoptRemoteQueue(entry, song);
                 applyingRemote = true;
                 try { a.saveQueueState(); }
                 finally { applyingRemote = false; }
+                a.refreshQueueViewsRemote();
             }
             long pos = 0;
             boolean idle = true, ready = false;
@@ -1858,6 +1917,7 @@ class HubFeatures {
             }
             a.refreshPlayerBar();
         }
+        if (!same) a.refreshQueueViewsRemote();
         msPrevSongId = song.id; msPrevWant = playHere;
         msPrevPos = target; msPrevPosAt = now;
         msPrevQueueSig = musicQueueSig();
@@ -1868,8 +1928,13 @@ class HubFeatures {
     String musicUpcomingSig() {
         StringBuilder sb = new StringBuilder();
         sb.append(a.shuffle).append('|').append(a.repeat);
-        for (int i = Math.max(0, a.qIndex); i < a.queue.size(); i++)
-            sb.append('|').append(a.queue.get(i).id);
+        for (int i = Math.max(0, a.qIndex); i < a.queue.size(); i++) {
+            MainActivity.Song x = a.queue.get(i);
+            sb.append('|').append(x.id).append('~')
+                .append(nz(x.title)).append('~')
+                .append(nz(x.artist)).append('~')
+                .append(nz(x.image));
+        }
         return sb.toString();
     }
     String remoteQueueSig(ConnectCore.QueueEntry entry) {
@@ -1880,8 +1945,15 @@ class HubFeatures {
             for (int i = from; i < entry.songs.size(); i++) {
                 java.util.Map<String, Object> o =
                     ConnectCore.asMap(entry.songs.get(i));
-                sb.append('|').append(o == null ? ""
-                    : ConnectCore.asStr(o.get("id")));
+                if (o == null) { sb.append('|'); continue; }
+                sb.append('|')
+                    .append(ConnectCore.asStr(o.get("id")))
+                    .append('~')
+                    .append(ConnectCore.asStr(o.get("title")))
+                    .append('~')
+                    .append(ConnectCore.asStr(o.get("artist")))
+                    .append('~')
+                    .append(ConnectCore.asStr(o.get("image")));
             }
             return sb.toString();
         } catch (Exception e) { return ""; }
@@ -1980,6 +2052,314 @@ class HubFeatures {
                 r.run();
         }
     }
+    // ---------- Cast / Transmitir pra TV ----------
+    // Celular manda titulo+posicao pra TV/projetor do MESMO
+    // perfil pela presenca Connect v2 (comando castVideo no
+    // documento music_now, sem campo novo). Nenhuma URL
+    // assinada/token atravessa: a TV resolve a fonte dela,
+    // com os addons/perfil dela. Confirmacao e o ack da TV;
+    // silencio vira timeout honesto em portugues.
+    String castCommandId = "", castTargetName = "";
+    String castProfile = "";
+    long castSentAt = 0;
+    MainActivity.Item castPendingItem;
+    int castPendingSeason = 1, castPendingEpisode = 1;
+    long castPendingPos = 0;
+    boolean castPendingPlaying = true;
+
+    void castShowDevices(MainActivity.Item item, int season,
+            int episode, long posMs, boolean playing) {
+        castPendingItem = item;
+        castPendingSeason = Math.max(1, season);
+        castPendingEpisode = Math.max(1, episode);
+        castPendingPos = Math.max(0, posMs);
+        castPendingPlaying = playing;
+        if (!musicLiveOn()
+                || Taste.GUEST_ID.equals(connectProfileId())) {
+            List<ConnectRow> rows = new ArrayList<ConnectRow>();
+            rows.add(new ConnectRow("check", "Entendi", "", null));
+            connectShowDialog("Transmitir para a TV",
+                guestActive()
+                    ? "Como convidado, o vídeo fica só neste "
+                        + "aparelho. Entre na conta pra "
+                        + "transmitir pra TV."
+                    : "Entre na conta e ligue a música "
+                        + "sincronizada nos Ajustes pra "
+                        + "transmitir pra TV no mesmo perfil.",
+                rows);
+            return;
+        }
+        if (msRemoteUnreadable
+                || (msRemoteV3 && !E2eCore.WRITE_V3_ENABLED)) {
+            a.toast("A nuvem protegida está bloqueando o envio "
+                + "agora. Confira em Ajustes, Conta.");
+            return;
+        }
+        if (!msPolledOnce
+                || System.currentTimeMillis() - msSnapshotAt > 6000) {
+            msAfterPoll = new Runnable() { public void run() {
+                castShowDevicesNow();
+            }};
+            msAfterPollProfile = connectProfileId();
+            msAfterPollDeadline = System.currentTimeMillis() + 1500;
+            musicPoll();
+            return;
+        }
+        castShowDevicesNow();
+    }
+    void castShowDevicesNow() {
+        long now = System.currentTimeMillis();
+        String profile = connectProfileId();
+        List<ConnectRow> rows = new ArrayList<ConnectRow>();
+        for (final ConnectCore.Device d
+                : connectOnlineDevices(now)) {
+            if (!AndroidBlocksCore.castTargetOk(d.platform,
+                    d.deviceId, musicDeviceId(), d.profileId,
+                    profile, d.lastSeen, now))
+                continue;
+            rows.add(new ConnectRow(
+                connectDeviceIcon(d.platform), d.deviceName,
+                "Online neste perfil",
+                new Runnable() { public void run() {
+                    castSend(d);
+                }}, 3));
+        }
+        if (rows.isEmpty()) {
+            rows.add(new ConnectRow("check", "Entendi", "", null));
+            connectShowDialog("Transmitir para a TV",
+                "Nenhuma TV ou projetor online neste perfil "
+                    + "agora. Abra o Lil Hub na TV, na mesma "
+                    + "conta e no mesmo perfil, e tente de novo.",
+                rows);
+            return;
+        }
+        connectShowDialog("Transmitir para a TV",
+            "O vídeo continua na TV do mesmo minuto. "
+                + "Este celular fica livre.", rows);
+    }
+    void castSend(ConnectCore.Device target) {
+        try {
+            if (!connectOn() || target == null
+                    || castPendingItem == null) return;
+            if (!connectProfileId().equals(target.profileId)) {
+                a.toast("A TV está em outro perfil. Troque o "
+                    + "perfil na TV e tente de novo.");
+                return;
+            }
+            if (a.kidsActive()
+                    && !a.kidsAllowed(castPendingItem)) {
+                a.toast("Este título não está disponível no "
+                    + "perfil infantil.");
+                return;
+            }
+            MainActivity.Item it = castPendingItem;
+            // Posicao/temporada de agora, nao da abertura do
+            // dialogo (o video seguiu tocando atras dele).
+            if (a.cineItem != null
+                    && nz(it.id).equals(nz(a.cineItem.id))) {
+                castPendingSeason = Math.max(1, a.cineSeason);
+                castPendingEpisode = Math.max(1, a.cineEpisode);
+                castPendingPos = Math.max(0,
+                    a.cineEffectivePos());
+                castPendingPlaying = a.player != null
+                    && a.player.getPlayWhenReady();
+            }
+            java.util.Map<String, Object> item =
+                new java.util.LinkedHashMap<String, Object>();
+            item.put("id", nz(it.id));
+            item.put("kind2", nz(it.kind2));
+            item.put("title", nz(it.title));
+            item.put("origTitle", nz(it.origTitle));
+            // Capa assinada nao atravessa: sem capa a TV
+            // resolve pelo titulo do mesmo jeito.
+            item.put("image", AndroidBlocksCore.signedUrlLike(
+                nz(it.image)) ? "" : nz(it.image));
+            item.put("backdrop", AndroidBlocksCore
+                .signedUrlLike(nz(it.backdrop))
+                ? "" : nz(it.backdrop));
+            item.put("extra", nz(it.extra));
+            item.put("extra2", nz(it.extra2));
+            item.put("ageRating", nz(it.ageRating));
+            item.put("imdbId", nz(it.imdbId));
+            item.put("sub", nz(it.sub));
+            java.util.Map<String, Object> payload =
+                new java.util.LinkedHashMap<String, Object>();
+            payload.put("item", item);
+            payload.put("season",
+                Long.valueOf(castPendingSeason));
+            payload.put("episode",
+                Long.valueOf(castPendingEpisode));
+            payload.put("posMs", Long.valueOf(castPendingPos));
+            payload.put("playing",
+                Boolean.valueOf(castPendingPlaying));
+            if (!AndroidBlocksCore.castPayloadClean(payload)) {
+                a.toast("Este título não pode ser transmitido "
+                    + "assim. Abra ele na TV.");
+                return;
+            }
+            ConnectCore.Command cmd = new ConnectCore.Command();
+            cmd.commandId = connectNewCommandId();
+            cmd.targetDeviceId = target.deviceId;
+            cmd.originDeviceId = musicDeviceId();
+            cmd.profileId = connectProfileId();
+            cmd.type = AndroidBlocksCore.CAST_TYPE;
+            cmd.payload = payload;
+            cmd.createdAt = System.currentTimeMillis();
+            cmd.expiresAt = cmd.createdAt
+                + ConnectCore.COMMAND_TTL_MS;
+            castCommandId = cmd.commandId;
+            castTargetName = target.deviceName;
+            castProfile = cmd.profileId;
+            castSentAt = cmd.createdAt;
+            connectPush(null, null, false, cmd);
+            a.toast("Transmitindo para " + target.deviceName
+                + "...");
+            final long gen = accountGeneration;
+            final String uid = currentUid();
+            a.ui.postDelayed(new Runnable() { public void run() {
+                castCheckAck(gen, uid);
+            }}, 2000);
+        } catch (Exception e) {
+            a.toast("Não consegui transmitir agora. "
+                + "Tente de novo.");
+        }
+    }
+    void castCheckAck(final long gen, final String uid) {
+        if (castCommandId.isEmpty()
+                || !stillCurrent(gen, uid)) return;
+        if (!castProfile.equals(connectProfileId())) {
+            castCommandId = "";
+            a.toast("Transmissão cancelada pela troca "
+                + "de perfil.");
+            return;
+        }
+        ConnectCore.Session s = connectSession();
+        int state = AndroidBlocksCore.castState(castCommandId,
+            s == null ? "" : s.lastCommandId, castSentAt,
+            System.currentTimeMillis(),
+            AndroidBlocksCore.CAST_TIMEOUT_MS);
+        if (state == AndroidBlocksCore.CAST_CONFIRMED) {
+            String name = castTargetName;
+            castCommandId = "";
+            a.toast("Transmitindo para " + name + ".");
+            try {
+                if (a.player != null) a.player.pause();
+            } catch (Exception ignored) {}
+            return;
+        }
+        if (state == AndroidBlocksCore.CAST_TIMEOUT) {
+            String name = castTargetName;
+            castCommandId = "";
+            a.toast("A TV " + name + " não confirmou a "
+                + "transmissão. Confira se ela está no mesmo "
+                + "perfil (perfil infantil pode bloquear o "
+                + "título) e tente de novo.");
+            return;
+        }
+        musicPoll();
+        a.ui.postDelayed(new Runnable() { public void run() {
+            castCheckAck(gen, uid);
+        }}, 2000);
+    }
+    // TV/projetor: aplica o Cast uma vez e confirma. Recusa
+    // infantil/invalida nao confirma de proposito: o celular
+    // mostra o timeout honesto em vez de "transmitindo".
+    boolean maybeApplyCastCommand(ConnectCore.Session s,
+            long now) {
+        try {
+            if (s == null || s.command == null) return false;
+            ConnectCore.Command cmd = ConnectCore.normalizeCommand(
+                s.command, connectProfileId(), s.activeDeviceId);
+            if (cmd == null
+                    || !AndroidBlocksCore.CAST_TYPE.equals(cmd.type))
+                return false;
+            String me = musicDeviceId();
+            if (!me.equals(cmd.targetDeviceId)
+                    || !connectProfileId().equals(cmd.profileId)
+                    || me.equals(cmd.originDeviceId))
+                return false;
+            if (cmd.commandId.equals(s.lastCommandId)
+                    || msSeenCommandIds.contains(cmd.commandId)) {
+                // Duplicado: confirma de novo, sem reabrir.
+                msAckedCommandId = cmd.commandId;
+                publishCastAck(s);
+                return true;
+            }
+            if (ConnectCore.commandExpired(cmd, now)) {
+                msSeenCommandIds.add(cmd.commandId);
+                return true;
+            }
+            msSeenCommandIds.add(cmd.commandId);
+            while (msSeenCommandIds.size() > 64) {
+                java.util.Iterator<String> it =
+                    msSeenCommandIds.iterator();
+                it.next(); it.remove();
+            }
+            java.util.Map<String, Object> payload =
+                ConnectCore.asMap(cmd.payload);
+            if (!AndroidBlocksCore.castPayloadClean(payload)) {
+                a.toast("Recebi um pedido de transmissão "
+                    + "inválido e ignorei.");
+                return true;
+            }
+            java.util.Map<String, Object> m =
+                ConnectCore.asMap(payload.get("item"));
+            MainActivity.Item it = new MainActivity.Item();
+            it.id = ConnectCore.asStr(m.get("id"));
+            it.kind2 = ConnectCore.asStr(m.get("kind2"));
+            it.title = ConnectCore.asStr(m.get("title"));
+            it.origTitle = ConnectCore.asStr(m.get("origTitle"));
+            it.image = ConnectCore.asStr(m.get("image"));
+            it.backdrop = ConnectCore.asStr(m.get("backdrop"));
+            it.extra = ConnectCore.asStr(m.get("extra"));
+            it.extra2 = ConnectCore.asStr(m.get("extra2"));
+            it.ageRating = ConnectCore.asStr(m.get("ageRating"));
+            it.imdbId = ConnectCore.asStr(m.get("imdbId"));
+            it.sub = ConnectCore.asStr(m.get("sub"));
+            if (a.kidsActive() && !a.kidsAllowed(it)) {
+                a.toast("Este título não está disponível no "
+                    + "perfil infantil desta TV.");
+                return true;
+            }
+            int season = (int) Math.max(1,
+                ConnectCore.asLong(payload.get("season"), 1));
+            int episode = (int) Math.max(1,
+                ConnectCore.asLong(payload.get("episode"), 1));
+            long pos = Math.max(0,
+                ConnectCore.asLong(payload.get("posMs"), 0));
+            boolean playing =
+                ConnectCore.asBool(payload.get("playing"));
+            a.toast("Recebendo transmissão do celular...");
+            a.cinePlay(it, season, episode, pos, false);
+            if (!playing) {
+                final String itemId = it.id;
+                a.ui.postDelayed(new Runnable() {
+                    public void run() {
+                        try {
+                            if (a.cineItem != null
+                                    && itemId.equals(a.cineItem.id)
+                                    && a.player != null)
+                                a.player.pause();
+                        } catch (Exception ignored) {}
+                    }}, 2500);
+            }
+            msAckedCommandId = cmd.commandId;
+            publishCastAck(s);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+    void publishCastAck(ConnectCore.Session s) {
+        if (s == null) return;
+        ConnectCore.Session ack = s.copy();
+        ack.command = null;
+        ack.lastCommandId = msAckedCommandId;
+        ack.commandAckAt = System.currentTimeMillis();
+        ack.updatedAt = ack.commandAckAt;
+        connectPush(ack, null, false);
+    }
+
     // ---------- dialogo de aparelhos (gate e seletor) ----------
     static class ConnectRow {
         String icon, title, sub;
@@ -3130,6 +3510,7 @@ class HubFeatures {
                     ? ConnectCore.asBool(payload.get("shuffle"))
                     : !a.shuffle;
                 a.saveQueueState();
+                a.refreshQueueViewsRemote();
             } else if ("repeat".equals(t)) {
                 a.repeat = payload.containsKey("repeat")
                     ? (int) Math.max(0, Math.min(2,
@@ -3137,6 +3518,7 @@ class HubFeatures {
                             payload.get("repeat"), 0)))
                     : (a.repeat + 1) % 3;
                 a.saveQueueState();
+                a.refreshQueueViewsRemote();
             } else if ("infinity".equals(t)) {
                 boolean enabled = payload.containsKey("enabled")
                     ? ConnectCore.asBool(payload.get("enabled"))
@@ -3165,8 +3547,13 @@ class HubFeatures {
                                     : "Você adicionou à fila");
                     }
                 }
-                applyQueueResult(ConnectCore.applyQueueCommand(
-                    queueAsGeneric(), a.qIndex, cmd));
+                // HY320 tocando e o celular mexeu na fila:
+                // lista, capa/titulo "a seguir" e vizinhas
+                // redesenham na hora, sem pular nem reabrir.
+                if (applyQueueResult(
+                        ConnectCore.applyQueueCommand(
+                            queueAsGeneric(), a.qIndex, cmd)))
+                    a.refreshQueueViewsRemote();
             } else if ("select".equals(t)
                     || "playSong".equals(t)) {
                 boolean applied = applyQueueResult(
@@ -3263,6 +3650,7 @@ class HubFeatures {
         // no Perfil A e celular no B sao independentes. A fila
         // salva sincroniza por perfil (queue_*_<profileId>).
         return k.equals("acct_owner")
+            || k.equals("acct_delete_partial")
             || k.equals("sync_device_id")
             || k.startsWith("sync_") || k.startsWith("fb_")
             || k.startsWith("guest_") || k.startsWith("jam_src_")
@@ -3274,6 +3662,10 @@ class HubFeatures {
             // aparelho e desta identidade, nunca sincronizam
             // nem entram em backup.
             || k.startsWith("kids_pin_") || k.startsWith("diag_")
+            // Cache da biblioteca Trakt: so neste aparelho
+            // (a config/token por perfil sincroniza; a lista
+            // de titulos se busca de novo no outro aparelho).
+            || ImportTraktCore.isTraktCacheKey(k)
             // Chave da conta e embrulhos (e2e_*): so neste
             // aparelho e nesta identidade, nunca sobem no
             // pacote nem entram em backup.
@@ -3377,6 +3769,13 @@ class HubFeatures {
                 && k.length() <= 90) return "i";
         if (k.startsWith("sub_offset_") && k.length() <= 90)
             return "l";
+        // Trakt opcional por perfil: client ID/token (segredo,
+        // regra acima), toggle e lista escolhida.
+        if (ImportTraktCore.isTraktSecretKey(k)) return "s";
+        if (k.startsWith("trakt_use_") && k.length() <= 90)
+            return "b";
+        if (k.startsWith("trakt_list_") && k.length() <= 90)
+            return "s";
         // Bloco 4 por perfil: tema e playlists importadas
         // (dono conferido no texto, Bloco4Core).
         if ((k.startsWith("bloco4_theme_")
@@ -3412,6 +3811,18 @@ class HubFeatures {
             "spotify_token", "spotify_refresh", "yt_token",
             "yt_refresh", "yt_client_secret", "sync_token"};
         for (String k : ks) ENCRYPTED_KEYS.add(k);
+    }
+    // Trakt opcional por perfil: client ID/token pessoais da
+    // pessoa seguem a mesma regra dos outros tokens (cifrados
+    // neste aparelho, sincronizam so na conta dela, fora de
+    // backup sem segredos). Nenhum segredo embutido.
+    static boolean isSecretKey(String k) {
+        return SECRET_KEYS.contains(k)
+            || ImportTraktCore.isTraktSecretKey(k);
+    }
+    static boolean isEncryptedKey(String k) {
+        return ENCRYPTED_KEYS.contains(k)
+            || ImportTraktCore.isTraktSecretKey(k);
     }
     String secretPref(String key) {
         String raw = "";
@@ -3583,9 +3994,9 @@ class HubFeatures {
                 String k = e.getKey();
                 if (deviceKey(k)) continue;
                 if (account && NEVER_ACCOUNT_KEYS.contains(k)) continue;
-                if (!includeSecrets && SECRET_KEYS.contains(k)) continue;
+                if (!includeSecrets && isSecretKey(k)) continue;
                 Object v = e.getValue();
-                if (ENCRYPTED_KEYS.contains(k) && v instanceof String) {
+                if (isEncryptedKey(k) && v instanceof String) {
                     String raw = (String) v;
                     if (raw.startsWith("enc1:")) {
                         String plain = fbDecrypt(raw.substring(5));
@@ -3809,7 +4220,7 @@ class HubFeatures {
             String k = it.next();
             report.add(UpdateCore.classifyBackupEntry(k,
                 applyAllowType(k), jsonToPure(data.opt(k)),
-                SECRET_KEYS.contains(k), secretsOk, deviceKey(k)));
+                isSecretKey(k), secretsOk, deviceKey(k)));
         }
         return report;
     }
@@ -3823,7 +4234,7 @@ class HubFeatures {
                 if (deviceKey(k) || data.has(k)) continue;
                 // Backup sem segredos nao apaga addons/tokens/links
                 // pessoais que ja estao neste aparelho.
-                if (SECRET_KEYS.contains(k)) continue;
+                if (isSecretKey(k)) continue;
                 if (applyAllowType(k) == null) continue;
                 ed.remove(k);
             }
@@ -3836,7 +4247,7 @@ class HubFeatures {
             // real de aplicadas/ignoradas, sem silencio.
             String reason = UpdateCore.classifyBackupEntry(k,
                 applyAllowType(k), jsonToPure(data.opt(k)),
-                SECRET_KEYS.contains(k), secretsOk, deviceKey(k));
+                isSecretKey(k), secretsOk, deviceKey(k));
             if (!"applied".equals(reason)) {
                 report.add(reason); continue;
             }
@@ -3868,7 +4279,7 @@ class HubFeatures {
             try {
                 if (t.equals("s")) {
                     String sv = (String) v;
-                    if (ENCRYPTED_KEYS.contains(k)) {
+                    if (isEncryptedKey(k)) {
                         // Cifra de outro aparelho nao abre aqui:
                         // nao sobrescreve o token bom local.
                         if (sv.startsWith("enc1:")) {
@@ -6743,11 +7154,16 @@ class HubFeatures {
     // Upload silencioso do estado deste aparelho (local vence nas
     // configuracoes/addons; listas pessoais fazem uniao).
     void firebaseSyncUpload() {
+        if (deletingAccount) return;
         if (firebaseLogged() && a.prefs.getBoolean("fb_sync_auto", true))
             firebaseSyncInternal(false, true, null, null);
     }
     void firebaseSyncInternal(final boolean announce, final boolean localWins,
             final Runnable onOk, final Runnable onFail) {
+        if (deletingAccount) {
+            if (onFail != null) a.ui.post(onFail);
+            return;
+        }
         if (!firebaseConfigured() || !firebaseLogged()) {
             if (announce) toast("Entre na sua conta para manter tudo igual nos aparelhos.");
             if (onFail != null) a.ui.post(onFail);
@@ -6855,6 +7271,7 @@ class HubFeatures {
             final String uid) {
             boolean success = false;
             try {
+                if (deletingAccount) return false;
                 if (!stillCurrent(gen, uid)) return false;
                 String token = firebaseIdToken();
                 if (token.isEmpty()) {
@@ -7221,6 +7638,320 @@ class HubFeatures {
             refreshSettings();
             return success;
     }
+    // ---------- exclusao real da conta ----------
+    // Ordem segura: reconfirma identidade, apaga a nuvem do
+    // proprio uid (regras atuais; sem alterar rules), so
+    // depois apaga o login e limpa este aparelho. Recusa do
+    // servidor nao vira sucesso: nada de apagar o login com
+    // documento orfao na nuvem. Sync/Connect ficam travados
+    // durante (e depois de exclusao parcial) pra nenhum
+    // upload ressuscitar o que acabou de apagar.
+    volatile boolean deletingAccount = false;
+
+    void deleteAccountFlow() {
+        if (!firebaseLogged()) return;
+        // Perfil infantil: PIN antes de mexer na conta.
+        a.kidsExitGuard(new Runnable() { public void run() {
+            new AlertDialog.Builder(a,
+                    android.R.style.Theme_Material_Dialog_Alert)
+                .setTitle("Apagar sua conta?")
+                .setMessage("Isso apaga para sempre seus "
+                    + "perfis, curtidas, playlists, onde você "
+                    + "parou, addons e a música sincronizada "
+                    + "da nuvem, e limpa os dados deste "
+                    + "aparelho. Não tem como desfazer. "
+                    + "Cópias em outros aparelhos só somem "
+                    + "quando eles abrirem o app sem a conta.")
+                .setPositiveButton("Continuar",
+                    new DialogInterface.OnClickListener() {
+                        public void onClick(DialogInterface d,
+                                int w) {
+                            deleteAccountReauth();
+                        }})
+                .setNegativeButton("Cancelar", null)
+                .show();
+        }});
+    }
+    void deleteAccountReauth() {
+        String provider = a.prefs.getString("fb_provider", "");
+        int kind = AndroidBlocksCore.reauthKind(provider);
+        if (kind == AndroidBlocksCore.REAUTH_PASSWORD) {
+            passwordDialog("Confirme sua senha para apagar a conta",
+                new MainActivity.Cb<String>() {
+                    public void ok(final String pass) {
+                        if (pass == null || pass.isEmpty()) return;
+                        deleteAccountRun(pass);
+                    }});
+        } else {
+            // Google/sem senha: confirmacao explicita de novo;
+            // se o servidor exigir login recente, o erro
+            // aparece e nada e dado como apagado.
+            new AlertDialog.Builder(a,
+                    android.R.style.Theme_Material_Dialog_Alert)
+                .setTitle("Apagar para sempre?")
+                .setMessage("Sua conta entra com Google, sem "
+                    + "senha para confirmar aqui. Apagar agora "
+                    + "remove a nuvem e este aparelho.")
+                .setPositiveButton("Apagar para sempre",
+                    new DialogInterface.OnClickListener() {
+                        public void onClick(DialogInterface d,
+                                int w) {
+                            deleteAccountRun(null);
+                        }})
+                .setNegativeButton("Cancelar", null)
+                .show();
+        }
+    }
+    void deleteAccountRun(final String password) {
+        if (!firebaseLogged() || !firebaseConfigured()) {
+            toast("Entre na conta para apagar a conta.");
+            return;
+        }
+        deletingAccount = true;
+        stopConnectState();
+        toast("Apagando sua conta...");
+        final long gen = accountGeneration;
+        final String uid = currentUid();
+        final String email = a.prefs.getString("fb_email", "");
+        a.net.execute(new Runnable() { public void run() {
+            String token = "";
+            final boolean[] touchedCloud = {false};
+            try {
+                if (password != null) {
+                    JSONObject body = new JSONObject();
+                    body.put("email", email);
+                    body.put("password", password);
+                    body.put("returnSecureToken", true);
+                    Resp r = http(
+                        "https://identitytoolkit.googleapis.com/v1/"
+                        + "accounts:signInWithPassword?key="
+                        + a.enc(fbCfg("fb_api_key")),
+                        "POST", body.toString(),
+                        "application/json", null);
+                    JSONObject o = new JSONObject(r.body);
+                    if (r.code != 200
+                            || !uid.equals(o.optString("localId"))) {
+                        deletingAccount = a.prefs.getBoolean(
+                            "acct_delete_partial", false);
+                        toast("Senha não confere. Nada foi apagado.");
+                        refreshSettings();
+                        return;
+                    }
+                    token = o.optString("idToken");
+                } else {
+                    token = firebaseIdToken();
+                }
+                if (token.isEmpty() || !stillCurrent(gen, uid)) {
+                    deletingAccount = a.prefs.getBoolean(
+                        "acct_delete_partial", false);
+                    toast("Não consegui confirmar sua conta. "
+                        + "Nada foi apagado.");
+                    refreshSettings();
+                    return;
+                }
+                String base = "users/" + a.enc(uid);
+                Resp meta = http(
+                    firestoreDocUrl(base + "/state/lilhub"),
+                    "GET", null, null, bearer(token));
+                if (meta.code == 401 || meta.code == 403) {
+                    deletingAccount = a.prefs.getBoolean(
+                        "acct_delete_partial", false);
+                    toast("O servidor recusou apagar a nuvem "
+                        + "agora. Nada foi apagado; tente de "
+                        + "novo mais tarde.");
+                    refreshSettings();
+                    return;
+                }
+                long chunks = 0;
+                if (meta.code == 200) {
+                    try {
+                        chunks = fsFieldInt(
+                            new JSONObject(meta.body), "chunks");
+                    } catch (Exception ignored) {}
+                }
+                // Pacote antigo maior deixou chunks orfaos
+                // alem do meta atual (sync nunca apaga os que
+                // sobraram ao encolher): sonda a faixa
+                // contigua seguinte ate o primeiro vazio.
+                int probeFail = 0;
+                for (long i = Math.max(0, chunks);
+                        i < E2eCore.MAX_CHUNKS; i++) {
+                    Resp probe = http(firestoreDocUrl(
+                        base + "/chunks/" + i),
+                        "GET", null, null, bearer(token));
+                    if (probe.code == 200) chunks = i + 1;
+                    else if (probe.code == 404) break;
+                    else {
+                        // Sonda falhou: nao da pra afirmar
+                        // que nao ha orfao alem daqui.
+                        probeFail = probe.code;
+                        chunks = i + 1; break;
+                    }
+                    if (!stillCurrent(gen, uid)) {
+                        deletingAccount = a.prefs.getBoolean(
+                            "acct_delete_partial", false);
+                        return;
+                    }
+                }
+                List<Integer> codes = new ArrayList<Integer>();
+                if (probeFail != 0)
+                    codes.add(Integer.valueOf(probeFail));
+                touchedCloud[0] = true;
+                for (String path : AndroidBlocksCore
+                        .accountCloudPaths(a.enc(uid), chunks)) {
+                    Resp del = http(firestoreDocUrl(path),
+                        "DELETE", null, null, bearer(token));
+                    codes.add(Integer.valueOf(del.code));
+                    if (!stillCurrent(gen, uid)) {
+                        // Identidade trocou no meio: a trava
+                        // passa a ser a da identidade nova; a
+                        // antiga retoma pelo cofre dela.
+                        deletingAccount = a.prefs.getBoolean(
+                            "acct_delete_partial", false);
+                        return;
+                    }
+                }
+                int cloud = AndroidBlocksCore
+                    .deleteCloudResult(codes);
+                if (!AndroidBlocksCore.mayDeleteLogin(cloud)) {
+                    if (cloud
+                            == AndroidBlocksCore.DELETE_PARTIAL) {
+                        // Sync continua travado, inclusive apos
+                        // reiniciar: upload novo ressuscitaria
+                        // a parte apagada.
+                        a.prefs.edit().putBoolean(
+                            "acct_delete_partial", true).apply();
+                        toast("Parte da nuvem apagou, mas não "
+                            + "tudo. Sua conta continua ativa; "
+                            + "tente apagar de novo para "
+                            + "terminar.");
+                    } else {
+                        deletingAccount = a.prefs.getBoolean(
+                            "acct_delete_partial", false);
+                        toast("O servidor não deixou apagar a "
+                            + "nuvem agora. Nada foi dado como "
+                            + "apagado; tente de novo mais "
+                            + "tarde.");
+                    }
+                    refreshSettings();
+                    return;
+                }
+                // Nuvem limpa: agora o login.
+                JSONObject delBody = new JSONObject();
+                delBody.put("idToken", token);
+                Resp delLogin = http(
+                    "https://identitytoolkit.googleapis.com/v1/"
+                    + "accounts:delete?key="
+                    + a.enc(fbCfg("fb_api_key")),
+                    "POST", delBody.toString(),
+                    "application/json", null);
+                final boolean loginGone = delLogin.code == 200;
+                final boolean tooOld = delLogin.body != null
+                    && delLogin.body.contains(
+                        "CREDENTIAL_TOO_OLD_LOGIN_AGAIN");
+                a.ui.post(new Runnable() { public void run() {
+                    wipeDeletedAccountLocal(uid);
+                    toast(loginGone
+                        ? "Conta apagada. Seus dados saíram da "
+                            + "nuvem e deste aparelho."
+                        : tooOld
+                        ? "Os dados da nuvem foram apagados e "
+                            + "este aparelho foi limpo. O login "
+                            + "pediu entrar de novo: entre e "
+                            + "apague a conta outra vez para "
+                            + "remover o login."
+                        : "Os dados da nuvem foram apagados e "
+                            + "este aparelho foi limpo, mas o "
+                            + "login não confirmou a exclusão. "
+                            + "Entre de novo e tente apagar "
+                            + "outra vez.");
+                }});
+            } catch (Exception e) {
+                if (touchedCloud[0]) {
+                    a.prefs.edit().putBoolean(
+                        "acct_delete_partial", true).apply();
+                    toast("Parte da nuvem pode ter apagado. "
+                        + "Sua conta continua ativa e a "
+                        + "sincronização pausada; tente apagar "
+                        + "de novo para terminar.");
+                } else {
+                    deletingAccount = a.prefs.getBoolean(
+                        "acct_delete_partial", false);
+                    toast("Não consegui apagar agora. Confira a "
+                        + "internet e tente de novo.");
+                }
+                refreshSettings();
+            }
+        }});
+    }
+    // Limpeza local sem vazar perfil: cofre da conta apagado,
+    // preferencias ativas zeradas (fica so o do aparelho,
+    // Tempo A inclusive), downloads fora, player parado.
+    // Cofres de outras identidades/convidado nao sao tocados.
+    void wipeDeletedAccountLocal(String uid) {
+        try {
+            a.prefs.edit().remove("acct_delete_partial")
+                .apply();
+            vaultClear("uid:" + uid);
+            onAccountSwitching();
+            applyVault("");
+            try {
+                if (a.player != null) {
+                    a.player.pause();
+                    a.player.stop();
+                    a.player.clearMediaItems();
+                }
+            } catch (Exception ignored) {}
+            a.musicWantPlay = false;
+            a.svcStoppedByUser = true;
+            try {
+                a.stopService(new android.content.Intent(a,
+                    MusicService.class));
+            } catch (Exception ignored) {}
+            deleteDir(new File(a.getExternalFilesDir(null),
+                "filmes"));
+            deleteDir(new File(a.getExternalFilesDir(null),
+                "musicas"));
+            a.clearPlaybackCaches();
+        } catch (Exception ignored) {}
+        deletingAccount = false;
+        refreshSettings();
+        showLoginGate();
+    }
+    void deleteGuestLocalFlow() {
+        a.kidsExitGuard(new Runnable() { public void run() {
+            new AlertDialog.Builder(a,
+                    android.R.style.Theme_Material_Dialog_Alert)
+                .setTitle("Apagar dados do convidado?")
+                .setMessage("Perfis, curtidas e playlists do "
+                    + "convidado somem deste aparelho para "
+                    + "sempre. Não há nuvem para apagar.")
+                .setPositiveButton("Apagar",
+                    new DialogInterface.OnClickListener() {
+                        public void onClick(DialogInterface d,
+                                int w) {
+                            String owner = currentOwner();
+                            if (AccountScope.isGuestOwner(owner))
+                                vaultClear(owner);
+                            onAccountSwitching();
+                            applyVault("");
+                            deleteDir(new File(
+                                a.getExternalFilesDir(null),
+                                "filmes"));
+                            deleteDir(new File(
+                                a.getExternalFilesDir(null),
+                                "musicas"));
+                            a.clearPlaybackCaches();
+                            toast("Dados do convidado apagados "
+                                + "deste aparelho.");
+                            refreshSettings();
+                            showLoginGate();
+                        }})
+                .setNegativeButton("Cancelar", null)
+                .show();
+        }});
+    }
+
     void firebaseLogout() { firebaseLogout(true, null); }
     // Deslogar: primeiro guarda tudo na conta (addons,
     // configuracoes, progressos); so depois tira tudo deste
@@ -9713,6 +10444,26 @@ class HubFeatures {
                 "Música sincronizada entre aparelhos", "sync_music_live",
                 "Mesma música e mesmo minuto no celular, projetor e PC, em tempo real.", true));
             e2e.addSettingsRows(page);
+            if (deletingAccount)
+                a.addSettingsRow(page, a.settingsInfo(
+                    "Exclusão incompleta",
+                    "Parte da nuvem já apagou e a "
+                        + "sincronização está pausada para "
+                        + "nada voltar. Toque em Apagar "
+                        + "minha conta para terminar."));
+            a.addSettingsRow(page, a.settingsInfo(
+                "Privacidade",
+                AndroidBlocksCore.privacyNotice(
+                    E2eCore.WRITE_V3_ENABLED)));
+            a.addSettingsRow(page, action("set_fb_delete",
+                "Apagar minha conta", "Apagar",
+                "Remove a nuvem e os dados deste aparelho "
+                    + "para sempre. Pede confirmação e senha "
+                    + "ou confirmação do Google.",
+                new View.OnClickListener() {
+                    public void onClick(View v) {
+                        deleteAccountFlow();
+                    }}));
             a.addSettingsRow(page, action("set_fb_logout", "Sair da conta",
                 "Sair", "Guarda tudo na conta e tira deste aparelho. "
                     + "Ao entrar de novo, volta tudo.",
@@ -9748,7 +10499,18 @@ class HubFeatures {
             new View.OnClickListener() { public void onClick(View v) {
                 showLoginModal(true);
             }}));
+        a.addSettingsRow(page, a.settingsInfo("Privacidade",
+            AndroidBlocksCore.privacyNotice(
+                E2eCore.WRITE_V3_ENABLED)));
         if (guestActive()) {
+            a.addSettingsRow(page, action("set_guest_delete",
+                "Apagar dados do convidado", "Apagar",
+                "Remove perfis e listas do convidado deste "
+                    + "aparelho para sempre.",
+                new View.OnClickListener() {
+                    public void onClick(View v) {
+                        deleteGuestLocalFlow();
+                    }}));
             a.addSettingsRow(page, action("set_guest_exit",
                 "Sair do convidado", "Sair",
                 "Volta pra tela de entrar. Suas coisas ficam neste "

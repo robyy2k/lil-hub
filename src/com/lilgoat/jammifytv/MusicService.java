@@ -73,6 +73,11 @@ public class MusicService extends Service {
     int heartbeatCount = 0;
     final Runnable heartbeat = new Runnable() {
         public void run() {
+            try { heartbeatInner(); } catch (Throwable ignored) {
+                handler.postDelayed(this, 15000);
+            }
+        }
+        void heartbeatInner() {
             if (!curPlaying) return;
             persistState();
             updateLocks();
@@ -87,10 +92,33 @@ public class MusicService extends Service {
         }
     };
     long effectivePos() {
-        if (!curPlaying || curBuffering || curPosAt <= 0) return curPos;
-        long p = curPos + (SystemClock.elapsedRealtime() - curPosAt);
-        if (curDur > 0) p = Math.min(p, curDur);
-        return Math.max(0, p);
+        return AndroidBlocksCore.extrapolatedPos(curPos, curPosAt,
+            SystemClock.elapsedRealtime(), curDur, curPlaying,
+            curBuffering);
+    }
+    // Pressao de memoria vista pelo servico (trim): capa da
+    // notificacao encolhe antes de o sistema matar o processo
+    // no celular fraco. So a arte encolhe; musica e sessao nao.
+    volatile int memPressure = AndroidBlocksCore.PRESSURE_NONE;
+    volatile int artGen = 0;
+    @Override public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        try {
+            memPressure = AndroidBlocksCore.pressureFromTrim(level);
+            int px = AndroidBlocksCore.notificationArtPx(memPressure);
+            if (art != null && art.getWidth() > px) {
+                Bitmap small = Bitmap.createScaledBitmap(art, px,
+                    Math.max(1, art.getHeight() * px
+                        / art.getWidth()), true);
+                if (small != art) {
+                    Bitmap old = art;
+                    art = small;
+                    try { old.recycle(); }
+                    catch (Exception ignored) {}
+                }
+                publish();
+            }
+        } catch (Throwable ignored) {}
     }
     // CPU + Wi-Fi acordados enquanto a musica quer tocar,
     // segurados pelo SERVICO (sobrevive a tela/activity): sem
@@ -154,9 +182,16 @@ public class MusicService extends Service {
             @Override public void onSkipToPrevious() { fire("prev"); }
             @Override public void onStop() { fire("stop"); }
             @Override public void onSeekTo(long pos) {
-                if (controls != null) controls.onSeek(pos);
-                curPos = pos;
+                curPos = Math.max(0, pos);
                 curPosAt = SystemClock.elapsedRealtime();
+                if (controls != null) controls.onSeek(curPos);
+                else {
+                    // Sem Activity viva: guarda o ponto e
+                    // relanca retomando dele, em vez de mover
+                    // so a sessao e dessincronizar do audio.
+                    persistState();
+                    launchAppToResume();
+                }
                 publish();
             }
             @Override public void onSetRating(Rating rating) { fire("like"); }
@@ -175,6 +210,7 @@ public class MusicService extends Service {
     }
 
     void fire(String action) {
+      try {
         if (controls == null) {
             if ("stop".equals(action)) {
                 curPlaying = false; updateLocks();
@@ -203,6 +239,11 @@ public class MusicService extends Service {
             stopForeground(true);
             stopSelf();
         }
+      } catch (Throwable ignored) {
+        // Botao da notificacao/sessao nunca derruba o servico:
+        // estado atual republicado e a musica segue.
+        try { publish(); } catch (Throwable ignored2) {}
+      }
     }
 
     void launchAppToResume() {
@@ -230,6 +271,13 @@ public class MusicService extends Service {
         } catch (Exception ignored) {}
     }
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
+        try { return onStartCommandInner(intent, flags, startId); }
+        catch (Throwable ignored) {
+            try { publish(); } catch (Throwable ignored2) {}
+            return curPlaying ? START_STICKY : START_NOT_STICKY;
+        }
+    }
+    int onStartCommandInner(Intent intent, int flags, int startId) {
         // Restart pelo sistema (START_STICKY) vem sem intent:
         // o processo foi morto em segundo plano (v2.37.10, era a
         // musica parando do nada). Se estava tocando, mantem a
@@ -312,39 +360,80 @@ public class MusicService extends Service {
      *  cartao com a cor dominante dela. */
     void loadArt(final String url) {
         if (url == null || url.isEmpty()) return;
+        final int gen = ++artGen;
         new Thread(new Runnable() { public void run() {
-            Bitmap bmp = null;
-            try {
-                HttpURLConnection c = (HttpURLConnection)
-                    new URL(NetGuard.secure(url.replace("http://", "https://"))).openConnection();
-                c.setConnectTimeout(8000); c.setReadTimeout(12000);
-                c.setRequestProperty("User-Agent", "Mozilla/5.0 LilHub/1.0");
-                InputStream in = c.getInputStream();
-                ByteArrayOutputStream bos = new ByteArrayOutputStream();
-                byte[] buf = new byte[16384]; int n;
-                while ((n = in.read(buf)) > 0) {
-                    bos.write(buf, 0, n);
-                    if (bos.size() > 8 * 1024 * 1024) throw new Exception("grande");
+            // Capa compacta com backoff: falha de rede nao vira
+            // rajada nem thread acumulada; troca de faixa
+            // invalida a busca antiga pela geracao.
+            for (int attempt = 0;
+                    AndroidBlocksCore.shouldRetry(attempt, 3);
+                    attempt++) {
+                if (gen != artGen || !url.equals(curImage)) return;
+                Bitmap bmp = fetchArt(url);
+                if (bmp != null) {
+                    if (gen != artGen || !url.equals(curImage))
+                        return;
+                    art = bmp; artUrl = url;
+                    artColor = dominantColor(bmp);
+                    handler.post(new Runnable() {
+                        public void run() {
+                            if (gen == artGen
+                                    && url.equals(curImage))
+                                publish();
+                        }});
+                    return;
                 }
-                byte[] data = bos.toByteArray();
-                BitmapFactory.Options o = new BitmapFactory.Options();
-                o.inJustDecodeBounds = true;
-                BitmapFactory.decodeByteArray(data, 0, data.length, o);
-                int sample = 1;
-                while (o.outWidth / (sample * 2) >= 512 && sample < 16) sample *= 2;
-                o.inJustDecodeBounds = false; o.inSampleSize = sample;
-                bmp = BitmapFactory.decodeByteArray(data, 0, data.length, o);
-                if (bmp != null && bmp.getWidth() > 512) {
-                    Bitmap s = Bitmap.createScaledBitmap(bmp, 512,
-                        Math.max(1, bmp.getHeight() * 512 / bmp.getWidth()), true);
-                    if (s != bmp) { bmp.recycle(); bmp = s; }
-                }
-            } catch (Throwable ignored) {}
-            if (bmp == null || !url.equals(curImage)) return;
-            art = bmp; artUrl = url;
-            artColor = dominantColor(bmp);
-            publish();
+                if (!AndroidBlocksCore.shouldRetry(attempt + 1, 3))
+                    return;
+                try {
+                    Thread.sleep(AndroidBlocksCore.backoffMs(
+                        attempt, 1500, 12000));
+                } catch (Exception e) { return; }
+            }
         }}).start();
+    }
+    Bitmap fetchArt(String url) {
+        HttpURLConnection c = null;
+        InputStream in = null;
+        try {
+            int px = AndroidBlocksCore.notificationArtPx(memPressure);
+            int maxBytes =
+                AndroidBlocksCore.notificationArtMaxBytes(memPressure);
+            c = (HttpURLConnection)
+                new URL(NetGuard.secure(url.replace("http://", "https://"))).openConnection();
+            c.setConnectTimeout(6000); c.setReadTimeout(9000);
+            c.setRequestProperty("User-Agent", "Mozilla/5.0 LilHub/1.0");
+            in = c.getInputStream();
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[16384]; int n;
+            while ((n = in.read(buf)) > 0) {
+                bos.write(buf, 0, n);
+                if (bos.size() > maxBytes) return null;
+            }
+            byte[] data = bos.toByteArray();
+            BitmapFactory.Options o = new BitmapFactory.Options();
+            o.inJustDecodeBounds = true;
+            BitmapFactory.decodeByteArray(data, 0, data.length, o);
+            int sample = 1;
+            while (o.outWidth / (sample * 2) >= px && sample < 16)
+                sample *= 2;
+            o.inJustDecodeBounds = false; o.inSampleSize = sample;
+            Bitmap bmp = BitmapFactory.decodeByteArray(
+                data, 0, data.length, o);
+            if (bmp != null && bmp.getWidth() > px) {
+                Bitmap small = Bitmap.createScaledBitmap(bmp, px,
+                    Math.max(1, bmp.getHeight() * px
+                        / bmp.getWidth()), true);
+                if (small != bmp) { bmp.recycle(); bmp = small; }
+            }
+            return bmp;
+        } catch (Throwable ignored) { return null; }
+        finally {
+            try { if (in != null) in.close(); }
+            catch (Exception ignored) {}
+            try { if (c != null) c.disconnect(); }
+            catch (Exception ignored) {}
+        }
     }
 
     /** Cor media da capa, escurecida pra texto branco continuar
@@ -374,6 +463,13 @@ public class MusicService extends Service {
     }
 
     void publish() {
+        try { publishInner(); }
+        catch (Throwable ignored) {
+            // Notificacao/sessao falhando nao mata o servico
+            // nem a musica; o heartbeat republica em seguida.
+        }
+    }
+    void publishInner() {
         if (session == null) return;
         // Posicao de verdade agora (a guardada era do ultimo
         // estado; republicar com ela fazia o progresso voltar).

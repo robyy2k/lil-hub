@@ -30,7 +30,7 @@
    Tipos canonicos: play|pause|toggle|next|prev|seek|
    shuffle|repeat|infinity|select|playSong|queue|queueAdd|
    queueRemove|queueMove|queueClearUpcoming|queueShuffle|
-   volume. Payloads canonicos:
+   volume|castVideo. Payloads canonicos:
      play/pause/toggle/queueClearUpcoming/queueShuffle: {}
      next/prev: {count:1..20}
      seek: {posMs}  shuffle: {shuffle}  repeat: {repeat:0|1|2}
@@ -44,6 +44,14 @@
      queueMove: {fromIndex, toIndex, songId}
      volume: {level:0..100, levelScale:100} e/ou
        {delta:-100..100, deltaScale:100}
+     castVideo: {item:{id,kind2,title,origTitle,image,
+       backdrop,extra,extra2,ageRating,imdbId,sub},
+       season, episode, posMs, playing} -- Cast pra
+       TV/projetor do mesmo perfil, mesmo documento/campos.
+       Payload NUNCA leva URL/token/cabecalho: quem recebe
+       resolve a fonte dele. Alvo nao precisa ser o ativo
+       da musica e a sessao pode estar released; ack e o
+       lastCommandId da sessao, igual aos outros comandos.
    LEITURA TOLERANTE LEGADA (nunca escrita): comando tambem
    em now.commands[profileId] (Android antigo), dobrado pra
    sessions[profileId].command (mesmo commandId nos dois
@@ -72,7 +80,7 @@
     'next', 'prev', 'seek', 'shuffle', 'repeat', 'infinity',
     'select', 'playSong', 'queue', 'queueAdd', 'queueRemove',
     'queueMove', 'queueClearUpcoming', 'queueShuffle',
-    'volume']);
+    'volume', 'castVideo']);
   const TYPE_ALIASES = {
     previous: 'prev', jumpqueue: 'select',
     playqueue: 'select', queueplaynext: 'queueAdd',
@@ -269,6 +277,30 @@
       }
       delete p.songs; delete p.index;
       delete p.shuffle; delete p.repeat;
+    } else if (type === 'castVideo') {
+      /* Allowlist fechada igual ao Android: URL assinada,
+         token, cabecalho ou qualquer extra nao atravessa,
+         nem na leitura nem na escrita. */
+      const out = {};
+      const item = (p.item && typeof p.item === 'object'
+        && !Array.isArray(p.item)) ? p.item : null;
+      if (item) {
+        const clean = {};
+        ['id', 'kind2', 'title', 'origTitle', 'image',
+          'backdrop', 'extra', 'extra2', 'ageRating',
+          'imdbId', 'sub'].forEach(k => {
+          const v = str(item[k]);
+          if (v) clean[k] = v.slice(0, 600);
+        });
+        out.item = clean;
+      }
+      out.season = Math.max(1, Math.min(99,
+        Math.round(num(p.season, 1)) || 1));
+      out.episode = Math.max(1, Math.min(999,
+        Math.round(num(p.episode, 1)) || 1));
+      out.posMs = Math.max(0, Math.round(num(p.posMs)));
+      out.playing = !!p.playing;
+      return out;
     }
     return p;
   }
@@ -851,14 +883,20 @@
     !snapshotAt || nowMs - snapshotAt > SNAPSHOT_STALE_MS;
 
   /* Poda comando que nao pode mais aplicar: expirado,
-     ackado, alvo nao e mais o ativo ou sessao liberada. */
+     ackado, alvo nao e mais o ativo ou sessao liberada.
+     Cast pra TV e excecao (igual Android): alvo nao precisa
+     ser o ativo da musica nem a sessao estar viva; perfil,
+     prazo e ack mandam. */
   function pruneSessionCommand(session, nowMs) {
     if (!session || !session.command) return session;
     const cmd = session.command;
+    const cast = cmd.type === 'castVideo';
     if (commandExpired(cmd, nowMs)
         || cmd.commandId === session.lastCommandId
-        || cmd.targetDeviceId !== session.activeDeviceId
-        || session.released)
+        || cmd.profileId !== session.profileId
+        || (!cast
+          && cmd.targetDeviceId !== session.activeDeviceId)
+        || (!cast && session.released))
       session.command = null;
     return session;
   }
@@ -917,7 +955,8 @@
            comando mais novo, troca de ativo ou expiracao. */
         const pending = existing && existing.command;
         if (pending && !commandExpired(pending, nowMs)
-            && pending.targetDeviceId === s.activeDeviceId
+            && (pending.targetDeviceId === s.activeDeviceId
+              || pending.type === 'castVideo')
             && s.lastCommandId !== pending.commandId
             && !(s.command
               && num(s.command.createdAt)
@@ -926,8 +965,9 @@
         if (s.command
             && (s.command.commandId === s.lastCommandId
               || commandExpired(s.command, nowMs)
-              || s.command.targetDeviceId
-                !== s.activeDeviceId))
+              || (s.command.type !== 'castVideo'
+                && s.command.targetDeviceId
+                  !== s.activeDeviceId)))
           s.command = null;
         /* Volume: desconhecido no patch preserva o publicado
            do mesmo ativo; patch velho nao sobrescreve volume
@@ -952,17 +992,37 @@
     if (patch.command) {
       const cmd = normCommand(patch.command,
         patch.command.profileId);
-      const existing = cmd
+      let existing = cmd
         ? nowDoc.sessions[cmd.profileId] : null;
-      if (!cmd || !existing || existing.released
-          || existing.activeDeviceId !== cmd.targetDeviceId
+      const cast = !!cmd && cmd.type === 'castVideo';
+      if (cast && !existing && cmd.originDeviceId) {
+        /* Sem sessao de musica neste perfil ainda: casca
+           released so pra carregar o comando ate a TV. */
+        existing = normSession({
+          profileId: cmd.profileId,
+          activeDeviceId: cmd.originDeviceId,
+          song: null, playing: false, released: true,
+          updatedAt: cmd.createdAt,
+          sessionUpdatedAt: cmd.createdAt, volume: null,
+        }, cmd.profileId);
+        if (existing)
+          nowDoc.sessions[cmd.profileId] = existing;
+      }
+      if (!cmd || !existing
+          || (!cast && existing.released)
+          || (!cast
+            && existing.activeDeviceId !== cmd.targetDeviceId)
           || commandExpired(cmd, nowMs)
           || cmd.commandId === existing.lastCommandId) {
         commandSkipped = true;
       } else if (existing.command
+          && existing.command.commandId !== cmd.commandId
           && num(existing.command.createdAt)
             > num(cmd.createdAt)) {
-        /* Pendente mais novo ja esta la: nao volta atras. */
+        /* Pendente mais novo ja esta la: nao volta atras e
+           quem mandou sabe que nao foi escrito (Cast nao
+           espera ack de comando que nunca saiu). */
+        commandSkipped = true;
       } else {
         existing.command = cmd;
         nowDoc.sessions[cmd.profileId] = existing;

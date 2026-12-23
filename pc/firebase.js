@@ -30,6 +30,12 @@ function friendlyError(body, code) {
   if (msg.includes('TOO_MANY_ATTEMPTS'))
     return 'Muitas tentativas. Espere um pouco.';
   if (msg.includes('INVALID_EMAIL')) return 'E-mail inválido.';
+  if (msg.includes('CREDENTIAL_TOO_OLD')
+      || msg.includes('REQUIRES_RECENT_LOGIN'))
+    return 'Por segurança, entre de novo na conta e tente '
+      + 'excluir logo em seguida.';
+  if (msg.includes('USER_NOT_FOUND'))
+    return 'Esta conta não existe mais.';
   if (msg.includes('INVALID_IDP_RESPONSE')
       || msg.includes('INVALID_CREDENTIAL')
       || msg.includes('MISSING_OR_INVALID_NONCE'))
@@ -73,6 +79,11 @@ class Firebase {
     this._musicVersion = {};
     this._musicQueue = {};
     this._musicEmpty = {};
+    this._refreshPromise = null;
+    this._restorePromise = null;
+    this._restoreKey = '';
+    this.sessionNoticeCode = '';
+    this.sessionNotice = '';
   }
   dekFor(uid) {
     try { return this._dekFor(uid) || null; }
@@ -154,7 +165,9 @@ class Firebase {
       sessionWarningCode: storeStatus
         ? storeStatus.warningCode || '' : '',
       sessionWarning: storeStatus
-        ? storeStatus.warning || '' : '' };
+        ? storeStatus.warning || '' : '',
+      sessionNoticeCode: this.sessionNoticeCode || '',
+      sessionNotice: this.sessionNotice || '' };
   }
   /* Identidade capturada no inicio de uma operacao; qualquer
      await depois confere antes de aplicar/gravar. */
@@ -187,6 +200,8 @@ class Firebase {
       expiresAt: Date.now() + Math.max(60, expires - 120) * 1000,
     };
     if (this.store.set(s) === false) return null;
+    this.sessionNoticeCode = '';
+    this.sessionNotice = '';
     return s;
   }
   async req(url, opts) {
@@ -550,36 +565,116 @@ class Firebase {
     }
     throw new Error('O código venceu. Tente entrar de novo.');
   }
-  async idToken(id) {
+  async idToken(id, opts) {
     const s = this.session();
     if (!s) return '';
     if (id && !this.identityCurrent(id)) return '';
-    if (s.idToken && Date.now() < (s.expiresAt || 0)) return s.idToken;
+    if (s.idToken && Date.now() < (s.expiresAt || 0))
+      return s.idToken;
     if (!s.refreshToken || !this.configured()) return '';
-    const form = 'grant_type=refresh_token&refresh_token='
-      + encodeURIComponent(s.refreshToken);
-    const r = await this.req(
-      'https://securetoken.googleapis.com/v1/token?key='
-      + encodeURIComponent(this.cfg.apiKey), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: form,
-      });
-    if (id && !this.identityCurrent(id)) return '';
-    if (r.code === 200 && r.json && r.json.id_token) {
-      this.saveSession(r.json, '', id ? id.gen : null);
-      return r.json.id_token;
+    if (this._refreshPromise) return this._refreshPromise;
+    const gen = this.authGen;
+    const uid = s.uid || '';
+    const refreshToken = s.refreshToken;
+    const run = (async () => {
+      const form = 'grant_type=refresh_token&refresh_token='
+        + encodeURIComponent(refreshToken);
+      let r;
+      try {
+        r = await this.req(
+          'https://securetoken.googleapis.com/v1/token?key='
+          + encodeURIComponent(this.cfg.apiKey), {
+            method: 'POST',
+            headers: { 'Content-Type':
+              'application/x-www-form-urlencoded' },
+            body: form,
+            signal: opts && opts.signal,
+          });
+      } catch (e) {
+        /* Offline/timeout nao desloga: sessao local continua
+           e a proxima abertura/volta da rede tenta de novo. */
+        this.sessionNoticeCode = 'session-offline';
+        this.sessionNotice = 'Sem internet agora. Sua conta '
+          + 'continua conectada neste PC e atualiza quando '
+          + 'a rede voltar.';
+        throw e;
+      }
+      if (gen !== this.authGen
+          || (id && !this.identityCurrent(id))) return '';
+      const current = this.session();
+      if (!current || current.uid !== uid
+          || current.refreshToken !== refreshToken) return '';
+      if (r.code === 200 && r.json && r.json.id_token) {
+        this.saveSession(r.json, '', gen);
+        return r.json.id_token;
+      }
+      const message = String((r.json && r.json.error
+        && (r.json.error.message || r.json.error)) || '');
+      const revoked = (r.code === 400 || r.code === 401)
+        && /(TOKEN_EXPIRED|INVALID_REFRESH_TOKEN|USER_DISABLED|USER_NOT_FOUND|INVALID_GRANT)/i
+          .test(message);
+      if (revoked) {
+        /* So revogacao/expiracao confirmada pelo servidor
+           apaga a credencial. Erro de configuracao, limite
+           ou rede nao viram logout. */
+        this.authGen++;
+        this.store.set(null);
+        this.sessionNoticeCode = 'session-revoked';
+        this.sessionNotice = 'Sua sessão venceu ou foi '
+          + 'revogada. Entre de novo pra continuar.';
+      }
+      return '';
+    })();
+    this._refreshPromise = run;
+    try { return await run; }
+    finally {
+      if (this._refreshPromise === run)
+        this._refreshPromise = null;
     }
-    if ((r.code === 400 || r.code === 401)
-        && (!id || this.identityCurrent(id))) {
-      /* Sessao revogada/expirada de verdade (servidor recusou,
-         nao e falta de rede): limpa pra voltar pra tela de
-         entrar. Sem rede o fetch lanca e a sessao fica: entra
-         offline e a sincronizacao espera. */
-      this.store.set(null);
-      this.sessionRevoked = true;
+  }
+  /* Abertura do app: restaura a sessao guardada e renova o
+     idToken antes da interface decidir login. Offline mantem
+     a conta local; revogado limpa e avisa. Uma tentativa por
+     credencial/processo, salvo force (volta da rede). */
+  async restoreSession(opts) {
+    const s = this.session();
+    if (!s || !s.uid || !s.refreshToken) return this.state();
+    if (s.idToken && Date.now() < (s.expiresAt || 0)) {
+      this.sessionNoticeCode = '';
+      this.sessionNotice = '';
+      return this.state();
     }
-    return '';
+    const key = crypto.createHash('sha256')
+      .update(String(s.uid) + '\0' + String(s.refreshToken))
+      .digest('hex');
+    if (this._restorePromise) return this._restorePromise;
+    if (!opts || !opts.force) {
+      if (this._restoreKey === key) return this.state();
+    }
+    this._restoreKey = key;
+    const timeoutMs = Math.max(500,
+      Math.min(15000, Number(opts && opts.timeoutMs) || 4500));
+    const ctl = typeof AbortController === 'function'
+      ? new AbortController() : null;
+    const timer = ctl
+      ? setTimeout(() => ctl.abort(), timeoutMs) : null;
+    const run = (async () => {
+      try {
+        await this.idToken(this.identity(),
+          { signal: ctl ? ctl.signal : undefined });
+      } catch (e) {
+        /* idToken ja classificou offline sem apagar sessao. */
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+      return this.state();
+    })();
+    this._restorePromise = run;
+    try { return await run; }
+    finally {
+      if (this._restorePromise === run)
+        this._restorePromise = null;
+    }
   }
   docUrl(path) {
     return 'https://firestore.googleapis.com/v1/projects/'
@@ -607,6 +702,11 @@ class Firebase {
         'Content-Type': 'application/json' },
       body: JSON.stringify({ fields }),
     });
+  }
+  async fsDelete(path, token) {
+    return this.req(this.docUrl(path), {
+      method: 'DELETE',
+      headers: { Authorization: 'Bearer ' + token } });
   }
   /* Baixa o pacote da conta: {data, updatedAt, version} ou
      null se ainda nao existe. v1/v2 legivel como sempre;
@@ -981,10 +1081,214 @@ class Firebase {
     }
     return r.code === 200;
   }
+/* Exclusao real da conta (Ajustes/Conta), so processo
+     principal: reautentica (senha da conta de e-mail, ou
+     login recente do Google), limpa os documentos da
+     nuvem que as regras atuais permitem e so entao apaga
+     a conta no Firebase Auth. Regras locais nao permitem
+     DELETE em documento nenhum: quando o DELETE e
+     recusado, o documento e sobrescrito vazio pelo PATCH
+     permitido (meta/chunks/music_now) e o retorno diz
+     cloudScrubbed, sem fingir que o documento sumiu.
+     Embrulhos E2E existentes sem DELETE bloqueiam ANTES
+     de qualquer limpeza (a escrita v3 desligada tambem
+     nao substitui embrulho): erro honesto, nada apagado.
+     Senha/e-mail/UID/token nunca voltam pra interface. */
+  async deleteAccount(password) {
+    const id = this.identity();
+    if (!id || !this.configured())
+      throw new Error('Entre na sua conta pra excluir.');
+    const session = this.session() || {};
+    const provider = String(session.provider || '');
+    const fail = (code, message) => {
+      const e = new Error(message); e.code = code; throw e;
+    };
+    /* 1) Reautenticacao fresca, mesma conta. */
+    if (provider === 'password' || password) {
+      if (!password)
+        fail('reauth-password',
+          'Digite a senha da conta pra confirmar a exclusão.');
+      if (!session.email)
+        fail('reauth-login',
+          'Por segurança, saia, entre de novo e tente '
+          + 'excluir logo em seguida.');
+      const r = await this.req(
+        'https://identitytoolkit.googleapis.com/v1/'
+        + 'accounts:signInWithPassword?key='
+        + encodeURIComponent(this.cfg.apiKey), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: session.email,
+            password, returnSecureToken: true }),
+        });
+      if (!this.identityCurrent(id))
+        fail('account-changed',
+          'A conta mudou. Nada foi excluído.');
+      if (r.code !== 200 || !r.json
+          || r.json.localId !== id.uid)
+        fail('reauth-password',
+          'Senha não confere. Nada foi excluído.');
+      if (!this.saveSession(r.json, 'password', id.gen))
+        fail('account-changed',
+          'A conta mudou. Nada foi excluído.');
+    }
+    const token = await this.idToken(id);
+    if (!token || !this.identityCurrent(id))
+      fail('reauth-login',
+        'Sua sessão venceu. Entre de novo e tente excluir '
+        + 'logo em seguida. Nada foi excluído.');
+    if (provider !== 'password' && !password) {
+      /* Google/outro: sem senha pra pedir aqui, o Auth so
+         apaga com login recente. Confere auth_time antes
+         de limpar qualquer dado. */
+      let authTime = 0;
+      try {
+        const part = String(token).split('.')[1] || '';
+        const payload = JSON.parse(Buffer.from(
+          part.replace(/-/g, '+').replace(/_/g, '/'),
+          'base64').toString('utf8'));
+        authTime = Number(payload.auth_time) || 0;
+      } catch (e) {}
+      if (!authTime
+          || Date.now() - authTime * 1000 > 5 * 60 * 1000)
+        fail('reauth-google',
+          'Por segurança, saia, entre de novo '
+          + 'e tente excluir logo em seguida. '
+          + 'Nada foi excluído.');
+    }
+    const uid = id.uid;
+    const base = 'users/' + encodeURIComponent(uid);
+    const check = () => {
+      if (!this.identityCurrent(id))
+        fail('account-changed',
+          'A conta mudou durante a exclusão. '
+          + 'Confira o estado antes de tentar de novo.');
+    };
+    /* 2) Embrulhos E2E primeiro: se existem e nao da pra
+       apagar, para sem tocar nos outros dados. */
+    const keysPath = base + '/security/e2e_keys';
+    const keysGet = await this.fsGet(keysPath, token);
+    check();
+    if (keysGet.code === 200 || keysGet.code === 401
+        || keysGet.code === 403) {
+      const del = await this.fsDelete(keysPath, token);
+      check();
+      if (del.code !== 200 && del.code !== 204
+          && del.code !== 404)
+        fail('cloud-e2e-keys',
+          'Não consegui excluir agora: os embrulhos da '
+          + 'chave da nuvem existem e as regras atuais não '
+          + 'permitem apagá-los por aqui. Nada foi excluído; '
+          + 'tente de novo depois que as regras forem '
+          + 'atualizadas.');
+    } else if (keysGet.code !== 404) {
+      fail('cloud-unavailable',
+        'Não consegui conferir sua nuvem agora. '
+        + 'Nada foi excluído.');
+    }
+    /* 3) Documentos do pacote/Connect: DELETE real quando
+       permitido; senao sobrescreve vazio (scrub). Chunks
+       0..79 todos, inclusive resto de pacote maior antigo. */
+    let scrubbed = false;
+    const generation = 'excluido-' + Date.now().toString(16)
+      + Math.random().toString(16).slice(2, 10);
+    const metaGet = await this.fsGet(
+      base + '/state/lilhub', token);
+    check();
+    const metaFields = (metaGet.json
+      && metaGet.json.fields) || {};
+    const metaVersion = Math.max(1, Math.min(3, Number(
+      (metaFields.version
+        && metaFields.version.integerValue) || 2) || 2));
+    const musicGet = await this.fsGet(
+      base + '/state/music_now', token);
+    check();
+    const musicFields = (musicGet.json
+      && musicGet.json.fields) || {};
+    const musicEnvelope = ['now', 'queue'].some(k => {
+      const v = musicFields[k]
+        && musicFields[k].stringValue;
+      return typeof v === 'string'
+        && v.startsWith('{"format":"lilhub-e2e"');
+    });
+    const wipeDoc = async (path, scrub) => {
+      const del = await this.fsDelete(path, token);
+      check();
+      if (del.code === 200 || del.code === 204
+          || del.code === 404) return;
+      const r = await scrub();
+      check();
+      if (r.code !== 200)
+        fail('cloud-partial',
+          'A limpeza da nuvem parou no meio e a conta '
+          + 'NÃO foi excluída. Confira a internet e tente '
+          + 'excluir de novo.');
+      scrubbed = true;
+    };
+    for (let from = 0; from < 80; from += 8) {
+      const batch = [];
+      for (let i = from; i < Math.min(80, from + 8); i++) {
+        const at = i;
+        batch.push(wipeDoc(base + '/chunks/' + at, () =>
+          this.fsPatch(base + '/chunks/' + at, {
+            generation: { stringValue: generation },
+            index: { integerValue: String(at) },
+            data: { stringValue: '' },
+          }, token)));
+      }
+      await Promise.all(batch);
+      check();
+    }
+    await wipeDoc(base + '/state/music_now', () =>
+      this.fsPatchMask(base + '/state/music_now', {
+        now: { stringValue: musicEnvelope
+          ? '{"format":"lilhub-e2e"}' : '{}' },
+      }, ['now', 'queue'], token));
+    await wipeDoc(base + '/state/lilhub', () =>
+      this.fsPatchMask(base + '/state/lilhub', {
+        generation: { stringValue: generation },
+        chunks: { integerValue: '1' },
+        updatedAt: { integerValue: String(Date.now()) },
+        version: { integerValue: String(metaVersion) },
+      }, ['generation', 'chunks', 'updatedAt', 'version',
+        'dataJson'], token));
+    /* 4) Conta no Auth por ultimo, com token fresco. */
+    const fresh = await this.idToken(id);
+    check();
+    const r = await this.req(
+      'https://identitytoolkit.googleapis.com/v1/'
+      + 'accounts:delete?key='
+      + encodeURIComponent(this.cfg.apiKey), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken: fresh || token }),
+      });
+    if (r.code !== 200)
+      fail('auth-delete-failed',
+        'Os dados da nuvem foram limpos, mas a conta não '
+        + 'foi excluída agora. Entre de novo e tente '
+        + 'excluir outra vez.');
+    this.authGen++;
+    this.googleCancel = true;
+    if (this._loopbackCancel) this._loopbackCancel();
+    this._restoreKey = '';
+    this.sessionNoticeCode = '';
+    this.sessionNotice = '';
+    this.store.set(null);
+    delete this._remoteVersion[uid];
+    delete this._remoteKeyId[uid];
+    delete this._musicVersion[uid];
+    delete this._musicQueue[uid];
+    delete this._musicEmpty[uid];
+    return { deleted: true, cloudScrubbed: scrubbed };
+  }
   logout() {
     this.authGen++;
     this.googleCancel = true;
     if (this._loopbackCancel) this._loopbackCancel();
+    this._restoreKey = '';
+    this.sessionNoticeCode = '';
+    this.sessionNotice = '';
     this.store.set(null);
   }
   googleCancelAuth() {

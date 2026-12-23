@@ -106,8 +106,6 @@ function applyProfileChrome() {
       : '';
     badge.classList.toggle('hidden', !chrome.kids);
   }
-  const chip = $('#profile-chip');
-  if (chip) chip.classList.toggle('kids', chrome.kids);
   applyThemePc();
   const sig = chrome.kids ? 'kids' + chrome.maxAge : 'adult';
   const changed = sig !== lastChromeSig;
@@ -738,6 +736,7 @@ const ICONS = {
   key: '<circle cx="7.6" cy="16" r="4.6"/><path d="M11.2 12.4L19.8 3.8M16.4 7.2l3.2 3.2"/>',
   shield: '<path d="M12 3l7 2.6v6.2c0 4.4-2.9 7.4-7 9.2-4.1-1.8-7-4.8-7-9.2V5.6z"/><path d="M9.2 11.8l2 2 3.6-4"/>',
   devices: '<rect x="2.8" y="4.8" width="12.4" height="9.6" rx="2"/><path d="M6.4 18.6h5.6M9.2 14.4v4.2"/><rect x="16.6" y="9.2" width="4.8" height="9.6" rx="1.5"/><path d="M18.4 16.4h1.2"/>',
+  cast: '<rect x="3" y="5" width="18" height="12.5" rx="2.5"/><path d="M6.2 14.8a3.4 3.4 0 0 1 3.4 3.4M6.2 11.4a6.8 6.8 0 0 1 6.8 6.8"/><circle class="fill" cx="6.4" cy="18" r="1.3"/>',
 };
 const icon = name => '<svg class="icon" viewBox="0 0 24 24">'
   + (ICONS[name] || '') + '</svg>';
@@ -1968,6 +1967,9 @@ function saveContinue(it, season, episode, posSec, durSec) {
   const pos = Math.floor(posSec * 1000),
     dur = Math.floor(durSec * 1000);
   const finished = pos > dur * 0.95;
+  /* Trakt opcional deste perfil: progresso/assistido com
+     throttle proprio; desligado, nao faz rede nenhuma. */
+  traktProgressHook(it, season, episode, posSec, durSec);
   const old = P.getJson('jam_continue', []);
   const list = Array.isArray(old) ? old : [];
   const probe = { id: it.id, type: normType(it.type),
@@ -2837,6 +2839,7 @@ function renderLibrary(el) {
     + '</span></button>';
   el.innerHTML = '<div class="view-head"><h2 class="sec">Biblioteca</h2>'
     + searchBtn('library', 'Buscar') + '</div>'
+    + '<div id="lib-trakt"></div>'
     + '<div class="lib-grid">'
     /* Infantil: musica sem classificacao nao aparece nem
        como card (curtidas/playlists ficam pro adulto). */
@@ -2865,7 +2868,14 @@ function renderLibrary(el) {
   const showPlaylists = () => {
     const names = Object.keys(pls);
     out.innerHTML = '<h2 class="sec">Minhas playlists</h2>'
-      + '<button class="btn green" id="pl-new">+ Nova playlist</button>'
+      + '<div class="lib-actions">'
+      + '<button class="btn green" id="pl-import-yt">'
+      + 'Importar do YouTube</button>'
+      + '<button class="btn" id="pl-import">'
+      + 'Importar playlist</button>'
+      + '<button class="btn green" id="pl-new">'
+      + '+ Nova playlist</button></div>'
+      + importedPlaylistsHtml()
       + '<div style="height:16px"></div>'
       + (names.length ? names.map(n =>
         '<div class="dl-row" data-pl="' + esc(n) + '">'
@@ -2884,6 +2894,12 @@ function renderLibrary(el) {
         P.set('playlists', all);
         rerenderPreservingScroll(el, () => renderLibrary(el));
       });
+    const plYt = $('#pl-import-yt');
+    if (plYt) plYt.onclick = () => importYoutubeModal();
+    const plImp = $('#pl-import');
+    if (plImp) plImp.onclick = () => importPlaylistModal();
+    bindImportedPlaylists($('#m-imported'), () =>
+      rerenderPreservingScroll(el, () => renderLibrary(el)));
     out.querySelectorAll('[data-pl]').forEach(row => {
       const name = row.dataset.pl;
       row.querySelector('[data-act=play]').onclick = () => {
@@ -3126,6 +3142,7 @@ function renderLibrary(el) {
   el.querySelectorAll('.lib-card').forEach(c => {
     c.onclick = () => {
       const go = c.dataset.go;
+      librarySection = go;
       if (go === 'liked' && !kids) showSongs('Curtidas',
         likedSongs(),
         'Nada curtido ainda. Aperte o coração numa música.');
@@ -3136,7 +3153,13 @@ function renderLibrary(el) {
       else showMyList();
     };
   });
+  traktLibrarySection(el);
   if (kids) showMyList();
+  else if (librarySection === 'playlists') showPlaylists();
+  else if (librarySection === 'collections')
+    showCollections();
+  else if (librarySection === 'stats') showStats();
+  else if (librarySection === 'mylist') showMyList();
   else showSongs('Curtidas', liked, 'Nada curtido ainda.');
   if (favIds.length && !kids) {
     out.insertAdjacentHTML('afterbegin',
@@ -5901,6 +5924,10 @@ function drawPlayerControls() {
     + (playCtx && playCtx.it && playCtx.it.type === 'series'
       ? '<button class="ctl" id="vc-next" title="Próximo episódio">'
         + icon('next') + '</button>' : '')
+    + '<button class="ctl" id="vc-cast" '
+    + 'title="Transmitir pra TV" '
+    + 'aria-label="Transmitir pra TV">'
+    + icon('cast') + '</button>'
     + '<button class="ctl" id="vc-subs" title="Legenda">'
     + icon('subs') + '</button>'
     + '<button class="ctl" id="vc-speed" title="Velocidade">'
@@ -5920,6 +5947,7 @@ function drawPlayerControls() {
   };
   const nx = $('#vc-next');
   if (nx) nx.onclick = () => playNextEpisode();
+  $('#vc-cast').onclick = () => { openCastModal(); };
   $('#vc-subs').onclick = toggleSubPanel;
   $('#vc-speed').onclick = () => {
     const opts = [0.75, 1, 1.25, 1.5, 2];
@@ -6403,13 +6431,17 @@ function playNextEpisode() {
 /* startAt: fonte escolhida na lista do detalhe do filme;
    abre direto nela, com a lista inteira pra failover. */
 async function playTitle(it, season, episode, mode, preSources,
-    startAt) {
+    startAt, resumeSec) {
   if (!kidsAllowedItem(it)) { kidsBlock(); return; }
   mode = mode || 'dubbed';
   const title = it.title + (it.type === 'series'
     ? ' · T' + season + ' E' + episode : '');
+  /* resumeSec (Cast recebido): posicao exata de quem
+     mandou, vale mesmo abaixo de 30s. */
   playCtx = { it, season, episode, title, sources: [], at: 0,
-    mode, resume: savedProgress(it, season, episode) };
+    mode, resume: resumeSec > 0 ? resumeSec
+      : savedProgress(it, season, episode),
+    resumeExact: resumeSec > 0 };
   recordVideoTaste(it, 1);
   nextEpCancelled = '';
   skipShownFor = '';
@@ -7674,6 +7706,8 @@ function drawMusicTab() {
   } else if (musicTab === 'playlists') {
     const mine = cols.filter(c => c.mine);
     html += '<div class="msec-head"><h2 class="sec">Suas playlists</h2>'
+      + '<button class="btn green" id="m-import-yt">'
+      + 'Importar do YouTube</button>'
       + '<button class="btn" id="m-import-pl">'
       + 'Importar playlist</button>'
       + '<button class="btn green" id="m-new-pl">+ Nova playlist</button>'
@@ -7691,6 +7725,8 @@ function drawMusicTab() {
     binds.push(() => {
       bindCollectionCards($('#m-cols'), cols);
       bindImportedPlaylists($('#m-imported'));
+      const yb = $('#m-import-yt');
+      if (yb) yb.onclick = () => importYoutubeModal();
       const ib = $('#m-import-pl');
       if (ib) ib.onclick = () => importPlaylistModal();
       const nb = $('#m-new-pl');
@@ -7863,39 +7899,67 @@ const IMPORT_LINK_ERRORS = {
   host: 'Só Spotify e YouTube/YouTube Music por link. '
     + 'Outra origem: cole a lista em texto.',
 };
-async function fetchImportLink(parsed) {
+async function fetchImportLink(parsed, onStage) {
+  const stage = pct => {
+    if (onStage) onStage(pct);
+  };
   if (parsed.provider === 'youtube') {
     /* Colecao publica do YouTube Music primeiro (faixas ja
-       casadas); feed publico como reserva. */
+       casadas); feed publico como reserva. So campos da
+       faixa atravessam: nada de stream/cookie/token. */
+    stage(25);
     try {
       const page = await window.lilhub.ytmCollection(
         'VL' + parsed.id);
       const songs = (page && page.songs) || [];
-      if (songs.length)
-        return { name: page.title || '',
+      if (songs.length) {
+        stage(60);
+        return { name: page.title || '', reason: '',
           entries: songs.map(song => ({
             track: { title: song.title,
               artist: song.artist, album: song.album,
-              durationSec: song.duration || 0 },
-            song })) };
+              durationSec: song.duration || 0,
+              videoId: /^[A-Za-z0-9_-]{11}$/
+                .test(String(song.id || ''))
+                ? String(song.id) : '',
+              explicit: song.explicit, genres: song.genres,
+              kidsSafe: song.kidsSafe,
+              ageRating: song.ageRating },
+            song: { id: song.id, title: song.title,
+              artist: song.artist, album: song.album,
+              albumId: song.albumId, artistId: song.artistId,
+              image: song.image,
+              duration: song.duration || 0,
+              explicit: song.explicit, genres: song.genres,
+              kidsSafe: song.kidsSafe,
+              ageRating: song.ageRating } })) };
+      }
     } catch (e) {}
   }
-  let text = '';
+  stage(45);
+  let text = '', reason = '';
   try {
     const r = window.lilhub.playlistImportFetch
       ? await window.lilhub.playlistImportFetch(
           parsed.provider, parsed.kind, parsed.id) : null;
     text = r && r.ok ? r.text : '';
-  } catch (e) {}
-  if (!text) {
+    if (!text && r && r.reason) reason = r.reason;
+  } catch (e) { reason = 'network'; }
+  if (!text && reason !== 'youtube-private') {
     const plan = F.playlistFetchPlan(parsed);
     if (plan) text = await getText(plan.url, 20000);
   }
-  if (!text) return { name: '', entries: [] };
+  stage(70);
+  if (!text)
+    return { name: '', entries: [],
+      reason: reason || 'network' };
   const parsedPage = parsed.provider === 'spotify'
     ? F.parseSpotifyEmbed(text) : F.parseYoutubeFeed(text);
-  return { name: parsedPage.name,
-    entries: parsedPage.tracks.map(track => ({ track })) };
+  const entries = parsedPage.tracks.map(track => ({ track }));
+  return { name: parsedPage.name, entries,
+    reason: entries.length ? ''
+      : parsedPage.name ? 'empty-playlist'
+      : reason || 'not-found' };
 }
 async function runPlaylistImport(opts) {
   const profile = activeProfileSafe();
@@ -7911,7 +7975,10 @@ async function runPlaylistImport(opts) {
   opts.entries.forEach(entry => {
     const track = F.cleanImportTrack(entry && entry.track);
     if (!track) return;
+    const songId = entry.song && entry.song.id
+      ? String(entry.song.id) : '';
     const key = track.videoId ? 'id|' + track.videoId
+      : songId ? 'id|' + songId
       : norm(track.artist) + '|' + norm(track.title);
     if (seenKeys.has(key)) { duplicates++; return; }
     seenKeys.add(key);
@@ -7919,32 +7986,42 @@ async function runPlaylistImport(opts) {
       entries.push({ track, song: entry.song });
   });
   let done = 0;
+  const progress = () => {
+    done++;
+    setStatus('Casando faixas… ' + done + ' de '
+      + entries.length + '.');
+    if (opts.onProgress)
+      opts.onProgress(entries.length
+        ? Math.round(done / entries.length * 100) : 100);
+  };
   const tasks = entries.map(entry => async () => {
-    if (entry.song !== undefined) return;
+    if (entry.song !== undefined) { progress(); return; }
     const track = entry.track;
     if (!F.kidsMusicAllowed(track, profile)) {
-      entry.song = null; return;
+      entry.song = null; progress(); return;
     }
     if (track.videoId) {
       entry.song = { id: track.videoId, title: track.title,
         artist: track.artist, album: track.album || '',
         image: 'https://i.ytimg.com/vi/' + track.videoId
           + '/hqdefault.jpg',
-        duration: track.durationSec || 0, source: 'yt' };
-      return;
+        duration: track.durationSec || 0, source: 'yt',
+        explicit: track.explicit, genres: track.genres,
+        kidsSafe: track.kidsSafe,
+        ageRating: track.ageRating };
+      progress(); return;
     }
     const candidates = await musicSearch(
       (track.artist ? track.artist + ' ' : '')
       + track.title).catch(() => []);
     const match = F.matchImportTrack(track, candidates);
     entry.song = match ? match.song : null;
-    done++;
-    if (done % 5 === 0 || done === entries.length)
-      setStatus('Casando faixas… ' + done + ' de '
-        + entries.length + '.');
+    progress();
   });
   setStatus('Casando faixas nas fontes do Lil Hub…');
+  if (opts.onProgress) opts.onProgress(0);
   await runLimited(tasks, weakNetOn() ? 2 : 4);
+  if (opts.onProgress) opts.onProgress(100);
   /* Trocou de conta/perfil no meio: nao salva no lugar
      errado nem mistura com o perfil novo. */
   if (gen !== window.Account.generation()
@@ -7957,9 +8034,24 @@ async function runPlaylistImport(opts) {
     duplicates: duplicates + (opts.duplicates || 0),
     profile, id: 'imp-' + Date.now(), nowMs: Date.now(),
   });
+  /* Nunca cria playlist vazia nem apaga a existente com
+     uma reimportacao vazia/bloqueada no infantil. */
+  if (!built.playlist.songs.length
+      && !built.playlist.pending.length) {
+    built.empty = true;
+    built.reason = built.summary.blocked > 0
+      ? 'kids-blocked' : 'empty-playlist';
+    return built;
+  }
   const raw = P.getJson(importedKey(), []);
+  const before = Array.isArray(raw) ? raw : [];
+  built.merged = before.some(p => p && p.source
+    && opts.source && opts.source.provider !== 'manual'
+    && p.source.provider === opts.source.provider
+    && p.source.kind === opts.source.kind
+    && p.source.id === opts.source.id);
   saveImportedPlaylists(F.mergeImportedPlaylist(
-    Array.isArray(raw) ? raw : [], built.playlist));
+    before, built.playlist, profile));
   return built;
 }
 function importSummaryHtml(built) {
@@ -7986,6 +8078,17 @@ function importSummaryHtml(built) {
     + '</div>';
 }
 function importPlaylistModal() {
+  /* Mesmo portao do Importar do YouTube: infantil com
+     PIN pede o PIN do adulto pra importar neste perfil. */
+  const profile = activeProfileSafe();
+  if (profile && profile.kids && pinRecord(profile.id)
+      && kidsUnlockedFor !== profile.id) {
+    askKidsPin(profile, 'Importar playlist', () => {
+      kidsUnlockedFor = profile.id;
+      importPlaylistModal();
+    });
+    return;
+  }
   openModal('<h1 style="text-align:left;font-size:22px">'
     + 'Importar playlist</h1>'
     + '<p class="sub" style="text-align:left">Cole um link '
@@ -7995,9 +8098,9 @@ function importPlaylistModal() {
     + 'abrir, cole a lista em texto (CSV, JSON ou M3U) '
     + 'aqui embaixo.</p>'
     + '<div class="import-box">'
-    + '<label>Link público</label>'
+    + '<label>Link público ou ID da playlist do YouTube</label>'
     + '<input type="text" id="imp-link" autocomplete="off" '
-    + 'placeholder="https://open.spotify.com/playlist/…">'
+    + 'placeholder="https://open.spotify.com/playlist/… ou PL…">'
     + '<label>Nome (opcional)</label>'
     + '<input type="text" id="imp-name" autocomplete="off" '
     + 'placeholder="Nome da playlist importada">'
@@ -8020,7 +8123,15 @@ function importPlaylistModal() {
   $('#imp-close').onclick = closeModal;
   const finish = built => {
     if (!built) return;
-    status.textContent = '';
+    if (built.empty) {
+      status.textContent = F.youtubeImportFailure(
+        built.reason);
+      result.innerHTML = '';
+      return;
+    }
+    status.textContent = built.merged
+      ? 'Mesclada com a playlist que já existia neste perfil.'
+      : '';
     result.innerHTML = importSummaryHtml(built)
       + '<button class="btn green" id="imp-open">'
       + 'Ver em Playlists</button>';
@@ -8036,21 +8147,29 @@ function importPlaylistModal() {
         && musicData) drawMusicTab();
   };
   $('#imp-by-link').onclick = async () => {
-    const parsed = F.parsePlaylistLink(link.value);
+    let parsed = F.parsePlaylistLink(link.value);
+    /* ID puro de playlist do YouTube tambem entra aqui. */
+    if (!parsed.ok) {
+      const yt = F.parseYoutubePlaylistInput(link.value);
+      if (yt.ok) parsed = yt;
+    }
     if (!parsed.ok) {
       status.textContent = IMPORT_LINK_ERRORS[parsed.reason]
-        || 'Esse link não entra.';
+        || F.youtubeImportFailure(parsed.reason);
       link.focus();
       return;
     }
     status.textContent = 'Abrindo o link público…';
     result.innerHTML = '';
     const found = await fetchImportLink(parsed)
-      .catch(() => ({ name: '', entries: [] }));
+      .catch(() => ({ name: '', entries: [],
+        reason: 'network' }));
     if (!found.entries.length) {
-      status.textContent = 'Não consegui ler as faixas '
-        + 'desse link (privado, vazio ou fonte fora do ar). '
-        + 'Cole a lista em texto aqui embaixo que eu '
+      status.textContent = (parsed.provider === 'youtube'
+        ? F.youtubeImportFailure(found.reason)
+        : 'Não consegui ler as faixas desse link (privado, '
+          + 'vazio ou fonte fora do ar).')
+        + ' Cole a lista em texto aqui embaixo que eu '
         + 'importo do mesmo jeito.';
       text.focus();
       return;
@@ -8104,7 +8223,7 @@ function importedPlaylistsHtml() {
       + '">Apagar</button></div>').join('')
     + '</div>');
 }
-function bindImportedPlaylists(root) {
+function bindImportedPlaylists(root, onChange) {
   if (!root) return;
   const list = importedPlaylists();
   root.querySelectorAll('[data-imp-play]').forEach(b => {
@@ -8132,10 +8251,830 @@ function bindImportedPlaylists(root) {
           saveImportedPlaylists(
             (Array.isArray(raw) ? raw : [])
               .filter(x => x && x.id !== pl.id));
-          if (musicData) drawMusicTab();
+          if (onChange) onChange();
+          else if (musicData) drawMusicTab();
         });
     };
   });
+}
+
+/* ---------- Importar do YouTube (botao explicito) -----
+   URL publica/nao listada do YouTube/YouTube Music ou ID
+   puro, previa com nome editavel e quantidades (nova x
+   mesclar, duplicadas por videoId, bloqueadas no
+   infantil), progresso e fallback PT-BR por motivo
+   (privada/removida/vazia/rede). Nunca cria vazia, sem
+   login/cookie/token/stream: so a colecao/feed publicos
+   de sempre. Infantil com PIN pede o PIN do adulto pra
+   importar neste perfil; sem PIN, importa filtrado e a
+   faixa bloqueada nao mostra nem o titulo na previa. */
+function importYoutubeModal() {
+  const profile = activeProfileSafe();
+  if (profile && profile.kids && pinRecord(profile.id)
+      && kidsUnlockedFor !== profile.id) {
+    askKidsPin(profile, 'Importar do YouTube', () => {
+      kidsUnlockedFor = profile.id;
+      importYoutubeModal();
+    });
+    return;
+  }
+  const profileId = activeProfileId();
+  const gen = window.Account.generation();
+  let busy = false, parsed = null, found = null;
+  let preview = null;
+  openModal('<div class="set-scope yt-import">'
+    + '<div class="set-eyebrow">Lil Hub</div>'
+    + '<h1 class="set-modal-title">Importar do YouTube</h1>'
+    + '<p class="sub set-modal-sub">Cole o link de uma '
+    + 'playlist pública ou não listada do YouTube ou do '
+    + 'YouTube Music, ou só o ID dela (começa com PL, UU '
+    + 'ou OL). Sem login: playlist privada não abre. A '
+    + 'playlist fica só neste perfil, neste PC.</p>'
+    + '<div class="import-box">'
+    + '<label>Link ou ID da playlist</label>'
+    + '<input type="text" id="yt-imp-input" '
+    + 'autocomplete="off" spellcheck="false" '
+    + 'placeholder="https://music.youtube.com/playlist?list=PL…">'
+    + '<button class="btn green" id="yt-imp-preview">'
+    + 'Ver prévia</button>'
+    + '<div class="yt-progress" id="yt-imp-bar" '
+    + 'aria-hidden="true"><i></i></div>'
+    + '<p class="muted" id="yt-imp-status"></p>'
+    + '<div id="yt-imp-result"></div>'
+    + '<button class="link" id="yt-imp-text">'
+    + 'Prefiro colar a lista em texto</button>'
+    + '<button class="link js-close-modal">Fechar</button>'
+    + '</div></div>', true);
+  const input = $('#yt-imp-input');
+  const status = $('#yt-imp-status');
+  const result = $('#yt-imp-result');
+  const bar = $('#yt-imp-bar');
+  const previewBtn = $('#yt-imp-preview');
+  const setBar = pct => {
+    bar.classList.toggle('on', pct > 0);
+    bar.querySelector('i').style.width
+      = Math.max(0, Math.min(100, pct)) + '%';
+  };
+  const scopeOk = () => gen === window.Account.generation()
+    && profileId === activeProfileId();
+  input.focus();
+  $('#yt-imp-text').onclick = () => {
+    if (!busy) importPlaylistModal();
+  };
+  const drawPreview = () => {
+    const p = preview;
+    const counts = [];
+    counts.push(p.allowed + ' faixa(s) pra importar');
+    if (p.mode === 'merge')
+      counts.push(p.newCount + ' nova(s), '
+        + p.alreadyCount + ' já estava(m) e '
+        + p.keptCount + ' atual(is) mantida(s) na mesclagem');
+    if (p.ready) counts.push(p.ready + ' pronta(s) pra tocar');
+    if (p.pending)
+      counts.push(p.pending + ' pra casar nas fontes');
+    if (p.duplicates)
+      counts.push(p.duplicates
+        + ' duplicada(s) ignorada(s) pelo videoId');
+    if (p.blocked)
+      counts.push(p.blocked
+        + ' bloqueada(s) no perfil infantil');
+    result.innerHTML = '<div class="import-summary">'
+      + '<b>' + (p.mode === 'merge'
+        ? 'Mesclar com a playlist que já existe'
+        : 'Nova playlist neste perfil') + '</b>'
+      + '<label>Nome da playlist</label>'
+      + '<input type="text" id="yt-imp-name" '
+      + 'autocomplete="off" maxlength="80" value="'
+      + esc(found.name || p.existingName
+        || 'Playlist do YouTube') + '">'
+      + '<p>' + esc(counts.join(' · ')) + '.</p>'
+      + (p.sample.length
+        ? '<ul class="import-pending">'
+          + p.sample.map(t => '<li>' + esc(t.artist
+              ? t.artist + ' - ' + t.title : t.title)
+            + '</li>').join('') + '</ul>'
+          + (p.allowed > p.sample.length
+            ? '<p>e mais ' + (p.allowed - p.sample.length)
+              + ' faixa(s).</p>' : '')
+        : '')
+      + '<button class="btn green" id="yt-imp-confirm"'
+      + (p.canImport ? '' : ' disabled') + '>'
+      + (p.mode === 'merge' ? 'Mesclar playlist'
+        : 'Importar playlist') + '</button>'
+      + '</div>';
+    const confirm = $('#yt-imp-confirm');
+    if (confirm) confirm.onclick = runImport;
+  };
+  const runImport = async () => {
+    if (busy || !preview || !preview.canImport) return;
+    if (!scopeOk()) {
+      status.textContent = 'A conta ou o perfil mudou. '
+        + 'Importação cancelada.';
+      return;
+    }
+    busy = true;
+    previewBtn.disabled = true;
+    const nameInput = $('#yt-imp-name');
+    const confirm = $('#yt-imp-confirm');
+    if (confirm) confirm.disabled = true;
+    setBar(70);
+    const built = await runPlaylistImport({
+      name: (nameInput && nameInput.value.trim())
+        || found.name || 'Playlist do YouTube',
+      source: { provider: 'youtube', kind: 'playlist',
+        id: parsed.id },
+      entries: found.entries, statusEl: status,
+      onProgress: pct => setBar(70 + pct * 0.3),
+    }).catch(() => null);
+    busy = false;
+    previewBtn.disabled = false;
+    if (!built) return;
+    if (built.empty) {
+      setBar(0);
+      status.textContent = F.youtubeImportFailure(
+        built.reason);
+      if (confirm) confirm.disabled = false;
+      return;
+    }
+    setBar(100);
+    status.textContent = built.merged
+      ? 'Mesclada com a playlist que já existia neste perfil.'
+      : 'Playlist importada neste perfil.';
+    result.innerHTML = importSummaryHtml(built)
+      + '<button class="btn green" id="yt-imp-open">'
+      + 'Ver em Playlists</button>';
+    const open = $('#yt-imp-open');
+    if (open) open.onclick = () => {
+      closeModal();
+      musicTab = 'playlists';
+      if (view !== 'music') setView('music');
+      else if (musicData) drawMusicTab();
+      else renderMusic($('#view'));
+    };
+    if (view === 'music' && musicTab === 'playlists'
+        && musicData) drawMusicTab();
+    else if (view === 'library') {
+      librarySection = 'playlists';
+      rerenderPreservingScroll($('#view'),
+        () => renderLibrary($('#view')));
+    }
+  };
+  previewBtn.onclick = async () => {
+    if (busy) return;
+    parsed = F.parseYoutubePlaylistInput(input.value);
+    found = null; preview = null;
+    result.innerHTML = '';
+    if (!parsed.ok) {
+      setBar(0);
+      status.textContent = F.youtubeImportFailure(
+        parsed.reason);
+      input.focus();
+      return;
+    }
+    busy = true;
+    previewBtn.disabled = true;
+    setBar(10);
+    status.textContent = 'Abrindo a playlist pública…';
+    found = await fetchImportLink(parsed, setBar)
+      .catch(() => ({ name: '', entries: [],
+        reason: 'network' }));
+    busy = false;
+    previewBtn.disabled = false;
+    if (!scopeOk()) {
+      setBar(0);
+      status.textContent = 'A conta ou o perfil mudou. '
+        + 'Importação cancelada.';
+      return;
+    }
+    if (!found.entries.length) {
+      setBar(0);
+      status.textContent = F.youtubeImportFailure(
+        found.reason || 'not-found')
+        + ' Se preferir, cole a lista em texto.';
+      return;
+    }
+    preview = F.importPreviewPlan({
+      entries: found.entries,
+      existing: importedPlaylists(),
+      source: { provider: 'youtube', kind: 'playlist',
+        id: parsed.id },
+      profile: activeProfileSafe() });
+    setBar(preview.canImport ? 65 : 0);
+    status.textContent = preview.canImport
+      ? 'Confira a prévia e confirme.'
+      : F.youtubeImportFailure(preview.reason);
+    drawPreview();
+  };
+  input.onkeydown = e => {
+    if (e.key === 'Enter') previewBtn.onclick();
+  };
+}
+
+/* ---------- Trakt (opcional, por perfil) -------------
+   Desligado por padrao, sem segredo embutido: client ID
+   e token pessoal colados em Ajustes > Addons e fontes
+   ficam so em pc_trakt_<perfil> neste PC (chave pc_:
+   fora do sync, do backup e do music_now; outro perfil,
+   inclusive o infantil, nao ve nem usa). API so no host
+   fixo https://api.trakt.tv com plano fechado de
+   features.js, sem cookie e sem token em log/tela/cache.
+   Ligado e conectado, a Biblioteca mostra Watchlist,
+   Continuar, Historico e as listas pessoais com seletor
+   local; sem rede, cache local + aviso PT-BR e a
+   biblioteca local segue normal. Assistido/progresso
+   sobem por scrobble com throttle e fila de pendencias
+   local (so ids/percentual, sem URL de fonte). */
+const traktKey = () => 'pc_trakt_' + activeProfileId();
+const traktCacheKey = () =>
+  'pc_trakt_cache_' + activeProfileId();
+const traktPendingKey = () =>
+  'pc_trakt_pending_' + activeProfileId();
+function traktConfig() {
+  return F.cleanTraktConfig(
+    P.getJson(traktKey(), null), activeProfileId());
+}
+function saveTraktConfig(patch) {
+  const next = F.cleanTraktConfig(Object.assign({},
+    traktConfig(), patch || {},
+    { profileId: activeProfileId() }), activeProfileId());
+  P.set(traktKey(), next);
+  return next;
+}
+function traktCache() {
+  return F.traktCacheClean(
+    P.getJson(traktCacheKey(), null), activeProfileSafe());
+}
+function saveTraktCache(cache) {
+  const clean = F.traktCacheClean(cache,
+    activeProfileSafe());
+  P.set(traktCacheKey(), clean);
+  return clean;
+}
+function traktReadyNow() {
+  return F.traktReady(traktConfig(), activeProfileSafe());
+}
+async function traktFetch(action, opts, body) {
+  const cfg = traktConfig();
+  const plan = F.traktRequestPlan(action, opts || {});
+  if (!plan || !cfg.clientId || !cfg.accessToken)
+    throw { status: 0 };
+  const ctl = new AbortController();
+  const wait = Math.round(15000
+    * weakNet().fetchTimeoutScale);
+  const timer = setTimeout(() => ctl.abort(), wait);
+  try {
+    const r = await fetch(plan.url, {
+      method: plan.method,
+      signal: ctl.signal,
+      credentials: 'omit',
+      cache: 'no-store',
+      referrerPolicy: 'no-referrer',
+      headers: {
+        'Content-Type': 'application/json',
+        'trakt-api-version': '2',
+        'trakt-api-key': cfg.clientId,
+        Authorization: 'Bearer ' + cfg.accessToken,
+      },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    if (!r.ok) throw { status: r.status };
+    if (r.status === 204) return {};
+    const text = await r.text();
+    if (!text || text.length > 4 * 1024 * 1024) return {};
+    try { return JSON.parse(text); } catch (e) { return {}; }
+  } catch (e) {
+    if (e && e.status) throw e;
+    throw { status: 'network' };
+  } finally { clearTimeout(timer); }
+}
+function traktPending() {
+  const raw = P.getJson(traktPendingKey(), []);
+  return (Array.isArray(raw) ? raw : [])
+    .filter(x => x && (x.action === 'scrobblePause'
+      || x.action === 'scrobbleStop') && x.payload
+      && typeof x.payload === 'object')
+    .slice(0, 20);
+}
+function traktQueuePending(action, payload) {
+  const key = JSON.stringify(payload);
+  const list = traktPending()
+    .filter(x => JSON.stringify(x.payload) !== key);
+  list.push({ action, payload, at: Date.now() });
+  P.set(traktPendingKey(), list.slice(-20));
+}
+let traktSyncingFor = '';
+async function traktSyncNow(opts) {
+  const o = opts || {};
+  if (!traktReadyNow())
+    return { ok: false, reason: 'off' };
+  const profileId = activeProfileId();
+  const gen = window.Account.generation();
+  const scopeOk = () => gen === window.Account.generation()
+    && profileId === activeProfileId();
+  const before = traktCache();
+  if (!o.force && before.at
+      && Date.now() - before.at < 30 * 60 * 1000
+      && !traktPending().length)
+    return { ok: true, cached: true, cache: before };
+  if (traktSyncingFor === profileId)
+    return { ok: false, reason: 'busy', cache: before };
+  traktSyncingFor = profileId;
+  try {
+    /* Pendencias de assistido/progresso primeiro. */
+    const pending = traktPending();
+    if (pending.length) {
+      const left = [];
+      for (const item of pending) {
+        try {
+          await traktFetch(item.action, {}, item.payload);
+        } catch (e) { left.push(item); }
+        if (!scopeOk()) return { ok: false,
+          reason: 'scope' };
+      }
+      P.set(traktPendingKey(), left);
+    }
+    const jobs = [
+      ['me', 'me'], ['watchlistMovies', 'watchlist'],
+      ['watchlistShows', 'watchlist'],
+      ['playbackMovies', 'continue'],
+      ['playbackShows', 'continue'],
+      ['historyMovies', 'history'],
+      ['historyShows', 'history'],
+      ['lists', 'lists'],
+    ];
+    const results = await Promise.all(jobs.map(
+      async ([action, section]) => {
+        try {
+          return { action, section, ok: true,
+            data: await traktFetch(action) };
+        } catch (e) {
+          return { action, section, ok: false,
+            status: e && e.status };
+        }
+      }));
+    if (!scopeOk()) return { ok: false, reason: 'scope' };
+    const okCount = results.filter(r => r.ok).length;
+    if (!okCount) {
+      const status = (results.find(r => r.status) || {})
+        .status;
+      saveTraktConfig({ lastError: String(status || 'network') });
+      return { ok: false, status, cache: before,
+        notice: F.traktFallbackNotice(
+          !!(before.watchlist.length || before.continue.length
+            || before.history.length || before.lists.length)) };
+    }
+    const bySection = {};
+    results.forEach(r => {
+      if (!r.ok || r.section === 'me'
+          || r.section === 'lists') return;
+      bySection[r.section] = (bySection[r.section] || [])
+        .concat(Array.isArray(r.data) ? r.data : []);
+    });
+    const sectionOk = name => results
+      .filter(r => r.section === name)
+      .every(r => r.ok);
+    const next = {
+      at: Date.now(),
+      watchlist: sectionOk('watchlist')
+        ? bySection.watchlist : before.watchlist,
+      continue: sectionOk('continue')
+        ? bySection.continue : before.continue,
+      history: sectionOk('history')
+        ? bySection.history : before.history,
+      lists: before.lists,
+    };
+    const listsResult = results.find(
+      r => r.action === 'lists');
+    if (listsResult && listsResult.ok
+        && Array.isArray(listsResult.data)) {
+      const personal = listsResult.data.slice(0, 12);
+      const withItems = await Promise.all(personal.map(
+        async list => {
+          const id = String((list && list.ids
+            && (list.ids.trakt || list.ids.slug)) || '');
+          let items = [];
+          try {
+            const data = await traktFetch('listItems',
+              { listId: id });
+            items = Array.isArray(data) ? data : [];
+          } catch (e) {
+            const old = before.lists.find(l => l.id === id);
+            items = old ? old.items : [];
+          }
+          return { id, name: list && list.name, items };
+        }));
+      if (!scopeOk()) return { ok: false, reason: 'scope' };
+      next.lists = withItems;
+    }
+    const me = results.find(r => r.action === 'me');
+    const username = me && me.ok && me.data
+      && me.data.username ? me.data.username : '';
+    const cache = saveTraktCache(next);
+    saveTraktConfig(Object.assign({
+      lastSyncAt: Date.now(),
+      lastError: okCount === results.length ? '' : 'parcial',
+    }, username ? { username } : {}));
+    return { ok: true, partial: okCount !== results.length,
+      cache };
+  } finally {
+    if (traktSyncingFor === profileId) traktSyncingFor = '';
+  }
+}
+/* Assistido/progresso: chamado do saveContinue (1x/s),
+   com trava barata antes de ler config e throttle de
+   60s/5% por obra+episodio. Fim (>=95%) vira stop, que
+   o Trakt marca como assistido. Falha vira pendencia
+   local e sobe na proxima sincronizacao. */
+const traktScrobbleLast = {};
+function traktProgressHook(it, season, episode,
+    posSec, durSec) {
+  if (!it || !(durSec > 0) || !(posSec > 0)) return;
+  const pct = Math.min(100, posSec / durSec * 100);
+  if (pct < 1) return;
+  const finished = pct >= 95;
+  const key = activeProfileId() + '|' + normType(it.type)
+    + '|' + (it.imdbId || it.id) + '|' + season + ':'
+    + episode;
+  const last = traktScrobbleLast[key];
+  const now = Date.now();
+  if (!finished && last && now - last.at < 60000
+      && Math.abs(pct - last.pct) < 5) return;
+  if (finished && last && last.finished) return;
+  traktScrobbleLast[key] = { at: now, pct, finished };
+  if (!traktReadyNow()) return;
+  if (!kidsAllowedItem(it)) return;
+  const payload = F.traktScrobblePayload(
+    Object.assign({}, it, { type: normType(it.type) }),
+    season, episode, finished ? 100 : pct);
+  if (!payload) return;
+  const profileId = activeProfileId();
+  const gen = window.Account.generation();
+  const action = finished ? 'scrobbleStop' : 'scrobblePause';
+  traktFetch(action, {}, payload).then(() => {
+    if (gen !== window.Account.generation()
+        || profileId !== activeProfileId()) return;
+    const cache = traktCache();
+    const same = x => x.type === normType(it.type)
+      && (x.imdbId || x.id) === (it.imdbId || it.id)
+      && (!season || x.season === season)
+      && (!episode || x.episode === episode);
+    const entry = {
+      id: it.imdbId || it.id, type: normType(it.type),
+      title: it.title, origTitle: it.origTitle || it.title,
+      year: it.year || '', poster: it.poster || '',
+      syn: it.syn || '', genres: it.genres || [],
+      rating: it.rating || 0, ageRating: it.ageRating || '',
+      imdbId: it.imdbId || '', tmdbId: it.tmdbId || 0,
+      season: season || 0, episode: episode || 0,
+      progressPct: finished ? 100 : pct, at: Date.now(),
+      runtimeMin: Math.round(durSec / 60) };
+    cache.continue = cache.continue.filter(x => !same(x));
+    if (finished)
+      cache.history = [entry].concat(
+        cache.history.filter(x => !same(x)));
+    else cache.continue = [entry].concat(cache.continue);
+    saveTraktCache(cache);
+  }).catch(() => {
+    if (gen === window.Account.generation()
+        && profileId === activeProfileId())
+      traktQueuePending(action, payload);
+  });
+}
+
+/* Trakt em Ajustes > Addons e fontes: toggle desligado
+   por padrao, client ID/token mascarados (o valor salvo
+   nunca volta pro HTML; campo vazio mantem o salvo) e
+   estado honesto da conexao deste perfil. */
+function traktSettingsHtml() {
+  const cfg = traktConfig();
+  const ready = traktReadyNow();
+  const status = !cfg.enabled
+    ? 'Desligado neste perfil. Nada do Trakt aparece na '
+      + 'Biblioteca e nenhum progresso sai deste PC.'
+    : ready
+      ? 'Ligado e conectado neste perfil'
+        + (cfg.username ? ' como ' + cfg.username : '')
+        + (cfg.lastSyncAt ? ' · atualizado em '
+            + new Date(cfg.lastSyncAt)
+              .toLocaleString('pt-BR') : '')
+        + (cfg.lastError === 'parcial'
+            ? ' · última atualização parcial' : '')
+        + '.'
+      : 'Ligado, mas falta client ID ou token válido '
+        + 'neste perfil.';
+  return '<h4 class="set-sub">Trakt (opcional)</h4>'
+    + '<p>Watchlist, Continuar, Histórico e suas listas '
+    + 'do Trakt na Biblioteca, e assistido/progresso '
+    + 'deste perfil subindo pra lá. Sem segredo embutido: '
+    + 'crie um app na sua conta do Trakt e cole aqui o '
+    + 'seu client ID e o seu token pessoal. Fica só neste '
+    + 'perfil, neste PC: não sincroniza com celular/'
+    + 'projetor, não vai pro backup e outro perfil '
+    + '(inclusive o infantil) não usa.</p>'
+    + '<div class="set-line"><div class="grow">'
+    + '<b>Usar o Trakt neste perfil</b>'
+    + '<p id="trakt-status">' + esc(status) + '</p></div>'
+    + setPill(cfg.enabled)
+    + '<button class="switch' + (cfg.enabled ? ' on' : '')
+    + '" id="trakt-toggle" role="switch" aria-checked="'
+    + cfg.enabled + '" aria-label="Usar o Trakt neste perfil">'
+    + '</button></div>'
+    + '<label class="trakt-label">Client ID do seu app '
+    + 'no Trakt</label>'
+    + '<input type="password" id="trakt-client" '
+    + 'autocomplete="off" spellcheck="false" placeholder="'
+    + esc(cfg.clientId
+      ? 'Salvo (' + F.maskSecret(cfg.clientId)
+        + ') — cole pra trocar'
+      : 'Cole o client ID') + '">'
+    + '<label class="trakt-label">Token pessoal '
+    + '(access token)</label>'
+    + '<input type="password" id="trakt-token" '
+    + 'autocomplete="off" spellcheck="false" placeholder="'
+    + esc(cfg.accessToken
+      ? 'Salvo (' + F.maskSecret(cfg.accessToken)
+        + ') — cole pra trocar'
+      : 'Cole o token') + '">'
+    + '<p class="muted">O token do Trakt expira; quando '
+    + 'expirar, cole um novo aqui. A biblioteca local '
+    + 'continua normal sem o Trakt.</p>'
+    + '<div class="lib-actions">'
+    + '<button class="btn" id="trakt-get">'
+    + 'Criar meu app no Trakt</button>'
+    + '<button class="btn green" id="trakt-save">'
+    + 'Salvar e conectar</button>'
+    + '<button class="btn" id="trakt-sync">'
+    + 'Atualizar agora</button>'
+    + '<button class="btn" id="trakt-disconnect">'
+    + 'Desconectar</button></div>';
+}
+function bindTraktSettings(el, rerender) {
+  const toggle = el.querySelector('#trakt-toggle');
+  if (!toggle) return;
+  toggle.onclick = () => {
+    const cfg = traktConfig();
+    saveTraktConfig({ enabled: !cfg.enabled });
+    syncSwitchPill(toggle, !cfg.enabled);
+    const status = el.querySelector('#trakt-status');
+    if (status) status.textContent = !cfg.enabled
+      ? (traktReadyNow()
+        ? 'Ligado e conectado neste perfil.'
+        : 'Ligado, mas falta client ID ou token válido '
+          + 'neste perfil.')
+      : 'Desligado neste perfil. Nada do Trakt aparece '
+        + 'na Biblioteca e nenhum progresso sai deste PC.';
+    if (!cfg.enabled && traktReadyNow())
+      traktSyncNow({ force: true }).catch(() => {});
+  };
+  const get = el.querySelector('#trakt-get');
+  if (get) get.onclick = () => {
+    if (window.lilhub && window.lilhub.openExternal)
+      window.lilhub.openExternal(
+        'https://trakt.tv/oauth/applications');
+  };
+  const save = el.querySelector('#trakt-save');
+  if (save) save.onclick = async () => {
+    const cfg = traktConfig();
+    const client = el.querySelector('#trakt-client')
+      .value.trim();
+    const token = el.querySelector('#trakt-token')
+      .value.trim();
+    saveTraktConfig({
+      enabled: true,
+      clientId: client || cfg.clientId,
+      accessToken: token || cfg.accessToken,
+      lastError: '',
+    });
+    if (!traktReadyNow()) {
+      toast('Confira o client ID e o token do Trakt.');
+      rerender();
+      return;
+    }
+    save.disabled = true;
+    save.textContent = 'Conectando…';
+    const r = await traktSyncNow({ force: true })
+      .catch(() => ({ ok: false, status: 'network' }));
+    save.disabled = false;
+    if (r.ok) toast('Trakt conectado neste perfil.');
+    else toast(F.traktErrorMessage(r.status)
+      + ' Sua biblioteca local continua normal.');
+    rerender();
+  };
+  const sync = el.querySelector('#trakt-sync');
+  if (sync) sync.onclick = async () => {
+    if (!traktReadyNow()) {
+      toast('Ligue o Trakt e salve client ID e token '
+        + 'primeiro.');
+      return;
+    }
+    sync.disabled = true;
+    sync.textContent = 'Atualizando…';
+    const r = await traktSyncNow({ force: true })
+      .catch(() => ({ ok: false, status: 'network' }));
+    sync.disabled = false;
+    toast(r.ok ? 'Trakt atualizado neste perfil.'
+      : F.traktErrorMessage(r.status));
+    rerender();
+  };
+  const disconnect = el.querySelector('#trakt-disconnect');
+  if (disconnect) disconnect.onclick = () =>
+    confirmModal('Desconectar o Trakt deste perfil?',
+      'Client ID, token, cache e pendências do Trakt '
+        + 'saem deste perfil neste PC. Sua biblioteca '
+        + 'local e sua conta do Trakt continuam.',
+      'Desconectar', () => {
+        P.del(traktKey());
+        P.del(traktCacheKey());
+        P.del(traktPendingKey());
+        toast('Trakt desconectado deste perfil.');
+        rerender();
+      });
+}
+/* Trakt na Biblioteca principal: seletor local (Neste PC
+   x Watchlist/Continuar/Historico/listas), cards com
+   progresso e fallback de cache com aviso PT-BR. So
+   aparece ligado+conectado NESTE perfil; infantil so ve
+   o do proprio perfil, filtrado por classificacao. */
+let libraryTraktSource = 'local';
+let librarySection = '';
+function traktCardHtml(it) {
+  const pct = Math.max(0, Math.min(100,
+    numOr0(it.progressPct)));
+  const sub = it.type === 'series' && it.season
+    ? 'T' + it.season + ':E' + it.episode
+      + (pct ? ' · ' + Math.round(pct) + '%' : '')
+    : [it.year, pct ? Math.round(pct) + '%' : '']
+        .filter(Boolean).join(' · ');
+  return '<div class="card" data-id="' + esc(it.id)
+    + '" data-type="' + esc(normType(it.type)) + '">'
+    + '<div class="poster-wrap">'
+    + (it.poster
+      ? '<img loading="lazy" decoding="async" '
+        + 'fetchpriority="low" src="'
+        + esc(posterSmall(it.poster)) + '" alt="" '
+        + 'class="js-remove-on-error">'
+      : '<div class="trakt-noimg">'
+        + esc(it.title.slice(0, 1).toUpperCase())
+        + '</div>')
+    + '<button type="button" class="card-play" '
+    + 'data-card-play="1" title="Assistir" '
+    + 'aria-label="Assistir ' + esc(it.title) + '">'
+    + icon('play') + '</button>'
+    + (pct ? '<div class="prog"><i style="width:' + pct
+      + '%"></i></div>' : '')
+    + '</div><div class="t">' + esc(it.title) + '</div>'
+    + '<div class="s">' + esc(sub) + '</div></div>';
+}
+function traktLibrarySection(el) {
+  const host = el.querySelector('#lib-trakt');
+  if (!host) return;
+  const localGrid = el.querySelector('.lib-grid');
+  const localOut = el.querySelector('#lib-out');
+  const setLocalVisible = visible => {
+    if (localGrid)
+      localGrid.style.display = visible ? '' : 'none';
+    if (localOut)
+      localOut.style.display = visible ? '' : 'none';
+  };
+  if (!traktReadyNow()) {
+    libraryTraktSource = 'local';
+    setLocalVisible(true);
+    /* Convite discreto so no adulto: infantil nao recebe
+       oferta de conectar conta externa. */
+    host.innerHTML = kidsActive() ? ''
+      : '<div class="trakt-connect"><div class="grow">'
+        + '<b>Trakt (opcional)</b><span>Watchlist, '
+        + 'Continuar e Histórico do Trakt aqui na '
+        + 'Biblioteca, só neste perfil.</span></div>'
+        + '<button class="btn" id="lib-trakt-connect">'
+        + 'Conectar</button></div>';
+    const connect = host.querySelector('#lib-trakt-connect');
+    if (connect) connect.onclick = () => {
+      settingsTab = 'addons';
+      setView('settings');
+    };
+    return;
+  }
+  const cfg = traktConfig();
+  const cache = traktCache();
+  const sources = [['local', 'Neste PC'],
+    ['watchlist', 'Trakt · Watchlist'],
+    ['continue', 'Trakt · Continuar'],
+    ['history', 'Trakt · Histórico']]
+    .concat(cache.lists.map((l, i) =>
+      ['list:' + i, 'Trakt · ' + l.name]));
+  if (!sources.some(s => s[0] === libraryTraktSource))
+    libraryTraktSource = 'local';
+  const source = libraryTraktSource;
+  const items = source === 'watchlist' ? cache.watchlist
+    : source === 'continue' ? cache.continue
+    : source === 'history' ? cache.history
+    : source.startsWith('list:')
+      ? (cache.lists[Number(source.slice(5))] || {})
+          .items || []
+      : [];
+  const hasCache = !!(cache.watchlist.length
+    || cache.continue.length || cache.history.length
+    || cache.lists.length);
+  const notice = cfg.lastError === '401'
+      || cfg.lastError === '403'
+    ? F.traktErrorMessage(Number(cfg.lastError)) + ' '
+      + F.traktFallbackNotice(hasCache)
+    : cfg.lastError && cfg.lastError !== 'parcial'
+    ? F.traktFallbackNotice(hasCache)
+    : cfg.lastError === 'parcial'
+      ? 'Atualização parcial do Trakt: parte das listas '
+        + 'veio do cache salvo neste perfil.'
+      : '';
+  host.innerHTML = '<div class="trakt-head">'
+    + '<div class="grow"><b>Trakt</b><span>'
+    + esc(cfg.username ? 'Conectado como ' + cfg.username
+      : 'Conectado neste perfil')
+    + (cache.at ? ' · atualizado em '
+        + new Date(cache.at).toLocaleString('pt-BR') : '')
+    + '</span></div>'
+    + '<button class="btn" id="lib-trakt-sync">'
+    + 'Atualizar</button></div>'
+    + '<div class="chips trakt-chips">'
+    + sources.map(s => '<button class="chip'
+        + (s[0] === source ? ' on' : '')
+        + '" data-trakt-source="' + esc(s[0]) + '">'
+        + esc(s[1]) + '</button>').join('')
+    + '</div>'
+    + (notice ? '<p class="trakt-notice">' + esc(notice)
+        + '</p>' : '')
+    + (source === 'local' ? ''
+      : items.length
+        ? '<div class="cine-grid" id="lib-trakt-grid">'
+          + items.map(traktCardHtml).join('') + '</div>'
+        : '<p class="muted">Nada aqui ainda no Trakt '
+          + 'deste perfil. Sua biblioteca local continua '
+          + 'no seletor Neste PC.</p>');
+  setLocalVisible(source === 'local');
+  host.querySelectorAll('[data-trakt-source]')
+    .forEach(b => {
+      b.onclick = () => {
+        libraryTraktSource = b.dataset.traktSource;
+        traktLibrarySection(el);
+      };
+    });
+  const syncBtn = host.querySelector('#lib-trakt-sync');
+  if (syncBtn) syncBtn.onclick = async () => {
+    syncBtn.disabled = true;
+    syncBtn.textContent = 'Atualizando…';
+    const r = await traktSyncNow({ force: true })
+      .catch(() => ({ ok: false, status: 'network' }));
+    if (!r.ok) toast(F.traktErrorMessage(r.status));
+    if (view === 'library' && host.isConnected)
+      traktLibrarySection(el);
+  };
+  const grid = host.querySelector('#lib-trakt-grid');
+  if (grid) {
+    items.forEach(raw => {
+      const it = ptPrepare(Object.assign({}, raw));
+      if (source === 'continue') {
+        const dur = numOr0(raw.runtimeMin) * 60000;
+        it.continueInfo = {
+          season: raw.season || 0,
+          episode: raw.episode || 0,
+          pos: dur ? dur * numOr0(raw.progressPct) / 100 : 0,
+          dur, watchNext: 'resume' };
+        it.traktResumeSec = dur
+          ? dur * numOr0(raw.progressPct) / 100000 : 0;
+      }
+      itemByKey[it.type + '|' + it.id] = it;
+    });
+    bindCards(grid);
+    /* Play do Continuar do Trakt retoma no episodio e
+       percentual dele (runtime do Trakt); capa abre o
+       detalhe como nos outros cards. */
+    grid.querySelectorAll('.card').forEach(c => {
+      const it = itemByKey[c.dataset.type + '|'
+        + c.dataset.id];
+      const playBtn = c.querySelector('[data-card-play]');
+      if (!it || !playBtn || !it.continueInfo) return;
+      playBtn.onclick = e => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!kidsAllowedItem(it)) { kidsBlock(); return; }
+        const season = numOr0(it.continueInfo.season);
+        const episode = numOr0(it.continueInfo.episode);
+        playTitle(it, season, episode, 'dubbed', null, 0,
+          Math.max(savedProgress(it, season, episode),
+            it.traktResumeSec || 0));
+      };
+    });
+  }
+  /* Cache velho atualiza sozinho, sem segurar a tela. */
+  if (!cache.at || Date.now() - cache.at > 30 * 60 * 1000) {
+    const profileId = activeProfileId();
+    traktSyncNow({}).then(r => {
+      if (r && r.ok && view === 'library'
+          && host.isConnected
+          && profileId === activeProfileId())
+        traktLibrarySection(el);
+    }).catch(() => {});
+  }
 }
 
 /* Classe de rede pra saude adaptativa dos resolvers: so
@@ -9360,8 +10299,9 @@ function musicLiveOn() {
     && P.get('fb_sync_auto', true)
     && P.get('sync_music_live', true);
 }
+let accountDeleting = false;
 function cnEnabled() {
-  return musicLiveOn()
+  return !accountDeleting && musicLiveOn()
     && !(typeof guestActive === 'function' && guestActive());
 }
 function cnProfileId() {
@@ -9811,11 +10751,12 @@ function cnAdoptRemote(session, entry, forceQueue) {
 /* Publica o ack (lastCommandId + commandAckAt +
    command=null). Sem faixa local, confirma sobre a sessao
    do snapshot sem reescrever faixa/posicao. */
-function cnPublishAck(session, ackId) {
+function cnPublishAck(session, ackId, opts) {
   const pid = session && session.profileId
     ? session.profileId : cnProfileId();
   const ack = ackId || cnLastAckedCommandId;
-  if (pid === cnProfileId() && currentSong()
+  const cast = !!(opts && opts.cast);
+  if (!cast && pid === cnProfileId() && currentSong()
       && cnIsActiveMe()) {
     cnPublishSession({ force: true });
     return;
@@ -9823,10 +10764,14 @@ function cnPublishAck(session, ackId) {
   if (!session) return;
   const now = Date.now();
   /* Ack do perfil anterior conclui so na sessao dele, sem
-     presenca nem faixa do perfil atual. */
+     presenca nem faixa do perfil atual. Ack de Cast vale
+     mesmo sem ser o ativo da musica (sessao pode estar
+     released ou com outro ativo): so command/lastCommandId
+     mudam sobre o snapshot, igual ao Android. */
   cnWrite(targetPid => {
     const cur = cnSessionFor(targetPid) || session;
-    if (!cur || cur.activeDeviceId !== msDeviceId())
+    if (!cur || (!cast
+        && cur.activeDeviceId !== msDeviceId()))
       return null;
     return {
       device: cnProfileId() === targetPid
@@ -9872,6 +10817,9 @@ function cnApply() {
     const now = Date.now();
     const me = msDeviceId();
     cnClearOptimisticIfAcked(session);
+    /* Cast recebido: alvo sou eu mesmo sem ser o ativo da
+       musica (ou com a sessao released). */
+    if (maybeApplyCastCommand(session, now)) return;
     if (session.activeDeviceId === me) {
       /* Comando do seguidor pra mim (canonico em
          session.command; legado commands[pid] ja dobrou no
@@ -10688,6 +11636,314 @@ function openDevicesModal(mode) {
       }
     };
   });
+}
+/* ---------- Cast pra TV (player de video) ----------
+   Mesmo comando castVideo do Android, dentro de
+   sessions[perfil].command do music_now (sem campo novo):
+   payload allowlist so com identidade do titulo,
+   temporada, episodio, posicao e playing -- nunca
+   URL/token; a TV resolve a fonte dela. Ack da TV em
+   ate 20s confirma e pausa aqui; timeout/falha guarda a
+   posicao no Continuar assistindo e sincroniza (fallback
+   honesto, sem fingir transmissao). Canal ao vivo nao
+   transmite; musica transfere a sessao pelo seletor de
+   aparelhos. Alvo so TV/projetor online na presenca do
+   mesmo perfil; infantil fora da restricao nao sai daqui
+   nem entra aqui (receptor abaixo). */
+let castBusy = false;
+function castContentAllowed() {
+  const profile = activeProfileSafe();
+  if (!profile || !profile.kids) return true;
+  if (!playCtx) return false;
+  if (playCtx.it) return kidsAllowedItem(playCtx.it);
+  return F.epgChannelAllowed(
+    { name: playCtx.title || 'canal',
+      group: playCtx.tvGroupName || '' }, profile);
+}
+function castTvTargets(profileId) {
+  return F.castTargets(
+    CN.onlineDevices(cnDoc.now, profileId, Date.now()), {
+    profileId, myDeviceId: msDeviceId(),
+    nowMs: Date.now(), onlineMs: CN.ONLINE_MS });
+}
+async function openCastModal() {
+  if (!playCtx || castBusy) return;
+  if (document.fullscreenElement)
+    document.exitFullscreen().catch(() => {});
+  const ctx = playCtx;
+  const profileId = cnProfileId();
+  const gen = window.Account.generation();
+  if (cnEnabled()) {
+    try {
+      await Promise.race([msPoll(),
+        new Promise(r => setTimeout(r, 2500))]);
+    } catch (e) {}
+  }
+  if (playCtx !== ctx || cnProfileId() !== profileId
+      || gen !== window.Account.generation()) return;
+  const targets = castTvTargets(profileId);
+  const decision = F.castDecision({
+    enabled: cnEnabled(), guest: guestActive(),
+    profile: activeProfileSafe(),
+    mediaKind: ctx.it ? 'cine' : 'tv',
+    contentAllowed: castContentAllowed(), targets });
+  const posSec = Math.max(0, $('#video').currentTime || 0);
+  const rows = decision.ok ? targets.map((d, i) =>
+    '<button class="choice" data-cast="' + i + '">'
+    + icon('cast') + '<span>' + esc(d.deviceName)
+    + '<small>' + (d.isPlaying ? 'Tocando agora · ' : '')
+    + 'Online neste perfil</small></span></button>').join('')
+    : '';
+  openModal('<div class="set-scope">'
+    + '<div class="set-eyebrow">Lil Hub</div>'
+    + '<h1 class="set-modal-title">Transmitir pra TV</h1>'
+    + '<p class="sub set-modal-sub">'
+    + esc(decision.ok
+      ? decision.message + ' Posição atual: '
+        + fmtT(posSec) + '.'
+      : decision.message)
+    + '</p>'
+    + (rows ? '<div class="choice-list">' + rows + '</div>' : '')
+    + '<button class="link js-close-modal">Fechar</button>'
+    + '</div>');
+  document.querySelectorAll('#modal [data-cast]')
+    .forEach(b => {
+      b.onclick = () => {
+        const target = targets[Number(b.dataset.cast)];
+        closeModal();
+        if (target) castToTv(target, ctx, profileId, gen);
+      };
+    });
+}
+/* Fallback do Cast: posicao no Continuar assistindo +
+   sincronizacao, pra retomar na TV no mesmo perfil. */
+async function castContinueFallback(target, ctx, posSec,
+    durSec, why) {
+  saveContinue(ctx.it, ctx.season, ctx.episode,
+    posSec, durSec);
+  let timer = 0;
+  const outcome = await Promise.race([
+    window.Account.syncNow(false)
+      .then(ok => ok ? 'ok' : 'fail')
+      .catch(() => 'fail'),
+    new Promise(r => {
+      timer = setTimeout(() => r('timeout'), 12000);
+    }),
+  ]);
+  clearTimeout(timer);
+  const e2e = window.Account.e2eState
+    ? window.Account.e2eState() : {};
+  if (outcome === 'ok' && e2e.code !== 'e2e-write-disabled')
+    toast(why + ' Guardei a posição: abra Continuar '
+      + 'assistindo em ' + target.deviceName
+      + ', no mesmo perfil, pra retomar de '
+      + fmtT(posSec) + '.');
+  else if (outcome === 'timeout')
+    toast(why + ' A sincronização também demorou demais; '
+      + 'a posição ficou neste PC. Confira a internet e '
+      + 'tente de novo.');
+  else
+    toast(why + ' Também não consegui sincronizar a '
+      + 'posição agora. A reprodução continua neste PC.');
+}
+async function castToTv(target, ctx, profileId, gen) {
+  if (castBusy) return;
+  /* Recheck na hora de enviar: conta/perfil/player e
+     infantil iguais aos da escolha, alvo ainda online. */
+  if (playCtx !== ctx || cnProfileId() !== profileId
+      || gen !== window.Account.generation()
+      || !castContentAllowed()) {
+    toast('A transmissão foi cancelada porque a conta, '
+      + 'o perfil ou o título mudou.');
+    return;
+  }
+  if (!castTvTargets(profileId)
+      .some(d => d.deviceId === target.deviceId)) {
+    toast(target.deviceName + ' não está mais online '
+      + 'neste perfil. Confira o Lil Hub na TV e tente '
+      + 'de novo.');
+    return;
+  }
+  const v = $('#video');
+  const posSec = Math.max(0, v.currentTime || 0);
+  const durSec = v.duration || 0;
+  if (!ctx.it || !(durSec > 0)) {
+    toast('Não consegui transmitir agora. '
+      + 'A reprodução continua neste PC.');
+    return;
+  }
+  const it = ctx.it;
+  /* Payload allowlist igual ao Android: identidade do
+     titulo + posicao. Nenhuma URL de fonte/token. */
+  const payload = {
+    item: {
+      id: String(it.id || ''),
+      kind2: it.kind2 === 'archive' ? 'archive'
+        : normType(it.type),
+      title: String(it.title || ''),
+      origTitle: String(it.origTitle || it.title || ''),
+      image: F.castSafeImage(it.poster || it.image || ''),
+      backdrop: F.castSafeImage(it.backdrop || ''),
+      extra: String(it.extra
+        || (it.genres || []).join(', ') || ''),
+      extra2: String(it.extra2 || ''),
+      ageRating: String(it.ageRating || ''),
+      imdbId: String(it.imdbId || ''),
+      sub: String(it.sub || [it.year,
+        (it.genres || []).join(', ')]
+        .filter(Boolean).join(' · ') || ''),
+    },
+    season: Math.max(1, ctx.season || 1),
+    episode: Math.max(1, ctx.episode || 1),
+    posMs: Math.round(posSec * 1000),
+    playing: !v.paused,
+  };
+  if (!F.castPayloadClean(payload)
+      || !cnCommandAllowed('castVideo', payload).ok) {
+    toast('Este título não pode ser transmitido assim. '
+      + 'Abra ele na TV, no mesmo perfil.');
+    return;
+  }
+  const command = CN.buildCommand({
+    targetDeviceId: target.deviceId,
+    originDeviceId: msDeviceId(),
+    profileId, type: 'castVideo', payload,
+    nowMs: Date.now(),
+  });
+  if (!command) {
+    toast('Não consegui transmitir agora. '
+      + 'A reprodução continua neste PC.');
+    return;
+  }
+  castBusy = true;
+  try {
+    toast('Transmitindo para ' + target.deviceName + '…');
+    const sent = await cnWrite(pid => ({
+      device: cnProfileId() === pid
+        ? cnDeviceEntry(false, pid) : null,
+      command,
+    }), { profileId });
+    if (!sent) {
+      await castContinueFallback(target, ctx, posSec,
+        durSec, 'Não consegui mandar a transmissão pra '
+          + target.deviceName + ' agora.');
+      return;
+    }
+    /* Ack da TV (lastCommandId) em ate 20s, igual Android;
+       silencio vira timeout + fallback Continuar. */
+    const sentAt = command.createdAt;
+    for (;;) {
+      if (gen !== window.Account.generation()
+          || cnProfileId() !== profileId) return;
+      const session = cnSessionFor(profileId);
+      const state = F.castState(command.commandId,
+        session ? session.lastCommandId : '', sentAt,
+        Date.now(), F.CAST_TIMEOUT_MS);
+      if (state === 'confirmed') {
+        toast('Transmitindo para ' + target.deviceName
+          + '.');
+        if (playCtx === ctx) {
+          try { $('#video').pause(); } catch (e) {}
+        }
+        return;
+      }
+      if (state === 'timeout') {
+        await castContinueFallback(target, ctx, posSec,
+          durSec, target.deviceName + ' não confirmou a '
+            + 'transmissão. Confira se ela está no mesmo '
+            + 'perfil (perfil infantil pode bloquear o '
+            + 'título).');
+        return;
+      }
+      await new Promise(r => setTimeout(r, 2000));
+      if (gen !== window.Account.generation()
+          || cnProfileId() !== profileId) return;
+      await msPoll().catch(() => {});
+    }
+  } finally { castBusy = false; }
+}
+/* Receptor de Cast neste PC: aplica uma vez e confirma.
+   Recusa infantil/invalida nao confirma de proposito: quem
+   mandou mostra o timeout honesto em vez de "transmitindo"
+   (igual a TV Android). Sem URL no payload: a fonte e
+   resolvida aqui, com os addons/perfil deste PC. */
+function maybeApplyCastCommand(session, now) {
+  try {
+    if (!session || !session.command
+        || session.command.type !== 'castVideo') return false;
+    const me = msDeviceId();
+    if (session.command.targetDeviceId !== me
+        || session.command.originDeviceId === me)
+      return false;
+    const verdict = CN.validateCommand(session.command, {
+      profileId: cnProfileId(), myDeviceId: me,
+      nowMs: now, lastCommandId: cnLastAckedCommandId,
+      seen: cnSeenCommands,
+    });
+    if (!verdict.ok) {
+      if (verdict.command
+          && verdict.reason === 'duplicate') {
+        /* Duplicado: confirma de novo, sem reabrir. */
+        cnLastAckedCommandId = verdict.command.commandId;
+        cnPublishAck(session, verdict.command.commandId,
+          { cast: true });
+        return true;
+      }
+      if (verdict.command && verdict.reason === 'expired') {
+        cnSeenCommands.add(verdict.command.commandId);
+        return true;
+      }
+      return false; // outro perfil/alvo: isolamento manda
+    }
+    const cmd = verdict.command;
+    cnSeenCommands.add(cmd.commandId);
+    if (cnSeenCommands.size > 100)
+      cnSeenCommands.delete(
+        cnSeenCommands.values().next().value);
+    const p = cmd.payload || {};
+    if (!F.castPayloadClean(p)) {
+      toast('Recebi um pedido de transmissão inválido '
+        + 'e ignorei.');
+      return true;
+    }
+    const m = p.item;
+    const it = ptPrepare({
+      id: m.id, type: normType(m.kind2), title: m.title,
+      origTitle: m.origTitle || m.title, poster: m.image,
+      backdrop: m.backdrop || m.image, syn: '',
+      genres: String(m.extra || '').split(',')
+        .map(x => x.trim()).filter(Boolean),
+      year: (String(m.sub || '')
+        .match(/(19|20)\d\d/) || [''])[0],
+      rating: 0, ageRating: m.ageRating || '',
+      imdbId: m.imdbId
+        || (String(m.id).startsWith('tt') ? m.id : ''),
+    });
+    if (!kidsAllowedItem(it)) {
+      toast('Este título não está disponível no perfil '
+        + 'infantil deste PC.');
+      return true;
+    }
+    const season = Math.max(1, p.season || 1);
+    const episode = Math.max(1, p.episode || 1);
+    const posSec = Math.max(0, (p.posMs || 0) / 1000);
+    toast('Recebendo transmissão de outro aparelho…');
+    playTitle(it, season, episode, 'dubbed', null,
+      undefined, posSec);
+    if (!p.playing) {
+      const itemId = it.id;
+      setTimeout(() => {
+        try {
+          if (playCtx && playCtx.it
+              && playCtx.it.id === itemId)
+            $('#video').pause();
+        } catch (e) {}
+      }, 2500);
+    }
+    cnLastAckedCommandId = cmd.commandId;
+    cnPublishAck(session, cmd.commandId, { cast: true });
+    return true;
+  } catch (e) { return false; }
 }
 /* Troca de perfil (sincrona via sync.js; msTick e so rede
    de seguranca): o perfil anterior e liberado se eu era o
@@ -13070,7 +14326,7 @@ function backupImportModal(envelope, captured, apply) {
   pass.onkeydown = e => { if (e.key === 'Enter') done(); };
 }
 
-/* ---------- perfil + conta (sidebar) ---------- */
+/* ---------- perfil + conta (avatar do topo) ---------- */
 /* Foto do perfil sincronizada: "preset:goat" (foto pronta do
    app, pasta avatars/) ou data URI jpeg (foto da pessoa).
    Sem foto, inicial colorida como antes. */
@@ -13093,15 +14349,14 @@ const avatarHtml = p => {
       : esc((p.name || '?').trim().charAt(0).toUpperCase()))
     + '</span>';
 };
+/* Unico ponto de conta/perfil: avatar circular do topo
+   direito. A barra lateral nao tem card de perfil (nome,
+   foto e Trocar de perfil sairam de la); o nome do perfil
+   so aparece no titulo acessivel do avatar e nos modais. */
 function drawProfileChip() {
   applyWeakNetUi();
   applyProfileChrome();
   const p = window.Profiles.active();
-  $('#profile-chip').innerHTML = avatarHtml(p)
-    + '<span><span class="pn">' + esc(p.name)
-    + (p.kids ? ' <span class="kids-chip-badge">Infantil</span>'
-      : '') + '</span><br>'
-    + '<span class="ps">Trocar de perfil</span></span>';
   /* Avatar circular do topo direito: foto do perfil ou
      iniciais, sem nome/e-mail na barra. Abre Conta/perfil. */
   const top = $('#top-avatar');
@@ -13122,6 +14377,17 @@ function drawProfileChip() {
    travas de PIN infantil dos caminhos existentes. */
 function accountProfileModal() {
   const p = activeProfileSafe();
+  /* Infantil com PIN: o avatar pede o PIN antes de mostrar
+     conta/perfis (lista, fotos e criar perfil nao ficam
+     expostos). Login obrigatorio nao trava, igual conta. */
+  if (p && p.kids && pinRecord(p.id)
+      && kidsUnlockedFor !== p.id && !loginRequired()) {
+    askKidsPin(p, 'Conta e perfil', () => {
+      kidsUnlockedFor = p.id;
+      accountProfileModal();
+    });
+    return;
+  }
   const account = window.Account.state();
   openModal('<div class="set-scope">'
     + '<div class="set-eyebrow">Lil Hub</div>'
@@ -13150,8 +14416,19 @@ function accountProfileModal() {
    em memoria; legado em texto puro foi apagado): toast uma
    vez por codigo e texto fixo no modal da conta. */
 let sessionWarningShown = '';
+let sessionNoticeShown = '';
 function maybeSessionWarningToast(account) {
+  const noticeCode = account && account.sessionNoticeCode;
+  const notice = account && account.sessionNotice;
+  if (noticeCode && notice
+      && sessionNoticeShown !== noticeCode) {
+    sessionNoticeShown = noticeCode;
+    toast(notice);
+  }
   const code = account && account.sessionWarningCode;
+  /* Arquivo protegido e estado normal sem chaveiro: fica no
+     modal da conta, sem toast a cada abertura. */
+  if (code === 'session-protected-file') return;
   const message = account && account.sessionWarning;
   if (!code || !message || sessionWarningShown === code)
     return;
@@ -13159,9 +14436,14 @@ function maybeSessionWarningToast(account) {
   toast(message);
 }
 function sessionWarningHtml(account) {
-  return account && account.sessionWarning
+  const parts = [];
+  if (account && account.sessionNotice)
+    parts.push(account.sessionNotice);
+  if (account && account.sessionWarning)
+    parts.push(account.sessionWarning);
+  return parts.length
     ? '<p class="sub" style="text-align:left">'
-      + esc(account.sessionWarning) + '</p>' : '';
+      + parts.map(esc).join('<br>') + '</p>' : '';
 }
 /* Rodapé esquerdo só versão/plataforma: nada de e-mail.
    Estado da conta fica no topo, ao lado do avatar, sem
@@ -13307,10 +14589,16 @@ function resetIdentityMemory() {
   fourKPreloadStarted = false;
   fourKSkip = 0;
   has4kJobs.clear();
+  /* Metadados localizados revelam titulos vistos: nao
+     atravessam troca de identidade nem exclusao de conta. */
+  ptCache = {};
+  localizeFailAt.clear();
   try {
     localStorage.removeItem('pc_cat_cache_v1');
     localStorage.removeItem('pc_4k_cache');
     localStorage.removeItem('pc_4k_items');
+    localStorage.removeItem('ptmeta2');
+    localStorage.removeItem('ptmeta');
   } catch (e) {}
   musicSearchCache.clear();
   musicSearchInflight.clear();
@@ -13703,6 +14991,147 @@ function showLoginGate() {
   accountModal();
   return true;
 }
+/* Privacidade curta + exclusao real de conta (Ajustes/
+   Conta e modal da conta). Infantil: PIN fresco a cada
+   tentativa; sem PIN local, um adulto troca de perfil
+   antes. Confirmacao explicita digitando EXCLUIR e
+   reautenticacao (senha ou login recente do Google, no
+   processo principal). Falha nao apaga nada local. */
+const privacyNoticeHtml = () =>
+  '<div class="privacy-lines">'
+  + F.privacyNoticeLines()
+    .map(line => '<p>' + esc(line) + '</p>').join('')
+  + '</div>';
+function deleteAccountModal(pinDone) {
+  const account = window.Account.state();
+  if (!account.logged || guestActive()) {
+    toast('Você está como convidado: não há conta pra '
+      + 'excluir. Os dados de convidado ficam só neste PC.');
+    return;
+  }
+  const prof = activeProfileSafe();
+  if (prof && prof.kids && !pinDone) {
+    if (!pinRecord(prof.id)) {
+      openModal('<div class="set-scope">'
+        + '<h2 class="set-modal-title">Excluir conta</h2>'
+        + '<p class="set-modal-sub">Perfil infantil ativo '
+        + 'e sem PIN neste PC. Um adulto precisa trocar '
+        + 'pra um perfil de adulto pra excluir a conta.</p>'
+        + '<button class="btn green js-close-modal">'
+        + 'Entendi</button></div>');
+      return;
+    }
+    askKidsPin(prof, 'Excluir conta',
+      () => deleteAccountModal(true));
+    return;
+  }
+  const reauth = F.deletionReauthKind(account.provider);
+  const gen = window.Account.generation();
+  const profileId = cnProfileId();
+  openModal('<div class="set-scope">'
+    + '<div class="set-eyebrow">Lil Hub</div>'
+    + '<h1 class="set-modal-title">Excluir minha conta</h1>'
+    + '<p class="sub set-modal-sub">Isso apaga sua conta '
+    + 'e limpa os dados dela na nuvem e neste PC: perfis, '
+    + 'curtidas, playlists, continuar assistindo, fila, '
+    + 'downloads e pré-cache desta conta. Não tem volta. '
+    + 'Outros aparelhos vão perder o acesso a esta conta.'
+    + '</p>' + privacyNoticeHtml()
+    + '<label>Digite EXCLUIR pra confirmar</label>'
+    + '<input type="text" id="del-confirm" '
+    + 'autocomplete="off" placeholder="EXCLUIR">'
+    + (reauth === 'password'
+      ? '<label>Senha da conta</label>'
+        + '<input type="password" id="del-pass" '
+        + 'autocomplete="current-password" '
+        + 'placeholder="Sua senha">'
+      : '<p class="sub set-modal-sub">Por segurança, a '
+        + 'exclusão pede um login recente (Google ou outro '
+        + 'provedor sem senha aqui). Se '
+        + 'o seu não for recente, saia, entre de novo e '
+        + 'tente logo em seguida.</p>')
+    + '<p class="sub" id="del-error" role="alert"></p>'
+    + '<button class="btn danger" id="del-go" disabled>'
+    + 'Excluir minha conta</button>'
+    + '<button class="link js-close-modal">Voltar</button>'
+    + '</div>');
+  const confirmInput = $('#del-confirm');
+  const passInput = $('#del-pass');
+  const go = $('#del-go');
+  const error = $('#del-error');
+  const syncGo = () => {
+    go.disabled = !(F.deletionConfirmationOk(
+        confirmInput.value)
+      && (reauth !== 'password'
+        || (passInput && passInput.value)));
+  };
+  confirmInput.oninput = syncGo;
+  if (passInput) passInput.oninput = syncGo;
+  confirmInput.focus();
+  go.onclick = async () => {
+    if (go.disabled || accountDeleting) return;
+    if (gen !== window.Account.generation()
+        || profileId !== cnProfileId()) {
+      error.textContent = 'A conta ou o perfil mudou. '
+        + 'Nada foi excluído.';
+      return;
+    }
+    const password = passInput ? passInput.value : '';
+    if (passInput) passInput.value = '';
+    go.disabled = true;
+    go.textContent = 'Excluindo…';
+    error.textContent = '';
+    accountDeleting = true;
+    pauseMusic();
+    const v = $('#video');
+    if (v && !v.paused) v.pause();
+    cnResetConnect();
+    try {
+      await Promise.race([cnWriteChain,
+        new Promise(r => setTimeout(r, 3000))]);
+      const result = await window.Account
+        .deleteAccount(password);
+      if (!result || !result.ok) {
+        accountDeleting = false;
+        if (window.Account.state().logged
+            && !guestActive()) msStart();
+        go.disabled = false;
+        go.textContent = 'Excluir minha conta';
+        error.textContent = (result && result.error)
+          || 'Não consegui excluir agora. '
+            + 'Nada foi apagado neste PC.';
+        return;
+      }
+      accountDeleting = false;
+      loginGateActive = false;
+      closePlayer();
+      closeNowPlaying();
+      closeModal();
+      drawProfileChip();
+      drawAccountChip(window.Account.state());
+      startAppServices();
+      setView('cine');
+      toast(result.localClearFailed
+        ? 'Conta excluída, mas downloads ou pré-cache '
+          + 'desta conta não puderam ser apagados neste PC '
+          + 'agora. Feche o app e apague a pasta de '
+          + 'downloads do Lil Hub se quiser limpar tudo.'
+        : result.cloudScrubbed
+          ? 'Conta excluída e dados limpos. Documentos '
+            + 'vazios podem restar na nuvem porque as '
+            + 'regras atuais não permitem apagá-los.'
+          : 'Conta e dados da nuvem excluídos.');
+    } catch (e) {
+      accountDeleting = false;
+      if (window.Account.state().logged
+          && !guestActive()) msStart();
+      go.disabled = false;
+      go.textContent = 'Excluir minha conta';
+      error.textContent = 'Não consegui excluir agora. '
+        + 'Nada foi apagado neste PC.';
+    }
+  };
+}
 function accountModal() {
   const account = window.Account.state();
   const activeProf = activeProfileSafe();
@@ -13747,7 +15176,11 @@ function accountModal() {
       + '<button class="switch'
       + (P.get('sync_music_live', true) ? ' on' : '')
       + '" id="ac-music-live"></button></div>'
+      + '<div class="set-scope" style="margin-top:14px">'
+      + privacyNoticeHtml() + '</div>'
       + '<button class="link" id="ac-logout">Sair da conta</button>'
+      + '<button class="btn danger" id="ac-delete">'
+      + 'Excluir minha conta</button>'
       + '<button class="link js-close-modal">Fechar</button>');
     $('#ac-sync').onclick = async () => {
       closeModal();
@@ -13765,6 +15198,7 @@ function accountModal() {
       e.currentTarget.classList.toggle('on', on);
       if (on) { msLastPollAt = 0; msPoll(); }
     };
+    $('#ac-delete').onclick = deleteAccountModal;
     $('#ac-logout').onclick = () => confirmModal('Sair da conta?',
       'Antes de sair, o app guarda tudo na sua conta. Depois '
       + 'você entra como convidado zerado neste PC, sem perfil, '
@@ -15037,10 +16471,15 @@ function renderSettings(el) {
       + 'assistindo e fila sincronizam com celular e '
       + 'projetor. Coisas de convidado ficam só neste PC, '
       + 'separadas de qualquer conta.</p>')
+    + privacyNoticeHtml()
     + '<button class="btn green" id="set-account">'
     + (account.logged ? 'Ver conta'
       : guestActive() ? 'Entrar com minha conta' : 'Entrar')
-    + '</button></section>'
+    + '</button>'
+    + (account.logged && !guestActive()
+      ? ' <button class="btn danger" id="set-delete-account">'
+        + 'Excluir minha conta</button>' : '')
+    + '</section>'
     + '<section class="set-row set-wide set-e2e" data-set-tab="seguranca">'
     + setHead('shield', 'Segurança da nuvem',
       'Chave da conta e leitura cifrada')
@@ -15273,7 +16712,9 @@ function renderSettings(el) {
     + 'value="' + esc(P.get('rd_token', '')) + '">'
     + '<button class="btn" id="set-rd-show">Mostrar</button> '
     + '<button class="btn green" id="set-sources">Salvar fontes'
-    + '</button></section>'
+    + '</button>'
+    + traktSettingsHtml()
+    + '</section>'
     + '<section class="set-row" data-set-tab="backup">'
     + setHead('download', 'Backup e downloads',
       'O que fica só neste PC') + '<p>'
@@ -15502,6 +16943,9 @@ function renderSettings(el) {
     };
   }
   $('#set-account').onclick = accountModal;
+  const deleteAccountBtn = $('#set-delete-account');
+  if (deleteAccountBtn)
+    deleteAccountBtn.onclick = deleteAccountModal;
   $('#set-sound').onclick = soundModal;
   $('#set-sleep').onclick = sleepModal;
   el.querySelectorAll('[data-addon]').forEach(b => {
@@ -15519,6 +16963,8 @@ function renderSettings(el) {
     P.set('rd_token', $('#set-rd').value.trim());
     toast('Fontes salvas.');
   };
+  bindTraktSettings(el, () =>
+    rerenderPreservingScroll(el, () => renderSettings(el)));
   const rdShow = $('#set-rd-show');
   if (rdShow) rdShow.onclick = () => {
     const input = $('#set-rd');
@@ -15940,7 +17386,6 @@ function bindEvents() {
   document.querySelectorAll('.nav').forEach(b => {
     b.onclick = () => setView(b.dataset.view);
   });
-  $('#profile-chip').onclick = profilesModal;
   const uniTop = $('#universal-open');
   if (uniTop) {
     uniTop.innerHTML = icon('search')
@@ -15950,8 +17395,9 @@ function bindEvents() {
   applyWeakNetUi();
   const topAvatar = $('#top-avatar');
   if (topAvatar) topAvatar.onclick = accountProfileModal;
-  $('#sync-state').onclick = accountModal;
-  $('#sync-state').style.cursor = 'pointer';
+  /* sync-state e so texto de estado: conta/perfil abre
+     exclusivamente pelo avatar circular do topo direito
+     (e pela aba Conta dos Ajustes). */
   $('#detail').onclick = e => {
     if (e.target === $('#detail')) closeDetail();
   };

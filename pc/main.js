@@ -5,8 +5,9 @@
    pela ponte do preload.js. Configuracao do projeto fica em
    firebase-config.json ao lado do app (fora do Git, igual ao
    assets/firebase-config.json do Android); sessao cifrada com
-   safeStorage do sistema ou so em memoria (session-store.js),
-   nunca em texto puro no disco. */
+   safeStorage do sistema ou arquivo protegido no userData
+   (session-store.js), nunca em texto puro no disco. Fechar
+   o app nao desloga. */
 const { app, BrowserWindow, Menu, shell, ipcMain, protocol,
   safeStorage, Notification, dialog, session } = require('electron');
 const path = require('path');
@@ -52,11 +53,11 @@ function loadConfig() {
   return {};
 }
 
-/* ---------- sessao: cofre do sistema ou so memoria ----------
-   Sem safeStorage de verdade a sessao nao vai pro disco
-   (nada de refresh token em texto puro): vive neste processo
-   e a interface avisa pelo estado da conta. Legado em claro
-   e apagado/recusado. Ver session-store.js. */
+/* ---------- sessao persistente ----------
+   safeStorage real quando existe; sem chaveiro no Linux,
+   arquivo AES-GCM 0600 no userData (nada de refresh token
+   em texto puro). Legado em claro e apagado/recusado.
+   Ver session-store.js. */
 const sessionStore = createSessionStore({
   file: () => path.join(app.getPath('userData'),
     'session.bin'),
@@ -861,7 +862,7 @@ async function downloadUpdate() {
    lista e embed/feed publico de playlist). Sem cookie de
    login, sem token, sem log de URL: so https publico ja
    validado por quem chama, tamanho e tempo limitados. */
-async function fetchPublicText(url, maxBytes, timeoutMs) {
+async function fetchPublicTextResult(url, maxBytes, timeoutMs) {
   const ctl = new AbortController();
   const to = setTimeout(() => ctl.abort(),
     timeoutMs || 20000);
@@ -872,11 +873,15 @@ async function fetchPublicText(url, maxBytes, timeoutMs) {
         Accept: 'text/html,application/xml,text/xml,'
           + 'application/json,text/plain;q=0.8' },
     });
-    if (!r.ok || !r.body) return null;
+    /* Status vira motivo fechado pra tela (privada x
+       removida x rede); URL e corpo de erro nao saem
+       daqui nem vao pra log. */
+    if (!r.ok || !r.body)
+      return { text: null, status: r.status || 0 };
     const type = String(r.headers.get('content-type') || '')
       .toLowerCase();
     if (type && !/(text|xml|json|html)/.test(type))
-      return null;
+      return { text: null, status: r.status || 0 };
     const reader = r.body.getReader();
     const chunks = [];
     let total = 0;
@@ -886,12 +891,20 @@ async function fetchPublicText(url, maxBytes, timeoutMs) {
       total += value.length;
       if (total > maxBytes) {
         try { await reader.cancel(); } catch (e) {}
-        return null;
+        return { text: null, status: r.status || 0 };
       }
       chunks.push(Buffer.from(value));
     }
-    return Buffer.concat(chunks).toString('utf8');
-  } catch (e) { return null; } finally { clearTimeout(to); }
+    return { text: Buffer.concat(chunks).toString('utf8'),
+      status: r.status || 200 };
+  } catch (e) {
+    return { text: null, status: 0 };
+  } finally { clearTimeout(to); }
+}
+async function fetchPublicText(url, maxBytes, timeoutMs) {
+  const r = await fetchPublicTextResult(url, maxBytes,
+    timeoutMs);
+  return r.text;
 }
 
 function registerIpc() {
@@ -902,7 +915,13 @@ function registerIpc() {
       if (!isMainSender(e)) throw new Error('remetente invalido');
       return fn(...args);
     });
-  handle('account-state', () => { e2eUid(); return firebase.state(); });
+  handle('account-state', async () => {
+    /* Restaura/renova antes da tela de login. Offline mantem
+       a sessao local; revogacao confirmada limpa e avisa. */
+    const state = await firebase.restoreSession();
+    e2eUid();
+    return state;
+  });
   handle('account-login', async (email, pass, register) => {
     if (!strArg(email, 320) || !strArg(pass, 1024))
       return { ok: false, error: 'Preencha e-mail e senha.' };
@@ -968,6 +987,32 @@ function registerIpc() {
        conta anterior sai da memoria (cofre dela fica). */
     e2eKeys.setActiveUid('');
     return firebase.state();
+  });
+  /* Exclusao de conta: uid/sessao so daqui; senha entra e
+     nao volta. Sucesso apaga chave local da conta e a
+     sessao; falha nao apaga nada local. */
+  handle('account-delete', async password => {
+    if (password && !strArg(password, 1024))
+      return { ok: false, error: 'Senha longa demais.' };
+    const uid = e2eUid();
+    if (!uid)
+      return { ok: false,
+        error: 'Entre na sua conta pra excluir.' };
+    try {
+      const result = await firebase.deleteAccount(
+        password || '');
+      e2eKeys.forget(uid);
+      e2eKeys.setActiveUid('');
+      ytm.resetSession();
+      return { ok: true, deleted: true,
+        cloudScrubbed: !!result.cloudScrubbed,
+        state: firebase.state() };
+    } catch (e) {
+      return { ok: false, code: (e && e.code) || '',
+        error: (e && e.message)
+          || 'Não consegui excluir agora. Nada foi apagado '
+            + 'neste PC.' };
+    }
   });
   handle('sync-download', async uid => {
     try {
@@ -1217,13 +1262,18 @@ function registerIpc() {
       || (prov === 'youtube' && kd === 'playlist'
         && /^[A-Za-z0-9_-]{10,64}$/.test(pid)
         && !['WL', 'LL', 'LM'].includes(pid));
-    if (!valid) return { ok: false };
+    if (!valid) return { ok: false, reason: 'invalid' };
     const plan = LilFeatures.playlistFetchPlan(
       { ok: true, provider: prov, kind: kd, id: pid });
-    if (!plan) return { ok: false };
-    const text = await fetchPublicText(plan.url,
+    if (!plan) return { ok: false, reason: 'invalid' };
+    const r = await fetchPublicTextResult(plan.url,
       4 * 1024 * 1024, 20000);
-    return text ? { ok: true, text } : { ok: false };
+    if (r.text) return { ok: true, text: r.text };
+    const reason = r.status === 401 || r.status === 403
+      ? 'youtube-private'
+      : r.status === 404 || r.status === 410 ? 'not-found'
+      : 'network';
+    return { ok: false, reason };
   });
   /* Guia EPG (XMLTV) declarado pela lista de canais: https
      publico sem credencial/host privado, teto de 8 MB. */
@@ -1454,6 +1504,9 @@ else {
     if (win) { if (win.isMinimized()) win.restore(); win.focus(); }
   });
   app.whenReady().then(() => {
+    /* Comeca a restaurar ja; account-state aguarda a mesma
+       tentativa antes de a interface decidir login. */
+    firebase.restoreSession().catch(() => {});
     mpris.start();
     registerMediaProxy();
     registerIpc();
@@ -1462,6 +1515,8 @@ else {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();
     });
   });
+  /* Fechar janela/processo NAO limpa sessao nem cookies:
+     so Sair da conta, exclusao ou revogacao apagam. */
   app.on('before-quit', () => mpris.stop());
   app.on('window-all-closed', () => {
     if (process.platform !== 'darwin') app.quit();

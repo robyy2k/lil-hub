@@ -11,6 +11,8 @@ contextBridge.exposeInMainWorld('lilhub', {
   googleLogin: () => ipcRenderer.invoke('account-google'),
   googleCancel: () => ipcRenderer.invoke('account-google-cancel'),
   logout: () => ipcRenderer.invoke('account-logout'),
+  deleteAccount: password =>
+    ipcRenderer.invoke('account-delete', password || ''),
   syncDownload: uid => ipcRenderer.invoke('sync-download', uid),
   syncUpload: (data, uid, remoteVersion) =>
     ipcRenderer.invoke('sync-upload', data, uid, remoteVersion),

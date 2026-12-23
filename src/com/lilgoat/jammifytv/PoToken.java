@@ -43,6 +43,27 @@ public class PoToken {
     private final Handler ui = new Handler(Looper.getMainLooper());
     private WebView webView;
     private volatile boolean ready = false;
+    private volatile boolean webPaused = false;
+
+    /** Segundo plano so com musica: pausa a WebView oculta
+     *  (timers/JS param, RAM/CPU caem no celular fraco) sem
+     *  destruir o minter; mint em segundo plano retoma antes
+     *  de avaliar, entao a proxima faixa nao quebra. */
+    public void pauseWebView() {
+        webPaused = true;
+        ui.post(new Runnable() { public void run() {
+            try { if (webView != null) webView.onPause(); }
+            catch (Exception ignored) {}
+        }});
+    }
+    public void resumeWebView() {
+        if (!webPaused) return;
+        webPaused = false;
+        ui.post(new Runnable() { public void run() {
+            try { if (webView != null) webView.onResume(); }
+            catch (Exception ignored) {}
+        }});
+    }
     private volatile boolean dead = false;
     private volatile long expiresAtMs = 0;
     private final AtomicLong counter = new AtomicLong();
@@ -67,6 +88,7 @@ public class PoToken {
     /** Mint bloqueante (chamar de thread de rede). Retorna null se falhar. */
     public synchronized String mint(String identifier) {
         try {
+            resumeWebView();
             if (!ensureReady()) return null;
             String key = identifier + "#" + counter.incrementAndGet();
             CountDownLatch latch = new CountDownLatch(1);
@@ -254,7 +276,7 @@ public class PoToken {
     }
 
     private void destroy() {
-        ready = false;
+        ready = false; webPaused = false;
         final WebView wv = webView; webView = null;
         if (wv != null) ui.post(new Runnable() { public void run() {
             try {

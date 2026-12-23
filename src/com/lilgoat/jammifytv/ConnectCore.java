@@ -45,6 +45,17 @@ import java.util.Map;
  *   queueMove: {fromIndex, toIndex, songId}
  *   volume: {level:0..100, levelScale:100} e/ou
  *     {delta:-100..100, deltaScale:100}
+ *   castVideo: {item:{id,kind2,title,origTitle,image,
+ *     backdrop,extra,extra2,ageRating,imdbId,sub},
+ *     season, episode, posMs, playing} -- Cast do celular
+ *     pra TV/projetor do mesmo perfil. Mesmo documento e
+ *     mesmos campos (sem schema novo de documento); so o
+ *     tipo de comando e novo. Payload NUNCA leva URL/token/
+ *     cabecalho: a TV resolve a fonte dela. Diferente dos
+ *     comandos de musica, o alvo nao precisa ser o aparelho
+ *     ativo da sessao (a TV pode estar ociosa) e a sessao
+ *     pode estar released; quem nao conhece o tipo confirma
+ *     sem aplicar e o celular avisa o timeout.
  *
  * LEITURA TOLERANTE LEGADA (nunca escrita): comando tambem em
  * now.commands[profileId] (Android antigo), dobrado pra
@@ -169,7 +180,7 @@ final class ConnectCore {
             "prev", "seek", "shuffle", "repeat", "infinity",
             "select", "playSong", "queue", "queueAdd",
             "queueRemove", "queueMove", "queueClearUpcoming",
-            "queueShuffle", "volume"};
+            "queueShuffle", "volume", "castVideo"};
         for (String k : known) if (k.equals(type)) return true;
         return false;
     }
@@ -188,7 +199,7 @@ final class ConnectCore {
             "prev", "seek", "shuffle", "repeat", "infinity",
             "select", "playSong", "queue", "queueAdd",
             "queueRemove", "queueMove", "queueClearUpcoming",
-            "queueShuffle", "volume"};
+            "queueShuffle", "volume", "castVideo"};
         for (String k : known)
             if (k.toLowerCase(java.util.Locale.ROOT).equals(lower))
                 return k;
@@ -442,6 +453,35 @@ final class ConnectCore {
             }
             p.remove("songs"); p.remove("index");
             p.remove("shuffle"); p.remove("repeat");
+        } else if ("castVideo".equals(type)) {
+            // Allowlist fechada: URL assinada, token, cabecalho
+            // ou qualquer extra nao atravessa no comando.
+            Map<String, Object> out =
+                new LinkedHashMap<String, Object>();
+            Map<String, Object> item = asMap(p.get("item"));
+            if (item != null) {
+                Map<String, Object> clean =
+                    new LinkedHashMap<String, Object>();
+                String[] keep = {"id", "kind2", "title",
+                    "origTitle", "image", "backdrop", "extra",
+                    "extra2", "ageRating", "imdbId", "sub"};
+                for (String k : keep) {
+                    String v = asStr(item.get(k));
+                    if (!v.isEmpty())
+                        clean.put(k, v.length() > 600
+                            ? v.substring(0, 600) : v);
+                }
+                out.put("item", clean);
+            }
+            out.put("season", Long.valueOf(Math.max(1,
+                Math.min(99, asLong(p.get("season"), 1)))));
+            out.put("episode", Long.valueOf(Math.max(1,
+                Math.min(999, asLong(p.get("episode"), 1)))));
+            out.put("posMs", Long.valueOf(
+                Math.max(0, asLong(p.get("posMs"), 0))));
+            out.put("playing",
+                Boolean.valueOf(asBool(p.get("playing"))));
+            return out;
         }
         return p;
     }
@@ -500,11 +540,15 @@ final class ConnectCore {
     static void pruneSessionCommand(Session s, long now) {
         if (s == null || s.command == null) return;
         Command c = s.command;
+        // Cast pra TV: alvo nao precisa ser o ativo da musica
+        // nem a sessao estar viva; perfil, prazo e ack mandam.
+        boolean cast = "castVideo".equals(c.type);
         if (commandExpired(c, now)
                 || c.commandId.equals(s.lastCommandId)
                 || !c.profileId.equals(s.profileId)
-                || !c.targetDeviceId.equals(s.activeDeviceId)
-                || s.released)
+                || (!cast
+                    && !c.targetDeviceId.equals(s.activeDeviceId))
+                || (!cast && s.released))
             s.command = null;
     }
     // Dobra commands[pid] legado pra sessao (canonico).
@@ -808,8 +852,10 @@ final class ConnectCore {
                     Command pending = existing.command;
                     if (pending != null
                             && !commandExpired(pending, now)
-                            && pending.targetDeviceId.equals(
-                                next.activeDeviceId)
+                            && (pending.targetDeviceId.equals(
+                                    next.activeDeviceId)
+                                || "castVideo".equals(
+                                    pending.type))
                             && !pending.commandId.equals(
                                 next.lastCommandId)
                             && (next.command == null
@@ -837,10 +883,23 @@ final class ConnectCore {
                 command.profileId, "");
             Session existing = cmd == null ? null
                 : out.sessions.get(cmd.profileId);
+            boolean cast = cmd != null
+                && "castVideo".equals(cmd.type);
+            if (cast && existing == null) {
+                // Sem sessao de musica neste perfil ainda: casca
+                // released so pra carregar o comando ate a TV.
+                existing = new Session();
+                existing.profileId = cmd.profileId;
+                existing.activeDeviceId = cmd.originDeviceId;
+                existing.released = true;
+                existing.updatedAt = cmd.createdAt;
+                existing.sessionUpdatedAt = cmd.createdAt;
+                out.sessions.put(existing.profileId, existing);
+            }
             if (cmd != null && existing != null
-                    && !existing.released
-                    && existing.activeDeviceId.equals(
-                        cmd.targetDeviceId)
+                    && (cast || (!existing.released
+                        && existing.activeDeviceId.equals(
+                            cmd.targetDeviceId)))
                     && !commandExpired(cmd, now)
                     && !cmd.commandId.equals(
                         existing.lastCommandId)
@@ -972,12 +1031,14 @@ final class ConnectCore {
             m.put("commandAckAt",
                 Long.valueOf(sess.commandAckAt));
             Command cmd = sess.command;
+            boolean cast = cmd != null
+                && "castVideo".equals(cmd.type);
             if (cmd != null && (cmd.commandId.equals(
                     sess.lastCommandId)
                     || !cmd.profileId.equals(sess.profileId)
-                    || !cmd.targetDeviceId.equals(
-                        sess.activeDeviceId)
-                    || sess.released))
+                    || (!cast && !cmd.targetDeviceId.equals(
+                        sess.activeDeviceId))
+                    || (!cast && sess.released)))
                 cmd = null;
             m.put("command", cmd == null
                 ? null : commandToMap(cmd));

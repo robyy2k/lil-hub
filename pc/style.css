@@ -21,7 +21,6 @@ html[data-kids="1"] { --bg:#141021; --panel:#1d1733;
 .kids-chip-badge { font-size:10px; font-weight:800;
   color:#1d1733; background:#ffb020; border-radius:999px;
   padding:1px 7px; vertical-align:1px; }
-#profile-chip.kids { border-color:#ffb020; }
 html, body { height: 100%; }
 body {
   background: var(--bg); color: var(--txt);
@@ -250,15 +249,9 @@ h2.sec:first-child { margin-top: 8px; }
   padding: 11px 22px; font-size: 14px; box-shadow: 0 12px 32px rgba(0,0,0,.5); }
 
 /* ---------- v2.0.0: conta, perfis, players completos ---------- */
-#profile-chip { display: flex; align-items: center; gap: 10px; width: 100%;
-  border: 1px solid var(--line); background: var(--card); color: var(--txt);
-  border-radius: 13px; padding: 9px 11px; margin-bottom: 14px; text-align: left; }
-#profile-chip:hover { border-color: var(--green); }
 .avatar { width: 34px; height: 34px; border-radius: 50%; flex: 0 0 34px;
   display: flex; align-items: center; justify-content: center;
   font-weight: 800; font-size: 15px; color: #fff; }
-#profile-chip .pn { font-weight: 700; font-size: 14px; line-height: 1.2; }
-#profile-chip .ps { color: var(--mut); font-size: 11px; }
 /* Avatar circular no topo direito: foto do perfil ou
    iniciais, abre Conta/perfil. Cor solida, sem desfoque. */
 #top-avatar { width: 38px; height: 38px; flex: none;
@@ -1970,3 +1963,70 @@ html[data-kids="1"] #sub-panel {
 #queue-drawer .q-grip { flex: none; color: var(--mut);
   display: inline-flex; padding: 6px 2px; }
 #queue-drawer .q-grip .icon { width: 18px; height: 18px; }
+
+/* Conta: privacidade + exclusao (paleta Ajustes, sem blur). */
+.set-scope .privacy-lines p { margin: 0 0 8px; }
+.set-scope .btn.danger, .btn.danger {
+  background: #1B1926; color: #fda4af;
+  border: 1px solid rgba(244,63,94,.55); }
+.set-scope .btn.danger:hover:not(:disabled),
+.btn.danger:hover:not(:disabled) {
+  border-color: #f43f5e; color: #fff1f2; }
+.set-scope .btn.danger:disabled { opacity: .45; }
+.cast-note { color: var(--set-mut, #a7a7b3); }
+
+/* Importar do YouTube + Trakt opcional: paleta Ajustes
+   (#111018 fundo, #1B1926 cartao, #8B5CF6 acento), cor
+   solida e borda, zero blur. */
+.yt-import .import-box label { display: block;
+  font-weight: 700; margin: 14px 0 6px; color: #f4f2fa; }
+.yt-import .import-box input[type="text"] { width: 100%;
+  background: #111018; color: #f4f2fa;
+  border: 1px solid rgba(255,255,255,.14);
+  border-radius: 14px; padding: 12px 14px; font: inherit;
+  outline: none; margin-bottom: 12px; }
+.yt-import .import-box input[type="text"]:focus {
+  border-color: #8B5CF6;
+  box-shadow: 0 0 0 3px rgba(139,92,246,.38); }
+.yt-progress { height: 8px; border-radius: 99px;
+  background: #1B1926; border: 1px solid rgba(255,255,255,.09);
+  overflow: hidden; margin: 14px 0 4px; opacity: 0; }
+.yt-progress.on { opacity: 1; }
+.yt-progress i { display: block; height: 100%; width: 0;
+  background: #8B5CF6; border-radius: 99px;
+  transition: width .25s ease; }
+.yt-import .import-summary { background: #1B1926;
+  border-color: rgba(139,92,246,.4); }
+.yt-import .import-summary label { margin-top: 4px; }
+.yt-import .import-summary input[type="text"] {
+  margin-bottom: 10px; }
+.yt-import .import-summary .btn { margin-top: 12px; }
+.trakt-label { display: block; font-weight: 700;
+  margin: 14px 0 6px; }
+.set-scope #trakt-client, .set-scope #trakt-token {
+  width: 100%; margin-bottom: 4px; }
+.trakt-connect, .trakt-head { display: flex;
+  align-items: center; gap: 14px; background: #1B1926;
+  border: 1px solid rgba(139,92,246,.35);
+  border-radius: 16px; padding: 14px 16px;
+  margin: 0 0 14px; color: #f4f2fa; }
+.trakt-connect .grow, .trakt-head .grow { flex: 1;
+  min-width: 0; display: flex; flex-direction: column;
+  gap: 2px; }
+.trakt-connect span, .trakt-head span { color: #a49fb8;
+  font-size: 13px; }
+.trakt-connect .btn, .trakt-head .btn { background: #8B5CF6;
+  border: 1px solid #8B5CF6; color: #fff; flex: none; }
+.trakt-chips { margin: 0 0 12px; }
+.trakt-chips .chip { background: #1B1926; color: #f4f2fa;
+  border: 1px solid rgba(255,255,255,.14); }
+.trakt-chips .chip.on { background: #8B5CF6;
+  border-color: #8B5CF6; color: #fff; }
+.trakt-notice { background: #111018; color: #d8d3e8;
+  border: 1px solid rgba(139,92,246,.45);
+  border-radius: 14px; padding: 12px 14px;
+  margin: 0 0 14px; line-height: 1.5; }
+.trakt-noimg { width: 100%; height: 100%; display: grid;
+  place-items: center; background: #1B1926; color: #8B5CF6;
+  font-size: 44px; font-weight: 800; }
+#lib-trakt-grid { margin-bottom: 18px; }
