@@ -844,12 +844,11 @@ class UpdateChecker {
         present(modal, "update-checking");
     }
     private void showUpdate(final Release rel, String current) {
-        String body = "Saiu a versão " + rel.version + " do Lil Hub. "
-            + "Você está na versão " + current + ".\n\n"
-            + "Toque em Atualizar agora: o próprio app baixa a nova "
-            + "versão em segundo plano e, quando terminar, mostra "
-            + "na tela para instalar. Suas coisas continuam salvas.";
-        if (!rel.notes.isEmpty()) body += "\n\nNovidades:\n" + rel.notes;
+        // Aviso curto (24/12): so o resumo. Detalhe nas
+        // patch notes da primeira abertura apos atualizar.
+        String body = "Versão " + rel.version + " disponível. "
+            + "Você está na " + current + ".";
+        if (!rel.notes.isEmpty()) body += "\n\n" + rel.notes;
         LinearLayout modal = modal("Nova versão disponível", body);
         final TextView[] action = new TextView[1];
         action[0] = button("Baixar e instalar", true,

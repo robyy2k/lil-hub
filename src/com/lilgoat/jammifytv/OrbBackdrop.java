@@ -7,6 +7,7 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.LinearGradient;
 import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.PorterDuff;
 import android.graphics.PorterDuffXfermode;
 import android.graphics.Rect;
@@ -16,18 +17,24 @@ import android.view.View;
 import android.view.animation.DecelerateInterpolator;
 
 /**
- * Fundo do player de musica do celular, desenhado numa camada so
- * pra nao existir emenda: cor base em gradiente suave, capa
- * borrada por tras com veu que fecha na cor base, e a capa nitida
- * quadrada no topo derretendo (mascara em gradiente) nesse mesmo
- * fundo. Recriacao propria a partir da referencia visual; nenhum
- * codigo de terceiros.
+ * Fundo do player de musica do celular: cor base em
+ * gradiente discreto e capa em alta qualidade em cartao
+ * quadrado contido, com efeito de movimento escolhido
+ * (sem canvas/full-bleed, reversao de 24/12/2026).
+ * Na TV (ambientOnly) segue so o ambiente da capa.
  */
 public class OrbBackdrop extends View {
     private Bitmap art, blur, prevArt, prevBlur;
     private int base = 0xFF241B18, prevBase = 0xFF241B18;
     private float fade = 1f;
     private float artZoom = 1f;
+    // Pan leve do Ken Burns (fracao do lado da capa) e tempo
+    // do crossfade da troca de faixa, vindos do CoverAnimCore
+    // (estilo/nivel). So transformacao de desenho: nenhum
+    // blur novo, nenhuma view nova, foco nao se mexe.
+    private float artPanX = 0f, artPanY = 0f;
+    private float artRot = 0f, artTilt = 0f, artShine = -1f;
+    private long fadeMs = 640;
     private boolean artHidden = false;
     private boolean ambientOnly = false;
     private float ambientVeil = 1f;
@@ -67,6 +74,49 @@ public class OrbBackdrop extends View {
         artZoom = z;
         invalidate();
     }
+    public float getArtPanX() { return artPanX; }
+    public void setArtPanX(float v) {
+        if (Math.abs(v - artPanX) < 0.0005f) return;
+        artPanX = v;
+        invalidate();
+    }
+    public float getArtPanY() { return artPanY; }
+    public void setArtPanY(float v) {
+        if (Math.abs(v - artPanY) < 0.0005f) return;
+        artPanY = v;
+        invalidate();
+    }
+    public float getArtRot() { return artRot; }
+    public void setArtRot(float v) {
+        if (Math.abs(v - artRot) < 0.01f) return;
+        artRot = v; invalidate();
+    }
+    public float getArtTilt() { return artTilt; }
+    public void setArtTilt(float v) {
+        if (Math.abs(v - artTilt) < 0.01f) return;
+        artTilt = v; invalidate();
+    }
+    /** Brilho varrendo: -1 fora a esquerda, 1 fora a direita. */
+    public float getArtShine() { return artShine; }
+    public void setArtShine(float v) {
+        if (Math.abs(v - artShine) < 0.005f) return;
+        artShine = v; invalidate();
+    }
+    /** Tempo do crossfade da proxima troca de cena (0 =
+     *  troca seca do estilo estatico/nivel desligado). */
+    public void setFadeMs(long ms) {
+        fadeMs = Math.max(0, ms);
+    }
+    /** Para o crossfade em andamento (segundo plano/pressao
+     *  de memoria): cena atual fica inteira, sem meio fade. */
+    public void settleFade() {
+        if (fadeAnim != null) { fadeAnim.cancel(); fadeAnim = null; }
+        if (fade < 1f) {
+            prevArt = null; prevBlur = null;
+            fade = 1f;
+            invalidate();
+        }
+    }
 
     /** Troca a cena; com animate, cruza com a cena anterior. */
     public void setScene(Bitmap newArt, Bitmap newBlur, int newBase,
@@ -77,7 +127,8 @@ public class OrbBackdrop extends View {
             art = newArt; blur = newBlur; base = newBase;
             fade = 0f;
             fadeAnim = ValueAnimator.ofFloat(0f, 1f);
-            fadeAnim.setDuration(ambientOnly ? 900 : 640);
+            fadeAnim.setDuration(fadeMs > 0 ? fadeMs
+                : (ambientOnly ? 900 : 640));
             fadeAnim.setInterpolator(new DecelerateInterpolator());
             fadeAnim.addUpdateListener(
                     new ValueAnimator.AnimatorUpdateListener() {
@@ -151,9 +202,12 @@ public class OrbBackdrop extends View {
             c.drawRect(0, 0, w, h, paint);
             paint.setShader(null); paint.setAlpha(255);
             if (sceneBlur != null) {
-                float over = Math.max(w, h) * 0.22f;
-                drawCover(c, sceneBlur, -over, -over, w + over,
-                        h + over, Math.round(a255 * 0.80f));
+                float over = Math.max(w, h) * 0.22f
+                    * Math.max(1f, artZoom);
+                float px = artPanX * w, py = artPanY * h;
+                drawCover(c, sceneBlur, -over + px, -over + py,
+                        w + over + px, h + over + py,
+                        Math.round(a255 * 0.80f));
             }
             // Brilho suave atras do carrossel, na cor da capa.
             paint.setAlpha(a255);
@@ -179,10 +233,11 @@ public class OrbBackdrop extends View {
             return;
         }
 
-        // 1) Cor base: gradiente vertical bem suave, sem degrau.
-        int top = mix(sceneBase, light ? Color.WHITE : Color.BLACK, 0.30f);
-        int bottom = mix(sceneBase, light ? Color.BLACK : Color.WHITE,
-                light ? 0.07f : 0.05f);
+        // Player anterior ao canvas (reversao 24/12/2026):
+        // fundo so na cor base em gradiente discreto, sem
+        // capa borrada em tela cheia e sem capa derretendo.
+        int top = mix(sceneBase, light ? Color.WHITE : Color.BLACK, 0.12f);
+        int bottom = mix(sceneBase, light ? Color.BLACK : Color.WHITE, 0.04f);
         paint.setAlpha(a255);
         paint.setShader(new LinearGradient(0, 0, 0, h,
                 new int[]{top, sceneBase, bottom},
@@ -191,61 +246,61 @@ public class OrbBackdrop extends View {
         paint.setShader(null);
         paint.setAlpha(255);
 
-        // 2) Capa borrada atras de tudo, discreta, maior que a tela
-        //    pra borda do blur nunca aparecer.
-        if (sceneBlur != null) {
-            float over = Math.max(w, h) * 0.18f;
-            drawCover(c, sceneBlur, -over, -over, w + over, h + over,
-                    Math.round(a255 * 0.62f));
-        }
-
-        // 3) Veu na cor base: transparente no topo, fechando por
-        //    completo antes dos controles. E ele que apaga qualquer
-        //    emenda entre o blur e a parte de baixo da tela.
-        float x1 = landscape ? w : 0f, y1 = landscape ? 0f : h;
-        paint.setAlpha(a255);
-        paint.setShader(new LinearGradient(0, 0, x1, y1,
-                new int[]{alpha(sceneBase, 0), alpha(sceneBase, 0),
-                        alpha(sceneBase, 70), alpha(sceneBase, 185),
-                        alpha(sceneBase, 255), alpha(sceneBase, 255)},
-                new float[]{0f, 0.34f, 0.50f, 0.62f, 0.72f, 1f},
-                Shader.TileMode.CLAMP));
-        c.drawRect(0, 0, w, h, paint);
-        paint.setShader(null);
-        paint.setAlpha(255);
-
-        // 4) Capa nitida quadrada, derretendo no fundo com mascara
-        //    longa: opaca ate ~60% e some no fim, sem corte seco.
+        // Capa normal: cartao quadrado contido, cantos
+        // arredondados, sem esticar imagem de baixa
+        // resolucao pra tela inteira.
         if (sceneArt != null && !artHidden) {
-            float side = landscape ? h : w;
-            float tail = side * 1.10f;
-            float zoom = artZoom;
-            float cx = side / 2f, cy = side / 2f;
-            float half = side * zoom / 2f;
-            int save = c.saveLayerAlpha(0, 0,
-                    landscape ? tail : w, landscape ? h : tail,
-                    a255, Canvas.ALL_SAVE_FLAG);
-            if (landscape) {
-                drawCover(c, sceneArt, cx - half, cy - half,
-                        cx + half, cy + half, 255);
-                maskPaint.setShader(new LinearGradient(0, 0, tail, 0,
-                        new int[]{0xFFFFFFFF, 0xFFFFFFFF, 0x8CFFFFFF,
-                                0x00FFFFFF, 0x00FFFFFF},
-                        new float[]{0f, 0.52f, 0.72f, 0.88f, 1f},
+            float side = landscape
+                ? Math.min(h * 0.78f, w * 0.42f)
+                : Math.min(w * 0.86f, h * 0.42f);
+            float left = landscape ? w * 0.04f : (w - side) / 2f;
+            float topCard = landscape ? (h - side) / 2f : h * 0.055f;
+            float radius = side * 0.045f;
+            RectF card = new RectF(left, topCard,
+                left + side, topCard + side);
+            paint.setShader(null);
+            paint.setColor(Color.BLACK);
+            paint.setAlpha(Math.round(a255 * 0.35f));
+            RectF shadow = new RectF(card);
+            shadow.offset(0, side * 0.018f);
+            c.drawRoundRect(shadow, radius, radius, paint);
+            paint.setAlpha(255);
+            // Efeito de movimento na capa contida: zoom/pan/
+            // inclinacao em volta do centro do cartao, sempre
+            // recortado nele -- a imagem em alta qualidade
+            // nunca estica pra tela nem borra.
+            int save = c.save();
+            float cx = left + side / 2f, cy = topCard + side / 2f;
+            c.translate(cx + artPanX * side,
+                    cy + artPanY * side);
+            c.rotate(artRot);
+            float tiltScale = (float) Math.cos(
+                    Math.toRadians(artTilt));
+            c.scale(artZoom * Math.max(0.85f, tiltScale),
+                    artZoom);
+            c.translate(-cx, -cy);
+            Path clip = new Path();
+            clip.addRoundRect(card, radius, radius,
+                Path.Direction.CW);
+            c.clipPath(clip);
+            drawCover(c, sceneArt, left, topCard,
+                left + side, topCard + side, a255);
+            if (artShine > -1f && artShine < 1f) {
+                float bx = left + (artShine + 1f) / 2f * side;
+                float bw = side * 0.42f;
+                paint.setShader(new LinearGradient(
+                        bx - bw, topCard, bx + bw,
+                        topCard + side,
+                        new int[]{alpha(Color.WHITE, 0),
+                            alpha(Color.WHITE,
+                                Math.round(a255 * 0.20f)),
+                            alpha(Color.WHITE, 0)},
+                        new float[]{0f, 0.5f, 1f},
                         Shader.TileMode.CLAMP));
-            } else {
-                drawCover(c, sceneArt, cx - half, cy - half,
-                        cx + half, cy + half, 255);
-                maskPaint.setShader(new LinearGradient(0, 0, 0, tail,
-                        new int[]{0xFFFFFFFF, 0xFFFFFFFF, 0x8CFFFFFF,
-                                0x00FFFFFF, 0x00FFFFFF},
-                        new float[]{0f, 0.52f, 0.72f, 0.88f, 1f},
-                        Shader.TileMode.CLAMP));
+                c.drawRect(left, topCard, left + side,
+                        topCard + side, paint);
+                paint.setShader(null);
             }
-            maskPaint.setAlpha(255);
-            c.drawRect(0, 0, landscape ? tail : w, landscape ? h : tail,
-                    maskPaint);
-            maskPaint.setShader(null);
             c.restoreToCount(save);
         }
     }

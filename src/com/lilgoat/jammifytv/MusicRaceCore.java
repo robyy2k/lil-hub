@@ -357,8 +357,8 @@ final class MusicRaceCore {
             this.weak = weak;
             this.metered = metered;
             this.wantUpgrade = wantUpgrade;
-            this.graceMs = 1200;
-            this.hardDeadlineMs = 12000;
+            this.graceMs = 600;
+            this.hardDeadlineMs = 9000;
             this.upgradeWindowMs = 20000;
         }
 

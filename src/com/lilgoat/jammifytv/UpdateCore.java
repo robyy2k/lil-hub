@@ -307,26 +307,36 @@ final class UpdateCore {
         return v instanceof String ? (String) v : "";
     }
 
-    /** Resumo das novidades sem marcacao, curto e legivel. */
+    /** Resumo curto do aviso de atualizacao (24/12): no
+     *  maximo 3 itens, sem explicar muito. O detalhe vai
+     *  nas patch notes da primeira abertura. */
     static String cleanNotes(String body) {
         if (body == null) return "";
         StringBuilder out = new StringBuilder();
+        int items = 0;
         for (String raw : body.split("\n")) {
+            if (items >= 3) break;
             if (raw.trim().equals(SIGNATURE_MIGRATION_MARKER))
-                continue; // marcador interno, nao e novidade
+                continue;
+            if (raw.trim().startsWith("#")) continue;
             String line = raw.trim()
-                .replaceAll("^#+\\s*", "")
                 .replaceAll("^[-*]\\s+", "• ")
-                .replace("**", "").replace("__", "").replace("`", "")
-                .trim();
+                .replace("**", "").replace("__", "")
+                .replace("`", "").trim();
             if (line.isEmpty()) continue;
+            String low = line.toLowerCase(Locale.ROOT);
+            // Cabecalho de download/instalacao nao e novidade.
+            if (low.startsWith("baixar") || low.startsWith("download")
+                    || low.startsWith("instalar")
+                    || low.contains("github.com"))
+                continue;
+            if (line.length() > 90)
+                line = line.substring(0, 87).trim() + "…";
             if (out.length() > 0) out.append('\n');
             out.append(line);
-            if (out.length() > 320) break;
+            items++;
         }
-        String notes = out.toString().trim();
-        if (notes.length() > 360) notes = notes.substring(0, 357).trim() + "…";
-        return notes;
+        return out.toString().trim();
     }
 
     // ---------- download em segundo plano ----------
