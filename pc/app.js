@@ -38,6 +38,8 @@ window.toast = function (msg) {
 const toast = window.toast;
 const F = window.LilFeatures;
 const SR = window.LilStreamRace;
+const CA = window.LilCoverAnim;
+const PN = window.LilPatchNotes;
 
 /* ---------- Bloco 1: diagnostico, infantil, legenda ----------
    Logica pura em features.js; aqui so a ligacao com a tela.
@@ -378,6 +380,7 @@ function weakNet() { return F.weakNetProfile(weakNetOn()); }
 function setWeakNet(on) {
   P.set('pc_weak_net_' + activeProfileId(), !!on);
   applyWeakNetUi();
+  if (typeof applyCoverAnim === 'function') applyCoverAnim();
 }
 function applyWeakNetUi() {
   const on = weakNetOn();
@@ -386,6 +389,70 @@ function applyWeakNetUi() {
     if (el) el.classList.toggle('hidden', !on);
   });
 }
+/* ---------- estilo da capa (animacoes dos players) -----
+   Escolha por perfil neste PC (pc_cover_style_<perfil>, fora
+   do sync, igual internet fraca): outro perfil nao herda e
+   Ajustes infantil continua atras do PIN. Logica pura em
+   cover-anim.js; aqui so classes/variaveis CSS na capa das
+   3 superficies (tela cheia, painel, barra). Animacao nunca
+   reconstrói lista nem mexe no foco: so transform/opacity. */
+function coverStyle() {
+  return CA.styleOf(P.get(
+    'pc_cover_style_' + activeProfileId(), 'suave'));
+}
+function setCoverStyle(v) {
+  P.set('pc_cover_style_' + activeProfileId(),
+    CA.styleOf(v));
+  applyCoverAnim();
+}
+function coverAnimCtx() {
+  const conn = navigator.connection || {};
+  const mem = Number(navigator.deviceMemory) || 0;
+  return {
+    background: !!document.hidden,
+    memoryHigh: mem > 0 && mem <= 1,
+    memoryModerate: mem > 0 && mem <= 2,
+    powerSave: !!conn.saveData,
+    weakNet: weakNetOn()
+      || /^(slow-)?2g$/.test(conn.effectiveType || ''),
+    reducedMotion: !!(window.matchMedia
+      && window.matchMedia(
+        '(prefers-reduced-motion: reduce)').matches)
+  };
+}
+function coverAnimNow(playing) {
+  // So efeito de movimento na capa contida em alta
+  // qualidade (24/12/2026): sem canvas/selo.
+  return CA.params(coverStyle(),
+    CA.levelOf(coverStyle(), coverAnimCtx()), playing);
+}
+let coverAnimSig = '';
+function applyCoverAnim() {
+  const playing = typeof cnEffectivePlaying === 'function'
+    ? cnEffectivePlaying() : false;
+  const p = coverAnimNow(playing);
+  const sig = [p.style, p.level, playing].join('|');
+  const els = [$('#np-cover'),
+    document.querySelector('.side-cover'), $('#mb-cover')]
+    .filter(Boolean);
+  els.forEach(el => {
+    el.classList.toggle('cover-anim', p.level !== 'off');
+    CA.STYLES.forEach(st => el.classList.toggle(
+      'cover-' + st, p.style === st && p.motion));
+    el.style.setProperty('--cover-scale', String(p.scale));
+    el.style.setProperty('--cover-spring-ms',
+      p.springMs + 'ms');
+    el.dataset.coverStyle = p.style;
+    el.dataset.coverLevel = p.level;
+  });
+  coverAnimSig = sig;
+  return p;
+}
+document.addEventListener('visibilitychange', () => {
+  /* Segundo plano pausa o movimento continuo; ao voltar,
+     reaplica o estado real (tocando/pausado). */
+  applyCoverAnim();
+});
 /* Executa tarefas (funcoes que devolvem promessa) com teto
    de paralelismo; sem teto no modo normal. Resultado na
    ordem de entrada, erro de uma nao derruba as outras. */
@@ -2686,6 +2753,7 @@ async function renderCine(el, restoreTop, keepLefts) {
         + (id === 'hero'
           ? '<div class="hero" id="hero"></div>' : '')
         + '</div>').join('')
+    + '<div id="archive-classics"></div><div id="archive-cartoons"></div>'
     + '<div id="home-error"></div>'
     + '<div class="loading">Carregando…</div>';
   bindHScroll(el.querySelector('.cine-cats'));
@@ -2821,6 +2889,18 @@ async function renderCine(el, restoreTop, keepLefts) {
   });
   bindCards(el);
   putBack();
+  Promise.all([
+    archiveRowPc('Clássicos e Desenhos Antigos',
+      F.ARCHIVE_CLASSICS_QUERY, 'Clássico'),
+    archiveRowPc('Desenhos antigos (Prelinger)',
+      F.ARCHIVE_CARTOONS_QUERY, 'Desenho antigo')]).then(([a,b]) => {
+    if (view !== 'cine' || token !== feedToken) return;
+    const ca = el.querySelector('#archive-classics');
+    const cb = el.querySelector('#archive-cartoons');
+    if (ca) ca.innerHTML = a;
+    if (cb) cb.innerHTML = b;
+    bindCards(el);
+  });
   if (visible.has('discover') && slot('discover'))
     armInfiniteFeed(el, token, 'cine', slot('discover'));
   viewScrollSettled(el);
@@ -5078,7 +5158,7 @@ function watchChoice(it, season, episode) {
     + '<button class="choice" data-m="subbed">' + icon('layers')
     + '<span>Legendado<small>Áudio original com legenda</small></span></button>'
     + '<button class="choice" data-m="custom">' + icon('sliders')
-    + '<span>Personalizado<small>Escolher a fonte na lista</small></span></button>'
+    + '<span>Personalizado<small>Escolher idioma e qualidade</small></span></button>'
     + '<button class="choice" data-m="share">' + icon('share')
     + '<span>Compartilhar</span></button>'
     + '<button class="choice" data-m="collection">'
@@ -5403,6 +5483,18 @@ async function commonsSourcesPc(it, signal) {
    mesmo deadline das outras fontes: 404/JSON invalido/
    timeout viram lista vazia, sem travar o Assistir. */
 const archiveOn = () => P.get('set_archive', true) !== false;
+
+async function archiveRowPc(title, query, label) {
+  if (!archiveOn() || kidsActive()) return '';
+  try {
+    const payload = await getJson(
+      F.archiveSearchUrl(query, 15), 7000, null,
+      { 'User-Agent': F.ARCHIVE_UA });
+    const items = F.archiveRowItems(payload, label)
+      .map(it => ({ ...it, type: 'movie' }));
+    return items.length ? rowHtml(title, items) : '';
+  } catch (e) { return ''; }
+}
 async function archiveSourcesPc(it, season, episode, signal) {
   if (!it || !archiveOn() || kidsActive()) return [];
   const title = String(it.origTitle || it.title || '')
@@ -5472,6 +5564,19 @@ function fetchSources(it, season, episode, mode) {
   return promise;
 }
 async function fetchSourcesOnce(it, season, episode, mode) {
+  if (it && it.kind2 === 'archive') {
+    const meta = await getJson('https://archive.org/metadata/'
+      + encodeURIComponent(it.id), 7000, null,
+      { 'User-Agent': F.ARCHIVE_UA });
+    const pick = F.archivePick(it.id, meta);
+    if (!pick) return [];
+    return [{ url: pick.url, origin: 'Archive.org',
+      label: pick.name + ' · ' + F.archiveAudioLabel(pick.audioStatus),
+      score: pick.audioStatus === 'pt-BR' ? 45 : 10,
+      dubbed: pick.audioStatus === 'pt-BR',
+      subbed: pick.audioStatus !== 'pt-BR',
+      spanish: false, legal: true, audioStatus: pick.audioStatus }];
+  }
   const loc = localize(it, null, true);
   if (!it.imdbId)
     await Promise.race([loc,
@@ -6124,6 +6229,17 @@ function nextSource(gen) {
         && (playCtx.resume || 0) > v.currentTime))
     playCtx.resume = v.currentTime;
   if (playCtx.at + 1 >= playCtx.sources.length) {
+    /* Personalizado: acabou o grupo lingua+qualidade.
+       Nunca cai pra outra qualidade/lingua sozinho:
+       avisa claro e reabre o seletor pra pessoa escolher. */
+    if (playCtx.custom && playCtx.custom.lang) {
+      const msg = F.customFailMessage(playCtx.custom.lang,
+        playCtx.custom.quality);
+      $('#player-msg').textContent = msg;
+      stopVideo();
+      openCustomPicker(msg);
+      return;
+    }
     $('#player-msg').textContent = 'Nenhuma fonte tocou aqui. '
       + 'Tenta outra na lista acima (fonte HEVC/MKV pode não '
       + 'tocar no PC).';
@@ -6426,12 +6542,20 @@ function playNextEpisode() {
   const pre = prefetchedNext && prefetchedNext.key === key
     ? prefetchedNext.promise : null;
   prefetchedNext = null;
-  playTitle(it, nx.season, nx.episode, mode, pre);
+  /* Personalizado segue no mesmo idioma+qualidade no
+     proximo episodio; sem fonte desse grupo la, o
+     seletor reabre em vez de trocar sozinho. */
+  const customPick = mode === 'custom' && playCtx.custom
+    && playCtx.custom.lang
+    ? { lang: playCtx.custom.lang,
+        quality: playCtx.custom.quality } : null;
+  playTitle(it, nx.season, nx.episode, mode, pre,
+    undefined, 0, customPick);
 }
 /* startAt: fonte escolhida na lista do detalhe do filme;
    abre direto nela, com a lista inteira pra failover. */
 async function playTitle(it, season, episode, mode, preSources,
-    startAt, resumeSec) {
+    startAt, resumeSec, customPick) {
   if (!kidsAllowedItem(it)) { kidsBlock(); return; }
   mode = mode || 'dubbed';
   const title = it.title + (it.type === 'series'
@@ -6451,7 +6575,8 @@ async function playTitle(it, season, episode, mode, preSources,
   openPlayerUi(title);
   $('#player-src').innerHTML = '';
   $('#player-msg').textContent = 'Buscando fontes '
-    + (mode === 'subbed' ? 'legendadas' : 'dubladas') + '…';
+    + (mode === 'subbed' ? 'legendadas'
+      : mode === 'custom' ? '' : 'dubladas') + '…';
   stopVideo();
   pauseMusic();
   let sources = preSources
@@ -6461,7 +6586,6 @@ async function playTitle(it, season, episode, mode, preSources,
   if (!playCtx || playCtx.it !== it
       || playCtx.season !== season || playCtx.episode !== episode)
     return;
-  playCtx.sources = sources;
   if (!sources.length) {
     recordPlayError('video', 'Nenhuma fonte encontrada para '
       + it.title);
@@ -6469,19 +6593,142 @@ async function playTitle(it, season, episode, mode, preSources,
       + 'agora. Tenta de novo em instantes.';
     return;
   }
-  /* Rotulo sanitizado: URL de fonte nao aparece na tela. */
-  $('#player-src').innerHTML = sources.map((s, i) =>
-    '<option value="' + i + '">'
-    + esc(F.sanitizeText(s.origin || 'Fonte', 60))
-    + (s.dubbed ? ' · dublado' : '') + ' · '
-    + esc(F.sanitizeText(s.label || '', 90)) + '</option>').join('');
   const direct = Number.isInteger(startAt)
     && startAt >= 0 && startAt < sources.length;
-  if (mode === 'custom' && !direct) {
-    $('#player-msg').textContent = 'Escolha a fonte na lista acima.';
-    $('#player-src').focus();
+  if (mode === 'custom') {
+    /* Personalizado: guarda tudo pra reabrir o seletor,
+       mas o player so recebe o grupo lingua+qualidade
+       escolhido (dropdown idem). Fonte clicada no
+       detalhe entra direto no grupo dela, clicada
+       primeiro no failover. */
+    playCtx.custom = { lang: null, quality: null,
+      allSources: sources };
+    playCtx.sources = [];
+    $('#player-src').innerHTML = '';
+    if (direct) {
+      const chosen = sources[startAt];
+      startCustomGroup(F.sourceLangBucket(chosen),
+        F.qualityBucket(chosen), startAt);
+      return;
+    }
+    if (customPick && customPick.lang
+        && customPick.quality) {
+      const group = F.customGroupSources(sources,
+        customPick.lang, customPick.quality);
+      if (group.length) {
+        startCustomGroup(customPick.lang,
+          customPick.quality, null);
+        return;
+      }
+      openCustomPicker('Neste episódio não tem fonte '
+        + (customPick.lang === 'dubbed'
+          ? 'dublada PT-BR' : 'legendada') + ' em '
+        + (F.QUALITY_LABELS[customPick.quality]
+          || customPick.quality)
+        + '. Escolhe outra qualidade na lista.');
+      return;
+    }
+    openCustomPicker();
+    return;
   }
+  playCtx.sources = sources;
+  fillPlayerSrc(sources);
   playSourceAt(direct ? startAt : 0);
+}
+/* Dropdown do player: so as fontes que o failover pode
+   tentar (no Personalizado, so o grupo escolhido).
+   Rotulo sanitizado: URL de fonte nao aparece na tela. */
+function fillPlayerSrc(sources) {
+  $('#player-src').innerHTML = (sources || [])
+    .map((s, i) =>
+      '<option value="' + i + '">'
+      + esc(F.sanitizeText(s.origin || 'Fonte', 60))
+      + (s.dubbed ? ' · dublado' : ' · legendado') + ' · '
+      + esc(F.sanitizeText(s.label || '', 90))
+      + '</option>').join('');
+}
+/* Comeca (ou recomeca) um grupo do Personalizado:
+   clicada primeiro, failover so dentro do grupo. */
+function startCustomGroup(lang, quality, firstIndex) {
+  if (!playCtx || !playCtx.custom) return;
+  const group = F.customGroupSources(
+    playCtx.custom.allSources, lang, quality, firstIndex);
+  if (!group.length) {
+    openCustomPicker(F.customFailMessage(lang, quality));
+    return;
+  }
+  playCtx.custom.lang = lang;
+  playCtx.custom.quality = quality;
+  playCtx.sources = group;
+  playCtx.at = 0;
+  fillPlayerSrc(group);
+  closeModal();
+  playSourceAt(0);
+}
+/* Seletor do Personalizado: Dublado PT-BR e Legendado
+   em secoes separadas, dentro de cada uma os grupos
+   4K/1080p/720p/480p/Outras com contagem e fontes. */
+function openCustomPicker(notice) {
+  if (!playCtx || !playCtx.custom) return;
+  const sections = F.groupCustomSources(
+    playCtx.custom.allSources);
+  $('#player-msg').textContent = notice
+    || 'Escolha o idioma e a qualidade na lista.';
+  const sectionHtml = sec =>
+    '<section class="custom-sec custom-' + sec.lang + '">'
+    + '<h2>' + esc(sec.label)
+    + ' <span class="custom-count">' + sec.total
+    + (sec.total === 1 ? ' fonte' : ' fontes')
+    + '</span></h2>'
+    + (sec.total ? sec.qualities.map(q =>
+        '<div class="custom-q"><h3>' + esc(q.label)
+        + ' <span class="custom-count">' + q.count
+        + (q.count === 1 ? ' fonte' : ' fontes')
+        + '</span></h3><div class="src-grid">'
+        + q.sources.map(({ source, index }) =>
+            '<button class="src-row custom-src" '
+            + 'data-lang="' + sec.lang
+            + '" data-quality="' + q.quality
+            + '" data-index="' + index + '">'
+            + '<span class="src-main">'
+            + esc(F.sanitizeText(
+                source.origin || 'Fonte', 60))
+            + ' · ' + esc(q.label) + ' · '
+            + esc(sec.label) + '</span>'
+            + (source.label
+              ? '<small>' + esc(F.sanitizeText(
+                  source.label, 90)) + '</small>' : '')
+            + '</button>').join('')
+        + '</div></div>').join('')
+      : '<p class="muted">Nenhuma fonte '
+        + (sec.lang === 'dubbed'
+          ? 'dublada PT-BR' : 'legendada')
+        + ' agora.</p>')
+    + '</section>';
+  openModal('<div class="custom-picker">'
+    + '<h1 style="text-align:left;font-size:23px">'
+    + esc(playCtx.title) + '</h1>'
+    + '<p class="sub" style="text-align:left">'
+    + 'Personalizado: escolha o idioma e a qualidade. '
+    + 'Se uma fonte falhar, tento só fontes do mesmo '
+    + 'idioma e da mesma qualidade.</p>'
+    + (notice ? '<p class="custom-notice" role="alert">'
+        + esc(notice) + '</p>' : '')
+    + sections.map(sectionHtml).join('')
+    + '<button class="link" id="custom-cancel">'
+    + 'Voltar sem assistir</button></div>', true);
+  document.querySelectorAll('#modal .custom-src')
+    .forEach(b => {
+      b.onclick = () => startCustomGroup(b.dataset.lang,
+        b.dataset.quality, Number(b.dataset.index));
+    });
+  $('#custom-cancel').onclick = () => {
+    closeModal();
+    closePlayer();
+  };
+  const first = document.querySelector(
+    '#modal .custom-src');
+  if (first) first.focus();
 }
 function closePlayer() {
   saveVideoProgress();
@@ -7173,6 +7420,10 @@ document.addEventListener('error', e => {
   } catch (err) { return ''; } })();
   if (!rest.length) {
     delete img.dataset.coverFallbacks;
+    /* Cadeia esgotada: tinta da paleta da casa por baixo,
+       nunca icone quebrado nem buraco preto. */
+    if (CA.coverDecision(true, true) === 'tint-fallback')
+      img.classList.add('cover-fallback');
     return;
   }
   const next = rest.shift();
@@ -7194,6 +7445,7 @@ document.addEventListener('load', e => {
       decodeURIComponent(img.dataset.coverKey), img.src);
   } catch (err) {}
   delete img.dataset.coverFallbacks;
+  img.classList.remove('cover-fallback');
 }, true);
 function setCoverEl(el, song, target) {
   if (!el) return;
@@ -12879,7 +13131,17 @@ async function playSong(opts) {
 }
 function showMusicBar(s) {
   $('#musicbar').classList.remove('hidden');
+  const mbPrev = $('#mb-cover').dataset.songId || '';
   setCoverEl($('#mb-cover'), s, 226);
+  $('#mb-cover').dataset.songId = s.id;
+  if (mbPrev && mbPrev !== s.id
+      && coverAnimNow(cnEffectivePlaying()).crossfadeMs > 0) {
+    const mb = $('#mb-cover');
+    mb.classList.remove('cover-in');
+    void mb.offsetWidth;
+    mb.classList.add('cover-in');
+  }
+  applyCoverAnim();
   $('#mb-title').textContent = s.title;
   $('#mb-artist').textContent = s.artist;
   $('#mb-dur').textContent = fmtT(s.duration || s.dur);
@@ -12915,7 +13177,9 @@ async function toggleMusicPlay() {
     cnCapturePending({ kind: 'resume' }));
   if (gate !== 'play') { updateMusicUi(); return; }
   musicWantPlay = true;
-  if (!a.src) {
+  /* Fonte carregada de outra faixa (troca ainda resolvendo):
+     nunca retomar o audio velho atras da UI nova. */
+  if (!a.src || loadedSongId !== currentSong().id) {
     playSong({ bypassGate: true });
   } else {
     bindAudioHandlers(a);
@@ -13032,6 +13296,9 @@ function updateMusicUi() {
      ack), nunca do audio local pausado. Vale pras 3
      superficies: musicbar, tela cheia e painel. */
   const playing = cnEffectivePlaying();
+  if (coverAnimSig !== [coverStyle(),
+      CA.levelOf(coverStyle(), coverAnimCtx()),
+      playing].join('|')) applyCoverAnim();
   setPlayIcon($('#mb-play'), playing);
   setPlayIcon($('#np-play'), playing);
   setPlayIcon($('#side-play'), playing);
@@ -13384,6 +13651,9 @@ function hasClip(s) {
   clipJobs.set(s.id, job);
   return job;
 }
+/* Sem canvas no PC (24/12/2026): capa contida em alta
+   qualidade com o efeito de movimento escolhido. */
+function setupCanvasPc() {}
 async function detectClip(s) {
   const had = await hasClip(s);
   if (currentSong() === s
@@ -14575,7 +14845,85 @@ function onSyncUi(account, phase) {
     showLoginGate();
   }
 }
+/* Patch notes: primeira abertura apos atualizar, uma
+   vez por versao, chave local fora do sync. Gate de
+   login ativo adia (nao trava nem bloqueia a sessao):
+   startAppServices roda de novo depois de entrar. */
+let patchNotesChecked = false;
+function maybeShowPatchNotes() {
+  if (patchNotesChecked) return;
+  patchNotesChecked = true;
+  const notes = PN && PN.PATCH_NOTES;
+  if (!notes || !window.lilhub || !window.lilhub.version)
+    return;
+  window.lilhub.version().then(installed => {
+    let seen = '';
+    try {
+      seen = localStorage.getItem(
+        'patch_notes_seen_version') || '';
+    } catch (e) {}
+    if (!F.shouldShowPatchNotes(installed, seen,
+        notes.version)) return;
+    if (typeof loginGateActive !== 'undefined'
+        && loginGateActive && loginRequired()) {
+      patchNotesChecked = false;
+      return;
+    }
+    /* Home pronta primeiro, notas por cima depois. */
+    setTimeout(() => {
+      if (typeof loginGateActive !== 'undefined'
+          && loginGateActive && loginRequired()) {
+        patchNotesChecked = false;
+        return;
+      }
+      showPatchNotes(notes);
+    }, 600);
+  }).catch(() => {});
+}
+function showPatchNotes(notes) {
+  const box = $('#patch-notes');
+  if (!box) return;
+  const items = Array.isArray(notes.items)
+    ? notes.items : [];
+  box.innerHTML = '<div class="patch-card" role="dialog"'
+    + ' aria-modal="true" aria-label="'
+    + esc(notes.title || 'Novidades') + '">'
+    + '<div class="patch-hero">'
+    + '<img class="patch-goat" '
+    + 'src="avatars/preset-goat.jpg" alt="Lil Goat">'
+    + '<div><div class="patch-eyebrow">Lil Hub PC v'
+    + esc(notes.version) + '</div>'
+    + '<h1>' + esc(notes.title || 'O que mudou')
+    + '</h1>'
+    + (notes.subtitle
+      ? '<p>' + esc(notes.subtitle) + '</p>' : '')
+    + '</div></div>'
+    + '<div class="patch-items">'
+    + items.map(it =>
+        '<div class="patch-item">'
+        + '<span class="patch-ico">'
+        + icon(it.icon || 'check') + '</span>'
+        + '<span><b>' + esc(it.title || '') + '</b>'
+        + '<small>' + esc(it.text || '') + '</small>'
+        + '</span></div>').join('')
+    + '</div>'
+    + '<button class="btn patch-continue" '
+    + 'id="patch-continue">Continuar</button>'
+    + '</div>';
+  box.classList.remove('hidden');
+  const done = () => {
+    try {
+      localStorage.setItem('patch_notes_seen_version',
+        notes.version);
+    } catch (e) {}
+    box.classList.add('hidden');
+    box.innerHTML = '';
+  };
+  box.querySelector('#patch-continue').onclick = done;
+  box.querySelector('#patch-continue').focus();
+}
 function startAppServices() {
+  maybeShowPatchNotes();
   if (appStarted) {
     /* Depois de logout/login o Connect foi parado no reset:
        religa so se ha conta (convidado nao tem Connect). */
@@ -15474,6 +15822,8 @@ function accountModal() {
 /* ---------- player de musica em tela cheia ---------- */
 let queueDrawerOpen = false;
 let npDrawnSig = '';
+let npCoverGen = 0;
+let npCoverSongId = '';
 function openNowPlaying() {
   if (!currentSong()) return;
   ensureLyrics(currentSong(), lyricState === 'none');
@@ -15487,6 +15837,8 @@ function closeNowPlaying() {
   clipMode = false; /* preferencia fica pra proxima abertura */
   queueDrawerOpen = false;
   npDrawnSig = '';
+  npCoverGen++;
+  npCoverSongId = '';
   $('#nowplaying').classList.add('hidden');
   $('#nowplaying').innerHTML = '';
 }
@@ -15522,14 +15874,22 @@ function mountClip() {
    de regioes distintas escurecidas viram gradientes radiais
    com transicao via @property. CORS/taint = fallback escuro. */
 const npPaletteCache = {};
+let npPaletteGen = 0;
 function npSetPalette(colors) {
   const np = $('#nowplaying');
   if (!np || !colors) return;
   np.style.setProperty('--np-c1', colors[0]);
   np.style.setProperty('--np-c2', colors[1]);
   np.style.setProperty('--np-c3', colors[2]);
+  /* Tinta da capa misturada com a base #111018: so cor em
+     gradiente, sem blur novo. */
+  const m = /rgb\((\d+),(\d+),(\d+)\)/.exec(colors[0] || '');
+  np.style.setProperty('--np-tint', m
+    ? CA.tint([Number(m[1]), Number(m[2]), Number(m[3])])
+    : CA.FALLBACK[0]);
 }
 function applyNpPalette(song) {
+  const gen = ++npPaletteGen;
   const cached = npPaletteCache[song.id];
   if (cached) { npSetPalette(cached); return; }
   const fallback = ['#1d2b53', '#123524', '#0b0b10'];
@@ -15567,7 +15927,10 @@ function applyNpPalette(song) {
       });
       const out = colors.map((c, i) => c || fallback[i]);
       npPaletteCache[song.id] = out;
-      if (currentSong() && currentSong().id === song.id)
+      /* Resposta velha (troca rapida de faixa) nao tinge
+         nem anima por cima da capa atual. */
+      if (CA.isCurrent(gen, npPaletteGen, song.id,
+          currentSong() && currentSong().id))
         npSetPalette(out);
     } catch (e) {}
   };
@@ -15600,6 +15963,7 @@ function drawNowPlaying() {
     sleepEndOfTrack ? 'end' : sleepAtMs ? 'on' : 'off',
     lyricVersion, lyricState].join('|');
   if (sig === npDrawnSig && $('#np-ui')) {
+    applyCoverAnim();
     setPlayIcon($('#np-play'), cnEffectivePlaying());
     const nextLine = $('#np-nextline');
     if (nextLine && next)
@@ -15620,6 +15984,19 @@ function drawNowPlaying() {
     return;
   }
   npDrawnSig = sig;
+  /* Crossfade da troca de faixa: guarda a capa anterior e a
+     geometria dela antes de redesenhar; depois do render ela
+     vira fantasma sobre a nova e some no tempo do estilo.
+     Generation nova a cada troca: fantasma de troca velha
+     nunca fica por cima da atual. Sem capa anterior, sem
+     fantasma (fallback tingido aparece direto). */
+  const coverGen = ++npCoverGen;
+  const prevCoverEl = $('#np-cover');
+  const prevRect = prevCoverEl && npCoverSongId
+      && npCoverSongId !== s.id
+      && !prevCoverEl.classList.contains('cover-fallback')
+    ? prevCoverEl.getBoundingClientRect() : null;
+  const prevSrc = prevRect ? prevCoverEl.src : '';
   const posSec = cnIsFollower()
     ? cnFollowerPosMs() / 1000 : a.currentTime || 0;
   const durSec = a.duration || s.duration || s.dur || 0;
@@ -15638,8 +16015,8 @@ function drawNowPlaying() {
         + '">Videoclipe</button></div>' : '')
     + '</div><div id="np-main"><div id="np-left">'
     + (clipMode ? '' : '<img id="np-cover" decoding="async" src="'
-      + esc(songImage(s, 1200)) + '"' + songCoverAttr(s, 1200)
-      + ' alt="">')
+        + esc(songImage(s, 1200)) + '"' + songCoverAttr(s, 1200)
+        + ' alt="">')
     + '<div id="np-info"><div id="np-title">' + esc(s.title)
     + '</div><div class="np-meta-row"><div id="np-artist">'
     + esc(s.artist)
@@ -15714,6 +16091,34 @@ function drawNowPlaying() {
   if (npPlay) npPlay.dataset.playIcon =
     cnEffectivePlaying() ? 'pause' : 'play';
   np.classList.toggle('np-clip-mode', !!clipMode);
+  npCoverSongId = s.id;
+  setupCanvasPc(s);
+  applyCoverAnim();
+  const coverP = coverAnimNow(cnEffectivePlaying());
+  const newCover = $('#np-cover');
+  if (newCover && !songImage(s, 1200))
+    newCover.classList.add('cover-fallback');
+  if (prevRect && prevSrc && newCover
+      && coverP.crossfadeMs > 0
+      && CA.isCurrent(coverGen, npCoverGen, s.id,
+        currentSong() && currentSong().id)) {
+    const ghost = document.createElement('img');
+    ghost.className = 'np-cover-prev';
+    ghost.alt = '';
+    ghost.src = prevSrc;
+    ghost.style.left = prevRect.left + 'px';
+    ghost.style.top = prevRect.top + 'px';
+    ghost.style.width = prevRect.width + 'px';
+    ghost.style.height = prevRect.height + 'px';
+    ghost.style.transitionDuration = coverP.crossfadeMs + 'ms';
+    np.appendChild(ghost);
+    newCover.classList.add('cover-in');
+    requestAnimationFrame(() => {
+      ghost.style.opacity = '0';
+    });
+    setTimeout(() => ghost.remove(),
+      coverP.crossfadeMs + 80);
+  }
   applyNpPalette(s);
   ensureLyrics(s);
   if (clipMode) mountClip();
@@ -16063,6 +16468,17 @@ function drawSidePanel() {
     + '</div></div>';
   const newBody = panel.querySelector('.side-body');
   if (newBody && !wasHidden) newBody.scrollTop = scroll;
+  const sideCover = panel.querySelector('.side-cover');
+  if (sideCover) {
+    if (!songImage(s, 816))
+      sideCover.classList.add('cover-fallback');
+    if (panel.dataset.coverSongId
+        && panel.dataset.coverSongId !== s.id
+        && coverAnimNow(cnEffectivePlaying()).crossfadeMs > 0)
+      sideCover.classList.add('cover-in');
+    panel.dataset.coverSongId = s.id;
+  }
+  applyCoverAnim();
   ensureLyrics(s);
   updateLyricsUi(true);
   $('#side-close').onclick = () => {
@@ -16387,6 +16803,15 @@ async function fillDiag(el) {
       + esc(F.sanitizeText(line, 300)) + '</p>').join('')
   ).join('');
 }
+if (!window.__lilhubDebugHook) {
+  window.__lilhubDebugHook = true;
+  window.addEventListener('error', e => {
+    try { window.lilhub.debugRemoteEnqueue({ kind: 'crash',
+      code: (e.error && e.error.name) || 'erro',
+      fingerprint: String((e.error && e.error.stack) || '')
+        .split('\n').slice(0, 4).join('|') }); } catch (err) {}
+  });
+}
 /* Limpeza segura: so caches temporarios. Nunca apaga
    dados, downloads, sessao, perfil, backup, addons,
    token, gosto, continuar, PIN ou estilo de legenda. */
@@ -16626,6 +17051,27 @@ function renderSettings(el) {
     + setHead('note', 'Música', 'Letra, som e sleep timer')
     + switchRow('set_karaoke', true, 'Letra karaokê',
       'Mostra a letra acompanhando a música no player em tela cheia.')
+    + '<div class="set-line"><div class="grow"><b>Efeito da capa</b>'
+    + '<p id="cover-style-desc">'
+    + esc(CA.DESCRIPTIONS[coverStyle()])
+    + '. Só movimento na capa em alta qualidade, neste perfil '
+    + 'e neste PC. Em segundo plano, economia ou internet '
+    + 'fraca o movimento reduz sozinho.</p>'
+    + '</div>'
+    + (currentSong() && songImage(currentSong(), 300)
+      ? '<img id="cover-style-preview" class="cover-preview cover-'
+        + coverStyle() + '" src="'
+        + esc(songImage(currentSong(), 300)) + '" alt="">'
+      : '<div id="cover-style-preview" class="cover-preview cover-'
+        + coverStyle() + ' cover-fallback"></div>')
+    + '<div class="theme-choices" role="group" '
+    + 'aria-label="Efeito da capa">'
+    + CA.STYLES.map(st => '<button class="chip theme-choice'
+      + (coverStyle() === st ? ' on' : '')
+      + '" data-cover-style="' + st + '" aria-pressed="'
+      + (coverStyle() === st) + '">'
+      + esc(CA.LABELS[st]) + '</button>').join('')
+    + '</div></div>'
     + '<div class="set-line"><div class="grow"><b>Som</b>'
     + '<p>Crossfade de ' + P.get('set_crossfade_sec', 5)
     + 's · equalizador ' + EQ_PRESETS[P.get('set_eq_preset', 0)]
@@ -16742,7 +17188,12 @@ function renderSettings(el) {
     + '<button class="btn" id="diag-copy">Copiar resumo</button> '
     + '<button class="btn" id="diag-export">Exportar resumo</button> '
     + '<button class="btn" id="diag-clear">'
-    + 'Limpar caches temporários</button></section>'
+    + 'Limpar caches temporários</button> '
+    + '<button class="btn" id="debug-optin">'
+    + 'Enviar erros: conferindo…</button> '
+    + '<button class="btn" id="debug-send">'
+    + 'Tentar enviar erros</button>'
+    + '<p class="muted" id="debug-remote-status"></p></section>'
     + '<section class="set-row set-wide" data-set-tab="addons">'
     + setHead('layers', 'Addons e fontes',
       'Dublado PT-BR primeiro, espanhol recusado')
@@ -16752,7 +17203,16 @@ function renderSettings(el) {
       + 'link pessoal, quando você está logado, fica '
       + 'guardado só na sua conta, igual no Android.</p>')
     + '<button class="btn" id="set-addon-add">+ Instalar addon'
-    + '</button>'
+    + '</button> <button class="btn" id="set-addon-pack">'
+    + 'Importar pacote JSON</button>'
+    + '<p class="muted">' + esc(F.subtitleState(
+        P.get('opensubtitles_key', ''))) + '</p>'
+    + '<label style="display:block;font-weight:700;margin:14px 0 6px">'
+    + 'Chave do OpenSubtitles (sua)</label>'
+    + '<input type="password" id="set-opensubtitles" '
+    + 'autocomplete="off" placeholder="Cole sua chave" value="">'
+    + '<button class="btn" id="set-opensubtitles-save">'
+    + 'Salvar chave</button>'
     + switchRow('set_commons', true,
       'Acervo livre (Wikimedia Commons)',
       'Reserva legal sem link pessoal: clássico em domínio '
@@ -16869,6 +17329,30 @@ function renderSettings(el) {
     lastDiagText = F.diagText(await collectDiagSections());
     return lastDiagText;
   };
+  const paintDebugRemote = async force => {
+    try {
+      const st = await window.lilhub.debugRemoteState(!!force);
+      const b = $('#debug-optin'), t = $('#debug-remote-status');
+      if (b) b.textContent = 'Enviar erros: '
+        + (st.optin ? 'ligado' : 'desligado');
+      if (t) t.textContent = 'Erros aguardando: ' + st.queued
+        + ' · Correção rápida: ' + st.patchId
+        + '. Só tipo, código e versão; sem conta, título ou endereço.';
+      return st;
+    } catch (e) { return null; }
+  };
+  paintDebugRemote(false);
+  $('#debug-optin').onclick = async () => {
+    const st = await paintDebugRemote(false);
+    await window.lilhub.debugRemoteSet(!(st && st.optin));
+    paintDebugRemote(false);
+  };
+  $('#debug-send').onclick = async () => {
+    const r = await window.lilhub.debugRemoteFlush();
+    toast(r.sent > 0 ? 'Erros enviados: ' + r.sent
+      : 'Ainda não deu para enviar; fila mantida');
+    paintDebugRemote(true);
+  };
   $('#diag-copy').onclick = async () => {
     const text = await diagTextNow();
     try {
@@ -16925,6 +17409,30 @@ function renderSettings(el) {
       saveThemePc({ [kind]: value });
       el.querySelectorAll(
         '[data-theme-kind="' + kind + '"]').forEach(x => {
+        const on = x === b;
+        x.classList.toggle('on', on);
+        x.setAttribute('aria-pressed', String(on));
+      });
+    };
+  });
+  /* Estilo da capa muda no lugar, sem redesenhar Ajustes:
+     foco fica no botao apertado e o player ja obedece. */
+  el.querySelectorAll('[data-cover-style]').forEach(b => {
+    b.onclick = () => {
+      setCoverStyle(b.dataset.coverStyle);
+      const prev = el.querySelector('#cover-style-preview');
+      if (prev) {
+        CA.STYLES.forEach(st => prev.classList.toggle(
+          'cover-' + st, st === b.dataset.coverStyle
+            && st !== 'estatico'));
+      }
+      const desc = el.querySelector('#cover-style-desc');
+      if (desc) desc.textContent =
+        CA.DESCRIPTIONS[b.dataset.coverStyle]
+        + '. Só movimento na capa em alta qualidade, neste '
+        + 'perfil e neste PC. Em segundo plano, economia ou '
+        + 'internet fraca o movimento reduz sozinho.';
+      el.querySelectorAll('[data-cover-style]').forEach(x => {
         const on = x === b;
         x.classList.toggle('on', on);
         x.setAttribute('aria-pressed', String(on));
@@ -17023,9 +17531,19 @@ function renderSettings(el) {
         updReady = true;
         updBtn.textContent = 'Baixar e instalar '
           + (c.pcVersion ? 'v' + c.pcVersion : 'versão nova');
+        /* Aviso curto: so resumo (max 3 itens), e so
+           quando as notas embutidas sao da versao nova.
+           Detalhe fica nas patch notes apos atualizar. */
+        const notes = PN && PN.PATCH_NOTES;
+        const summary = notes && c.pcVersion
+            === notes.version
+          ? F.shortUpdateSummary(notes.items) : [];
         if (st) st.textContent = 'Tem versão nova'
           + (c.pcVersion ? ' (PC v' + c.pcVersion + ')' : '')
-          + '. Instalador: ' + c.installer + '.';
+          + '.'
+          + (summary.length
+            ? ' Resumo: ' + summary.join(' · ') + '.'
+            : '');
       } else {
         updBtn.textContent = 'Verificar atualização';
         if (st) st.textContent = c.unknown
@@ -17078,6 +17596,25 @@ function renderSettings(el) {
         window.lilhub.openExternal(pa.get);
     };
   });
+  const packBtn = $('#set-addon-pack');
+  if (packBtn) packBtn.onclick = () => promptModal(
+    'Pacote JSON', 'Cole o JSON do pacote', v => {
+      let pack;
+      try { pack = JSON.parse(v); }
+      catch (e) { toast('JSON inválido.'); return; }
+      const r = F.validateAddonPack(pack);
+      if (!r.ok) { toast('Pacote recusado: ' + r.errors[0]); return; }
+      confirmModal('Prévia do pacote', r.preview, 'Importar', () => {
+        P.set('addon_pack_json', v);
+        toast('Pacote importado');
+      });
+    });
+  const subSave = $('#set-opensubtitles-save');
+  if (subSave) subSave.onclick = () => {
+    const v = ($('#set-opensubtitles').value || '').trim();
+    if (v) P.set('opensubtitles_key', v);
+    toast(v ? 'Chave salva neste PC' : 'Chave mantida');
+  };
   el.querySelectorAll('[data-pa-add]').forEach(b => {
     b.onclick = () => {
       const pa = PERSONAL_ADDONS[Number(b.dataset.paAdd)];
@@ -17663,6 +18200,13 @@ function bindEvents() {
     const tag = (e.target.tagName || '').toLowerCase();
     const typing = tag === 'input' || tag === 'textarea'
       || tag === 'select';
+    if (!$('#patch-notes').classList.contains('hidden')) {
+      if (e.key === 'Escape') {
+        const btn = $('#patch-continue');
+        if (btn) btn.click();
+      }
+      return;
+    }
     if (e.key === 'Escape') {
       if (loginGateActive && loginRequired()) {
         if (googleWaiting) window.lilhub.googleCancel();
