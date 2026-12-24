@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Build do Lil Hub. aapt2 + javac + d8 + zipalign + apksigner (chave AOSP,
-# mesma assinatura do Lil TV instalado). Saída: build/LilHub-TV.apk
+# Build do Lil Hub. aapt2 + javac + d8 + zipalign + apksigner
+# (chave definitiva, fail-closed, sem fallback). Saída: build/LilHub-TV.apk
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -18,6 +18,13 @@ lib_sha_ok() { # nome sha256-esperado
 }
 fetch_lib() { # nome url tipo(jar|aar) sha256-do-classes.jar
   lib_sha_ok "$1" "$4" && return 0
+  # Release local roda sem rede: lib ausente/divergente para
+  # o build em vez de baixar codigo de fora.
+  if [ "${LILHUB_NO_NETWORK:-}" = "1" ]; then
+    echo "ERRO: lib $1 ausente ou checksum divergente e" >&2
+    echo "LILHUB_NO_NETWORK=1: nada foi baixado." >&2
+    exit 1
+  fi
   echo "Baixando dependência $1..."
   mkdir -p "libs/x/$1" build-tmp
   curl -sfL --retry 5 -o "build-tmp/$1.$3" "$2"
@@ -155,106 +162,56 @@ OUT_APK="build/LilHub-TV.apk"
 SIGN_TMP="build/.signing-tmp.apk"
 rm -f "$SIGN_TMP" "$OUT_APK"
 "$BT/zipalign" -p -f 4 build/unsigned.apk build/aligned.apk
-# Assinatura (tools/signing): intencao definida nunca cai em
-# silencio. LILHUB_KEYSTORE definida com arquivo invalido ou
-# senha ausente PARA o build. Sem ela, AOSP com aviso no log
-# (pre-migracao). LILHUB_REQUIRE_OWN_SIGNING=1 (release/CI)
-# exige keystore propria E fingerprint esperado configurado.
+# Assinatura: SOMENTE a chave definitiva (fail-closed).
+# Sem LILHUB_KEYSTORE/senhas/fingerprint o build PARA.
+# Nao existe fallback AOSP nem download de chave: APK com
+# assinatura publica nao instala por cima da definitiva e
+# nao pode ir pra release (auditoria 24/12/2026).
 if [ -n "${LILHUB_REQUIRE_OWN_SIGNING:-}" ] \
    && [ "${LILHUB_REQUIRE_OWN_SIGNING:-}" != "1" ]; then
   echo "ERRO: LILHUB_REQUIRE_OWN_SIGNING so aceita o valor 1." >&2
   exit 1
 fi
-if [ "${LILHUB_REQUIRE_OWN_SIGNING:-}" = "1" ] \
-   && [ -z "${LILHUB_KEYSTORE:-}" ]; then
-  echo "ERRO: modo estrito (release) exige LILHUB_KEYSTORE." >&2
+if [ -z "${LILHUB_KEYSTORE:-}" ]; then
+  echo "ERRO: defina LILHUB_KEYSTORE (chave definitiva)." >&2
+  echo "Sem ela nada e assinado: nao ha fallback AOSP." >&2
   exit 1
 fi
-if [ -n "${LILHUB_KEYSTORE:-}" ]; then
-  [ -f "$LILHUB_KEYSTORE" ] || {
-    echo "ERRO: LILHUB_KEYSTORE definida, mas o arquivo nao existe:" >&2
-    echo "  $LILHUB_KEYSTORE" >&2
-    echo "Nada foi assinado. Corrija o caminho ou desdefina a variavel." >&2
-    exit 1; }
-  [ -r "$LILHUB_KEYSTORE" ] || {
-    echo "ERRO: keystore sem permissao de leitura: $LILHUB_KEYSTORE" >&2
-    exit 1; }
-  if [ -z "${LILHUB_KS_PASS:-}" ] || [ -z "${LILHUB_KEY_PASS:-}" ]; then
-    echo "ERRO: defina LILHUB_KS_PASS e LILHUB_KEY_PASS (env)." >&2
-    exit 1
-  fi
-  # Fingerprint esperado: env tem prioridade, senao o arquivo
-  # pinado em tools/signing (publico, sem segredo). Sem chave
-  # gerada ainda o arquivo so tem comentarios = nao configurado.
-  EXPECTED_FP=""
-  if [ -n "${LILHUB_EXPECTED_CERT_SHA256:-}" ]; then
-    EXPECTED_FP=$(printf '%s' "$LILHUB_EXPECTED_CERT_SHA256" \
-      | tr -d ': ' | tr 'A-F' 'a-f')
-  elif [ -f tools/signing/expected-cert-sha256.txt ]; then
-    EXPECTED_FP=$(grep -v '^#' \
-      tools/signing/expected-cert-sha256.txt | tr -d ': ' \
-      | grep -Eo '[0-9a-fA-F]{64}' | head -1 \
-      | tr 'A-F' 'a-f' || true)
-  fi
-  if [ -n "$EXPECTED_FP" ] \
-     && ! printf '%s' "$EXPECTED_FP" | grep -Eq '^[0-9a-f]{64}$'; then
-    echo "ERRO: fingerprint esperado invalido (64 hex SHA-256)." >&2
-    rm -f "$SIGN_TMP"; exit 1
-  fi
-  if [ -z "$EXPECTED_FP" ] && [ "${LILHUB_REQUIRE_OWN_SIGNING:-}" = "1" ]; then
-    echo "ERRO: modo estrito exige fingerprint esperado" >&2
-    echo "  (LILHUB_EXPECTED_CERT_SHA256 ou" >&2
-    echo "   tools/signing/expected-cert-sha256.txt)." >&2
-    exit 1
-  fi
-  echo "Assinando com keystore propria: $LILHUB_KEYSTORE"
-  "$BT/apksigner" sign --ks "$LILHUB_KEYSTORE" \
-    --ks-key-alias "${LILHUB_KEY_ALIAS:-lilhub}" \
-    --ks-pass "env:LILHUB_KS_PASS" --key-pass "env:LILHUB_KEY_PASS" \
-    --out "$SIGN_TMP" build/aligned.apk
-  if [ -z "$EXPECTED_FP" ]; then
-    if [ "${LILHUB_REQUIRE_OWN_SIGNING:-}" = "1" ]; then
-      echo "ERRO: modo estrito exige fingerprint esperado" >&2
-      echo "  (LILHUB_EXPECTED_CERT_SHA256 ou" >&2
-      echo "   tools/signing/expected-cert-sha256.txt)." >&2
-      rm -f "$SIGN_TMP"; exit 1
-    fi
-    echo "AVISO: fingerprint esperado nao configurado;" >&2
-    echo "  assinatura propria NAO conferida contra o oficial." >&2
-  else
-    GOT_FP=$("$BT/apksigner" verify --print-certs "$SIGN_TMP" \
-      | sed -n 's/.*certificate SHA-256 digest: //p' | head -1 \
-      | tr -d ': ' | tr 'A-F' 'a-f')
-    if [ -z "$GOT_FP" ] || [ "$GOT_FP" != "$EXPECTED_FP" ]; then
-      echo "ERRO: fingerprint do APK nao e o da chave oficial." >&2
-      echo "  obtido:   ${GOT_FP:-<nenhum>}" >&2
-      echo "  esperado: $EXPECTED_FP" >&2
-      rm -f "$SIGN_TMP"; exit 1
-    fi
-    echo "Fingerprint conferido: $GOT_FP"
-  fi
-else
-  echo "AVISO: assinando com a chave publica AOSP (pre-migracao)." >&2
-  KEYS="$HOME/android-keys"
-  if [ ! -f "$KEYS/platform.pk8" ] || [ ! -f "$KEYS/platform.x509.pem" ]; then
-    mkdir -p build/keys
-    for f in platform.pk8 platform.x509.pem; do
-      curl -sL "https://android.googlesource.com/platform/build/+/refs/heads/master/target/product/security/$f?format=TEXT" \
-        | base64 -d > "build/keys/$f"
-    done
-    KEYS="build/keys"
-  fi
-  # Confere os dois arquivos venham de onde vierem (baixados ou
-  # ja presentes): nao bateu, para em vez de assinar com outra.
-  echo "1ad8ef556870edb70f69a9d3c112544c07de5162ba440d84d33f8bb0c5962875  $KEYS/platform.pk8" \
-    | sha256sum -c - >/dev/null 2>&1 || {
-      echo "ERRO: platform.pk8 nao bate com o checksum pinado." >&2; exit 1; }
-  echo "9837de028f460c35cc8d3fa45f14eecce30f6fbfe4b93d399aef1acb80c20d14  $KEYS/platform.x509.pem" \
-    | sha256sum -c - >/dev/null 2>&1 || {
-      echo "ERRO: platform.x509.pem nao bate com o checksum pinado." >&2; exit 1; }
-  "$BT/apksigner" sign --key "$KEYS/platform.pk8" --cert "$KEYS/platform.x509.pem" \
-    --out "$SIGN_TMP" build/aligned.apk
+[ -f "$LILHUB_KEYSTORE" ] && [ -r "$LILHUB_KEYSTORE" ] || {
+  echo "ERRO: keystore inexistente ou sem leitura:" >&2
+  echo "  $LILHUB_KEYSTORE" >&2
+  exit 1; }
+if [ -z "${LILHUB_KS_PASS:-}" ] || [ -z "${LILHUB_KEY_PASS:-}" ]; then
+  echo "ERRO: defina LILHUB_KS_PASS e LILHUB_KEY_PASS (env)." >&2
+  exit 1
 fi
+EXPECTED_FP=""
+if [ -n "${LILHUB_EXPECTED_CERT_SHA256:-}" ]; then
+  EXPECTED_FP=$(printf '%s' "$LILHUB_EXPECTED_CERT_SHA256" \
+    | tr -d ': ' | tr 'A-F' 'a-f')
+elif [ -f tools/signing/expected-cert-sha256.txt ]; then
+  EXPECTED_FP=$(grep -v '^#' \
+    tools/signing/expected-cert-sha256.txt | tr -d ': ' \
+    | grep -Eo '[0-9a-fA-F]{64}' | head -1 \
+    | tr 'A-F' 'a-f' || true)
+fi
+if ! printf '%s' "$EXPECTED_FP" | grep -Eq '^[0-9a-f]{64}$'; then
+  echo "ERRO: fingerprint esperado ausente/invalido." >&2
+  rm -f "$SIGN_TMP"; exit 1
+fi
+echo "Assinando com a chave definitiva."
+"$BT/apksigner" sign --ks "$LILHUB_KEYSTORE" \
+  --ks-key-alias "${LILHUB_KEY_ALIAS:-lilhub}" \
+  --ks-pass "env:LILHUB_KS_PASS" --key-pass "env:LILHUB_KEY_PASS" \
+  --out "$SIGN_TMP" build/aligned.apk
+GOT_FP=$("$BT/apksigner" verify --print-certs "$SIGN_TMP" \
+  | sed -n 's/.*certificate SHA-256 digest: //p' | head -1 \
+  | tr -d ': ' | tr 'A-F' 'a-f')
+if [ -z "$GOT_FP" ] || [ "$GOT_FP" != "$EXPECTED_FP" ]; then
+  echo "ERRO: fingerprint do APK nao e o da chave oficial." >&2
+  rm -f "$SIGN_TMP"; exit 1
+fi
+echo "Fingerprint conferido: $GOT_FP"
 "$BT/apksigner" verify --print-certs "$SIGN_TMP"
 mv "$SIGN_TMP" "$OUT_APK"
 "$BT/aapt2" dump badging "$OUT_APK"
