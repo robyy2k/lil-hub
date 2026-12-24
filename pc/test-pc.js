@@ -4547,5 +4547,280 @@ assert.deepStrictEqual(restored.map(s => s.id),
       && c.url.includes('/chunks/')).length, 80);
   }
 
+  /* Animacoes da capa: estilo/opcao, generation, segundo
+     plano/economia/internet fraca, fallback e ligacao na
+     tela (Ajustes, crossfade, sem filtro de fundo novo). */
+  const CA = require('./cover-anim');
+  assert.deepStrictEqual(CA.STYLES,
+    ['suave', 'flutuar', 'respirando', 'pulso',
+     'parallax', 'brilho', 'inclinado', 'estatico']);
+  assert.strictEqual(CA.LABELS.suave, 'Suave');
+  assert.strictEqual(CA.LABELS.pulso, 'Pulso no ritmo');
+  assert.strictEqual(CA.LABELS.estatico, 'Desligado');
+  assert.ok(CA.DESCRIPTIONS.flutuar.length > 5);
+  assert.strictEqual(CA.styleOf('lixo'), 'suave');
+  assert.strictEqual(CA.styleOf('Desligado'), 'estatico');
+  assert.strictEqual(CA.styleOf('Estático'), 'estatico');
+  assert.strictEqual(CA.nextStyle('estatico'), 'suave');
+  assert.strictEqual(CA.nextStyle('suave'), 'flutuar');
+  for (const st of CA.STYLES.slice(0, -1)) {
+    const pp = CA.params(st, 'full', true);
+    assert.ok(pp.motion && pp.motionMs > 0,
+      'efeito mexe tocando: ' + st);
+    assert.ok(!CA.params(st, 'reduced', true).motion,
+      'reduzido sem loop: ' + st);
+    assert.ok(!CA.params(st, 'full', false).motion,
+      'pausado sem loop: ' + st);
+  }
+  assert.ok(CA.params('brilho', 'full', true).shine);
+  assert.ok(CA.params('inclinado', 'full', true).tiltY > 0);
+  assert.strictEqual(CA.artMode({ animatedArt:
+    'https://x/y.mp4' }, 'suave', 'full'), 'local',
+    'sem video canvas');
+  assert.strictEqual(CA.levelOf('suave',
+    { background: true }), 'off', 'segundo plano para');
+  assert.strictEqual(CA.levelOf('suave',
+    { memoryHigh: true }), 'off', 'memoria alta para');
+  assert.strictEqual(CA.levelOf('pulso',
+    { powerSave: true }), 'reduced', 'economia reduz');
+  assert.strictEqual(CA.levelOf('pulso',
+    { weakNet: true }), 'reduced', 'internet fraca reduz');
+  assert.strictEqual(CA.levelOf('suave',
+    { reducedMotion: true }), 'off');
+  assert.strictEqual(CA.levelOf('estatico', {}), 'off');
+  const suavePlay = CA.params('suave', 'full', true);
+  assert.ok(suavePlay.kenBurns && !suavePlay.pulse
+    && suavePlay.crossfadeMs === 640);
+  const suavePause = CA.params('suave', 'full', false);
+  assert.ok(suavePause.scale < 1 && suavePause.springMs > 0
+    && suavePause.overshoot > 0 && !suavePause.kenBurns);
+  const pulsoPlay = CA.params('pulso', 'full', true);
+  assert.ok(pulsoPlay.pulse && !pulsoPlay.kenBurns);
+  const reduzido = CA.params('suave', 'reduced', true);
+  assert.ok(!reduzido.kenBurns && !reduzido.pulse
+    && reduzido.crossfadeMs === 180);
+  assert.strictEqual(CA.params('estatico', 'full', true)
+    .crossfadeMs, 0);
+  assert.ok(CA.isCurrent(3, 3, 'a', 'a'));
+  assert.ok(!CA.isCurrent(2, 3, 'a', 'a'),
+    'generation velha nao aplica');
+  assert.ok(!CA.isCurrent(3, 3, 'a', 'b'));
+  assert.strictEqual(CA.coverDecision(true, false), 'art');
+  assert.strictEqual(CA.coverDecision(false, false),
+    'tint-fallback');
+  assert.strictEqual(CA.coverDecision(true, true),
+    'tint-fallback');
+  assert.strictEqual(CA.tint(null), '#111018');
+  assert.ok(CA.tint([139, 92, 246]).startsWith('rgb('));
+  const fsCA = require('fs');
+  const appCA = fsCA.readFileSync(__dirname + '/app.js',
+    'utf8');
+  const cssCA = fsCA.readFileSync(__dirname + '/style.css',
+    'utf8');
+  const idxCA = fsCA.readFileSync(__dirname + '/index.html',
+    'utf8');
+  const pkgCA = fsCA.readFileSync(__dirname + '/package.json',
+    'utf8');
+  assert.ok(idxCA.includes('cover-anim.js')
+    && pkgCA.includes('cover-anim.js'),
+    'cover-anim entra no pacote PC');
+  ['Efeito da capa', 'data-cover-style',
+   'cover-style-preview',
+   'pc_cover_style_', 'np-cover-prev', 'cover-fallback',
+   'visibilitychange', 'CA.isCurrent'].forEach(needle =>
+    assert.ok(appCA.includes(needle),
+      'app liga capa: ' + needle));
+  assert.ok(!cssCA.includes('backdrop' + '-filter'),
+    'sem filtro de fundo novo');
+  assert.ok(!appCA.includes('np-canvas-badge')
+    && !cssCA.includes('np-canvas-badge'),
+    'sem selo de canvas no PC');
+  assert.ok(cssCA.includes('@keyframes cover-ken')
+    && cssCA.includes('@keyframes cover-float')
+    && cssCA.includes('@keyframes cover-breathe')
+    && cssCA.includes('@keyframes cover-parallax')
+    && cssCA.includes('@keyframes cover-shine')
+    && cssCA.includes('@keyframes cover-tilt')
+    && cssCA.includes('@keyframes cover-pulse')
+    && cssCA.includes('#1B1926')
+    && cssCA.includes('139, 92, 246'));
+
+  /* Debug opt-in + patch remoto seguro. */
+  const DR = require('./debug-remote');
+  const evDR = DR.eventJson('crash', 'TypeError',
+    'x https://segredo.example/?token=abc user@mail.com',
+    '2.0.42', 123);
+  assert.ok(!evDR.includes('segredo') && !evDR.includes('user@mail'));
+  assert.ok(DR.pushQueue(Array(30).fill('e'), 'novo').length <= 20);
+  const nowDR = 1000000000000;
+  const patchDR = DR.parsePatch({ schema: 1, patchId: 'fix-1',
+    issuedAt: nowDR - 1000, expiresAt: nowDR + 86400000,
+    minApp: '2.0.0', maxApp: '2.1.0',
+    flags: { sourceProbeTimeoutMs: 999999, cineEnabled: false,
+      codigoArbitrario: 'evil()' } }, '2.0.42', nowDR);
+  assert.ok(patchDR && !patchDR.cineEnabled
+    && patchDR.sourceProbeTimeoutMs === 9000);
+  assert.strictEqual(DR.parsePatch({ schema: 1, patchId: 'x',
+    issuedAt: nowDR - 2000, expiresAt: nowDR - 1 },
+    '2.0.42', nowDR), null);
+  assert.strictEqual(DR.choosePatch(null, patchDR,
+    '2.0.42', nowDR), patchDR);
+  assert.strictEqual(DR.parsePatch({ schema: 1, patchId: 'x',
+    issuedAt: nowDR - 1000, expiresAt: nowDR + 86400000,
+    killSwitch: true }, '2.0.42', nowDR).patchId, 'embutido');
+  assert.ok(pkgCA.includes('debug-remote.js'));
+
+  /* Personalizado por qualidade + patch notes (24/12). */
+  assert.strictEqual(F.qualityBucket('Filme 2160p HDR'), '4K');
+  assert.strictEqual(F.qualityBucket('Filme 4K Dublado'), '4K');
+  assert.strictEqual(F.qualityBucket('Movie UHD'), '4K');
+  assert.strictEqual(F.qualityBucket('Filme 1080p'), '1080p');
+  assert.strictEqual(F.qualityBucket('Filme FHD'), '1080p');
+  assert.strictEqual(F.qualityBucket('Filme 720p'), '720p');
+  assert.strictEqual(F.qualityBucket('Filme 480p'), '480p');
+  assert.strictEqual(F.qualityBucket('Filme 360p'), '480p');
+  assert.strictEqual(F.qualityBucket('Filme SD'), '480p');
+  assert.strictEqual(F.qualityBucket('Filme Dublado'), 'other');
+  assert.strictEqual(F.qualityBucket(''), 'other');
+  assert.strictEqual(F.qualityBucket(
+    { label: 'sem qualidade', origin: 'Fonte 720p' }),
+    '720p', 'bucket le label+origin da fonte');
+  assert.deepStrictEqual(F.QUALITY_BUCKETS,
+    ['4K', '1080p', '720p', '480p', 'other']);
+  const customSrcs = [
+    { url: 'https://x.invalid/1', origin: 'A',
+      label: 'Filme 1080p Dublado', dubbed: true },
+    { url: 'https://x.invalid/2', origin: 'B',
+      label: 'Filme 720p Dublado', dubbed: true },
+    { url: 'https://x.invalid/3', origin: 'C',
+      label: 'Movie 1080p Legendado', dubbed: false,
+      subbed: true },
+    { url: 'https://x.invalid/4', origin: 'D',
+      label: 'Filme 1080p Dublado', dubbed: true },
+    { url: 'https://x.invalid/5', origin: 'E',
+      label: 'Pelicula Espanol Latino 1080p',
+      dubbed: true },
+    { url: 'https://x.invalid/6', origin: 'F',
+      label: 'Movie Legendado', dubbed: false,
+      subbed: true },
+    { url: 'https://x.invalid/7', origin: 'G',
+      label: 'Filme 2160p Dublado', dubbed: true },
+  ];
+  const secs = F.groupCustomSources(customSrcs);
+  assert.deepStrictEqual(secs.map(x => x.lang),
+    ['dubbed', 'subbed'], 'secoes separadas, dublado antes');
+  assert.strictEqual(secs[0].label, 'Dublado PT-BR');
+  assert.strictEqual(secs[1].label, 'Legendado');
+  assert.strictEqual(secs[0].total, 4,
+    'espanhol fora do Personalizado');
+  assert.strictEqual(secs[1].total, 2);
+  assert.deepStrictEqual(
+    secs[0].qualities.map(q => [q.quality, q.count]),
+    [['4K', 1], ['1080p', 2], ['720p', 1]],
+    'grupos na ordem fixa com contagem');
+  assert.deepStrictEqual(
+    secs[1].qualities.map(q => [q.quality, q.count]),
+    [['1080p', 1], ['other', 1]]);
+  assert.strictEqual(
+    secs[1].qualities[1].label, 'Outras / não informada');
+  /* failover so do grupo, clicada primeiro */
+  assert.deepStrictEqual(
+    F.customGroupSources(customSrcs, 'dubbed', '1080p', 3)
+      .map(x => x.origin), ['D', 'A'],
+    'clicada primeiro, sem legendado/720p/espanhol');
+  assert.deepStrictEqual(
+    F.customGroupSources(customSrcs, 'subbed', '1080p')
+      .map(x => x.origin), ['C'],
+    'legendado nao mistura com dublado da mesma qualidade');
+  assert.deepStrictEqual(
+    F.customGroupSources(customSrcs, 'dubbed', '480p'), []);
+  assert.ok(F.customFailMessage('dubbed', '1080p')
+    .includes('1080p')
+    && F.customFailMessage('subbed', 'other')
+      .includes('Outras'));
+  /* patch notes: so instalada == notas e nao vista */
+  assert.strictEqual(F.shouldShowPatchNotes(
+    '2.0.44', '2.0.43', '2.0.44'), true);
+  assert.strictEqual(F.shouldShowPatchNotes(
+    '2.0.44', '2.0.44', '2.0.44'), false, 'nao repete');
+  assert.strictEqual(F.shouldShowPatchNotes(
+    '2.0.43', '', '2.0.44'), false,
+    'nota de versao futura nao mostra');
+  assert.strictEqual(F.shouldShowPatchNotes(
+    'v2.0.44', '', '2.0.44'), true);
+  assert.strictEqual(F.shouldShowPatchNotes(
+    '', '', '2.0.44'), false);
+  assert.strictEqual(F.shouldShowPatchNotes(
+    '2.0.44', '', ''), false);
+  /* aviso de atualizacao: maximo 3 itens curtos */
+  assert.strictEqual(F.shortUpdateSummary(
+    [{ title: 'Um' }, { title: 'Dois' },
+     { title: 'Tres' }, { title: 'Quatro' }]).length, 3);
+  assert.ok(F.shortUpdateSummary(
+    ['x'.repeat(300)])[0].length <= 64);
+  const PN = require('./patch-notes');
+  assert.strictEqual(PN.PATCH_NOTES.version, '2.0.45');
+  assert.ok(PN.PATCH_NOTES.items.length >= 3
+    && PN.PATCH_NOTES.items.every(it =>
+      it.icon && it.title && it.text));
+  const fsPN = require('fs');
+  const appPN = fsPN.readFileSync(__dirname + '/app.js',
+    'utf8');
+  const cssPN = fsPN.readFileSync(__dirname + '/style.css',
+    'utf8');
+  const idxPN = fsPN.readFileSync(__dirname + '/index.html',
+    'utf8');
+  const pkgPN = fsPN.readFileSync(
+    __dirname + '/package.json', 'utf8');
+  assert.ok(idxPN.includes('patch-notes.js')
+    && pkgPN.includes('"patch-notes.js"'),
+    'patch-notes entra no pacote PC');
+  assert.ok(JSON.parse(pkgPN).version === '2.0.45',
+    'versao PC casa com patch notes');
+  ['openCustomPicker', 'startCustomGroup',
+   'customGroupSources', 'customFailMessage',
+   'patch_notes_seen_version', 'maybeShowPatchNotes',
+   'avatars/preset-goat.jpg', 'shortUpdateSummary']
+    .forEach(needle => assert.ok(appPN.includes(needle),
+      'app liga: ' + needle));
+  assert.ok(cssPN.includes('@keyframes patch-rise')
+    && cssPN.includes('#8B5CF6')
+    && cssPN.includes('.custom-sec'));
+
   console.log('test-pc: tudo certo');
 })().catch(e => { console.error(e); process.exit(1); });
+// Archive/Prelinger hardened + Addon Pack + legendas
+{
+  const pick = F.archivePick('prelinger_x', { files: [
+    { name: 'capa.jpg', format: 'JPEG', size: '10' },
+    { name: 'filme grande.mp4', format: 'MPEG4', size: '3000000000' },
+    { name: 'filme leve.mp4', format: 'MPEG4', size: 'abc' },
+    { name: 'stream.m3u8', format: 'HLS', size: '100' },
+    { name: 'master.m3u8', format: 'HLS', size: '100' }],
+    metadata: { language: 'eng', collection: 'prelinger' } });
+  assert.strictEqual(pick.name, 'master.m3u8', 'HLS master primeiro');
+  assert.strictEqual(pick.audioStatus, 'original', 'Prelinger sem PT = original');
+  const pick2 = F.archivePick('filme_x', { files: [
+    { name: 'a b.mp4', format: 'MPEG4', size: '1000' }],
+    metadata: { language: ['eng'], audio: [{ language: 'pt-BR' }],
+      collection: ['feature_films'] } });
+  assert.strictEqual(pick2.audioStatus, 'pt-BR', 'faixa pt-BR confirma');
+  assert.ok(pick2.url.endsWith('a%20b.mp4'), 'filename encoded');
+  assert.strictEqual(F.archiveAudioStatus('eng', null, ['x']),
+    'unconfirmed', 'sem PT fora Prelinger = unconfirmed');
+  const okPack = F.validateAddonPack({ title: 'Meu', items: [
+    { title: 'Clássico', year: 1940,
+      video: [{ url: 'https://exemplo.com/f.mp4' }],
+      subtitles: [{ url: 'https://exemplo.com/pt.vtt', language: 'pt-BR' }] }] });
+  assert.strictEqual(okPack.ok, true, 'pack HTTPS ok');
+  assert.ok(okPack.preview.includes('Clássico'), 'preview do pack');
+  for (const bad of ['javascript:alert(1)', 'data:text/html,x',
+      'http://exemplo.com/f.mp4', 'https://192.168.0.1/f.mp4',
+      'https://user:pass@exemplo.com/f.mp4'])
+    assert.strictEqual(F.validateAddonPack({ items: [
+      { title: 'X', video: [{ url: bad }] }] }).ok, false,
+      'pack bloqueia ' + bad.split(':')[0]);
+  assert.ok(F.subtitleState('').includes('Sem chave'), 'sem chave honesto');
+  assert.strictEqual(F.subtitleBytesOk(new TextEncoder().encode('olá')), true, 'legenda UTF-8');
+  assert.strictEqual(F.subtitleBytesOk(new Uint8Array([0xff, 0xfe])), false, 'legenda invalida fora');
+}

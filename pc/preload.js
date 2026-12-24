@@ -80,6 +80,10 @@ contextBridge.exposeInMainWorld('lilhub', {
     ipcRenderer.invoke('epg-guide-fetch', url),
   version: () => ipcRenderer.invoke('app-version'),
   diagnostics: () => ipcRenderer.invoke('diagnostics'),
+  debugRemoteState: force => ipcRenderer.invoke('debug-remote-state', !!force),
+  debugRemoteSet: on => ipcRenderer.invoke('debug-remote-set', !!on),
+  debugRemoteEnqueue: input => ipcRenderer.invoke('debug-remote-enqueue', input),
+  debugRemoteFlush: () => ipcRenderer.invoke('debug-remote-flush'),
   diagClearHttpCache: () =>
     ipcRenderer.invoke('diag-clear-http-cache'),
   updateCheck: () => ipcRenderer.invoke('update-check'),

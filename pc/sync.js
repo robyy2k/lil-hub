@@ -394,6 +394,7 @@
     delete prefs['pc_collections_' + id];
     delete prefs['pc_home_layout_' + id];
     delete prefs['pc_weak_net_' + id];
+    delete prefs['pc_cover_style_' + id];
     delete prefs['pc_tv_history_' + id];
     persist();
     saveProfiles(list.filter(p => p.id !== id));

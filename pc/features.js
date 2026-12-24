@@ -596,6 +596,185 @@
       dubbed, subbed: !dubbed, spanish: false, legal: false,
     };
   }
+
+  /* Archive/Prelinger hardened (paridade ArchiveCore.java):
+     HLS master > HLS > MP4<2GB > MP4>=2GB; metadados e
+     imagens fora; size invalido nao quebra; filename com
+     encode por segmento; audio_status honesto. */
+  const ARCHIVE_UA = 'LilHub-Stream/1.0';
+  const ARCHIVE_CLASSICS_QUERY =
+    'collection:feature_films AND mediatype:movies';
+  const ARCHIVE_CARTOONS_QUERY = 'collection:prelinger AND '
+    + 'mediatype:movies AND subject:(cartoon OR animation)';
+  function archiveSize(v) {
+    const n = Number(v);
+    return Number.isFinite(n) && n >= 0 ? n : -1;
+  }
+  function archiveFilePriority(f) {
+    if (!f || !f.name) return 99;
+    const n = String(f.name).toLowerCase();
+    const fmt = String(f.format || '').toLowerCase();
+    if (/\.(jpg|jpeg|png|gif|pdf|txt|xml|json|srt|vtt|mp3|ogg|wav)$/.test(n))
+      return 99;
+    if (n.endsWith('.m3u8') || fmt.includes('hls'))
+      return (n.includes('master') || n.includes('index')) ? 0 : 1;
+    if (n.endsWith('.mp4')
+        && (fmt.includes('mpeg4') || fmt.includes('h.264')
+          || fmt.includes('mp4') || !fmt)) {
+      const size = archiveSize(f.size);
+      return size >= 0 && size < 2000000000 ? 2 : 3;
+    }
+    return 99;
+  }
+  function archiveCollectLang(v, out) {
+    if (v == null) return;
+    if (Array.isArray(v)) { v.forEach(x => archiveCollectLang(x, out)); return; }
+    if (typeof v === 'object') {
+      archiveCollectLang(v.language, out);
+      archiveCollectLang(v.lang, out); return;
+    }
+    String(v).toLowerCase().split(/[,;/| ]+/)
+      .forEach(x => { if (x) out.add(x); });
+  }
+  function archiveAudioStatus(language, audio, collection) {
+    const langs = new Set();
+    archiveCollectLang(language, langs);
+    archiveCollectLang(audio, langs);
+    const pt = new Set(['por','pt','pt-br','portuguese',
+      'português','portugues','pob']);
+    for (const l of langs) if (pt.has(l)) return 'pt-BR';
+    const coll = new Set(); archiveCollectLang(collection, coll);
+    const pre = [...coll].some(x => x.includes('prelinger'))
+      || String(collection || '').toLowerCase().includes('prelinger');
+    return pre ? 'original' : 'unconfirmed';
+  }
+  const archiveAudioLabel = st => st === 'pt-BR'
+    ? 'Áudio PT-BR confirmado' : st === 'original'
+      ? 'Áudio original' : 'Áudio não confirmado';
+  function archivePick(identifier, meta) {
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(String(identifier || ''))
+        || String(identifier).includes('..')
+        || !meta || !Array.isArray(meta.files)) return null;
+    let best = null;
+    meta.files.forEach(f => {
+      const pr = archiveFilePriority(f);
+      if (pr >= 99) return;
+      const size = archiveSize(f.size);
+      if (!best || pr < best.priority
+          || (pr === best.priority && size >= 0
+            && (best.size < 0 || size < best.size))) {
+        const name = String(f.name);
+        if (name.split('/').some(x => !x || x === '.' || x === '..')) return;
+        best = { name, size, priority: pr,
+          kind: pr <= 1 ? 'hls' : 'mp4',
+          url: 'https://archive.org/download/'
+            + encodeURIComponent(identifier) + '/'
+            + name.split('/').map(encodeURIComponent).join('/') };
+      }
+    });
+    if (!best) return null;
+    const md = meta.metadata || {};
+    best.audioStatus = archiveAudioStatus(
+      md.language, md.audio, md.collection);
+    return best;
+  }
+  function archiveSearchUrl(query, rows) {
+    const q = new URLSearchParams();
+    q.set('q', query);
+    ['identifier','title','year','language','collection']
+      .forEach(f => q.append('fl[]', f));
+    q.append('sort[]', 'downloads desc');
+    q.set('rows', String(Math.max(1, Math.min(50, rows || 15))));
+    q.set('output', 'json');
+    return 'https://archive.org/advancedsearch.php?' + q;
+  }
+  function archiveRowItems(payload, label) {
+    const docs = payload && payload.response
+      && Array.isArray(payload.response.docs)
+      ? payload.response.docs : [];
+    return docs.filter(d => d
+      && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(String(d.identifier || ''))
+      && !String(d.identifier).includes('..') && d.title)
+      .map(d => {
+        const st = archiveAudioStatus(d.language, null, d.collection);
+        return { id: String(d.identifier), type: 'archive',
+          kind2: 'archive', title: String(d.title),
+          poster: 'https://archive.org/services/img/' + d.identifier,
+          image: 'https://archive.org/services/img/' + d.identifier,
+          backdrop: 'https://archive.org/services/img/' + d.identifier,
+          year: String(d.year || ''),
+          subtitle: [d.year, 'grátis', archiveAudioLabel(st)]
+            .filter(Boolean).join(' · '),
+          genres: [label || 'Clássico'],
+          syn: (label || 'Clássico')
+            + ' em acervo público do Archive.org. '
+            + archiveAudioLabel(st) + '.',
+          audioStatus: st };
+      });
+  }
+  /* Addon Pack do usuario: so HTTPS publico, sem credencial,
+     sem IP privado, preview antes de importar. */
+  function packUrlError(raw) {
+    const u = String(raw || '').trim();
+    if (!u) return 'URL vazia';
+    if (/^(javascript|data|file):/i.test(u))
+      return 'protocolo bloqueado';
+    let url;
+    try { url = new URL(u); } catch (e) { return 'URL inválida'; }
+    if (url.protocol !== 'https:') return 'só HTTPS';
+    if (url.username || url.password)
+      return 'URL com credencial bloqueada';
+    const h = url.hostname.toLowerCase();
+    if (!h || h === 'localhost' || h.endsWith('.local')
+        || h.endsWith('.lan') || h.includes(':')) return 'host privado/bloqueado';
+    const p = h.split('.');
+    if (p.length === 4 && p.every(x => /^\d+$/.test(x))) {
+      const a = Number(p[0]), b = Number(p[1]);
+      if (a === 10 || a === 127 || a === 0
+          || (a === 192 && b === 168)
+          || (a === 172 && b >= 16 && b <= 31)
+          || (a === 169 && b === 254)) return 'host privado/bloqueado';
+    }
+    return '';
+  }
+  function validateAddonPack(pack) {
+    const errors = [];
+    const items = pack && Array.isArray(pack.items) ? pack.items : null;
+    if (!items || !items.length)
+      return { ok: false, errors: ['pacote sem itens'], preview: '' };
+    if (items.length > 200) errors.push('pacote com itens demais (máx. 200)');
+    const lines = [String(pack.title || 'Meu pacote')];
+    items.forEach((it, i) => {
+      const title = String((it && it.title) || '').trim();
+      if (!title) errors.push('item ' + (i + 1) + ': falta title');
+      const vids = it && Array.isArray(it.video) ? it.video : [];
+      if (!vids.length) errors.push('item ' + (i + 1) + ': falta video');
+      vids.forEach(v => {
+        const e = packUrlError(v && typeof v === 'object' ? v.url : v);
+        if (e) errors.push('item ' + (i + 1) + ' video: ' + e);
+      });
+      (it && Array.isArray(it.subtitles) ? it.subtitles : [])
+        .forEach(v => {
+          const e = packUrlError(v && typeof v === 'object' ? v.url : v);
+          if (e) errors.push('item ' + (i + 1) + ' legenda: ' + e);
+        });
+      if (lines.length < 6 && title)
+        lines.push('• ' + title + (it.year ? ' (' + it.year + ')' : ''));
+    });
+    return { ok: !errors.length, errors, preview: lines.join('\n') };
+  }
+  const SUB_MAX_BYTES = 5 * 1024 * 1024;
+  const subtitleState = key => String(key || '').trim()
+    ? 'Chave do OpenSubtitles configurada neste aparelho.'
+    : 'Sem chave do OpenSubtitles: legenda PT-BR indisponível. Cole sua chave em Ajustes > Legendas.';
+  function subtitleBytesOk(bytes) {
+    if (!bytes || !bytes.length || bytes.length > SUB_MAX_BYTES)
+      return false;
+    try {
+      new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+      return true;
+    } catch (e) { return false; }
+  }
   function movieSourceRows(type, sources) {
     if (type !== 'movie') return [];
     return (Array.isArray(sources) ? sources : [])
@@ -614,6 +793,124 @@
               : (s.subbed ? 'Legendado' : 'Áudio original'))),
         label: sanitizeText(s.label || '', 90),
       }));
+  }
+
+  /* ---------- Personalizado por qualidade (PC) ----------
+     Grupos fechados: 4K, 1080p, 720p, 480p (inclui 360p/SD,
+     que sao "480p ou menos") e Outras/nao informada. Dublado
+     PT-BR e Legendado nunca se misturam; espanhol sai fora
+     (sourceLang/spanishOnlySource ja barram, aqui de novo).
+     Failover do Personalizado fica DENTRO do grupo lingua+
+     qualidade escolhido: nunca cai pra outra qualidade nem
+     pra outra lingua sozinho. */
+  const QUALITY_BUCKETS = ['4K', '1080p', '720p', '480p',
+    'other'];
+  const QUALITY_LABELS = { '4K': '4K', '1080p': '1080p',
+    '720p': '720p', '480p': '480p',
+    other: 'Outras / não informada' };
+  function qualityBucket(label, origin) {
+    const text = label && typeof label === 'object'
+      ? ((label.label || '') + ' ' + (label.origin || ''))
+      : (String(label || '') + ' ' + String(origin || ''));
+    const s = ' ' + normWord(text)
+      .replace(/[^a-z0-9]+/g, ' ').replace(/ +/g, ' ') + ' ';
+    if (/\b(2160p?|4k|uhd|3840)\b/.test(s)) return '4K';
+    if (/\b(1080p?|fhd|1920)\b/.test(s)
+        || /\bfull hd\b/.test(s)) return '1080p';
+    if (/\b(720p?|1280)\b/.test(s)) return '720p';
+    if (/\b(480p?|360p?|240p?|sd)\b/.test(s))
+      return '480p';
+    return 'other';
+  }
+  const sourceLangBucket = s =>
+    (s && s.dubbed) ? 'dubbed' : 'subbed';
+  /* Agrupa pra tela do Personalizado: duas secoes (dublado
+     primeiro), cada uma com os grupos de qualidade na ordem
+     fixa e so os que tem fonte. index = posicao na lista
+     completa, pra clicar e montar o failover do grupo. */
+  function groupCustomSources(sources) {
+    const list = Array.isArray(sources) ? sources : [];
+    const sections = [
+      { lang: 'dubbed', label: 'Dublado PT-BR', total: 0,
+        qualities: [] },
+      { lang: 'subbed', label: 'Legendado', total: 0,
+        qualities: [] },
+    ];
+    const byKey = {};
+    list.forEach((source, index) => {
+      if (!source || !source.url
+          || spanishOnlySource(source)) return;
+      const lang = sourceLangBucket(source);
+      const quality = qualityBucket(source);
+      const key = lang + '|' + quality;
+      if (!byKey[key]) {
+        byKey[key] = { quality,
+          label: QUALITY_LABELS[quality], count: 0,
+          sources: [] };
+        sections[lang === 'dubbed' ? 0 : 1]
+          .qualities.push(byKey[key]);
+      }
+      byKey[key].sources.push({ source, index });
+      byKey[key].count = byKey[key].sources.length;
+      sections[lang === 'dubbed' ? 0 : 1].total++;
+    });
+    sections.forEach(sec => sec.qualities.sort((a, b) =>
+      QUALITY_BUCKETS.indexOf(a.quality)
+      - QUALITY_BUCKETS.indexOf(b.quality)));
+    return sections;
+  }
+  /* Failover do grupo: so mesma lingua+qualidade, clicada
+     primeiro (first = index na lista completa ou a fonte). */
+  function customGroupSources(sources, lang, quality, first) {
+    const list = Array.isArray(sources) ? sources : [];
+    const picked = typeof first === 'number'
+      ? list[first] : first;
+    const group = list.filter(s => s && s.url
+      && !spanishOnlySource(s)
+      && sourceLangBucket(s) === lang
+      && qualityBucket(s) === quality);
+    if (!picked || !group.includes(picked)) return group;
+    return [picked].concat(group.filter(s => s !== picked));
+  }
+  function customFailMessage(lang, quality) {
+    const q = QUALITY_LABELS[quality] || 'escolhida';
+    const l = lang === 'dubbed'
+      ? 'dubladas PT-BR' : 'legendadas';
+    return 'As fontes ' + l + ' em ' + q
+      + ' não funcionaram. Testa outra qualidade '
+      + 'na lista — não troquei sozinho pra não mudar '
+      + 'a qualidade nem o idioma que você escolheu.';
+  }
+
+  /* ---------- patch notes / aviso de atualizacao ----------
+     Notas so na primeira abertura DEPOIS de atualizar pra
+     versao das notas: instalada == notas e vista != notas.
+     Nota de versao futura (ainda nao instalada) nao mostra;
+     versao ja vista nao repete. */
+  const cleanVersion = v => String(v || '').trim()
+    .replace(/^v/i, '');
+  function shouldShowPatchNotes(installed, seen,
+      notesVersion) {
+    const inst = cleanVersion(installed);
+    const notes = cleanVersion(notesVersion);
+    if (!inst || !notes) return false;
+    return inst === notes
+      && cleanVersion(seen) !== notes;
+  }
+  /* Aviso de atualizacao curto: no maximo 3 itens, cada um
+     enxuto. Aceita itens {title} ou texto solto/linhas. */
+  function shortUpdateSummary(items, maxItems) {
+    const cap = Math.min(3,
+      Math.max(0, Number(maxItems) || 3));
+    const raw = Array.isArray(items) ? items
+      : String(items || '').split(/\r?\n/);
+    return raw.map(it => {
+      const text = it && typeof it === 'object'
+        ? String(it.title || it.text || '')
+        : String(it || '');
+      return sanitizeText(
+        text.replace(/^[-•*\s]+/, ''), 64);
+    }).filter(Boolean).slice(0, cap);
   }
 
   /* ---------- tolerancia de seek (player de filme) ---------- */
@@ -3217,9 +3514,17 @@
     privacyNoticeLines, deletionConfirmationOk,
     deletionReauthKind,
     sourceQuality, spanishOnlySource, movieSourceRows,
+    QUALITY_BUCKETS, QUALITY_LABELS, qualityBucket,
+    sourceLangBucket, groupCustomSources,
+    customGroupSources, customFailMessage,
+    shouldShowPatchNotes, shortUpdateSummary,
     sourceLang, cleanAddonBase, cleanStreamHeaders,
     parseExtinf, commonsSources,
-    archiveCandidates, archiveSource,
+    archiveCandidates, archiveSource, ARCHIVE_UA,
+    ARCHIVE_CLASSICS_QUERY, ARCHIVE_CARTOONS_QUERY,
+    archiveAudioStatus, archiveAudioLabel, archivePick,
+    archiveSearchUrl, archiveRowItems, validateAddonPack,
+    packUrlError, subtitleState, subtitleBytesOk, SUB_MAX_BYTES,
     seekErrorDecision, seekStallDecision,
     SEEK_TOLERANCE_MS, SEEK_MAX_RECOVERIES,
     nextEpisode, FINISH_RATIO, NEAR_RATIO, NEAR_LEFT_MS,

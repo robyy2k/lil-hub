@@ -656,9 +656,106 @@ html[data-kids="1"] #top-avatar { border-color: #ffb020; }
     height: min(38vh, 360px); }
   .lyr-line { font-size: clamp(22px, 2.6vw, 31px); }
 }
+/* Animacoes da capa (Estilo da capa em Ajustes): so
+   transform/opacity, sem blur novo. Spring
+   do play/pause via cubic-bezier com overshoot; Ken Burns
+   leve (pan/zoom) no Suave tocando; pulso no Pulso tocando.
+   Nivel reduzido/desligado vem das classes de cover-anim.js
+   (sem classe de movimento continuo). Fundo tingido pela
+   capa: --np-tint entra como camada de cor no #np-bg. */
+#np-bg { background:
+    radial-gradient(110% 90% at 12% 8%, var(--np-c1) 0%,
+      transparent 58%),
+    radial-gradient(90% 80% at 88% 18%, var(--np-c2) 0%,
+      transparent 55%),
+    radial-gradient(120% 100% at 50% 115%, var(--np-c3) 0%,
+      transparent 65%),
+    linear-gradient(160deg, var(--np-tint, #111018),
+      #111018 78%); }
+#np-cover, .side-cover, #mb-cover {
+  --cover-scale: 1; --cover-spring-ms: 520ms;
+  transform: scale(var(--cover-scale));
+  transition: transform var(--cover-spring-ms)
+    cubic-bezier(.34, 1.56, .64, 1), opacity .45s ease; }
+/* Efeitos escolhiveis: so transform/filter na capa
+   contida, sem esticar nem borrar a imagem. */
+#np-cover.cover-suave, .side-cover.cover-suave,
+#mb-cover.cover-suave, .cover-preview.cover-suave {
+  animation: cover-ken 18s ease-in-out infinite alternate; }
+#np-cover.cover-flutuar, .side-cover.cover-flutuar,
+#mb-cover.cover-flutuar, .cover-preview.cover-flutuar {
+  animation: cover-float 3.6s ease-in-out infinite alternate; }
+#np-cover.cover-respirando, .side-cover.cover-respirando,
+#mb-cover.cover-respirando, .cover-preview.cover-respirando {
+  animation: cover-breathe 4.2s ease-in-out infinite alternate; }
+#np-cover.cover-pulso, .side-cover.cover-pulso,
+#mb-cover.cover-pulso, .cover-preview.cover-pulso {
+  animation: cover-pulse 1.2s ease-in-out infinite alternate; }
+#np-cover.cover-parallax, .side-cover.cover-parallax,
+#mb-cover.cover-parallax, .cover-preview.cover-parallax {
+  animation: cover-parallax 9s ease-in-out infinite alternate; }
+#np-cover.cover-brilho, .side-cover.cover-brilho,
+#mb-cover.cover-brilho, .cover-preview.cover-brilho {
+  animation: cover-shine 3.8s ease-in-out infinite alternate; }
+#np-cover.cover-inclinado, .side-cover.cover-inclinado,
+#mb-cover.cover-inclinado, .cover-preview.cover-inclinado {
+  animation: cover-tilt 5.2s ease-in-out infinite alternate; }
+@keyframes cover-ken {
+  from { transform: scale(calc(var(--cover-scale, 1) * 1.01))
+    translate(-1.2%, -0.8%); }
+  to { transform: scale(calc(var(--cover-scale, 1) * 1.06))
+    translate(1.2%, 0.8%); } }
+@keyframes cover-float {
+  from { transform: scale(var(--cover-scale, 1))
+    translateY(1.4%); }
+  to { transform: scale(calc(var(--cover-scale, 1) * 1.015))
+    translateY(-1.4%); } }
+@keyframes cover-breathe {
+  from { transform: scale(var(--cover-scale, 1)); }
+  to { transform: scale(calc(var(--cover-scale, 1) * 1.045)); } }
+@keyframes cover-pulse {
+  from { transform: scale(var(--cover-scale, 1)); }
+  to { transform: scale(calc(var(--cover-scale, 1) * 1.035)); } }
+@keyframes cover-parallax {
+  from { transform: scale(calc(var(--cover-scale, 1) * 1.05))
+    translate(-2%, -1.4%); }
+  to { transform: scale(calc(var(--cover-scale, 1) * 1.05))
+    translate(2%, 1.4%); } }
+@keyframes cover-shine {
+  from { transform: scale(calc(var(--cover-scale, 1) * 1.01));
+    filter: brightness(1); }
+  to { transform: scale(calc(var(--cover-scale, 1) * 1.01));
+    filter: brightness(1.16); } }
+@keyframes cover-tilt {
+  from { transform: perspective(900px)
+    rotateY(-7deg) rotate(-1.2deg)
+    scale(calc(var(--cover-scale, 1) * 1.02)); }
+  to { transform: perspective(900px)
+    rotateY(7deg) rotate(1.2deg)
+    scale(calc(var(--cover-scale, 1) * 1.02)); } }
+.cover-preview { width: 72px; height: 72px; flex: 0 0 72px;
+  border-radius: 14px; object-fit: cover;
+  background: var(--card2); --cover-scale: 1; }
+.cover-in { animation: cover-in .5s ease both; }
+@keyframes cover-in {
+  from { opacity: 0; }
+  to { opacity: 1; } }
+.np-cover-prev { position: fixed; z-index: 4;
+  pointer-events: none; object-fit: cover;
+  border-radius: 24px; opacity: 1;
+  transition: opacity .64s ease; }
+img.cover-fallback {
+  background:
+    radial-gradient(90% 90% at 20% 10%,
+      rgba(139, 92, 246, .55), transparent 60%),
+    linear-gradient(160deg, #1B1926, #111018 75%);
+  object-fit: cover; }
 @media (prefers-reduced-motion: reduce) {
   #nowplaying { transition: none; }
   .lyr-line { transition: none; }
+  #np-cover, .side-cover, #mb-cover, .cover-preview {
+    animation: none; transition: none; transform: none; }
+  .np-cover-prev { display: none; }
 }
 
 /* biblioteca / downloads / ajustes */
@@ -2030,3 +2127,106 @@ html[data-kids="1"] #sub-panel {
   place-items: center; background: #1B1926; color: #8B5CF6;
   font-size: 44px; font-weight: 800; }
 #lib-trakt-grid { margin-bottom: 18px; }
+
+
+/* Personalizado por qualidade: secoes dublado/legendado
+   separadas, grupos 4K/1080p/720p/480p/Outras. */
+.custom-picker .custom-notice { background: rgba(139,92,246,.16);
+  border: 1px solid #8B5CF6; color: var(--txt);
+  border-radius: 13px; padding: 13px 16px; font-size: 14px;
+  line-height: 1.5; margin: 0 0 18px; }
+.custom-sec { margin-top: 20px; }
+.custom-sec > h2 { font-size: 19px; margin: 0 0 4px;
+  display: flex; align-items: baseline; gap: 10px; }
+.custom-sec.custom-dubbed > h2 { color: var(--green); }
+.custom-sec.custom-subbed > h2 { color: #b79cff; }
+.custom-count { color: var(--mut); font-size: 12.5px;
+  font-weight: 650; }
+.custom-q { margin-top: 14px; }
+.custom-q > h3 { font-size: 14px; letter-spacing: .4px;
+  margin: 0 0 8px; display: flex; align-items: baseline;
+  gap: 8px; }
+.custom-picker .src-grid {
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); }
+.custom-sec.custom-subbed .src-row:hover,
+.custom-sec.custom-subbed .src-row:focus-visible {
+  border-color: #8B5CF6; }
+
+/* Patch notes da primeira abertura apos atualizar:
+   gradiente violeta da casa, entrada animada em cascata. */
+#patch-notes { z-index: 85; display: flex;
+  align-items: center; justify-content: center;
+  background: radial-gradient(1100px 620px at 50% -10%,
+    rgba(139,92,246,.45), transparent 62%),
+    linear-gradient(160deg, #111018, #1B1926 58%, #111018);
+  animation: patch-fade .45s ease both; }
+#patch-notes.hidden { display: none; }
+.patch-card { width: min(620px, calc(100vw - 44px));
+  max-height: calc(100vh - 56px); overflow-y: auto;
+  background: linear-gradient(165deg,
+    rgba(139,92,246,.20), rgba(27,25,38,.96) 42%);
+  border: 1px solid rgba(139,92,246,.55);
+  border-radius: 26px; padding: 34px 38px 30px;
+  box-shadow: 0 34px 90px rgba(0,0,0,.65),
+    0 0 0 1px rgba(255,255,255,.04) inset;
+  animation: patch-rise .55s cubic-bezier(.2,.9,.25,1.15) both; }
+.patch-hero { display: flex; align-items: center; gap: 20px;
+  animation: patch-item-in .5s ease both; }
+.patch-goat { width: 92px; height: 92px; flex: 0 0 92px;
+  border-radius: 26px; object-fit: cover;
+  border: 2px solid rgba(139,92,246,.7);
+  box-shadow: 0 14px 34px rgba(139,92,246,.45);
+  animation: patch-goat-float 3.2s ease-in-out infinite; }
+.patch-eyebrow { color: #b79cff; font-size: 12px;
+  font-weight: 800; letter-spacing: 2.2px;
+  text-transform: uppercase; }
+.patch-hero h1 { font-size: 30px; margin: 5px 0 4px;
+  text-align: left; }
+.patch-hero p { color: var(--mut); margin: 0;
+  font-size: 15px; }
+.patch-items { display: flex; flex-direction: column;
+  gap: 12px; margin: 26px 0 8px; }
+.patch-item { display: flex; gap: 15px; align-items: flex-start;
+  background: rgba(17,16,24,.72);
+  border: 1px solid rgba(139,92,246,.30);
+  border-radius: 17px; padding: 16px 18px;
+  animation: patch-item-in .55s ease both; }
+.patch-item:nth-child(1) { animation-delay: .12s; }
+.patch-item:nth-child(2) { animation-delay: .22s; }
+.patch-item:nth-child(3) { animation-delay: .32s; }
+.patch-item:nth-child(4) { animation-delay: .42s; }
+.patch-item:nth-child(5) { animation-delay: .52s; }
+.patch-item:nth-child(6) { animation-delay: .62s; }
+.patch-ico { flex: 0 0 42px; width: 42px; height: 42px;
+  border-radius: 13px; display: inline-flex;
+  align-items: center; justify-content: center;
+  color: #fff;
+  background: linear-gradient(140deg, #8B5CF6, #6d3fd4);
+  box-shadow: 0 8px 20px rgba(139,92,246,.45); }
+.patch-ico .icon { width: 22px; height: 22px; }
+.patch-item b { display: block; font-size: 16px;
+  margin-bottom: 3px; }
+.patch-item small { color: var(--mut); font-size: 13.5px;
+  line-height: 1.5; }
+.patch-continue { width: 100%; margin-top: 20px;
+  padding: 16px; font-size: 16px; color: #fff;
+  background: linear-gradient(120deg, #8B5CF6, #7c4dff);
+  border: 0; border-radius: 15px; font-weight: 800;
+  cursor: pointer;
+  box-shadow: 0 14px 32px rgba(139,92,246,.45);
+  transition: transform .16s ease, filter .16s ease;
+  animation: patch-item-in .55s ease .55s both; }
+.patch-continue:hover, .patch-continue:focus-visible {
+  filter: brightness(1.12); transform: translateY(-1px); }
+@keyframes patch-fade { from { opacity: 0; } }
+@keyframes patch-rise {
+  from { opacity: 0; transform: translateY(34px) scale(.97); } }
+@keyframes patch-item-in {
+  from { opacity: 0; transform: translateY(16px); } }
+@keyframes patch-goat-float {
+  0%, 100% { transform: translateY(0) rotate(-1deg); }
+  50% { transform: translateY(-7px) rotate(1.5deg); } }
+@media (prefers-reduced-motion: reduce) {
+  #patch-notes, .patch-card, .patch-hero, .patch-goat,
+  .patch-item, .patch-continue { animation: none; }
+}

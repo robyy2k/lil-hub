@@ -24,6 +24,7 @@ const { createKeyStore, WRITE_V3: E2E_WRITE_V3 } =
 const { MprisService } = require('./mpris');
 const { Ytm, UA } = require('./ytm');
 const LilFeatures = require('./features');
+const DebugRemote = require('./debug-remote');
 
 /* Linux: quem publica MPRIS e o servico proprio (mpris.js,
    estado local E seguidor); o MediaSession do Chromium
@@ -1290,6 +1291,143 @@ function registerIpc() {
   handle('app-version', () => app.getVersion());
   /* Diagnostico (Ajustes): so estado e numeros. Nunca
      e-mail, UID, token, URL do broker ou caminho pessoal. */
+
+/* Debug opt-in + correcoes rapidas (config allowlist).
+   Estado local no userData; envio sem conta/token ao broker
+   ja configurado. Endpoint /debug/report aguarda deploy
+   aprovado: sem ele, fila fica guardada. Patch nunca e
+   codigo: asset da Latest conferido por SHA-256 da API. */
+function debugRemoteFile() {
+  return path.join(app.getPath('userData'), 'debug-remote.json');
+}
+function debugRemoteLoad() {
+  try {
+    const o = JSON.parse(fs.readFileSync(debugRemoteFile(), 'utf8'));
+    return { optin: !!o.optin,
+      queue: Array.isArray(o.queue) ? o.queue.slice(0, 20) : [],
+      failures: Number(o.failures) || 0,
+      nextTry: Number(o.nextTry) || 0,
+      patchAt: Number(o.patchAt) || 0,
+      patchRaw: String(o.patchRaw || ''),
+      patchDigest: String(o.patchDigest || '') };
+  } catch (e) {
+    return { optin: false, queue: [], failures: 0, nextTry: 0,
+      patchAt: 0, patchRaw: '', patchDigest: '' };
+  }
+}
+function debugRemoteSave(st) {
+  try { fs.writeFileSync(debugRemoteFile(), JSON.stringify(st),
+    { mode: 0o600 }); } catch (e) {}
+}
+function debugRemotePatch(st) {
+  try {
+    if (st.patchRaw && crypto.createHash('sha256')
+        .update(st.patchRaw).digest('hex') === st.patchDigest) {
+      const c = DebugRemote.parsePatch(JSON.parse(st.patchRaw),
+        app.getVersion(), Date.now());
+      if (c) return c;
+    }
+  } catch (e) {}
+  return { ...DebugRemote.DEFAULTS };
+}
+async function debugRemoteFlush() {
+  const st = debugRemoteLoad();
+  if (!st.optin || Date.now() < st.nextTry) return 0;
+  const cfg = loadConfig();
+  const base = String(cfg.googleAuthBrokerUrl || '')
+    .replace(/\/+$/, '');
+  if (!/^https:\/\//.test(base)) return 0;
+  let sent = 0;
+  while (st.queue.length) {
+    try {
+      const r = await netFetch(base + '/debug/report', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json',
+          'User-Agent': 'LilHub-Debug' },
+        body: st.queue[st.queue.length - 1] });
+      if (!r.ok) break;
+      st.queue.pop(); sent++;
+    } catch (e) { break; }
+  }
+  st.failures = sent ? 0 : st.failures + 1;
+  st.nextTry = st.queue.length
+    ? Date.now() + Math.min(6 * 3600000,
+        60000 << Math.min(8, st.failures)) : 0;
+  debugRemoteSave(st);
+  return sent;
+}
+async function debugRemoteRefresh(force) {
+  const st = debugRemoteLoad();
+  if (!force && Date.now() - st.patchAt < 6 * 3600000)
+    return debugRemotePatch(st);
+  st.patchAt = Date.now(); debugRemoteSave(st);
+  try {
+    const r = await netFetch('https://api.github.com/repos/'
+      + UPDATE_REPO + '/releases/latest', {
+      headers: { 'User-Agent': UA,
+        Accept: 'application/vnd.github+json' } });
+    if (!r.ok) return debugRemotePatch(st);
+    const rel = await r.json();
+    if (rel.draft || rel.prerelease) return debugRemotePatch(st);
+    const asset = (rel.assets || []).find(a =>
+      a.name === 'lil-hub-remote-config.json');
+    const url = asset && parseHttpUrl(asset.browser_download_url,
+      { httpsOnly: true, hosts: GITHUB_HOSTS });
+    if (!url || !(asset.size > 0) || asset.size > 65536
+        || !/^sha256:[0-9a-f]{64}$/.test(String(asset.digest || '')))
+      return debugRemotePatch(st);
+    const ar = await netFetch(url.href,
+      { headers: { 'User-Agent': UA } });
+    if (!ar.ok) return debugRemotePatch(st);
+    const raw = await ar.text();
+    if (Buffer.byteLength(raw) !== asset.size
+        || crypto.createHash('sha256').update(raw).digest('hex')
+          !== asset.digest.slice(7))
+      return debugRemotePatch(st);
+    const candidate = DebugRemote.parsePatch(JSON.parse(raw),
+      app.getVersion(), Date.now());
+    const chosen = DebugRemote.choosePatch(candidate,
+      debugRemotePatch(st), app.getVersion(), Date.now());
+    if (!candidate || chosen !== candidate)
+      return debugRemotePatch(st);
+    st.patchRaw = raw;
+    st.patchDigest = crypto.createHash('sha256')
+      .update(raw).digest('hex');
+    debugRemoteSave(st);
+    return candidate;
+  } catch (e) { return debugRemotePatch(st); }
+}
+  handle('debug-remote-state', async force => {
+    const st = debugRemoteLoad();
+    const patch = await debugRemoteRefresh(!!force);
+    return { optin: st.optin, queued: st.queue.length,
+      patchId: patch.patchId, notice: patch.notice,
+      minSupportedVersion: patch.minSupportedVersion,
+      sourceProbeTimeoutMs: patch.sourceProbeTimeoutMs };
+  });
+  handle('debug-remote-set', async on => {
+    const st = debugRemoteLoad();
+    st.optin = !!on;
+    if (!st.optin) st.queue = [];
+    debugRemoteSave(st);
+    if (st.optin) debugRemoteFlush().catch(() => {});
+    return { optin: st.optin, queued: st.queue.length };
+  });
+  handle('debug-remote-enqueue', async input => {
+    const st = debugRemoteLoad();
+    if (!st.optin || !input || typeof input !== 'object')
+      return { queued: st.queue.length };
+    const ev = DebugRemote.eventJson(String(input.kind || ''),
+      String(input.code || ''), String(input.fingerprint || ''),
+      app.getVersion(), Date.now());
+    st.queue = DebugRemote.pushQueue(st.queue, ev);
+    debugRemoteSave(st);
+    debugRemoteFlush().catch(() => {});
+    return { queued: st.queue.length };
+  });
+  handle('debug-remote-flush', async () => ({
+    sent: await debugRemoteFlush(),
+    queued: debugRemoteLoad().queue.length }));
   handle('diagnostics', async () => {
     const st = firebase.state();
     let disk = null;
