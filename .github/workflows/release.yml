@@ -19,9 +19,10 @@
 # LOGIN NA RELEASE (uma vez só): em Settings -> Secrets and
 # variables -> Actions -> New repository secret, crie o segredo
 # LILHUB_FIREBASE_CONFIG_JSON com o conteudo inteiro do arquivo
-# assets/firebase-config.json. O workflow aceita SOMENTE os 4
+# assets/firebase-config.json. O workflow aceita SOMENTE os
 # campos publicos por allowlist (apiKey, projectId,
-# googleOAuthClientId, googleAuthBrokerUrl), exige os 3 primeiros
+# googleOAuthClientId, googleAuthBrokerUrl, googleWebClientId,
+# googleDesktopClientId, googleDesktopExchange), exige os 3 primeiros
 # com formato valido e, se a URL do broker vier, ela em https://
 # (sem broker o login Google mostra manutencao, o resto funciona);
 # qualquer outro
@@ -36,13 +37,15 @@
 # Actions pinadas por SHA completo (tag pode ser movida; SHA nao).
 # Ao atualizar uma action, troque SHA + comentario da versao juntos.
 #
-# ASSINATURA (migracao planejada, NAO exigida ainda): hoje os APKs
-# saem com a chave de teste do AOSP dos build scripts. Quando a
-# keystore propria existir (ver tools/signing/README.md), o passo
-# entra aqui: segredos LILHUB_KEYSTORE_B64 / LILHUB_KEY_ALIAS /
-# senhas, decode para arquivo 600 em /tmp, exportar LILHUB_KEYSTORE
-# pros builds e apagar no passo de limpeza always(). Ate la, NAO
-# falhar por falta de keystore: isso quebraria a release atual.
+# ASSINATURA (auditoria 24/12/2026): a chave definitiva existe
+# desde 21/12 e os build scripts sao fail-closed (sem fallback
+# AOSP). Este workflow NAO tem a keystore nos secrets, entao os
+# builds rodam com LILHUB_REQUIRE_OWN_SIGNING=1 e FALHAM de
+# proposito: tag nenhuma gera release com assinatura errada.
+# Release oficial = artefatos exatos compilados localmente com
+# a chave definitiva e publicados como Latest. So reativar este
+# workflow se a keystore entrar nos secrets com decode 600 +
+# limpeza always() (ver tools/signing/README.md).
 name: Release
 
 on:
@@ -116,7 +119,9 @@ jobs:
           # so vive no auth-broker) e descartado aqui, sem imprimir
           # valor nenhum.
           permitidos = ("apiKey", "projectId", "googleOAuthClientId",
-                        "googleAuthBrokerUrl", "googleWebClientId")
+                        "googleAuthBrokerUrl", "googleWebClientId",
+                        "googleDesktopClientId",
+                        "googleDesktopExchange")
           extras = sorted(set(d) - set(permitidos))
           if extras:
               print("::warning::Campos fora da allowlist descartados: "
@@ -124,7 +129,12 @@ jobs:
           cfg = {}
           for k in permitidos:
               v = d.get(k)
-              cfg[k] = v.strip() if isinstance(v, str) else ""
+              if k == "googleDesktopExchange":
+                  # Flag booleana: so true liga o loopback do PC
+                  # (e so com googleAuthBrokerUrl https junto).
+                  cfg[k] = v is True
+              else:
+                  cfg[k] = v.strip() if isinstance(v, str) else ""
           obrigatorios = permitidos[:3]
           faltam = [k for k in obrigatorios
                     if not cfg[k] or cfg[k].startswith("COLE_")]
@@ -141,6 +151,9 @@ jobs:
           if cfg["googleWebClientId"]:
               formatos["googleWebClientId"] = (
                   r"[0-9]+-[0-9a-z]+\.apps\.googleusercontent\.com")
+          if cfg["googleDesktopClientId"]:
+              formatos["googleDesktopClientId"] = (
+                  r"[0-9]+-[0-9a-z]+\.apps\.googleusercontent\.com")
           for k, padrao in formatos.items():
               if not re.fullmatch(padrao, cfg[k]):
                   print("::error::Campo " + k + " fora do formato esperado.")
@@ -156,6 +169,13 @@ jobs:
                   or (broker.port not in (None, 443))):
               print("::error::googleAuthBrokerUrl precisa ser uma URL "
                     "https:// valida, sem usuario/senha/query.")
+              sys.exit(1)
+          if cfg["googleDesktopExchange"] and (
+                  not cfg["googleAuthBrokerUrl"]
+                  or not cfg["googleDesktopClientId"]):
+              print("::error::googleDesktopExchange true exige "
+                    "googleAuthBrokerUrl https e "
+                    "googleDesktopClientId na config.")
               sys.exit(1)
           if not cfg["googleAuthBrokerUrl"] and not cfg["googleWebClientId"]:
               print("::warning::Sem googleAuthBrokerUrl nem "
@@ -183,16 +203,22 @@ jobs:
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;35.0.0" "platforms;android-30"; mkdir -p "$HOME/Android"; ln -sfn "$ANDROID_HOME" "$HOME/Android/Sdk"; find . -path ./pc/node_modules -prune -o -name '*.b64' -print | while read f; do base64 -d "$f" > "${f%.b64}"; done; mkdir -p libs; curl -fsSL https://repo1.maven.org/maven2/com/google/guava/guava/32.1.3-android/guava-32.1.3-android.jar -o libs/guava.jar; curl -fsSL https://repo1.maven.org/maven2/com/google/guava/failureaccess/1.0.2/failureaccess-1.0.2.jar -o libs/failureaccess.jar; curl -fsSL https://repo1.maven.org/maven2/com/google/guava/listenablefuture/9999.0-empty-to-avoid-conflict-with-guava/listenablefuture-9999.0-empty-to-avoid-conflict-with-guava.jar -o libs/listenablefuture.jar; echo "20e6ac8902ddf49e7806cc70f3054c8d91accb5eefdc10f3207e80e0a336b263  libs/guava.jar" | sha256sum -c -; echo "8a8f81cf9b359e3f6dfa691a1e776985c061ef2f223c9b2c80753e1b458e8064  libs/failureaccess.jar" | sha256sum -c -; echo "b372a037d4230aa57fbeffdef30fd6123f9c0c2db85d0aced00c91b974f33f99  libs/listenablefuture.jar" | sha256sum -c -
 
       - name: Build TV
+        env:
+          LILHUB_REQUIRE_OWN_SIGNING: "1"
         run: |
           bash build.sh
           cp build/LilHub-TV.apk LilHub-TV.apk
 
       - name: Build Android TV Segura (edicao p/ TV com scanner)
+        env:
+          LILHUB_REQUIRE_OWN_SIGNING: "1"
         run: |
           bash build-androidtv-segura.sh
           cp build/LilHub-AndroidTV-Segura.apk LilHub-AndroidTV-Segura.apk
 
       - name: Build celular
+        env:
+          LILHUB_REQUIRE_OWN_SIGNING: "1"
         run: |
           bash build-phone.sh
           cp build/LilHub-celular.apk LilHub-celular.apk
