@@ -6029,8 +6029,8 @@ class HubFeatures {
                     showQrApproveModal(Uri.parse(u));
                 } else {
                     // Entrou/trocou de conta ou convidado:
-                    // seletor de perfil se o escopo tiver >1.
-                    a.maybeShowProfilePicker();
+                    // patch notes da versao, depois seletor.
+                    a.maybeShowPatchNotesThenProfile();
                 }
                 return;
             }
@@ -9210,6 +9210,31 @@ class HubFeatures {
             try { if (in != null) in.close(); } catch (Exception ignored) {}
             if (c != null) c.disconnect();
         }
+    }
+    // Titulo ja baixado (mesmo perfil): toca do arquivo.
+    // Usado quando o streaming falha em todas as fontes.
+    boolean playDownloadedByTitle(String title) {
+        try {
+            JSONArray idx = movieIndex();
+            for (int i = 0; i < idx.length(); i++) {
+                JSONObject o = idx.optJSONObject(i);
+                if (o == null) continue;
+                if (!title.equals(o.optString("title"))) continue;
+                if (!"done".equals(o.optString("state", "done")))
+                    continue;
+                String prof = o.optString("profile", "");
+                if (!prof.isEmpty()
+                        && !prof.equals(a.profilePart()))
+                    continue;
+                java.io.File f = new java.io.File(movieDir(),
+                    o.optString("file"));
+                if (!f.exists() || f.length() < 1000000)
+                    continue;
+                playDownloaded(o);
+                return true;
+            }
+        } catch (Exception ignored) {}
+        return false;
     }
     void playDownloaded(JSONObject o) {
         if (!o.optString("state", "done").equals("done")) {
