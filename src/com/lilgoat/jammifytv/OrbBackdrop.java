@@ -17,11 +17,13 @@ import android.view.View;
 import android.view.animation.DecelerateInterpolator;
 
 /**
- * Fundo do player de musica do celular: cor base em
- * gradiente discreto e capa em alta qualidade em cartao
- * quadrado contido, com efeito de movimento escolhido
- * (sem canvas/full-bleed, reversao de 24/12/2026).
- * Na TV (ambientOnly) segue so o ambiente da capa.
+ * Fundo do player de musica do celular. No Classico/
+ * Legado e o player antigo exato do print de 25/12/2026:
+ * capa sangrada de ponta a ponta no topo (center-crop
+ * original), derretendo em gradiente na cor base onde
+ * entram titulo/artista/status/letra/onda/controles/dock.
+ * Nos outros presets a capa vive no fluxo (ImageView) e
+ * aqui fica so o fundo. Na TV, ambiente da capa.
  */
 public class OrbBackdrop extends View {
     private Bitmap art, blur, prevArt, prevBlur;
@@ -37,6 +39,15 @@ public class OrbBackdrop extends View {
     private long fadeMs = 640;
     private boolean artHidden = false;
     private boolean ambientOnly = false;
+    // Presets do player (PersonalizationCore): legado
+    // sangra a capa no topo, vinil recorta em disco,
+    // AMOLED fecha o fundo em preto puro.
+    private boolean bleedArt = false, discArt = false;
+    private boolean pureBlack = false;
+    // So o legado pinta a capa aqui. Nos outros presets a
+    // arte e ImageView no fluxo do layout e este fundo
+    // desenha apenas gradiente/preto: colisao impossivel.
+    private boolean drawArt = true;
     private float ambientVeil = 1f;
     private ValueAnimator fadeAnim;
 
@@ -59,6 +70,17 @@ public class OrbBackdrop extends View {
     public void setAmbientOnly(boolean ambient) {
         ambientOnly = ambient; invalidate();
     }
+    public void setPresetArt(boolean bleed, boolean disc,
+            boolean black) {
+        setPresetArt(bleed, disc, black, bleed);
+    }
+    public void setPresetArt(boolean bleed, boolean disc,
+            boolean black, boolean backdropArt) {
+        bleedArt = bleed; discArt = disc; pureBlack = black;
+        drawArt = backdropArt;
+        invalidate();
+    }
+    public boolean drawsArt() { return drawArt; }
     public void setAmbientVeil(float veil) {
         ambientVeil = Math.max(0.4f, Math.min(1.2f, veil));
         invalidate();
@@ -180,6 +202,27 @@ public class OrbBackdrop extends View {
         paint.setAlpha(255);
     }
 
+    /** Desenha a capa INTEIRA dentro do retangulo
+     *  (fit-center): nenhuma borda da arte e cortada.
+     *  Sobra de proporcao vira respiro sobre o fundo
+     *  derivado da propria capa, nunca faixa cinza. */
+    private void drawContain(Canvas c, Bitmap bmp, float l,
+                             float t, float r, float b,
+                             int alphaMul) {
+        if (bmp == null || bmp.isRecycled()) return;
+        float bw = bmp.getWidth(), bh = bmp.getHeight();
+        float scale = Math.min((r - l) / bw, (b - t) / bh);
+        float dw = bw * scale, dh = bh * scale;
+        float dl = l + ((r - l) - dw) / 2f;
+        float dt = t + ((b - t) - dh) / 2f;
+        src.set(0, 0, bmp.getWidth(), bmp.getHeight());
+        dst.set(dl, dt, dl + dw, dt + dh);
+        paint.setShader(null);
+        paint.setAlpha(alphaMul);
+        c.drawBitmap(bmp, src, dst, paint);
+        paint.setAlpha(255);
+    }
+
     private void drawScene(Canvas c, Bitmap sceneArt, Bitmap sceneBlur,
                            int sceneBase, float alphaMul) {
         int w = getWidth(), h = getHeight();
@@ -201,7 +244,7 @@ public class OrbBackdrop extends View {
                     new float[]{0f, 0.55f, 1f}, Shader.TileMode.CLAMP));
             c.drawRect(0, 0, w, h, paint);
             paint.setShader(null); paint.setAlpha(255);
-            if (sceneBlur != null) {
+            if (drawArt && sceneBlur != null) {
                 float over = Math.max(w, h) * 0.22f
                     * Math.max(1f, artZoom);
                 float px = artPanX * w, py = artPanY * h;
@@ -236,8 +279,10 @@ public class OrbBackdrop extends View {
         // Player anterior ao canvas (reversao 24/12/2026):
         // fundo so na cor base em gradiente discreto, sem
         // capa borrada em tela cheia e sem capa derretendo.
-        int top = mix(sceneBase, light ? Color.WHITE : Color.BLACK, 0.12f);
-        int bottom = mix(sceneBase, light ? Color.BLACK : Color.WHITE, 0.04f);
+        int top = pureBlack ? Color.BLACK
+            : mix(sceneBase, light ? Color.WHITE : Color.BLACK, 0.12f);
+        int bottom = pureBlack ? Color.BLACK
+            : mix(sceneBase, light ? Color.BLACK : Color.WHITE, 0.04f);
         paint.setAlpha(a255);
         paint.setShader(new LinearGradient(0, 0, 0, h,
                 new int[]{top, sceneBase, bottom},
@@ -245,25 +290,166 @@ public class OrbBackdrop extends View {
         c.drawRect(0, 0, w, h, paint);
         paint.setShader(null);
         paint.setAlpha(255);
+        // Blur de fundo em todos os presets MENOS o
+        // Classico (que e o player antigo exato, sem blur
+        // novo). Bitmap ja vem pre-borrado pequeno
+        // (orbBlurBitmap 340px): desenho estatico, sem
+        // animacao propria; crossfade/economia param pelo
+        // settleFade/coverAnimLevel existentes. A capa do
+        // fluxo segue nitida por cima.
+        if (!bleedArt && sceneBlur != null && !artHidden) {
+            float over = Math.max(w, h) * 0.18f;
+            drawCover(c, sceneBlur, -over, -over,
+                    w + over, h + over,
+                    Math.round(a255 * (pureBlack ? 0.38f : 0.82f)));
+            paint.setAlpha(a255);
+            paint.setShader(new LinearGradient(0, 0, 0, h,
+                    new int[]{alpha(sceneBase,
+                            pureBlack ? 205 : 118),
+                        alpha(sceneBase,
+                            pureBlack ? 225 : 168),
+                        alpha(sceneBase,
+                            pureBlack ? 238 : 205)},
+                    new float[]{0f, 0.55f, 1f},
+                    Shader.TileMode.CLAMP));
+            c.drawRect(0, 0, w, h, paint);
+            paint.setShader(null);
+            paint.setAlpha(255);
+        }
 
-        // Capa normal: cartao quadrado contido, cantos
-        // arredondados, sem esticar imagem de baixa
-        // resolucao pra tela inteira.
-        if (sceneArt != null && !artHidden) {
+        if (drawArt && sceneArt != null && !artHidden
+                && bleedArt && !discArt) {
+            // CLASSICO/LEGADO EXATO (print 25/12): capa
+            // sangrada no topo, largura inteira da tela,
+            // center-crop original, sem respiro lateral,
+            // sem canto arredondado, sem borda e sem
+            // sombra. Em paisagem ocupa a metade esquerda
+            // inteira (a pagina de controles vive a direita).
+            // A arte NAO termina onde o titulo comeca: ela
+            // segue atras de titulo/artista/letra e some
+            // por mascara alfa longa (referencias 25/12).
+            // Retangulo cortado em 50% + veu curto deixava
+            // a linha dura do print do Bad and Boujee.
+            float artR = landscape ? w * 0.64f : w;
+            float artB = landscape ? h : h * 0.64f;
+            int save = c.saveLayer(0, 0, artR, artB, null);
+            c.clipRect(0, 0, artR, artB);
+            float cx = artR / 2f, cy = artB / 2f;
+            c.translate(cx + artPanX * artR,
+                    cy + artPanY * artB);
+            c.rotate(artRot);
+            float tiltScale = (float) Math.cos(
+                    Math.toRadians(artTilt));
+            c.scale(artZoom * Math.max(0.85f, tiltScale),
+                    artZoom);
+            c.translate(-cx, -cy);
+            drawCover(c, sceneArt, 0, 0, artR, artB, a255);
+            if (artShine > -1f && artShine < 1f) {
+                float bx = (artShine + 1f) / 2f * artR;
+                float bw = artR * 0.42f;
+                paint.setShader(new LinearGradient(
+                        bx - bw, 0, bx + bw, artB,
+                        new int[]{alpha(Color.WHITE, 0),
+                            alpha(Color.WHITE,
+                                Math.round(a255 * 0.20f)),
+                            alpha(Color.WHITE, 0)},
+                        new float[]{0f, 0.5f, 1f},
+                        Shader.TileMode.CLAMP));
+                c.drawRect(0, 0, artR, artB, paint);
+                paint.setShader(null);
+            }
+            // Mascara de derretimento: alfa cheio no topo,
+            // caindo devagar ate zero no pe da arte, ja
+            // atras do titulo. Sem borda, sem linha, sem
+            // faixa: a capa vira o fundo.
+            maskPaint.setAlpha(a255);
+            if (landscape) {
+                maskPaint.setShader(new LinearGradient(
+                        0, 0, artR, 0,
+                        new int[]{Color.WHITE, Color.WHITE,
+                            alpha(Color.WHITE, 205),
+                            alpha(Color.WHITE, 110),
+                            alpha(Color.WHITE, 38),
+                            alpha(Color.WHITE, 0)},
+                        new float[]{0f, 0.52f, 0.68f, 0.82f,
+                            0.94f, 1f},
+                        Shader.TileMode.CLAMP));
+            } else {
+                maskPaint.setShader(new LinearGradient(
+                        0, 0, 0, artB,
+                        new int[]{Color.WHITE, Color.WHITE,
+                            alpha(Color.WHITE, 218),
+                            alpha(Color.WHITE, 132),
+                            alpha(Color.WHITE, 52),
+                            alpha(Color.WHITE, 0)},
+                        new float[]{0f, 0.54f, 0.68f, 0.82f,
+                            0.94f, 1f},
+                        Shader.TileMode.CLAMP));
+            }
+            c.drawRect(0, 0, artR, artB, maskPaint);
+            maskPaint.setShader(null);
+            maskPaint.setAlpha(255);
+            c.restoreToCount(save);
+            // Veu da cor base por cima do rabo do fade:
+            // garante leitura de titulo/coracao/letra sem
+            // recriar emenda (comeca transparente bem
+            // acima do titulo e fecha depois dele).
+            paint.setAlpha(a255);
+            if (landscape) {
+                paint.setShader(new LinearGradient(
+                        w * 0.34f, 0, w * 0.68f, 0,
+                        new int[]{alpha(sceneBase, 0),
+                            alpha(sceneBase, 72),
+                            alpha(sceneBase, 190),
+                            alpha(sceneBase, 255)},
+                        new float[]{0f, 0.45f, 0.78f, 1f},
+                        Shader.TileMode.CLAMP));
+                c.drawRect(w * 0.34f, 0, w * 0.68f, h, paint);
+            } else {
+                paint.setShader(new LinearGradient(
+                        0, h * 0.34f, 0, h * 0.68f,
+                        new int[]{alpha(sceneBase, 0),
+                            alpha(sceneBase, 58),
+                            alpha(sceneBase, 150),
+                            alpha(sceneBase, 228),
+                            alpha(sceneBase, 255)},
+                        new float[]{0f, 0.38f, 0.62f, 0.84f,
+                            1f},
+                        Shader.TileMode.CLAMP));
+                c.drawRect(0, h * 0.34f, w, h * 0.68f,
+                        paint);
+            }
+            paint.setShader(null);
+            paint.setAlpha(255);
+            return;
+        }
+        // Demais presets com capa aqui (disco): cartao
+        // contido, sem esticar pra tela inteira.
+        if (drawArt && sceneArt != null && !artHidden) {
             float side = landscape
                 ? Math.min(h * 0.78f, w * 0.42f)
                 : Math.min(w * 0.86f, h * 0.42f);
             float left = landscape ? w * 0.04f : (w - side) / 2f;
-            float topCard = landscape ? (h - side) / 2f : h * 0.055f;
-            float radius = side * 0.045f;
+            float topCard = landscape ? (h - side) / 2f
+                : h * 0.055f;
+            float radius = discArt ? side / 2f
+                : side * 0.045f;
             RectF card = new RectF(left, topCard,
                 left + side, topCard + side);
+            // Sombra suave em camadas: a antiga, solida e
+            // deslocada, virava a faixa cinza dura embaixo
+            // da capa do Legado (print de 24/12).
             paint.setShader(null);
             paint.setColor(Color.BLACK);
-            paint.setAlpha(Math.round(a255 * 0.35f));
-            RectF shadow = new RectF(card);
-            shadow.offset(0, side * 0.018f);
-            c.drawRoundRect(shadow, radius, radius, paint);
+            for (int i = 3; i >= 1; i--) {
+                paint.setAlpha(Math.round(a255 * 0.07f));
+                RectF shadow = new RectF(card);
+                float grow = side * 0.012f * i;
+                shadow.inset(-grow, -grow);
+                shadow.offset(0, side * 0.010f * i);
+                c.drawRoundRect(shadow, radius + grow,
+                        radius + grow, paint);
+            }
             paint.setAlpha(255);
             // Efeito de movimento na capa contida: zoom/pan/
             // inclinacao em volta do centro do cartao, sempre
@@ -283,8 +469,13 @@ public class OrbBackdrop extends View {
             clip.addRoundRect(card, radius, radius,
                 Path.Direction.CW);
             c.clipPath(clip);
-            drawCover(c, sceneArt, left, topCard,
-                left + side, topCard + side, a255);
+            // Disco recorta em circulo por desenho; os
+            // outros mostram a capa inteira, sem crop.
+            if (discArt) drawCover(c, sceneArt, left,
+                    topCard, left + side, topCard + side,
+                    a255);
+            else drawContain(c, sceneArt, left, topCard,
+                    left + side, topCard + side, a255);
             if (artShine > -1f && artShine < 1f) {
                 float bx = left + (artShine + 1f) / 2f * side;
                 float bw = side * 0.42f;
@@ -302,6 +493,26 @@ public class OrbBackdrop extends View {
                 paint.setShader(null);
             }
             c.restoreToCount(save);
+            if (!discArt) {
+                paint.setShader(null);
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setStrokeWidth(Math.max(1f, side * 0.002f));
+                paint.setColor(light ? Color.BLACK : Color.WHITE);
+                paint.setAlpha(Math.round(a255 * 0.14f));
+                c.drawRoundRect(card, radius, radius, paint);
+                paint.setStyle(Paint.Style.FILL);
+                paint.setAlpha(255);
+            }
+            if (discArt) {
+                paint.setColor(Color.BLACK);
+                paint.setAlpha(a255);
+                c.drawCircle(left + side / 2f,
+                        topCard + side / 2f, side * 0.09f, paint);
+                paint.setColor(Color.WHITE);
+                c.drawCircle(left + side / 2f,
+                        topCard + side / 2f, side * 0.025f, paint);
+                paint.setAlpha(255);
+            }
         }
     }
 

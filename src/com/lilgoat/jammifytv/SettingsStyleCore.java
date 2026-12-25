@@ -67,7 +67,7 @@ final class SettingsStyleCore {
             return "Público";
         if (key.equals("tv_src_mais")) return "Curado";
         if (key.equals("tv_src_cats")) return "Mundial";
-        if (key.equals("tv_src_usa")) return "Addon";
+        if (key.equals("tv_src_usa") || key.equals("tv_src_zintv")) return "Addon";
         return "Fonte";
     }
 

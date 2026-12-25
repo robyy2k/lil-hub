@@ -25,15 +25,29 @@ public class OrbSeekBar extends SeekBar {
     private long lastFrame = 0L;
     private boolean scrubbing = false;
     private boolean appleStyle = false;
+    // wave (legado) | thin | straight | hairline.
+    private String progressMode = "wave";
     public void setAppleStyle(boolean v) {
-        appleStyle = v; invalidate();
+        appleStyle = v;
+        if (v) progressMode = "thin";
+        invalidate();
     }
+    public void setProgressMode(String mode) {
+        progressMode = mode == null ? "wave" : mode;
+        appleStyle = "thin".equals(progressMode);
+        invalidate();
+    }
+    public String getProgressMode() { return progressMode; }
 
     public OrbSeekBar(Context ctx) {
         super(ctx);
         setFocusable(false);
         setProgressDrawable(null);
-        setThumb(null);
+        // Thumb do sistema fora: ele virava o circulo
+        // gigante do print do Deck. So o ponto desenhado.
+        setThumb(new android.graphics.drawable.ColorDrawable(
+                Color.TRANSPARENT));
+        setThumbOffset(0);
         setSplitTrack(false);
         track.setStyle(Paint.Style.STROKE);
         track.setStrokeCap(Paint.Cap.ROUND);
@@ -90,16 +104,25 @@ public class OrbSeekBar extends SeekBar {
         track.setColor(background);
         track.setStrokeWidth(Math.max(2f, 1.9f * density));
         c.drawLine(left, cy, right, cy, track);
-        if (appleStyle) {
-            // Apple Music TV: linha fina, parte tocada clara e
-            // um risquinho vertical na posicao. Sem onda, sem
-            // bolinha animada (pedido dele 19/12).
+        if (!"wave".equals(progressMode)) {
+            // Editorial/Vinil fina, Deck/Split reta, AMOLED
+            // hairline de 2dp. Onda so no classico/legado.
+            boolean hairline = "hairline".equals(progressMode);
             track.setColor(foreground);
-            track.setStrokeWidth(Math.max(3f, 2.4f * density));
+            track.setStrokeWidth(hairline
+                ? Math.max(2f, 2f * density)
+                : Math.max(3f, 2.4f * density));
             c.drawLine(left, cy, x, cy, track);
-            track.setStrokeWidth(Math.max(3.5f, 3f * density));
-            float tick = 11f * density;
-            c.drawLine(x, cy - tick, x, cy + tick, track);
+            if (!hairline) {
+                // Ponto pequeno em todos os modos retos:
+                // o traco vertical do thin virava a cruz
+                // estranha do print do Vinil.
+                Paint dot = new Paint(Paint.ANTI_ALIAS_FLAG);
+                dot.setColor(foreground);
+                dot.setStyle(Paint.Style.FILL);
+                c.drawCircle(x, cy,
+                    Math.max(4f, 3.2f * density), dot);
+            }
             return;
         }
 
