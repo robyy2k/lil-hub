@@ -253,7 +253,7 @@ public class MainActivity extends Activity {
         int idx = rowV.indexOfChild(focused);
         if (idx < 0) return;
         for (int i = Math.max(0, idx - 1);
-                i <= Math.min(rowV.getChildCount() - 1, idx + 3); i++)
+                i <= Math.min(rowV.getChildCount() - 1, idx + 5); i++)
             runLazyCard(rowV.getChildAt(i));
     }
     // Rolagem horizontal da fileira: carrega os cards que
@@ -333,6 +333,8 @@ public class MainActivity extends Activity {
     ExoPlayer player;
     PoToken poToken;
     FrameLayout root, content, playerBarHost, overlayHost, miniPlayerHost, searchBarHost;
+    FrameLayout screenLockHost; boolean screenLocked = false;
+    boolean screenLockTask = false;
     FrameLayout loadingHost; View loadingPulse; android.animation.ObjectAnimator loadingAnim;
     final java.util.List<android.animation.ObjectAnimator> loadingDotAnims =
         new ArrayList<>();
@@ -395,6 +397,9 @@ public class MainActivity extends Activity {
     View lastContentFocus, focusBeforeOverlay;
     String screen = "home";
     String overlayKind = "";
+    Runnable pzSelectorRevert;
+    String pzSelectorReturnTag = "";
+    String pzPreviewMode = PersonalizationCore.PREVIEW_APP;
     int overlayGen = 0;
     // Ajustes TV: memoria de foco/rolagem e rebuild pendente.
     // Listener/tick em segundo plano nunca reconstrói a tela
@@ -407,6 +412,14 @@ public class MainActivity extends Activity {
     boolean suppressSettingsReturnOnce = false;
     int settingsBackgroundGen = 0;
     long settingsLastNavAt = 0;
+    // Ancora anti-salto: toque/rolagem/D-pad recentes
+    // adiam rebuild de fundo; abertura limpa e a unica
+    // que zera o scrollY. Restore programatico nao conta
+    // como interacao do usuario.
+    boolean settingsScrollInteracting = false;
+    boolean settingsCleanOpen = false;
+    boolean settingsRestoringScroll = false;
+    int settingsScrollGen = 0;
     // Celular fraco (Galaxy A17): segundo plano so com musica
     // libera o que nao e audio; pressao de memoria encolhe
     // lookahead/capas antes de o sistema matar o processo.
@@ -478,6 +491,8 @@ public class MainActivity extends Activity {
     final List<View> tvChrome = new ArrayList<>();
     boolean tvChromeVisible = true;
     int tvAutoZap = 0;
+    final List<Item> tvStreamFallbacks = new ArrayList<>();
+    String tvFallbackChannel = "";
     long cineBufferingSince = 0;
     // Tolerancia pos-seek do filme (PlayerGuardCore): seek
     // arma a graca; buffering/erro transitorio dentro dela
@@ -501,6 +516,8 @@ public class MainActivity extends Activity {
         final boolean blockFocusScroll;
         FocusScrollView(android.content.Context c, boolean block) {
             super(c); blockFocusScroll = block;
+            // Limite real: sem overscroll/vao alem do fim.
+            setOverScrollMode(View.OVER_SCROLL_NEVER);
         }
         @Override public boolean requestChildRectangleOnScreen(
                 View child, android.graphics.Rect rect,
@@ -514,6 +531,7 @@ public class MainActivity extends Activity {
         final boolean blockFocusScroll;
         FocusHScrollView(android.content.Context c, boolean block) {
             super(c); blockFocusScroll = block;
+            setOverScrollMode(View.OVER_SCROLL_NEVER);
         }
         @Override public boolean requestChildRectangleOnScreen(
                 View child, android.graphics.Rect rect,
@@ -569,6 +587,7 @@ public class MainActivity extends Activity {
         // perfil infantil usa; nunca inventada.
         String ageRating = "";
         java.util.Map<String,String> headers; // Referer/UA do canal/fonte
+        String epgJson = ""; // programas do addon (cache da grade)
         int seasonHint, episodeHint;
         double rating;
     }
@@ -862,6 +881,16 @@ public class MainActivity extends Activity {
             }
             else if (nowKind.equals("tv")) {
                 hideLoading();
+                if (!tvStreamFallbacks.isEmpty()
+                        && tvIndex >= 0 && tvIndex < tvChannels.size()
+                        && tvFallbackChannel.equals(
+                            tvChannels.get(tvIndex).url)) {
+                    Item next = tvStreamFallbacks.remove(0);
+                    toast("Fonte falhou, tentando outra do mesmo canal…");
+                    playStreamItem(next, "tv");
+                    showTvPlayer();
+                    return;
+                }
                 if (tvIndex >= 0 && tvIndex < tvChannels.size())
                     tvMarkDead(tvChannels.get(tvIndex), e);
                 if (prefs.getBoolean("set_auto_source", true)
@@ -945,13 +974,18 @@ public class MainActivity extends Activity {
                   : dm.widthPixels / 1920f;
         if (S <= 0) S = 1f;
         if (!PHONE) {
-            // Projetor/TV fraca: 2 decodes por vez deixam CPU
-            // pra thread da tela e pra GPU; 4 em paralelo
-            // saturavam os nucleos bem na hora de navegar.
-            // Celular mantem 4.
+            // 25/12: capa demorando na TV. O gargalo era rede
+            // serializada em 2 (fileira de 6 + hero esperavam
+            // em fila), nao decode: bucket de card e pequeno
+            // e amostrado. 4 em paralelo (fraca: 2).
             ExecutorService oldImgNet = imgNet;
             imgNet = Executors.newFixedThreadPool(
-                weakNet() ? 1 : 2);
+                weakNet() ? 2 : 4);
+            oldImgNet.shutdown();
+        }
+        if (PHONE && !weakNet()) {
+            ExecutorService oldImgNet = imgNet;
+            imgNet = Executors.newFixedThreadPool(6);
             oldImgNet.shutdown();
         }
         if (PHONE && weakNet()) {
@@ -1130,11 +1164,12 @@ public class MainActivity extends Activity {
                             && screen.equals("settings")
                             && newF.getTag() instanceof String
                             && ((String) newF.getTag())
-                                .startsWith("set_"))
+                                .startsWith("set_")) {
                         settingsLastFocusTag =
                             (String) newF.getTag();
                         settingsLastNavAt =
                             System.currentTimeMillis();
+                    }
                     if (newF != null && isDescendant(newF, content)) {
                         lastContentFocus = newF;
                         if (screen.equals("lilcine")
@@ -2234,7 +2269,8 @@ public class MainActivity extends Activity {
                     target == null ? taste.profileId() : target, v);
                 toast("Foto do perfil atualizada");
                 fillHeaderAvatar();
-                if ("settings".equals(screen)) showSettings();
+                if ("settings".equals(screen))
+                    showSettingsFromBackground();
             }});
         }});
     }
@@ -2405,19 +2441,20 @@ public class MainActivity extends Activity {
                             Math.max(0, radius - 7),
                             Color.WHITE, 2), s(7))})
             : strongRing
+            // Contorno duplo NA BORDA e grosso (print TV
+            // 25/12: Assistir focado sem contorno visivel --
+            // anel fino com inset sumia sobre o verde e na
+            // foto da tela). Branco por fora + preto por
+            // dentro, os dois bem legiveis de longe.
             ? new android.graphics.drawable.LayerDrawable(
                 new android.graphics.drawable.Drawable[]{
+                    roundStroke(0x00000000, radius,
+                        Color.WHITE, 7),
                     new android.graphics.drawable.InsetDrawable(
                         roundStroke(0x00000000,
-                            Math.max(0, radius - 1),
-                            Color.WHITE, 3), s(1)),
-                    new android.graphics.drawable.InsetDrawable(
-                        roundStroke(0x00000000,
-                            Math.max(0, radius - 5),
-                            Color.BLACK, 5), s(5))})
-            : new android.graphics.drawable.InsetDrawable(
-                roundStroke(0x00000000, Math.max(0, radius - 1),
-                    Color.WHITE, 6), s(1));
+                            Math.max(0, radius - 7),
+                            Color.BLACK, 5), s(7))})
+            : roundStroke(0x00000000, radius, Color.WHITE, 7);
         // Respiro minimo borda-texto em botao/chip de texto
         // (padding ja existente mas apertado): anel de 6 nao
         // encosta nas letras nem corta acento/descendente.
@@ -2462,6 +2499,13 @@ public class MainActivity extends Activity {
                     .start();
             }
         });
+        // Foco que ja estava na view antes do listener
+        // existir (foco inicial do detalhe) nao dispara
+        // onFocusChange: aplica o anel na hora.
+        if (v.isFocused()) {
+            v.setBackground(bgFoc);
+            v.setForeground(ring);
+        }
     }
     int lighten(int c) {
         if (c == BG || c == BG2) return CARD2;
@@ -2541,8 +2585,9 @@ public class MainActivity extends Activity {
                 int top = loc[1] - sloc[1] + target.getScrollY();
                 int bottom = top + v.getHeight();
                 View child = target.getChildAt(0);
-                int maxScroll = child == null ? 0 : Math.max(0,
-                    child.getHeight() - target.getHeight());
+                int maxScroll = child == null ? 0
+                    : PersonalizationCore.maxScroll(
+                        child.getHeight(), target.getHeight(), 0);
                 if (top >= -s(400)
                         && (child == null
                             || top <= child.getHeight())) {
@@ -3168,6 +3213,10 @@ public class MainActivity extends Activity {
 
     interface Cb<T> { void ok(T v); }
     String httpGet(String url) throws Exception {
+        return httpGet(url, 5000, 8000);
+    }
+    String httpGet(String url, int connectMs, int readMs)
+            throws Exception {
         // Redirect manual seguro (NetGuard): sem rebaixar
         // https com credencial, sem levar Authorization/Cookie
         // pra outro host. ATENCAO: openFollowing devolve a
@@ -3182,7 +3231,7 @@ public class MainActivity extends Activity {
         HttpURLConnection c = NetGuard.openFollowing(url, "GET",
             h, null, null,
             ArchiveCore.USER_AGENT,
-            "application/json,text/plain,*/*", 5000, 8000);
+            "application/json,text/plain,*/*", connectMs, readMs);
         try {
             int code = c.getResponseCode();
             if (code >= 400)
@@ -3608,7 +3657,11 @@ public class MainActivity extends Activity {
                 return null;
             java.io.FileInputStream in = new java.io.FileInputStream(f);
             byte[] data = readAll(in); in.close();
-            f.setLastModified(System.currentTimeMillis());
+            // LRU sem escrita de metadado a cada hit (eMMC da
+            // TV): so renova se o arquivo ja tem mais de 1 dia.
+            if (System.currentTimeMillis() - f.lastModified()
+                    > 24L * 3600 * 1000)
+                f.setLastModified(System.currentTimeMillis());
             return data;
         } catch (Exception e) { return null; }
     }
@@ -3718,7 +3771,8 @@ public class MainActivity extends Activity {
         final int targetW = Bloco2Core.weakImageTarget(
             targetWIn, weakNet());
         if (url == null || url.isEmpty()) { iv.setImageDrawable(null); return; }
-        final String u0 = NetGuard.upgradePublicHttp(url);
+        final String u0 = posterUrlForTarget(
+            NetGuard.upgradePublicHttp(url), targetW);
         final List<String> cands = targetW >= 384
             ? coverCandidates(u0) : java.util.Collections.singletonList(u0);
         final String u = cands.get(0);
@@ -3735,8 +3789,24 @@ public class MainActivity extends Activity {
         if (cached == null && !sameKey) {
             // View reaproveitada nao mostra capa da obra anterior
             // enquanto a nova carrega: placeholder mesmo tamanho.
-            iv.setImageDrawable(null);
-            iv.setBackground(round(CARD2, 8));
+            // Progressivo: outra resolucao da mesma capa ja em
+            // memoria entra na hora (esticada) e a certa troca
+            // por cima; sem nenhuma, gradiente estavel pela URL
+            // (cada obra tem sua cor, nao um bloco cinza morto).
+            Bitmap other = null;
+            for (int b : new int[]{224, 192, 256, 128, 384,
+                    512, 768, 1024}) {
+                if (b == bucket) continue;
+                other = imgCache.get(u + "@" + b);
+                if (other != null) break;
+            }
+            if (other != null) {
+                iv.setImageBitmap(other);
+                iv.setBackground(null);
+            } else {
+                iv.setImageDrawable(null);
+                iv.setBackground(posterPlaceholder(u));
+            }
         }
         if (cached == null) {
             synchronized (imgFailAt) {
@@ -3769,7 +3839,7 @@ public class MainActivity extends Activity {
                 byte[] data = diskCacheRead("img", cu, 30L * 24 * 3600 * 1000);
                 if (data != null) bmp = bucket >= 384
                     ? decodeImgBytesHq(data, bucket) : decodeImgBytes(data, bucket);
-                if (bmp != null && ci < cands.size() - 1 && bmp.getWidth() < 300) {
+                if (bmp != null && ci < cands.size() - 1 && bmp.getWidth() < Math.min(bucket, 544)) {
                     bmp.recycle(); bmp = null; continue;
                 }
                 if (bmp == null) {
@@ -3783,7 +3853,7 @@ public class MainActivity extends Activity {
                         bmp = bucket >= 384 ? decodeImgBytesHq(data, bucket)
                                              : decodeImgBytes(data, bucket);
                         if (bmp != null && ci < cands.size() - 1
-                                && bmp.getWidth() < 300) {
+                                && bmp.getWidth() < Math.min(bucket, 544)) {
                             bmp.recycle(); bmp = null; continue;
                         }
                         if (bmp != null) diskCacheWrite("img", cu, data);
@@ -3831,16 +3901,61 @@ public class MainActivity extends Activity {
     String enc(String q) { try { return URLEncoder.encode(q, "UTF-8"); } catch (Exception e) { return q; } }
     String img500(String u) { return u == null ? "" : u.replace("150x150", "500x500").replace("50x50", "500x500"); }
     String img300(String u) { return u == null ? "" : u.replace("150x150", "300x300").replace("50x50", "300x300"); }
+    // Capa de card no tamanho do card (25/12, igual ao PC):
+    // baixar poster grande pra card pequeno era o maior
+    // custo de rede/decode da fileira. TMDB w500->w342 cobre
+    // o card da TV (220) com folga; metahub small so quando
+    // o alvo e pequeno (celular), senao borra na TV. Hero/
+    // detalhe (alvo grande) nao muda. So reescreve tamanho
+    // conhecido da mesma fonte, nunca inventa URL.
+    String posterUrlForTarget(String u, int targetW) {
+        if (u == null || targetW >= 384) return u;
+        String out = u.replaceAll(
+            "image\\.tmdb\\.org/t/p/(w500|w780|original)/",
+            "image.tmdb.org/t/p/w342/");
+        if (targetW <= 160) out = out
+            .replace("images.metahub.space/poster/medium/",
+                "images.metahub.space/poster/small/")
+            .replace("images.metahub.space/poster/large/",
+                "images.metahub.space/poster/small/");
+        return out;
+    }
+    // Placeholder de capa: gradiente escuro estavel derivado
+    // da URL (mesma obra, mesma cor; fileira nao vira parede
+    // cinza enquanto carrega). Sem texto/emoji.
+    GradientDrawable posterPlaceholder(String u) {
+        int h = u == null ? 0 : u.hashCode();
+        int hue = ((h % 360) + 360) % 360;
+        int c1 = Color.HSVToColor(new float[]{hue, 0.45f, 0.32f});
+        int c2 = Color.HSVToColor(new float[]{
+            (hue + 40) % 360, 0.55f, 0.16f});
+        return grad(c1, c2, 8);
+    }
     // Capa em alta qualidade: a URL guardada costuma ser pequena
     // (hqdefault 480px, =w120 do YTM, 150x150 do Saavn) e esticada
     // na tela inteira virava borrao. Sobe pra maior versao que a
     // fonte tem; quem chama tenta a proxima se esta nao existir.
+    String largestThumbUrl(JSONArray thumbs) {
+        String best = ""; long bestArea = -1;
+        if (thumbs == null) return best;
+        for (int i = 0; i < thumbs.length(); i++) {
+            JSONObject t = thumbs.optJSONObject(i);
+            if (t == null) continue;
+            String url = t.optString("url");
+            long area = (long) Math.max(1, t.optInt("width"))
+                * Math.max(1, t.optInt("height", 1));
+            if (!url.isEmpty() && area >= bestArea) {
+                best = url; bestArea = area;
+            }
+        }
+        return best;
+    }
     List<String> coverCandidates(String u) {
         List<String> out = new ArrayList<>();
         if (u == null || u.isEmpty()) return out;
         String x = NetGuard.upgradePublicHttp(u);
         java.util.regex.Matcher yt = java.util.regex.Pattern
-            .compile("(i\\.ytimg\\.com/vi/[^/]+/)(?:default|mqdefault|hqdefault|sddefault|maxresdefault)(\\.jpg.*)")
+            .compile("(i\\.ytimg\\.com/vi/[^/]+/)(?:default|mqdefault|hqdefault|sddefault|maxresdefault)(?:\\.jpg|\\.webp).*")
             .matcher(x);
         if (yt.find()) {
             out.add("https://" + yt.group(1) + "maxresdefault.jpg");
@@ -3858,18 +3973,26 @@ public class MainActivity extends Activity {
             if (wh.find()) {
                 int ow = Integer.parseInt(wh.group(1));
                 int oh = Integer.parseInt(wh.group(2));
-                double k = 1200.0 / Math.max(ow, oh);
+                double k = 1600.0 / Math.max(ow, oh);
                 int nw = Math.max(1, (int) Math.round(ow * k));
                 int nh = Math.max(1, (int) Math.round(oh * k));
                 hi = x.replaceAll("=w\\d+-h\\d+[^&]*",
                     "=w" + nw + "-h" + nh + "-l90-rj");
             } else {
-                hi = x.replaceAll("=s\\d+[^&]*", "=s1200");
+                hi = x.replaceAll("=s\\d+[^&]*", "=s1600-l90-rj");
+                if (hi.equals(x) && !x.contains("="))
+                    hi = x + "=s1600-l90-rj";
             }
             if (!hi.equals(x)) out.add(hi);
         }
         String saavn = x.replace("150x150", "500x500").replace("50x50", "500x500");
         if (!saavn.equals(x)) out.add(saavn);
+        // Apple/Deezer/Spotify: mesmo caminho, tamanho maior.
+        String big = x.replaceAll("/\\d+x\\d+(bb)?\\.(jpg|png|webp)",
+                "/1600x1600bb.$2")
+            .replaceAll("/\\d+x\\d+-", "/1000x1000-")
+            .replaceAll("([?&](?:w|width)=)\\d+", "$11600");
+        if (!big.equals(x) && !out.contains(big)) out.add(0, big);
         if (!out.contains(x)) out.add(x);
         return out;
     }
@@ -4300,7 +4423,7 @@ public class MainActivity extends Activity {
         JSONObject th = mtr == null ? null : mtr.optJSONObject("thumbnail");
         JSONArray thumbs = th == null ? null : th.optJSONArray("thumbnails");
         if (thumbs != null && thumbs.length() > 0)
-            x.image = thumbs.optJSONObject(thumbs.length() - 1).optString("url");
+            x.image = largestThumbUrl(thumbs);
         if (x.image.isEmpty())
             x.image = "https://i.ytimg.com/vi/" + id + "/hqdefault.jpg";
         return x;
@@ -6542,6 +6665,7 @@ public class MainActivity extends Activity {
         focusSidebarDest(screen);
     }
     @Override public void onBackPressed() {
+        if (screenLocked) return;
         // Login obrigatorio: Voltar nao pula a tela de entrar.
         // No QR/Google, Voltar volta pro formulario de login.
         if (hub != null && hub.loginGateActive && !hub.hasSession()) {
@@ -6576,6 +6700,9 @@ public class MainActivity extends Activity {
             }
             if (overlayKind.equals("profileEditor")) {
                 profileEditor().cancel(); return;
+            }
+            if (overlayKind.equals("pzSelector")) {
+                closePzSelector(false); return;
             }
             if (overlayKind.equals("settingsMenu")) {
                 closeSettingsMenu(); return;
@@ -6641,6 +6768,126 @@ public class MainActivity extends Activity {
         if (!screen.equals("home")) { showHome(); return; }
         confirmExit();
     }
+
+    // Bloqueio de tela do celular: overlay interno consome
+    // toques/gestos e Voltar; desbloqueio so pelo botao de
+    // segurar (com PIN infantil quando ele existe). Tenta
+    // screen pinning/lock task; sem device owner o Android
+    // nao deixa bloquear Home/Recentes 100% -- a tela avisa.
+    void showScreenLock() {
+        if (!PHONE || screenLocked || root == null) return;
+        screenLocked = true;
+        screenLockHost = new FrameLayout(this);
+        screenLockHost.setBackgroundColor(0xF2111018);
+        screenLockHost.setClickable(true);
+        screenLockHost.setFocusable(true);
+        screenLockHost.setOnTouchListener(
+            new View.OnTouchListener() {
+                public boolean onTouch(View v,
+                        android.view.MotionEvent e) {
+                    return true;
+                }});
+        LinearLayout box = col();
+        box.setGravity(Gravity.CENTER);
+        pad(box, 56, 48, 56, 48);
+        TextView title = tv("Tela bloqueada", 34, TXT, true);
+        title.setGravity(Gravity.CENTER);
+        box.addView(title);
+        TextView sub = tv("Segure o botão abaixo para "
+            + "desbloquear dentro do Lil Hub. Voltar e "
+            + "toques fora do botão não saem daqui.",
+            17, MUT, false);
+        sub.setGravity(Gravity.CENTER);
+        box.addView(sub, lpM(-1, -2, 0, 18, 0, 0));
+        final TextView unlock = tv("Segure para desbloquear",
+            19, Color.WHITE, true);
+        unlock.setGravity(Gravity.CENTER);
+        pad(unlock, 44, 22, 44, 22);
+        unlock.setBackground(round(0xFF8B5CF6, 999));
+        final Runnable[] hold = new Runnable[1];
+        unlock.setOnTouchListener(new View.OnTouchListener() {
+            public boolean onTouch(View v,
+                    android.view.MotionEvent e) {
+                if (e.getAction()
+                        == android.view.MotionEvent.ACTION_DOWN) {
+                    unlock.setText("Continue segurando...");
+                    hold[0] = new Runnable() { public void run() {
+                        unlockScreenLock();
+                    }};
+                    ui.postDelayed(hold[0], 1200);
+                } else if (e.getAction()
+                        == android.view.MotionEvent.ACTION_UP
+                        || e.getAction()
+                        == android.view.MotionEvent.ACTION_CANCEL) {
+                    if (hold[0] != null)
+                        ui.removeCallbacks(hold[0]);
+                    unlock.setText("Segure para desbloquear");
+                }
+                return true;
+            }});
+        box.addView(unlock, lpM(-2, -2, 0, 42, 0, 0));
+        TextView emergency = tv("Emergência", 17, TXT, true);
+        emergency.setGravity(Gravity.CENTER);
+        pad(emergency, 36, 16, 36, 16);
+        emergency.setBackground(round(CARD2, 999));
+        emergency.setOnClickListener(
+            new View.OnClickListener() {
+                public void onClick(View v) {
+                    try {
+                        startActivity(new android.content.Intent(
+                            android.content.Intent.ACTION_DIAL));
+                    } catch (Exception ignored) {}
+                }});
+        box.addView(emergency, lpM(-2, -2, 0, 24, 0, 0));
+        TextView honest = tv("Sem permissão de dono do "
+            + "aparelho, o Android pode permitir sair por "
+            + "Home/Recentes. A fixação de tela ajuda, mas "
+            + "não é bloqueio total do sistema.",
+            14, MUT, false);
+        honest.setGravity(Gravity.CENTER);
+        box.addView(honest, lpM(-1, -2, 0, 36, 0, 0));
+        FrameLayout.LayoutParams blp =
+            new FrameLayout.LayoutParams(-1, -2);
+        blp.gravity = Gravity.CENTER;
+        screenLockHost.addView(box, blp);
+        root.addView(screenLockHost,
+            new FrameLayout.LayoutParams(-1, -1));
+        screenLockHost.requestFocus();
+        try {
+            startLockTask();
+            android.app.ActivityManager am =
+                (android.app.ActivityManager)
+                getSystemService(ACTIVITY_SERVICE);
+            screenLockTask = am != null
+                && am.getLockTaskModeState()
+                != android.app.ActivityManager
+                    .LOCK_TASK_MODE_NONE;
+        } catch (Exception ignored) {
+            screenLockTask = false;
+        }
+        if (!screenLockTask) toast("Bloqueio interno ativo. "
+            + "Home/Recentes do Android podem sair do app.");
+    }
+    void unlockScreenLock() {
+        if (!screenLocked) return;
+        String pid = taste == null ? "" : taste.profileId();
+        if (kidsPinSet(pid)) {
+            kidsPinPrompt(pid, "Desbloquear a tela",
+                new Cb<Boolean>() { public void ok(Boolean v) {
+                    if (v) finishScreenUnlock();
+                }});
+        } else finishScreenUnlock();
+    }
+    void finishScreenUnlock() {
+        screenLocked = false;
+        if (screenLockTask) {
+            try { stopLockTask(); } catch (Exception ignored) {}
+            screenLockTask = false;
+        }
+        if (screenLockHost != null && root != null)
+            root.removeView(screenLockHost);
+        screenLockHost = null;
+    }
     void confirmExit() {
         FrameLayout fr = new FrameLayout(this);
         fr.setBackgroundColor(0xCC000000);
@@ -6673,6 +6920,8 @@ public class MainActivity extends Activity {
         stay.requestFocus();
     }
     void cineExitPlayer() {
+        cineSaverHide(false);
+        cineSaverPausedAt = 0;
         ui.removeCallbacks(cineLockHide);
         cineQualityRestore();
         if (PHONE) setRequestedOrientation(
@@ -6867,8 +7116,20 @@ public class MainActivity extends Activity {
         sv.setClipChildren(true); sv.setClipToPadding(true);
         if (!PHONE) sv.setBackgroundColor(BG);
         sv.setFillViewport(true);
-        if (PHONE) inner.setPadding(s(36), s(22), s(36), s(170));
-        else inner.setPadding(s(64), s(30), s(64), s(56));
+        // Limite real de scroll: mini-player e navegacao
+        // moram no fluxo (nao sobrepoem o conteudo) e o
+        // root ja consome os insets do sistema, entao o
+        // respiro final e so a base -- nada de vao de 170.
+        int bottomPad = PersonalizationCore.scrollBottomPad(
+            PHONE ? 28 : 40, 0, false,
+            phoneMiniHost != null
+                && phoneMiniHost.getVisibility() == View.VISIBLE,
+            expandedOpen, 0, 0, 0);
+        boolean compact = "compact".equals(uiDensity());
+        if (PHONE) inner.setPadding(s(compact ? 24 : 36),
+            s(22), s(compact ? 24 : 36), s(bottomPad));
+        else inner.setPadding(s(compact ? 48 : 64), s(30),
+            s(compact ? 48 : 64), s(bottomPad));
         sv.addView(inner, new ViewGroup.LayoutParams(-1, -2));
         return sv;
     }
@@ -9408,6 +9669,44 @@ public class MainActivity extends Activity {
         tvCoverSig = "";
         applyCoverAnims();
     }
+    // Central de Personalizacao: preset do player,
+    // intensidade da capa e densidade, por perfil neste
+    // aparelho (fora do sync, como o efeito da capa).
+    String playerPreset() {
+        return PersonalizationCore.presetOf(prefs == null
+            ? null : prefs.getString(
+                PersonalizationCore.presetKey(profilePart()),
+                null));
+    }
+    void setPlayerPreset(String preset) {
+        prefs.edit().putString(
+            PersonalizationCore.presetKey(profilePart()),
+            PersonalizationCore.presetOf(preset)).apply();
+    }
+    int coverIntensity() {
+        return PersonalizationCore.intensityOf(prefs == null
+            ? 1 : prefs.getInt(
+                PersonalizationCore.intensityKey(
+                    profilePart()), 1));
+    }
+    void setCoverIntensity(int v) {
+        prefs.edit().putInt(
+            PersonalizationCore.intensityKey(profilePart()),
+            PersonalizationCore.intensityOf(v)).apply();
+        orbCoverSig = ""; tvCoverSig = "";
+        applyCoverAnims();
+    }
+    String uiDensity() {
+        return PersonalizationCore.densityOf(prefs == null
+            ? null : prefs.getString(
+                PersonalizationCore.densityKey(profilePart()),
+                null));
+    }
+    void setUiDensity(String d) {
+        prefs.edit().putString(
+            PersonalizationCore.densityKey(profilePart()),
+            PersonalizationCore.densityOf(d)).apply();
+    }
     int coverAnimLevel() {
         // So efeito de movimento na capa contida em alta
         // qualidade (24/12/2026): sem canvas/selo. Nivel
@@ -9421,7 +9720,9 @@ public class MainActivity extends Activity {
     }
     CoverAnimCore.Params coverAnimParams(boolean playing) {
         return CoverAnimCore.params(coverStyle(),
-            coverAnimLevel(), playing);
+            coverAnimLevel(), playing,
+            PersonalizationCore.intensityFactor(
+                coverIntensity()));
     }
     String coverAnimSig(boolean playing) {
         CoverAnimCore.Params p = coverAnimParams(playing);
@@ -10579,10 +10880,19 @@ public class MainActivity extends Activity {
                 }
                 finishOne[0].run();
             }});
-        // TV ao vivo: lista em cache, filtro local por nome/
-        // categoria; infantil so canal com sinal infantil.
+        // TV ao vivo: grade local + busca search= nos addons
+        // que declaram esse extra; infantil filtra no fim.
+        searchAddonTvAll(q, new Cb<List<Item>>() {
+            public void ok(final List<Item> addonHits) {
         loadTvChannels(new Cb<List<Item>>() {
-            public void ok(List<Item> all) {
+            public void ok(List<Item> allIn) {
+                List<Item> all = new ArrayList<>();
+                java.util.Set<String> seenTv =
+                    new java.util.HashSet<>();
+                if (allIn != null) for (Item it : allIn)
+                    if (seenTv.add(it.url)) all.add(it);
+                if (addonHits != null) for (Item it : addonHits)
+                    if (seenTv.add(it.url)) all.add(it);
                 if (!universalAlive(gen, q, pid)) return;
                 LinearLayout slot = slots.get(
                     Bloco2Core.CAT_TV);
@@ -10596,7 +10906,7 @@ public class MainActivity extends Activity {
                                 .contains(nq)) continue;
                     Bloco2Core.SearchHit h =
                         new Bloco2Core.SearchHit(
-                            Bloco2Core.CAT_TV, norm(it.title),
+                            Bloco2Core.CAT_TV, it.url,
                             it.title, nz(it.extra));
                     hits.add(h);
                     if (!byTitle.containsKey(h.id))
@@ -10623,6 +10933,7 @@ public class MainActivity extends Activity {
                     universalFocusFirst(slot);
                 }
                 finishOne[0].run();
+            }});
             }});
     }
     void renderUniversalCine(LinearLayout slot, String cat,
@@ -10731,7 +11042,7 @@ public class MainActivity extends Activity {
         sv.setFillViewport(true);
         sv.setVerticalScrollBarEnabled(false);
         LinearLayout wrap = col();
-        wrap.setPadding(0, 0, 0, s(56));
+        wrap.setPadding(0, 0, 0, s(28));
 
         // Topo sem bloco de cor propria: o fundo da tela inteira
         // ja e tingido pela capa (applyMusicHomePalette), o hero
@@ -11035,7 +11346,7 @@ public class MainActivity extends Activity {
             : lpM(s(560), s(148), 0, 0, 0, 0));
         hero.addView(topCards);
         LinearLayout wrap = col();
-        wrap.setPadding(0, 0, 0, s(48));
+        wrap.setPadding(0, 0, 0, s(36));
         wrap.addView(hero, lp(-1, -2));
         final LinearLayout body = col();
         if (PHONE) pad(body, 36, 0, 36, 0); else pad(body, 64, 0, 64, 0);
@@ -12994,10 +13305,14 @@ public class MainActivity extends Activity {
     // sobrepor a direita) + area da direita.
     LinearLayout settingsRowTop(String icon, String label,
             String sub, View right) {
+        return settingsRowTopView(settingsIconChip(icon,
+            SettingsStyleCore.ICON_CHIP), label, sub, right);
+    }
+    LinearLayout settingsRowTopView(View leading, String label,
+            String sub, View right) {
         LinearLayout top = row();
         top.setGravity(Gravity.CENTER_VERTICAL);
-        top.addView(settingsIconChip(icon,
-            SettingsStyleCore.ICON_CHIP));
+        top.addView(leading);
         LinearLayout texts = col();
         TextView name = tv(label, 17, TXT, true);
         name.setMaxLines(2);
@@ -13019,7 +13334,15 @@ public class MainActivity extends Activity {
     }
     View settingsCustomRow(String tag, String icon, String label,
             String sub, View right, View.OnClickListener click) {
-        LinearLayout top = settingsRowTop(icon, label, sub, right);
+        return settingsCustomRowView(tag,
+            settingsIconChip(icon, SettingsStyleCore.ICON_CHIP),
+            label, sub, right, click);
+    }
+    View settingsCustomRowView(String tag, View leading,
+            String label, String sub, View right,
+            View.OnClickListener click) {
+        LinearLayout top = settingsRowTopView(leading,
+            label, sub, right);
         top.setTag(tag);
         top.setId(View.generateViewId());
         top.setMinimumHeight(s(PHONE ? 118 : 106));
@@ -13063,6 +13386,513 @@ public class MainActivity extends Activity {
     View settingsInfo(String title, String body) {
         return settingsCustomRow(null,
             settingsIconFor(null, title), title, body, null, null);
+    }
+    // Stage editorial da Personalizacao: arte real da faixa
+    // (fallback desenhado), metadados compactos, barra fina
+    // e icones de verdade. Chips trocam o preset sem
+    // recarregar a tela inteira alem do rebind ancorado.
+
+    // Seletor sob demanda: linha compacta abre sheet com
+    // previa, radio/grade/swatches, Voltar reverte e
+    // Confirmar aplica. Foco/scroll voltam pra linha.
+    void closePzSelector(boolean keep) {
+        if (!keep && pzSelectorRevert != null)
+            pzSelectorRevert.run();
+        pzSelectorRevert = null;
+        settingsFocusTag = pzSelectorReturnTag;
+        overlayKind = "settingsMenu";
+        showSettings();
+    }
+    void showPzSelector(final String family,
+            final String title, final String[] options,
+            final String[] descriptions,
+            final int[] colors, final int current,
+            final Cb<Integer> apply) {
+        final int[] tentative = {current};
+        pzSelectorReturnTag = "set_pz_" + family;
+        pzPreviewMode = PersonalizationCore
+            .previewModeForFamily(family);
+        pzSelectorRevert = new Runnable() {
+            public void run() { apply.ok(current); } };
+        LinearLayout page = col();
+        page.setBackgroundColor(setBg());
+        pad(page, PHONE ? 36 : 64, 30, PHONE ? 36 : 64, 30);
+        TextView head = tv(title, 26, TXT, true);
+        page.addView(head, lpM(-1, -2, 0, 0, 0, 16));
+        final FrameLayout previewHolder = new FrameLayout(this);
+        previewHolder.addView(personalizationPreview(),
+            new FrameLayout.LayoutParams(-1, -2));
+        page.addView(previewHolder);
+        final TextView val = tv(options[current], 16,
+            setAccent(), true);
+        page.addView(val, lpM(-1, -2, 4, 14, 4, 14));
+        LinearLayout grid = col();
+        final java.util.List<TextView> radios =
+            new java.util.ArrayList<>();
+        int cols = PHONE ? 1 : 2;
+        for (int i = 0; i < options.length; i += cols) {
+            LinearLayout rowL = row();
+            for (int j = i; j < Math.min(options.length,
+                    i + cols); j++) {
+                final int idx = j;
+                String label = (colors != null
+                        ? "{dot} " : "")
+                    + options[j]
+                    + (descriptions != null
+                        && descriptions[j] != null
+                        ? "\n" + descriptions[j] : "");
+                final TextView opt = tv(label, 15,
+                    idx == current ? Color.WHITE : TXT,
+                    true);
+                opt.setTag("set_pz_" + family + "_opt" + idx);
+                opt.setId(View.generateViewId());
+                opt.setGravity(Gravity.LEFT
+                    | Gravity.CENTER_VERTICAL);
+                opt.setMinHeight(s(84));
+                pad(opt, 24, 16, 24, 16);
+                opt.setBackground(idx == current
+                    ? round(setAccent(), 20)
+                    : roundStroke(setChip(), 20,
+                        setBorder(), 1.5f));
+                if (colors != null)
+                    opt.setTextColor(idx == current
+                        ? Color.WHITE : colors[idx]);
+                focusable(opt, idx == current
+                    ? setAccent() : setChip(), 20);
+                opt.setContentDescription(options[j]);
+                opt.setOnClickListener(
+                    new View.OnClickListener() {
+                    public void onClick(View v) {
+                        tentative[0] = idx;
+                        apply.ok(idx);
+                        val.setText(options[idx]);
+                        val.setTextColor(pzAccentColor());
+                        previewHolder.removeAllViews();
+                        previewHolder.addView(
+                            personalizationPreview(),
+                            new FrameLayout.LayoutParams(-1, -2));
+                        for (int k = 0; k < radios.size();
+                                k++) {
+                            TextView r = radios.get(k);
+                            boolean on = k == idx;
+                            r.setBackground(on
+                                ? round(setAccent(), 20)
+                                : roundStroke(setChip(), 20,
+                                    setBorder(), 1.5f));
+                            r.setTextColor(on
+                                ? Color.WHITE : TXT);
+                        }
+                    }});
+                radios.add(opt);
+                rowL.addView(opt, new LinearLayout
+                    .LayoutParams(0, -2, 1f));
+                if (j + 1 < Math.min(options.length,
+                        i + cols))
+                    rowL.addView(new View(this),
+                        lp(s(14), 1));
+            }
+            grid.addView(rowL, lpM(-1, -2, 0, 0, 0, 12));
+        }
+        page.addView(grid);
+        LinearLayout actions = row();
+        actions.setGravity(Gravity.RIGHT
+            | Gravity.CENTER_VERTICAL);
+        actions.addView(settingsSmallButton("Voltar",
+            "set_pz_back", false,
+            new View.OnClickListener() {
+            public void onClick(View v) {
+                closePzSelector(false);
+            }}));
+        actions.addView(settingsSmallButton("Confirmar",
+            "set_pz_confirm", true,
+            new View.OnClickListener() {
+            public void onClick(View v) {
+                closePzSelector(true);
+            }}), lpM(-2, -2, 14, 0, 0, 0));
+        page.addView(actions, lpM(-1, -2, 0, 10, 0, 0));
+        overlayKind = "pzSelector";
+        showOverlay(scrollPage(page));
+        ui.post(new Runnable() { public void run() {
+            if ("pzSelector".equals(overlayKind)
+                    && tentative[0] < radios.size())
+                radios.get(tentative[0]).requestFocus();
+        }});
+    }
+    View pzSelectorRow(String family, String label,
+            String value, View.OnClickListener click) {
+        return settingsValueRow("set_pz_" + family, label,
+            value, null, click);
+    }
+    View pzSelectorRow(String family, String label,
+            String value, View leading,
+            View.OnClickListener click) {
+        LinearLayout right = row();
+        right.setGravity(Gravity.CENTER_VERTICAL);
+        right.addView(settingsPill(value));
+        PlayerIcon chev = new PlayerIcon(this,
+            "chevronRight", setMut());
+        chev.setLayoutParams(lp(s(44), s(44)));
+        right.addView(chev, lpM(-2, -2, 8, 0, 0, 0));
+        View row = settingsCustomRowView("set_pz_" + family,
+            leading, label, null, right, click);
+        row.setContentDescription(label + ": " + value);
+        return row;
+    }
+    int pzSkinIndex() {
+        Bloco4Core.ThemeChoice c = themeChoice();
+        return c.followAccount
+            ? prefs.getInt("set_skin", 0) : c.skin;
+    }
+    int pzAccentIndex() {
+        Bloco4Core.ThemeChoice c = themeChoice();
+        return c.followAccount
+            ? prefs.getInt("set_accent", 0) : c.accent;
+    }
+    int pzAccentColor() {
+        if (kidsActive()) return KIDS_ACCENT;
+        int i = Math.max(0, Math.min(
+            ACCENT_COLORS.length - 1, pzAccentIndex()));
+        return ACCENT_COLORS[i];
+    }
+    View pzSkinSwatch() {
+        int[] t = PersonalizationCore.skinTokens(
+            pzSkinIndex(), kidsActive());
+        FrameLayout sw = new FrameLayout(this);
+        GradientDrawable g = new GradientDrawable(
+            GradientDrawable.Orientation.TL_BR,
+            new int[]{t[0], t[2]});
+        g.setCornerRadius(s(18));
+        g.setStroke(s(1.5f), setBorder());
+        sw.setBackground(g);
+        View dot = new View(this);
+        dot.setBackground(round(pzAccentColor(), 999));
+        FrameLayout.LayoutParams dp = new FrameLayout
+            .LayoutParams(s(20), s(20),
+                Gravity.RIGHT | Gravity.BOTTOM);
+        dp.setMargins(0, 0, s(8), s(8));
+        sw.addView(dot, dp);
+        sw.setLayoutParams(lp(s(64), s(64)));
+        sw.setClickable(false); sw.setFocusable(false);
+        return sw;
+    }
+    View pzAccentSwatch() {
+        FrameLayout sw = new FrameLayout(this);
+        sw.setBackground(roundStroke(pzAccentColor(), 999,
+            setBorder(), 1.5f));
+        sw.setLayoutParams(lp(s(64), s(64)));
+        sw.setClickable(false); sw.setFocusable(false);
+        return sw;
+    }
+
+    View personalizationPreview() {
+        String mode = PersonalizationCore.previewMode(
+            pzPreviewMode);
+        PersonalizationCore.Preview pv =
+            PersonalizationCore.preview(playerPreset(),
+                coverStyle(), coverIntensity(), uiDensity(),
+                pzSkinIndex(), pzAccentIndex(),
+                kidsActive(), mode);
+        PersonalizationCore.PresetSpec sp =
+            PersonalizationCore.specOf(pv.preset);
+        int[] tok = PersonalizationCore.skinTokens(
+            pv.skin, pv.kids);
+        int accent = pzAccentColor();
+        LinearLayout card = col();
+        card.setTag("set_preview");
+        pad(card, 18, 16, 18, 18);
+        card.setBackground(roundStroke(tok[0], 26,
+            setBorder(), 1.5f));
+        // Abas curtas App | Player.
+        LinearLayout tabs = row();
+        tabs.setGravity(Gravity.CENTER);
+        for (String m : new String[]{
+                PersonalizationCore.PREVIEW_APP,
+                PersonalizationCore.PREVIEW_PLAYER}) {
+            final String target = m;
+            boolean on = mode.equals(m);
+            TextView tab = tv(PersonalizationCore
+                .PREVIEW_APP.equals(m) ? "App" : "Player",
+                14, on ? Color.WHITE : tok[4], true);
+            tab.setTag("set_preview_" + m);
+            tab.setId(View.generateViewId());
+            tab.setGravity(Gravity.CENTER);
+            pad(tab, 30, 12, 30, 12);
+            tab.setBackground(on ? round(accent, 999)
+                : roundStroke(tok[2], 999, setBorder(), 1.2f));
+            focusable(tab, on ? accent : tok[2], 999);
+            tab.setContentDescription("Prévia "
+                + tab.getText());
+            tab.setOnClickListener(
+                new View.OnClickListener() {
+                public void onClick(View v) {
+                    pzPreviewMode = target;
+                    settingsFocusTag = "set_preview_" + target;
+                    if ("pzSelector".equals(overlayKind)) {
+                        View parent = (View) card.getParent();
+                        if (parent instanceof FrameLayout) {
+                            FrameLayout holder =
+                                (FrameLayout) parent;
+                            holder.removeAllViews();
+                            holder.addView(
+                                personalizationPreview(),
+                                new FrameLayout.LayoutParams(
+                                    -1, -2));
+                            holder.post(new Runnable() {
+                                public void run() {
+                                    View t = holder
+                                        .findViewWithTag(
+                                            "set_preview_"
+                                            + target);
+                                    if (t != null)
+                                        t.requestFocus();
+                                }});
+                        }
+                    } else showSettings();
+                }});
+            tabs.addView(tab, lpM(-2, -2,
+                PersonalizationCore.PREVIEW_APP.equals(m)
+                    ? 0 : 10, 0, 0, 0));
+        }
+        card.addView(tabs, lpM(-1, -2, 0, 0, 0, 16));
+        if (PersonalizationCore.PREVIEW_APP.equals(mode)) {
+            // Miniatura fiel do app: fundo/superficie da
+            // skin, destaque real no chip/foco e 3 cards
+            // reagindo a densidade.
+            LinearLayout app = col();
+            app.setBackground(roundStroke(tok[1], 22,
+                setBorder(), 1.2f));
+            pad(app, 22, 18, 22, 18);
+            LinearLayout top = row();
+            top.setGravity(Gravity.CENTER_VERTICAL);
+            TextView brand = tv("Lil Hub", 20, tok[3], true);
+            top.addView(brand, lpM(0, -2, 0, 0, 12, 0));
+            ((LinearLayout.LayoutParams)
+                brand.getLayoutParams()).weight = 1;
+            TextView chip = tv("Início", 13, Color.WHITE, true);
+            chip.setGravity(Gravity.CENTER);
+            pad(chip, 22, 9, 22, 9);
+            chip.setBackground(round(accent, 999));
+            top.addView(chip);
+            app.addView(top);
+            TextView hello = tv("Para você", 17, tok[3], true);
+            app.addView(hello, lpM(-1, -2, 0, 20, 0, 12));
+            LinearLayout cards = row();
+            String[] names = {"Filme", "Série", "Música"};
+            String[] icons = {"film", "tv", "note"};
+            int gap = PersonalizationCore
+                .previewCardGap(pv.density);
+            for (int i = 0; i < names.length; i++) {
+                LinearLayout mini = col();
+                mini.setBackground(i == 0
+                    ? roundStroke(tok[2], 18, accent, 3)
+                    : roundStroke(tok[2], 18,
+                        setBorder(), 1.2f));
+                pad(mini, 14, 14, 14, 14);
+                FrameLayout poster = new FrameLayout(this);
+                GradientDrawable pg = new GradientDrawable(
+                    GradientDrawable.Orientation.TL_BR,
+                    new int[]{skinAlpha(accent, 0xCC),
+                        tok[2]});
+                pg.setCornerRadius(s(12));
+                poster.setBackground(pg);
+                poster.addView(new PlayerIcon(this, icons[i],
+                    Color.WHITE), new FrameLayout.LayoutParams(
+                        s(46), s(46), Gravity.CENTER));
+                mini.addView(poster, lpM(-1,
+                    s(PersonalizationCore
+                        .previewCardHeight(pv.density)),
+                    0, 0, 0, 10));
+                TextView n = tv(names[i], 13, tok[3], true);
+                n.setMaxLines(1);
+                mini.addView(n);
+                cards.addView(mini, new LinearLayout
+                    .LayoutParams(0, -2, 1f));
+                if (i < names.length - 1)
+                    cards.addView(new View(this),
+                        lp(s(gap), 1));
+            }
+            app.addView(cards);
+            LinearLayout nav = row();
+            nav.setGravity(Gravity.CENTER);
+            String[] navIcons = {"home", "film", "note",
+                "gear"};
+            for (int i = 0; i < navIcons.length; i++) {
+                FrameLayout box = new FrameLayout(this);
+                if (i == 0)
+                    box.setBackground(round(
+                        skinAlpha(accent, 0x33), 999));
+                box.addView(new PlayerIcon(this, navIcons[i],
+                    i == 0 ? accent : tok[4]),
+                    new FrameLayout.LayoutParams(s(38), s(38),
+                        Gravity.CENTER));
+                nav.addView(box, lpM(s(64), s(56),
+                    i == 0 ? 0 : 18, 0, 0, 0));
+            }
+            app.addView(nav, lpM(-1, -2, 0, 16, 0, 0));
+            card.addView(app);
+            return card;
+        }
+        // Player limpo e proporcional: arte, metadados,
+        // barra fina e controles simetricos. Sem fila,
+        // letra, espectro ou texto de wireframe.
+        Song cur = currentSong();
+        FrameLayout stage = new FrameLayout(this);
+        stage.setClipChildren(true);
+        stage.setClipToPadding(true);
+        GradientDrawable g = new GradientDrawable(
+            GradientDrawable.Orientation.TL_BR,
+            new int[]{skinAlpha(accent, 0xB8), tok[2],
+                tok[0]});
+        g.setCornerRadius(s(sp.discArt ? 999 : 20));
+        stage.setBackground(g);
+        if (cur != null && cur.image != null
+                && !cur.image.isEmpty()
+                && PersonalizationCore.isPublicHttps(
+                    cur.image)) {
+            ImageView art = new ImageView(this);
+            art.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            art.setContentDescription(
+                "Capa de " + songTitle(cur));
+            stage.addView(art,
+                new FrameLayout.LayoutParams(-1, -1));
+            loadImg(art, cur.image, s(768));
+        } else {
+            stage.addView(new PlayerIcon(this, "note",
+                0xCCFFFFFF), new FrameLayout.LayoutParams(
+                    s(84), s(84), Gravity.CENTER));
+        }
+        int artH = PersonalizationCore.previewArtHeight(
+            pv.preset, PHONE);
+        LinearLayout.LayoutParams slp = sp.discArt
+            ? lpM(s(artH), s(artH), 0, 0, 0, 0)
+            : lpM(-1, s(artH), 0, 0, 0, 0);
+        slp.gravity = Gravity.CENTER_HORIZONTAL;
+        card.addView(stage, slp);
+        TextView title = tv(cur != null
+            ? songTitle(cur) : "Sua música aqui",
+            20, tok[3], true);
+        title.setGravity(Gravity.CENTER);
+        title.setMaxLines(1);
+        title.setEllipsize(
+            android.text.TextUtils.TruncateAt.END);
+        card.addView(title, lpM(-1, -2, 4, 16, 4, 0));
+        TextView sub = tv(cur != null ? songArtist(cur)
+            : "Artista", 14, tok[4], false);
+        sub.setGravity(Gravity.CENTER);
+        sub.setMaxLines(1);
+        sub.setEllipsize(
+            android.text.TextUtils.TruncateAt.END);
+        card.addView(sub, lpM(-1, -2, 4, 3, 4, 0));
+        FrameLayout track = new FrameLayout(this);
+        track.setBackground(round(tok[2], 999));
+        View fill = new View(this);
+        fill.setBackground(round(accent, 999));
+        track.addView(fill, new FrameLayout.LayoutParams(
+            s(PHONE ? 240 : 360), s(6)));
+        card.addView(track, lpM(-1, s(6), 4, 16, 4, 0));
+        LinearLayout controls = row();
+        controls.setGravity(Gravity.CENTER);
+        controls.addView(previewIcon("prev", "Anterior", 48),
+            lp(s(76), s(76)));
+        FrameLayout play = new FrameLayout(this);
+        play.setBackground(round(accent, sp.playRadius));
+        play.setContentDescription(
+            uiPlaying() ? "Pausar" : "Tocar");
+        play.addView(new PlayerIcon(this,
+            uiPlaying() ? "pause" : "play", Color.WHITE),
+            new FrameLayout.LayoutParams(s(52), s(52),
+                Gravity.CENTER));
+        controls.addView(play, lpM(s(92), s(92),
+            22, 0, 22, 0));
+        controls.addView(previewIcon("next", "Próxima", 48),
+            lp(s(76), s(76)));
+        card.addView(controls, lpM(-1, -2, 0, 12, 0, 0));
+        if (sp.floatingDock) {
+            LinearLayout dock = row();
+            dock.setGravity(Gravity.CENTER);
+            dock.setBackground(round(tok[2], 999));
+            pad(dock, 16, 6, 16, 6);
+            for (int i = 0; i
+                    < PersonalizationCore.PREVIEW_ICONS
+                        .length; i++) {
+                dock.addView(previewIcon(
+                    PersonalizationCore.PREVIEW_ICONS[i],
+                    PersonalizationCore
+                        .PREVIEW_ICON_LABELS[i], 38),
+                    lpM(s(60), s(60), i == 0 ? 0 : 6,
+                        0, 0, 0));
+            }
+            card.addView(dock, lpM(-2, -2, 0, 12, 0, 0));
+            ((LinearLayout.LayoutParams)
+                dock.getLayoutParams()).gravity =
+                Gravity.CENTER_HORIZONTAL;
+        }
+        return card;
+    }
+    FrameLayout previewIcon(String kind, String label,
+            float size) {
+        FrameLayout box = new FrameLayout(this);
+        box.setContentDescription(label);
+        box.addView(new PlayerIcon(this, kind, TXT),
+            new FrameLayout.LayoutParams(s(size), s(size),
+                Gravity.CENTER));
+        return box;
+    }
+    // Bloco editorial: titulo + uma linha curta de apoio.
+    void editorialBlock(LinearLayout page, int idx) {
+        LinearLayout head = col();
+        head.addView(tv(
+            PersonalizationCore.EDITORIAL_BLOCKS[idx],
+            21, TXT, true));
+        head.addView(tv(
+            PersonalizationCore.EDITORIAL_SUPPORT[idx],
+            13, setMut(), false), lpM(-1, -2, 0, 3, 0, 0));
+        page.addView(head, lpM(-1, -2, 4, 28, 4, 14));
+    }
+    // Swatches visuais (tema/cor): toque/D-pad direto,
+    // selecao por anel + check, sem botao "Usar" repetido.
+    View swatchRow(String tag, String[] names, int[] colors,
+            int selected, final Cb<Integer> pick) {
+        LinearLayout row = row();
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        for (int i = 0; i < names.length; i++) {
+            final int idx = i;
+            LinearLayout cell = col();
+            cell.setGravity(Gravity.CENTER_HORIZONTAL);
+            cell.setTag(tag + "_" + i);
+            cell.setId(View.generateViewId());
+            FrameLayout sw = new FrameLayout(this);
+            boolean on = i == selected;
+            sw.setBackground(on
+                ? roundStroke(colors[i], 22, setAccent(), 4)
+                : roundStroke(colors[i], 22, setBorder(),
+                    1.5f));
+            if (on) sw.addView(new PlayerIcon(this, "check",
+                Color.WHITE), new FrameLayout.LayoutParams(
+                    s(44), s(44), Gravity.CENTER));
+            cell.addView(sw, lp(s(92), s(92)));
+            TextView name = tv(names[i], 12,
+                on ? TXT : setMut(), on);
+            name.setGravity(Gravity.CENTER);
+            name.setMaxLines(2);
+            cell.addView(name, lpM(s(118), -2, 0, 8, 0, 0));
+            cell.setContentDescription(names[i]
+                + (on ? ", em uso" : ""));
+            focusable(cell, setCard(), 22);
+            cell.setOnClickListener(
+                new View.OnClickListener() {
+                public void onClick(View v) { pick.ok(idx); }
+                });
+            row.addView(cell, lpM(-2, -2, i == 0 ? 0 : 14,
+                0, 0, 0));
+        }
+        LinearLayout card = col();
+        pad(card, 20, 18, 20, 18);
+        card.setBackground(settingsCardBg(
+            SettingsStyleCore.CARD_RADIUS));
+        card.addView(PHONE && names.length > 4
+            ? hRow(row) : row);
+        return card;
     }
     void settingsHeader(LinearLayout page, String title, String sub) {
         TextView t = tv(title, 32, TXT, true);
@@ -13543,7 +14373,7 @@ public class MainActivity extends Activity {
     }
     void addonsSettingsPage(LinearLayout page) {
         settingsHeader(page, "Addons",
-            "Fontes de filmes e séries do Lil Cine. Quem está mais acima é procurado primeiro.");
+            "Fontes de filmes, séries e TV ao vivo. Addon com canais entra na grade sozinho.");
         // Instalar no topo, igual ao Nuvio.
         addSettingsRow(page, settingsValueRow("set_addon_add",
             "Instalar addon", "Colar link",
@@ -13569,7 +14399,7 @@ public class MainActivity extends Activity {
         page.addView(tv("Esses precisam do seu link pessoal: pegue no site, cole aqui e pronto. Seu link fica só na sua conta.",
             14, setMut(), false), lpM(-1, -2, 4, 0, 0, 14));
         final String[][] personalAddons = {
-            {"FrostStream", "Filmes e séries dublados PT-BR",
+            {"FrostStream", "Filmes, séries e TV ao vivo dublados PT-BR",
                 "https://froststream.cc", "1"},
             {"Sessão Fechada", "Filmes e séries dublados, acesso grátis",
                 "https://sessaofechada.duckdns.org", "1"},
@@ -13583,6 +14413,10 @@ public class MainActivity extends Activity {
                 "", "0"},
             {"FastCine", "Filmes e séries dublados PT-BR",
                 "", "1"},
+            {"Mico Leão Dublado", "Filmes dublados PT-BR · cole o link do addon",
+                "https://stremio-addons.net/addons/mico-leao-dublado", "1"},
+            {"NexoTV", "TV ao vivo da sua lista M3U/Xtream ou iptv-org, com guia",
+                "https://263f84288ddb-nexotv.baby-beamup.club/configure", "0"},
         };
         JSONArray already = addonsStored();
         for (final String[] pa : personalAddons) {
@@ -15040,6 +15874,19 @@ public class MainActivity extends Activity {
                     if (!notificationsEnabled())
                         openNotificationSettings();
                 }}));
+            if (PHONE) addSettingsRow(page, settingsValueRow(
+                "set_screen_lock", "Bloquear tela",
+                "Agora",
+                "Trava toques e Voltar dentro do app. Desbloqueia "
+                  + "segurando o botão na tela"
+                  + (kidsPinSet(taste == null ? ""
+                      : taste.profileId())
+                      ? " e digitando o PIN infantil." : ".")
+                  + " Sem dono do aparelho, Home/Recentes do "
+                  + "Android podem sair: não é bloqueio total.",
+                new View.OnClickListener() { public void onClick(View v) {
+                    showScreenLock();
+                }}));
             addSettingsRow(page, toggleRow("set_autoplay_radio", "Rádio automática",
                 "set_autoplay_radio",
                 "Continua tocando relacionadas depois da fila.", true));
@@ -15102,6 +15949,8 @@ public class MainActivity extends Activity {
                         ? "Esportes, desenhos e séries conferidos um a um"
                     : def[0].equals("tv_src_cats")
                         ? "Canais internacionais por categoria"
+                    : def[0].equals("tv_src_zintv")
+                        ? "Canais abertos brasileiros e rádios do addon ZinTV BR"
                     : "Canais de TV do addon USA TV";
                     LinearLayout right = col();
                     right.setGravity(Gravity.RIGHT);
@@ -15218,96 +16067,194 @@ public class MainActivity extends Activity {
                 + "Brasil, LG Channels Brasil, Pluto TV Brasil, sua M3U e addons "
                 + "de TV; rádio pela Radio Browser."));
         } else if (cat == 11) {
-            settingsHeader(page, "Personalização",
-                "Skin e cor de destaque do Lil Hub inteiro. Pode ser do perfil "
-                + taste.profileName()
-                + " ou seguir a conta em todos os aparelhos.");
-            settingsSection(page, "Tema");
+            // Central editorial: cabecalho enxuto + escopo,
+            // stage real e 3 blocos. Sem paragrafo longo,
+            // sem card igual repetido, sem reticencias.
+            settingsHeader(page, "Personalização", null);
             final Bloco4Core.ThemeChoice theme = themeChoice();
-            if (kidsActive())
-                addSettingsRow(page, settingsInfo(
-                    "Tema infantil em uso",
-                    "No perfil infantil as cores vivas infantis "
-                    + "mandam. O tema escolhido abaixo vale "
-                    + "quando sair do perfil infantil."));
-            addSettingsRow(page, settingsValueRow("set_theme_follow",
-                "Tema deste perfil",
-                theme.followAccount ? "Segue a conta" : "Personalizado",
-                theme.followAccount
-                    ? "Usa a skin e a cor da conta. OK para "
-                        + "personalizar só o perfil "
-                        + taste.profileName() + "."
-                    : "Skin e cor só do perfil "
-                        + taste.profileName()
-                        + ". OK para voltar a seguir a conta.",
-                new View.OnClickListener() { public void onClick(View v) {
+            LinearLayout scope = row();
+            scope.setGravity(Gravity.CENTER_VERTICAL);
+            scope.addView(settingsSmallButton(
+                "Perfil " + taste.profileName(),
+                "set_scope_profile", !theme.followAccount,
+                new View.OnClickListener() {
+                public void onClick(View v) {
                     Bloco4Core.ThemeChoice c = themeChoice();
                     if (c.followAccount) {
                         c.followAccount = false;
                         c.skin = prefs.getInt("set_skin", 0);
-                        c.accent = prefs.getInt("set_accent", 0);
-                    } else c.followAccount = true;
-                    saveThemeChoice(c);
-                    applySkinLive();
-                    settingsFocusTag = "set_theme_follow";
+                        c.accent = prefs.getInt(
+                            "set_accent", 0);
+                        saveThemeChoice(c);
+                        applySkinLive();
+                    }
+                    settingsFocusTag = "set_scope_profile";
                     showSettings();
                 }}));
+            scope.addView(settingsSmallButton("Conta",
+                "set_scope_account", theme.followAccount,
+                new View.OnClickListener() {
+                public void onClick(View v) {
+                    Bloco4Core.ThemeChoice c = themeChoice();
+                    c.followAccount = true;
+                    saveThemeChoice(c);
+                    applySkinLive();
+                    settingsFocusTag = "set_scope_account";
+                    showSettings();
+                }}), lpM(-2, -2, 12, 0, 0, 0));
+            page.addView(scope, lpM(-1, -2, 4, 0, 4, 18));
+            addSettingsRow(page, personalizationPreview());
+            if (kidsActive())
+                addSettingsRow(page, settingsInfo(
+                    "Tema infantil em uso",
+                    "Vale ao sair do perfil infantil."));
             int curSkin = theme.followAccount
                 ? prefs.getInt("set_skin", 0) : theme.skin;
             int curAccent = theme.followAccount
-                ? prefs.getInt("set_accent", 0) : theme.accent;
-            for (int i = 0; i < SKIN_NAMES.length; i++) {
-                final int idx = i;
-                boolean cur = curSkin == i;
-                addSettingsRow(page, settingsValueRow("set_skin_" + i,
-                    "Skin " + SKIN_NAMES[i], cur ? "Em uso" : "Usar",
-                    i == 1 ? "Preto puro, sem brilho. Economiza bateria "
-                        + "em tela AMOLED e descansa a vista no escuro."
-                    : i == 0 ? "A de sempre: vidro fosco com brilho "
-                        + "verde e violeta."
-                    : i == 2 ? "Cinza grafite, discreta e limpa."
-                    : i == 3 ? "Fundo roxo bem escuro, clima de cinema."
-                    : i == 4 ? "Azul bem escuro, calmo pra noite."
-                    : "Verde bem escuro, clima de mata.",
-                    new View.OnClickListener() { public void onClick(View v) {
-                        Bloco4Core.ThemeChoice c = themeChoice();
-                        if (c.followAccount)
-                            prefs.edit().putInt("set_skin", idx).apply();
-                        else { c.skin = idx; saveThemeChoice(c); }
-                        applySkinLive();
-                        settingsFocusTag = "set_skin_" + idx;
-                        showSettings();
-                    }}));
-            }
-            settingsSection(page, "Cor de destaque");
-            for (int i = 0; i < ACCENT_NAMES.length; i++) {
-                final int idx = i;
-                boolean cur = curAccent == i;
-                addSettingsRow(page, settingsValueRow("set_accent_" + i,
-                    ACCENT_NAMES[i], cur ? "Em uso" : "Usar",
-                    "Botões, chips e progresso nesta cor. "
-                    + "O anel de foco do controle continua branco.",
-                    new View.OnClickListener() { public void onClick(View v) {
-                        Bloco4Core.ThemeChoice c = themeChoice();
-                        if (c.followAccount)
-                            prefs.edit().putInt("set_accent", idx).apply();
-                        else { c.accent = idx; saveThemeChoice(c); }
-                        applySkinLive();
-                        settingsFocusTag = "set_accent_" + idx;
-                        showSettings();
-                    }}));
-            }
+                ? prefs.getInt("set_accent", 0)
+                : theme.accent;
+            editorialBlock(page, 0);
+            final int[] skinColors = {0xFF1B1926,
+                0xFF000000, 0xFF1C1E24, 0xFF1C1230,
+                0xFF0D2338, 0xFF0D2A1A};
+            addSettingsRow(page, pzSelectorRow("skin",
+                "Tema", SKIN_NAMES[curSkin], pzSkinSwatch(),
+                new View.OnClickListener() {
+                public void onClick(View v) {
+                    showPzSelector("skin", "Tema",
+                        SKIN_NAMES, null, skinColors,
+                        curSkin, new Cb<Integer>() {
+                        public void ok(Integer idx) {
+                            Bloco4Core.ThemeChoice c =
+                                themeChoice();
+                            if (c.followAccount)
+                                prefs.edit().putInt(
+                                    "set_skin", idx).apply();
+                            else {
+                                c.skin = idx;
+                                saveThemeChoice(c);
+                            }
+                            applySkinLive();
+                        }});
+                }}));
+            addSettingsRow(page, pzSelectorRow("accent",
+                "Cor de destaque",
+                ACCENT_NAMES[curAccent], pzAccentSwatch(),
+                new View.OnClickListener() {
+                public void onClick(View v) {
+                    showPzSelector("accent",
+                        "Cor de destaque", ACCENT_NAMES,
+                        null, ACCENT_COLORS, curAccent,
+                        new Cb<Integer>() {
+                        public void ok(Integer idx) {
+                            Bloco4Core.ThemeChoice c =
+                                themeChoice();
+                            if (c.followAccount)
+                                prefs.edit().putInt(
+                                    "set_accent", idx)
+                                    .apply();
+                            else {
+                                c.accent = idx;
+                                saveThemeChoice(c);
+                            }
+                            applySkinLive();
+                        }});
+                }}));
+            editorialBlock(page, 1);
+            int presetIdx = 0;
+            for (int i = 0;
+                    i < PersonalizationCore.PRESETS.length;
+                    i++)
+                if (PersonalizationCore.PRESETS[i]
+                        .equals(playerPreset()))
+                    presetIdx = i;
+            final int curPreset = presetIdx;
+            addSettingsRow(page, pzSelectorRow("preset",
+                "Player", PersonalizationCore
+                    .presetLabel(playerPreset()),
+                new View.OnClickListener() {
+                public void onClick(View v) {
+                    showPzSelector("preset", "Player",
+                        PersonalizationCore.PRESET_LABELS,
+                        PersonalizationCore
+                            .PRESET_DESCRIPTIONS,
+                        null, curPreset,
+                        new Cb<Integer>() {
+                        public void ok(Integer idx) {
+                            setPlayerPreset(
+                                PersonalizationCore
+                                    .PRESETS[idx]);
+                        }});
+                }}));
+            String canvasMode = PersonalizationCore
+                .modeOfStyle(coverStyle());
+            int canvasIdx = 3;
+            for (int i = 0;
+                    i < PersonalizationCore.CANVAS_MODES
+                        .length; i++)
+                if (PersonalizationCore.CANVAS_MODES[i]
+                        .equals(canvasMode)) canvasIdx = i;
+            final int curCanvas = canvasIdx;
+            addSettingsRow(page, pzSelectorRow("canvas",
+                "Capa animada", PersonalizationCore
+                    .canvasChip(canvasMode),
+                new View.OnClickListener() {
+                public void onClick(View v) {
+                    showPzSelector("canvas",
+                        "Capa animada",
+                        PersonalizationCore.CANVAS_LABELS,
+                        PersonalizationCore
+                            .CANVAS_DESCRIPTIONS,
+                        null, curCanvas,
+                        new Cb<Integer>() {
+                        public void ok(Integer idx) {
+                            setCoverStyle(
+                                PersonalizationCore
+                                .coverStyleForMode(
+                                    PersonalizationCore
+                                        .CANVAS_MODES[idx],
+                                    false));
+                        }});
+                }}));
+            addSettingsRow(page, pzSelectorRow("intensity",
+                "Movimento", PersonalizationCore
+                    .intensityLabel(coverIntensity()),
+                new View.OnClickListener() {
+                public void onClick(View v) {
+                    showPzSelector("intensity",
+                        "Movimento",
+                        new String[]{"Leve", "Normal",
+                            "Forte"},
+                        null, null, coverIntensity(),
+                        new Cb<Integer>() {
+                        public void ok(Integer idx) {
+                            setCoverIntensity(idx);
+                        }});
+                }}));
+            editorialBlock(page, 2);
             addSettingsRow(page, toggleRow("set_music_cover_bg",
-                "Fundo da Música segue a capa", "set_music_cover_bg",
-                "Ligado: o menu de Música muda com a cor da música "
-                + "que está tocando. Desligado: fica na skin escolhida.",
-                true));
+                "Fundo segue a capa", "set_music_cover_bg",
+                null, true));
+            addSettingsRow(page, pzSelectorRow("density",
+                "Densidade", PersonalizationCore
+                    .densityLabel(uiDensity()),
+                new View.OnClickListener() {
+                public void onClick(View v) {
+                    showPzSelector("density", "Densidade",
+                        new String[]{"Confortável",
+                            "Compacta"},
+                        null, null,
+                        "compact".equals(uiDensity())
+                            ? 1 : 0,
+                        new Cb<Integer>() {
+                        public void ok(Integer idx) {
+                            setUiDensity(idx == 1
+                                ? "compact"
+                                : "comfortable");
+                        }});
+                }}));
             addSettingsRow(page, settingsValueRow(
-                "set_home_edit", "Personalizar início",
-                "Abrir",
-                "Ordem dos blocos, mostrar/ocultar, atalhos "
-                + "fixados e restaurar padrão do perfil "
-                + taste.profileName() + ".",
+                "set_home_edit", "Início", "Abrir", null,
                 new View.OnClickListener() {
                 public void onClick(View v) {
                     settingsDetailOpen = false;
@@ -15322,9 +16269,7 @@ public class MainActivity extends Activity {
                     renderHomeEditor(null);
                 }}));
             addSettingsRow(page, settingsValueRow(
-                "set_history", "Histórico", "Abrir",
-                "Filmes, séries, músicas e TV ao vivo deste "
-                + "perfil, com filtro, busca e limpar.",
+                "set_history", "Histórico", "Abrir", null,
                 new View.OnClickListener() {
                 public void onClick(View v) {
                     settingsDetailOpen = false;
@@ -15338,24 +16283,6 @@ public class MainActivity extends Activity {
                         }});
                     renderUnifiedHistory(null);
                 }}));
-            addSettingsRow(page, settingsValueRow(
-                "set_weak_net", "Internet fraca",
-                weakNet() ? "Ligada" : "Desligada",
-                "Qualidade leve quando a fonte oferece (vídeo "
-                + "até 720p, áudio econômico), menos pré-busca "
-                + "e miniaturas menores, mais espera antes de "
-                + "trocar de fonte. Buffer e capas em paralelo "
-                + "valem ao reabrir o app. É deste aparelho.",
-                new View.OnClickListener() {
-                public void onClick(View v) {
-                    setWeakNet(!weakNet());
-                    settingsFocusTag = "set_weak_net";
-                    showSettings();
-                }}));
-            addSettingsRow(page, settingsInfo("Vale em tudo",
-                "Início, Música, Lil Cine, TV ao vivo, Ajustes e "
-                + "players usam a mesma skin. O player de música "
-                + "continua tingindo pela capa da música."));
         } else if (cat == 12) {
             diagPanel(page);
         } else {
@@ -15380,6 +16307,7 @@ public class MainActivity extends Activity {
         settingsFocusTag = focusTag;
         settingsLastFocusTag = focusTag;
         settingsLastScrollY = 0;
+        settingsCleanOpen = true;
         showSettings();
     }
     TextView settingsAccountButton(String tag, String label, boolean primary,
@@ -15849,29 +16777,99 @@ public class MainActivity extends Activity {
                 && ((String) f.getTag()).startsWith("set_"))
             settingsLastFocusTag = (String) f.getTag();
         if (settingsPanelScroll != null
-                && settingsPanelScroll.isAttachedToWindow())
+                && settingsPanelScroll.isAttachedToWindow()
+                && settingsPanelScroll.getChildCount() > 0)
             settingsLastScrollY =
                 settingsPanelScroll.getScrollY();
+    }
+    // Restaura scroll DEPOIS do layout (antes, o conteudo
+    // ainda media 0 e o scrollTo clampava pro topo) e so
+    // entao o foco -- no toque, foco antigo nao puxa a tela.
+    void restoreSettingsAnchor(final View root,
+            final String tag, final ScrollView scroll,
+            final int scrollY, final boolean cleanOpen,
+            final boolean explicitFocus, final int gen) {
+        if (scroll == null) return;
+        final int sgen = ++settingsScrollGen;
+        scroll.getViewTreeObserver().addOnGlobalLayoutListener(
+            new android.view.ViewTreeObserver
+                .OnGlobalLayoutListener() {
+            public void onGlobalLayout() {
+                if (scroll.getHeight() == 0
+                        || scroll.getChildCount() == 0
+                        || scroll.getChildAt(0).getHeight() == 0)
+                    return;
+                scroll.getViewTreeObserver()
+                    .removeOnGlobalLayoutListener(this);
+                if (sgen != settingsScrollGen
+                        || gen != overlayGen
+                        || !screen.equals("settings")
+                        || !scroll.isAttachedToWindow()) return;
+                int want = PersonalizationCore.restoredScrollY(
+                    scrollY, scroll.getChildAt(0).getHeight(),
+                    scroll.getHeight(), 0, cleanOpen);
+                settingsRestoringScroll = true;
+                scroll.scrollTo(0, want);
+                settingsLastScrollY = want;
+                ui.post(new Runnable() { public void run() {
+                    settingsRestoringScroll = false;
+                }});
+                if (!PersonalizationCore.restoreFocus(
+                        PHONE, explicitFocus)) return;
+                View f = tag == null || tag.isEmpty()
+                        || root == null ? null
+                    : root.findViewWithTag(tag);
+                if (f == null && settingsLastFocusTag != null
+                        && root != null)
+                    f = root.findViewWithTag(
+                        settingsLastFocusTag);
+                if (f == null && !PHONE)
+                    f = firstFocusable(root);
+                if (f != null) {
+                    f.requestFocus();
+                    if (!PHONE) ensureFocusedVisible(f);
+                }
+            }});
     }
     void restoreSettingsFocus(final View root, final String tag,
             final ScrollView scroll, final int scrollY,
             final int gen) {
-        ui.post(new Runnable() { public void run() {
-            if (gen != overlayGen) return;
-            if (!screen.equals("settings")) return;
-            if (scroll != null && scrollY > 0)
-                scroll.scrollTo(0, scrollY);
-            View f = tag == null || tag.isEmpty() || root == null
-                ? null : root.findViewWithTag(tag);
-            if (f == null && settingsLastFocusTag != null
-                    && root != null)
-                f = root.findViewWithTag(settingsLastFocusTag);
-            if (f == null) f = firstFocusable(root);
-            if (f != null) {
-                f.requestFocus();
-                ensureFocusedVisible(f);
-            }
-        }});
+        restoreSettingsAnchor(root, tag, scroll, scrollY,
+            false, tag != null && !tag.isEmpty(), gen);
+    }
+    // Toque/rolagem no painel marcam interacao e atualizam
+    // a ancora na hora (sem consumir o gesto).
+    void watchSettingsScroll(final ScrollView scroll) {
+        scroll.setOnTouchListener(new View.OnTouchListener() {
+            public boolean onTouch(View v,
+                    android.view.MotionEvent e) {
+                int a = e.getActionMasked();
+                if (a == android.view.MotionEvent.ACTION_DOWN
+                        || a == android.view.MotionEvent
+                            .ACTION_MOVE) {
+                    settingsScrollInteracting = true;
+                    settingsLastNavAt =
+                        System.currentTimeMillis();
+                } else if (a == android.view.MotionEvent
+                        .ACTION_UP
+                        || a == android.view.MotionEvent
+                            .ACTION_CANCEL) {
+                    settingsScrollInteracting = false;
+                    settingsLastNavAt =
+                        System.currentTimeMillis();
+                    settingsLastScrollY = scroll.getScrollY();
+                }
+                return false;
+            }});
+        scroll.setOnScrollChangeListener(
+            new View.OnScrollChangeListener() {
+            public void onScrollChange(View v, int x, int y,
+                    int ox, int oy) {
+                if (settingsRestoringScroll) return;
+                settingsLastScrollY = y;
+                settingsLastNavAt =
+                    System.currentTimeMillis();
+            }});
     }
     void closeSettingsMenu() {
         settingsDetailOpen = false;
@@ -15913,8 +16911,10 @@ public class MainActivity extends Activity {
         ui.postDelayed(new Runnable() { public void run() {
             if (gen != settingsBackgroundGen
                     || !screen.equals("settings")) return;
-            if (!PHONE && System.currentTimeMillis()
-                    - settingsLastNavAt < 700) {
+            if (PersonalizationCore.deferRebuild(false,
+                    settingsScrollInteracting,
+                    settingsLastNavAt,
+                    System.currentTimeMillis())) {
                 showSettingsFromBackground();
                 return;
             }
@@ -16016,29 +17016,34 @@ public class MainActivity extends Activity {
         mp.gravity = Gravity.CENTER;
         fr.addView(modal, mp);
         wireSettingsPanelFocus(panel, close);
+        watchSettingsScroll(scroll);
         settingsPanelRoot = panel;
         settingsPanelScroll = scroll;
         overlayKind = "settingsMenu";
         showOverlay(fr);
+        final boolean explicitFocus =
+            settingsFocusTag != null
+                && !settingsFocusTag.isEmpty();
         final String tag = TvSettingsUpdateCore.restoreFocusTag(
             settingsFocusTag, settingsLastFocusTag, null);
         settingsFocusTag = null;
         final int gen = overlayGen;
         final int scrollY = settingsLastScrollY;
-        ui.post(new Runnable() { public void run() {
-            if (gen != overlayGen
-                    || !"settingsMenu".equals(overlayKind)) return;
-            if (scrollY > 0) scroll.scrollTo(0, scrollY);
-            View f = tag == null || tag.isEmpty() ? null
-                : panel.findViewWithTag(tag);
-            if (f == null && "set_back".equals(tag)) f = close;
-            if (f == null) f = firstFocusable(panel);
-            if (f == null) f = close;
-            if (f != null) {
-                f.requestFocus();
-                ensureFocusedVisible(f);
-            }
-        }});
+        final boolean cleanOpen = settingsCleanOpen;
+        settingsCleanOpen = false;
+        if ("set_back".equals(tag) && !PHONE) {
+            // Fechar/voltar explicito: foco no X apos layout.
+            restoreSettingsAnchor(panel, null, scroll,
+                scrollY, cleanOpen, false, gen);
+            scroll.post(new Runnable() { public void run() {
+                if (gen == overlayGen
+                        && "settingsMenu".equals(overlayKind))
+                    close.requestFocus();
+            }});
+        } else {
+            restoreSettingsAnchor(panel, tag, scroll,
+                scrollY, cleanOpen, explicitFocus, gen);
+        }
     }
 
     // ---------- player ----------
@@ -16860,7 +17865,7 @@ public class MainActivity extends Activity {
         JSONObject thumb = row.optJSONObject("thumbnail");
         JSONArray thumbs = thumb == null ? null : thumb.optJSONArray("thumbnails");
         if (thumbs != null && thumbs.length() > 0)
-            x.image = thumbs.optJSONObject(thumbs.length() - 1).optString("url");
+            x.image = largestThumbUrl(thumbs);
         if (x.image.isEmpty())
             x.image = "https://i.ytimg.com/vi/" + id + "/hqdefault.jpg";
         x.queueReason = "Parecida com " + songArtist(anchor);
@@ -18334,7 +19339,7 @@ public class MainActivity extends Activity {
     void updateOrbMiniPalette(Song x) {
         if (miniBar == null || x == null || nz(x.id).equals(miniPaletteSongId))
             return;
-        Bitmap bmp = imgCache.get(nz(x.id) + "@hq1400");
+        Bitmap bmp = imgCache.get(nz(x.id) + "@hq1600v2");
         int[] buckets = {1024, 512, 384, 256, 192, 128};
         for (String u : coverCandidates(x.image)) {
             if (bmp != null) break;
@@ -20571,10 +21576,18 @@ public class MainActivity extends Activity {
         String line = idx >= 0 && idx < lyricLines.size()
             ? lyricLines.get(idx) : "{note}";
         if (orbPlayerOpen) {
-            if (!karaokeOn()) return;
+            if (!karaokeOn()) {
+                if (orbLyricRow != null)
+                    orbLyricRow.setVisibility(View.GONE);
+                return;
+            }
             // Sem verso no momento: a linha fica vazia e sobra
             // so o icone ao lado, sem um segundo icone pulando.
             if ("{note}".equals(line)) line = "";
+            if (orbLyricRow != null) orbLyricRow.setVisibility(
+                PersonalizationCore.lyricRowVisible(
+                    true, line)
+                    ? View.VISIBLE : View.GONE);
             // No player do celular a linha atual entra limpa, sem
             // verde: a cor vem da capa e o verso troca com fade.
             if (!line.equals(String.valueOf(expLyricNow.getText()))) {
@@ -20657,6 +21670,8 @@ public class MainActivity extends Activity {
     View orbSheet;
     String orbSheetKind = "";
     OrbBackdrop orbBackdrop;
+    ImageView orbFlowArt;
+    View orbLyricRow;
     FrameLayout orbPlayButton;
     LinearLayout orbSegmentBar;
     PlayerIcon orbPlayIcon, orbHeartIcon, orbDotsIcon, orbPrevIcon,
@@ -20738,6 +21753,241 @@ public class MainActivity extends Activity {
                 if (action != null) action.run();
             }});
     }
+
+    // Geometria dos 6 presets: esqueleto vertical com
+    // pesos reais de ponta a ponta. So o legado usa a capa
+    // sangrada do OrbBackdrop, com artTouch ocupando a
+    // metade superior; nos outros a arte vive no fluxo.
+    // Trocar de preset limpa 100% de params/margens/pesos/
+    // fundos/visibilidades antes de remontar: zero residuo.
+    void applyPresetArchitecture(LinearLayout page, View art,
+            View titleRow, View lyricRow, View seek,
+            View times, View controls, View spring,
+            PersonalizationCore.PresetSpec sp, Song x,
+            boolean landscape) {
+        if (clipActive) return;
+        String preset = sp.preset;
+        boolean deck = PersonalizationCore.COMPACTO
+            .equals(preset);
+        boolean editorial = PersonalizationCore.EDITORIAL
+            .equals(preset);
+        boolean vinil = PersonalizationCore.VINIL
+            .equals(preset);
+        boolean amoled = PersonalizationCore.AMOLED
+            .equals(preset);
+        boolean split = PersonalizationCore.SPLIT
+            .equals(preset);
+        boolean classico = PersonalizationCore.CLASSICO
+            .equals(preset);
+        android.util.DisplayMetrics dm =
+            getResources().getDisplayMetrics();
+        // Altura/largura uteis em unidades de design.
+        float designH = dm.heightPixels / Math.max(0.01f, S);
+        float designW = dm.widthPixels / Math.max(0.01f, S);
+        float[] wts = PersonalizationCore
+            .skeletonWeights(preset);
+        // ---- reset total do estado do preset anterior ----
+        page.setBackgroundColor(amoled ? 0xFF000000 : 0);
+        art.setBackground(amoled
+            ? roundStroke(0xFF000000, 0, 0xFF333333, 1f)
+            : null);
+        art.setPadding(amoled ? s(2) : 0, amoled ? s(2) : 0,
+            amoled ? s(2) : 0, amoled ? s(2) : 0);
+        art.setVisibility(View.VISIBLE);
+        titleRow.setVisibility(View.VISIBLE);
+        seek.setVisibility(View.VISIBLE);
+        times.setVisibility(View.VISIBLE);
+        controls.setVisibility(View.VISIBLE);
+        spring.setVisibility(View.VISIBLE);
+        spring.setBackground(null);
+        if (expTitle != null) {
+            expTitle.setGravity(vinil ? Gravity.CENTER
+                : Gravity.LEFT);
+            expTitle.setMaxLines(2);
+        }
+        if (expArtist != null) expArtist.setGravity(
+            vinil ? Gravity.CENTER : Gravity.LEFT);
+        ((LinearLayout) controls).setGravity(Gravity.CENTER);
+        if (seek instanceof OrbSeekBar)
+            ((OrbSeekBar) seek).setProgressMode(
+                sp.progressMode);
+        // Params limpos de cada bloco (sem herdar margem/
+        // peso do modo anterior).
+        titleRow.setLayoutParams(lpM(-1, -2, 0,
+            classico ? 18 : 0, 0, 0));
+        // Vinil: titulo/artista centrados de verdade --
+        // respiro a esquerda igual ao coracao+menu da
+        // direita compensa o deslocamento (print 25/12).
+        // Demais: coracao alinhado a primeira linha.
+        titleRow.setPadding(vinil ? s(142) : 0, 0, 0, 0);
+        ((LinearLayout) titleRow).setGravity(
+            classico || vinil ? Gravity.CENTER_VERTICAL
+                : Gravity.TOP);
+        boolean lyricOn = expLyricNow != null
+            && PersonalizationCore.lyricRowVisible(
+                karaokeOn(),
+                String.valueOf(expLyricNow.getText()));
+        lyricRow.setVisibility(lyricOn
+            ? View.VISIBLE : View.GONE);
+        lyricRow.setLayoutParams(lpM(-1,
+            s(editorial ? 110 : 54), 0, 12, 0, 0));
+        seek.setLayoutParams(lpM(-1,
+            s(sp.waveProgress ? 44 : amoled ? 24 : 30),
+            0, sp.flowArt ? 14 : 8, 0, 0));
+        times.setLayoutParams(lpM(-1, s(46), 0, 0, 0, 0));
+        controls.setLayoutParams(lpM(-1, s(148), 0, 18,
+            0, 0));
+        // ---- extras estruturais (chips/fila) ----
+        LinearLayout chips = row();
+        chips.setGravity(Gravity.LEFT);
+        String album = x == null ? "" : nz(x.album);
+        TextView chipA = tv(album.isEmpty() ? "Single"
+            : album, 12.5f, orbFg, true);
+        chipA.setMaxLines(1);
+        chipA.setEllipsize(
+            android.text.TextUtils.TruncateAt.END);
+        chipA.setBackground(roundStroke(0x331B1926, 999,
+            orbWithAlpha(orbFg, 90), 1.2f));
+        pad(chipA, 22, 8, 22, 8);
+        chips.addView(chipA, lpM(-2, -2, 0, 0, 12, 0));
+        TextView chipB = tv(songArtist(x), 12.5f, orbFg,
+            true);
+        chipB.setMaxLines(1);
+        chipB.setEllipsize(
+            android.text.TextUtils.TruncateAt.END);
+        chipB.setBackground(roundStroke(0x331B1926, 999,
+            orbWithAlpha(orbFg, 90), 1.2f));
+        pad(chipB, 22, 8, 22, 8);
+        chips.addView(chipB, lpM(-2, -2, 0, 0, 0, 0));
+        // Fila NUNCA embutida no player (pedido 24/12):
+        // ela vive so no botao Fila do dock, que abre o
+        // painel/sheet sob demanda em todos os presets.
+        // ---- tamanho da arte no esqueleto ----
+        float contentW = landscape ? designW - 108
+            : 840 - 2 * sp.sidePad;
+        int artW, artH;
+        if (classico) {
+            artW = -1;
+            artH = landscape ? s(18)
+                : s(Math.max(320f, designH * 0.54f - 20));
+        } else if (deck) {
+            artW = artH = s(landscape ? 300 : 368);
+        } else if (landscape) {
+            artW = artH = s(split ? 430 : 230);
+        } else if (editorial) {
+            artW = artH = s(Math.min(contentW,
+                designH * 0.44f));
+        } else if (vinil) {
+            artW = artH = s(Math.min(contentW,
+                designH * 0.46f));
+        } else if (amoled) {
+            artW = artH = s(Math.min(contentW,
+                designH * 0.42f));
+        } else { // split retrato, sem fila embutida
+            artW = artH = s(Math.min(contentW,
+                designH * 0.40f));
+        }
+        LinearLayout.LayoutParams artLp =
+            new LinearLayout.LayoutParams(artW, artH);
+        artLp.gravity = Gravity.CENTER_HORIZONTAL;
+        artLp.bottomMargin = s(sp.flowArt && !deck ? 24 : 0);
+        art.setLayoutParams(artLp);
+        View flexTop = new View(this);
+        View flexMid = new View(this);
+        page.removeAllViews();
+        if (split && landscape) {
+            LinearLayout cols = row();
+            cols.setGravity(Gravity.CENTER_VERTICAL);
+            LinearLayout left = col();
+            left.setGravity(Gravity.CENTER);
+            LinearLayout right = col();
+            left.addView(art);
+            right.addView(titleRow);
+            right.addView(lyricRow);
+            right.addView(seek);
+            right.addView(times);
+            right.addView(controls);
+            cols.addView(left,
+                new LinearLayout.LayoutParams(0, -1, 1f));
+            LinearLayout.LayoutParams rightLp =
+                new LinearLayout.LayoutParams(0, -1, 1f);
+            rightLp.leftMargin = s(44);
+            cols.addView(right, rightLp);
+            page.addView(cols,
+                new LinearLayout.LayoutParams(-1, 0, 1f));
+            page.addView(spring, lp(-1, s(10)));
+        } else if (deck) {
+            if (wts[0] > 0) page.addView(flexTop,
+                new LinearLayout.LayoutParams(-1, 0, wts[0]));
+            LinearLayout header = row();
+            header.setGravity(Gravity.CENTER_VERTICAL);
+            artLp.gravity = Gravity.LEFT;
+            artLp.bottomMargin = 0;
+            header.addView(art);
+            LinearLayout metaCol = col();
+            metaCol.addView(titleRow);
+            metaCol.addView(chips, lpM(-1, -2, 0, 14, 0, 0));
+            LinearLayout.LayoutParams metaLp =
+                new LinearLayout.LayoutParams(0, -2, 1f);
+            metaLp.leftMargin = s(26);
+            header.addView(metaCol, metaLp);
+            page.addView(header, lpM(-1, -2, 0, 0, 0, 0));
+            if (wts[1] > 0) page.addView(flexMid,
+                new LinearLayout.LayoutParams(-1, 0, wts[1]));
+            page.addView(lyricRow);
+            page.addView(seek);
+            page.addView(times);
+            page.addView(controls);
+            page.addView(spring,
+                new LinearLayout.LayoutParams(-1, 0,
+                    Math.max(0.01f, wts[3])));
+        } else {
+            if (wts[0] > 0) page.addView(flexTop,
+                new LinearLayout.LayoutParams(-1, 0, wts[0]));
+            page.addView(art);
+            page.addView(titleRow);
+            if (vinil) {
+                page.addView(controls);
+                page.addView(lyricRow);
+                page.addView(seek);
+                page.addView(times);
+            } else {
+                page.addView(lyricRow);
+                page.addView(seek);
+                page.addView(times);
+                page.addView(controls);
+            }
+            if (wts[1] > 0) page.addView(flexMid,
+                new LinearLayout.LayoutParams(-1, 0, wts[1]));
+            page.addView(spring,
+                new LinearLayout.LayoutParams(-1, 0,
+                    Math.max(0.01f, wts[3])));
+        }
+        if (orbSegmentBar != null) {
+            // Dock flutuante so no legado; demais, linha
+            // discreta ancorada na base, sem pilula.
+            orbSegmentBar.setVisibility(View.VISIBLE);
+            orbSegmentBar.setBackground(sp.floatingDock
+                ? orbGlassBg(orbSegmentColor, 32)
+                : amoled ? roundStroke(0xFF000000, 0,
+                    0xFF333333, 1f) : null);
+            LinearLayout.LayoutParams dockLp =
+                sp.floatingDock
+                    ? lpM(-1, s(110), s(28), s(16),
+                        s(28), 0)
+                    : lpM(-1, s(84), 0, s(12), 0, 0);
+            page.addView(orbSegmentBar, dockLp);
+        }
+        if (orbConnectLabel != null
+                && orbConnectLabel.getParent() == null) {
+            int at = page.indexOfChild(titleRow);
+            if (at >= 0) page.addView(orbConnectLabel,
+                at + 1);
+            else page.addView(orbConnectLabel,
+                Math.min(1, page.getChildCount()));
+        }
+    }
+
     FrameLayout orbIconButton(String kind, int iconSize, String desc,
                               Runnable action) {
         FrameLayout b = new FrameLayout(this);
@@ -20795,6 +22045,11 @@ public class MainActivity extends Activity {
         // Fundo numa camada so (OrbBackdrop): base em gradiente,
         // blur com veu e capa quadrada derretendo, sem emenda.
         orbBackdrop = new OrbBackdrop(this);
+        PersonalizationCore.PresetSpec presetSpec =
+            PersonalizationCore.specOf(playerPreset());
+        orbBackdrop.setPresetArt(presetSpec.bleedArt,
+            presetSpec.discArt, presetSpec.pureBlack,
+            presetSpec.backdropArt);
         orbBackdrop.setScene(orbLastArt,
                 orbLastArt == null ? null : orbBlurBitmap(orbLastArt),
                 orbBaseColor, false);
@@ -20817,7 +22072,7 @@ public class MainActivity extends Activity {
             coverPh.setVisibility(clipFrameSeen ? View.GONE : View.VISIBLE);
             clipHost.addView(coverPh, new FrameLayout.LayoutParams(-1, -1));
             clipCover = coverPh;
-            loadImg(coverPh, x.image, s(768));
+            loadImg(coverPh, x.image, s(1024));
             View veil = new View(this);
             veil.setBackground(new GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
@@ -20865,20 +22120,92 @@ public class MainActivity extends Activity {
         int designHeight = Math.round(840f * ratio);
         int spacerH = clipFs
             ? Math.max(18, Math.round(dm.heightPixels * 0.30f / S))
-            : landscape ? 18
             : clipActive ? 560
-            : Math.max(600, Math.min(920,
-                    Math.round(designHeight * 0.485f) - 20));
+            : presetSpec.flowArt
+                ? (landscape
+                    ? (PersonalizationCore.COMPACTO.equals(
+                        presetSpec.preset) ? 150 : 230)
+                    : PersonalizationCore.COMPACTO.equals(
+                        presetSpec.preset) ? 368
+                    : PersonalizationCore.EDITORIAL.equals(
+                        presetSpec.preset) ? 500
+                    : PersonalizationCore.VINIL.equals(
+                        presetSpec.preset) ? 500
+                    : PersonalizationCore.AMOLED.equals(
+                        presetSpec.preset) ? 470 : 520)
+            : landscape ? 18
+            : Math.max(480, Math.min(980,
+                    Math.round(designHeight
+                        * presetSpec.artFraction) - 20));
 
         LinearLayout page = col();
         page.setClipChildren(false); page.setClipToPadding(false);
         if (clipFs) pad(page, 54, 20, 54, 24);
-        else if (landscape) page.setPadding(Math.round(dm.widthPixels * 0.50f),
+        else if (landscape
+                && PersonalizationCore.SPLIT.equals(
+                    presetSpec.preset))
+            pad(page, 54, 24, 54, 28);
+        else if (landscape) page.setPadding(
+            presetSpec.flowArt ? s(54)
+                : Math.round(dm.widthPixels * 0.50f),
             s(24), s(54), s(28));
-        else pad(page, 76, 20, 76, 42);
+        else pad(page, presetSpec.sidePad, 20,
+            presetSpec.sidePad, 42);
         orbFsPage = page;
 
-        View artTouch = new View(this);
+        FrameLayout artTouch = new FrameLayout(this);
+        orbFlowArt = null;
+        if (presetSpec.flowArt && !clipActive) {
+            // Arte real no fluxo: ImageView com margem e
+            // tamanho proprios, fundo so gradiente/preto.
+            ImageView flow = new ImageView(this);
+            // Crop quadrado que preenche o card: a fonte
+            // muitas vezes e thumb 16:9 e o fit-center
+            // deixava letterbox preto gigante (prints
+            // Deck/Editorial). Sem fundo atras da capa.
+            flow.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            flow.setBackground(null);
+            float flowRadius =
+                PersonalizationCore.VINIL.equals(
+                    presetSpec.preset) ? 999
+                : PersonalizationCore.AMOLED.equals(
+                    presetSpec.preset) ? 0
+                : PersonalizationCore.EDITORIAL.equals(
+                    presetSpec.preset) ? 18 : 28;
+            clipRound(flow, flowRadius);
+            artTouch.addView(flow,
+                new FrameLayout.LayoutParams(-1, -1));
+            if (PersonalizationCore.VINIL.equals(
+                    presetSpec.preset)) {
+                // Sulcos do disco sobre a propria arte.
+                for (float inset : new float[]{0.08f,
+                        0.18f, 0.28f}) {
+                    View ring = new View(this);
+                    ring.setBackground(roundStroke(
+                        0x00000000, 999, 0x66000000, 2f));
+                    FrameLayout.LayoutParams ringLp =
+                        new FrameLayout.LayoutParams(-1, -1);
+                    int m = Math.round(s(Math.min(688f,
+                            designHeight * 0.46f)) * inset);
+                    ringLp.setMargins(m, m, m, m);
+                    artTouch.addView(ring, ringLp);
+                }
+                View hubDot = new View(this);
+                hubDot.setBackground(round(0xFF111018, 999));
+                FrameLayout.LayoutParams dotLp =
+                    new FrameLayout.LayoutParams(
+                        s(72), s(72), Gravity.CENTER);
+                artTouch.addView(hubDot, dotLp);
+            }
+            if (PersonalizationCore.AMOLED.equals(
+                    presetSpec.preset)) {
+                artTouch.setBackground(roundStroke(
+                    0xFF000000, 0, 0xFF333333, 1f));
+                artTouch.setPadding(s(2), s(2), s(2), s(2));
+            }
+            orbFlowArt = flow;
+            loadImg(flow, x.image, s(1024));
+        }
         artTouch.setContentDescription("Capa de " + songTitle(x)
             + ". Deslize para baixo para fechar, para os lados para trocar de música.");
         final float[] down = new float[2];
@@ -20956,8 +22283,9 @@ public class MainActivity extends Activity {
         LinearLayout titleRow = row();
         titleRow.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout meta = col();
-        expTitle = tv(songTitle(x), landscape ? 22 : 23, orbFg, true);
-        expTitle.setMaxLines(1);
+        expTitle = tv(songTitle(x),
+            landscape ? 22 : presetSpec.titleSize, orbFg, true);
+        expTitle.setMaxLines(2);
         expTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
         meta.addView(expTitle);
         expArtist = tv(songArtist(x), 15.5f, orbMuted, false);
@@ -21017,10 +22345,12 @@ public class MainActivity extends Activity {
         lyricRow.addView(orbChevronIcon, lp(s(36), s(36)));
         orbPressable(lyricRow, new Runnable() {
             public void run() { showOrbSheet("lyrics"); }});
-        lyricRow.setVisibility(karaokeOn() ? View.VISIBLE : View.INVISIBLE);
+        orbLyricRow = lyricRow;
+        lyricRow.setVisibility(View.GONE);
         page.addView(lyricRow, lpM(-1, s(60), 0, s(landscape ? 24 : 66), 0, 0));
 
         OrbSeekBar seek = new OrbSeekBar(this);
+        seek.setProgressMode(presetSpec.progressMode);
         seek.setColors(orbFg, orbWithAlpha(orbFg, 72));
         seek.setPadding(s(5), 0, s(5), 0);
         seek.setContentDescription("Progresso da música");
@@ -21070,7 +22400,8 @@ public class MainActivity extends Activity {
         orbPrevIcon = (PlayerIcon) prevBtn.getTag();
         controls.addView(prevBtn, lp(s(104), s(148)));
         orbPlayButton = new FrameLayout(this);
-        orbPlayButton.setBackground(orbGlassBg(orbSurface, 42));
+        orbPlayButton.setBackground(orbGlassBg(orbSurface,
+            presetSpec.playRadius));
         orbPlayButton.setContentDescription(
             uiPlaying() ? "Pausar" : "Tocar");
         orbPlayIcon = new PlayerIcon(this,
@@ -21083,7 +22414,8 @@ public class MainActivity extends Activity {
                 updateOrbControls();
             }});
         controls.addView(orbPlayButton,
-            lpM(s(148), s(148), s(44), 0, s(44), 0));
+            lpM(s(presetSpec.playSize), s(presetSpec.playSize),
+                s(44), 0, s(44), 0));
         FrameLayout nextBtn = orbIconButton("next", 62, "Próxima música",
             new Runnable() { public void run() { nextSong(false); } });
         orbNextIcon = (PlayerIcon) nextBtn.getTag();
@@ -21096,7 +22428,8 @@ public class MainActivity extends Activity {
 
         orbSegmentBar = row();
         ((LinearLayout) orbSegmentBar).setGravity(Gravity.CENTER_VERTICAL);
-        orbSegmentBar.setBackground(orbGlassBg(orbSegmentColor, 32));
+        orbSegmentBar.setBackground(presetSpec.floatingDock
+            ? orbGlassBg(orbSegmentColor, 32) : null);
         pad(orbSegmentBar, 7, 7, 7, 7);
         String[] segKinds = {"shuffle", "repeat", "infinity", "queue",
             "devices"};
@@ -21113,7 +22446,7 @@ public class MainActivity extends Activity {
             TextView dot = tv("{dot}", 9, orbFg, true);
             dot.setGravity(Gravity.CENTER);
             dot.setVisibility(View.INVISIBLE);
-            center.addView(dot, lp(s(24), s(16)));
+            center.addView(dot, lp(s(14), s(10)));
             seg.addView(center, new FrameLayout.LayoutParams(-2, -2,
                 Gravity.CENTER));
             if (i == 0) orbShuffleIcon = icon;
@@ -21172,6 +22505,9 @@ public class MainActivity extends Activity {
                 new LinearLayout.LayoutParams(0, -1, 1f));
         }
         page.addView(orbSegmentBar, lpM(-1, s(106), s(64), s(28), s(64), 0));
+        applyPresetArchitecture(page, artTouch, titleRow,
+            lyricRow, seek, times, controls, spring,
+            presetSpec, x, landscape);
         fr.addView(page, new FrameLayout.LayoutParams(-1, -1));
         if (clipActive) {
             // Controles de video sobre o 16:9, por cima da area
@@ -21257,7 +22593,7 @@ public class MainActivity extends Activity {
         orbBaseColor = base;
         boolean light = orbLuminance(base) > 0.58f;
         orbFg = light ? BG2 : Color.WHITE;
-        orbMuted = orbWithAlpha(orbFg, light ? 150 : 178);
+        orbMuted = orbWithAlpha(orbFg, light ? 196 : 208);
         orbSurface = orbMix(base, orbFg, light ? 0.10f : 0.17f);
         orbSegmentColor = orbMix(base, orbFg, light ? 0.055f : 0.10f);
     }
@@ -21292,17 +22628,25 @@ public class MainActivity extends Activity {
         if (expDur != null) expDur.setTextColor(orbMuted);
         if (orbQuality != null) orbQuality.setTextColor(orbMuted);
         PlayerIcon[] icons = {orbHeartIcon, orbDotsIcon, orbPrevIcon,
-            orbPlayIcon};
+            orbPlayIcon, orbNextIcon};
         for (PlayerIcon icon : icons)
             if (icon != null) icon.setColor(orbFg);
-        PlayerIcon[] mutedIcons = {orbLyricIcon, orbChevronIcon, orbWaveIcon,
-            orbNextIcon};
+        PlayerIcon[] mutedIcons = {orbLyricIcon, orbChevronIcon, orbWaveIcon};
         for (PlayerIcon icon : mutedIcons)
             if (icon != null) icon.setColor(orbMuted);
         if (orbPlayButton != null)
-            orbPlayButton.setBackground(orbGlassBg(orbSurface, 42));
-        if (orbSegmentBar != null)
-            orbSegmentBar.setBackground(orbGlassBg(orbSegmentColor, 32));
+            orbPlayButton.setBackground(orbGlassBg(orbSurface,
+                PersonalizationCore.specOf(playerPreset())
+                    .playRadius));
+        if (orbSegmentBar != null) {
+            PersonalizationCore.PresetSpec paintSpec =
+                PersonalizationCore.specOf(playerPreset());
+            orbSegmentBar.setBackground(paintSpec.floatingDock
+                ? orbGlassBg(orbSegmentColor, 32)
+                : paintSpec.pureBlack
+                    ? roundStroke(0xFF000000, 0,
+                        0xFF333333, 1f) : null);
+        }
         if (expSeek instanceof OrbSeekBar)
             ((OrbSeekBar) expSeek).setColors(orbFg, orbWithAlpha(orbFg, 64));
         updateOrbControls();
@@ -21429,6 +22773,12 @@ public class MainActivity extends Activity {
             }
             bd.setFadeMs(cp.crossfadeMs);
             if (cp.level == CoverAnimCore.LEVEL_OFF) {
+                if (orbFlowArt != null) {
+                    orbFlowArt.animate().cancel();
+                    orbFlowArt.setScaleX(1f);
+                    orbFlowArt.setScaleY(1f);
+                    orbFlowArt.setRotation(0f);
+                }
                 bd.setArtZoom(1f);
                 bd.setArtPanX(0f);
                 bd.setArtPanY(0f);
@@ -21459,6 +22809,18 @@ public class MainActivity extends Activity {
                 bd.setArtShine(-1f);
                 orbArtAnim = new android.animation.AnimatorSet();
                 orbArtAnim.playTogether(spring, panX, panY);
+                if (orbFlowArt != null) {
+                    // Mesma escala na capa do fluxo, sem
+                    // sair do bloco dela.
+                    orbFlowArt.animate()
+                        .scaleX(cp.scale).scaleY(cp.scale)
+                        .setDuration(cp.springMs)
+                        .setInterpolator(
+                            new android.view.animation
+                                .OvershootInterpolator(
+                                    cp.overshoot))
+                        .start();
+                }
                 orbArtAnim.addListener(
                     new android.animation.AnimatorListenerAdapter() {
                     public void onAnimationEnd(
@@ -21493,6 +22855,23 @@ public class MainActivity extends Activity {
             "artTilt", -cp.tiltY, cp.tiltY));
         if (cp.shine) parts.add(loopFloat(bd,
             "artShine", -1f, 1f));
+        // Vinil: disco gira devagar tocando em nivel cheio;
+        // pausa/economia/segundo plano param (level/motion).
+        boolean vinil = PersonalizationCore.VINIL.equals(
+            playerPreset());
+        if (vinil && orbFlowArt != null) {
+            android.animation.ObjectAnimator spin =
+                android.animation.ObjectAnimator.ofFloat(
+                    orbFlowArt, "rotation", 0f, 360f);
+            spin.setDuration(24000);
+            spin.setRepeatCount(
+                android.animation.ValueAnimator.INFINITE);
+            spin.setRepeatMode(
+                android.animation.ValueAnimator.RESTART);
+            spin.setInterpolator(
+                new android.view.animation.LinearInterpolator());
+            parts.add(spin);
+        }
         orbArtAnim = new android.animation.AnimatorSet();
         orbArtAnim.playTogether(parts);
         orbArtAnim.setDuration(cp.motionMs);
@@ -21601,6 +22980,10 @@ public class MainActivity extends Activity {
         final int base = orbPaletteBase(bmp, x);
         orbLastBase = base;
         orbLastArt = bmp;
+        if (orbFlowArt != null && bmp != null) {
+            orbFlowArt.setImageBitmap(bmp);
+            orbFlowArt.setBackground(null);
+        }
         if (screen.equals("music")) applyMusicHomePalette();
         if (orbBackdrop != null) {
             CoverAnimCore.Params cp = coverAnimParams(uiPlaying());
@@ -21624,7 +23007,7 @@ public class MainActivity extends Activity {
             applyOrbArtwork(x, null, gen);
             return;
         }
-        final String key = nz(x.id) + "@hq1400";
+        final String key = nz(x.id) + "@hq1600v2";
         Bitmap cached = imgCache.get(key);
         if (cached != null) {
             applyOrbArtwork(x, cached, gen);
@@ -21635,8 +23018,8 @@ public class MainActivity extends Activity {
             for (int ci = 0; ci < cands.size() && bmp == null; ci++) {
                 String cu = cands.get(ci);
                 byte[] data = diskCacheRead("img", cu, 30L * 24 * 3600 * 1000);
-                if (data != null) bmp = decodeImgBytesHq(data, 1400);
-                if (bmp != null && ci < cands.size() - 1 && bmp.getWidth() < 300) {
+                if (data != null) bmp = decodeImgBytesHq(data, 1600);
+                if (bmp != null && ci < cands.size() - 1 && bmp.getWidth() < 544) {
                     bmp.recycle(); bmp = null; continue;
                 }
                 if (bmp == null) {
@@ -21649,9 +23032,9 @@ public class MainActivity extends Activity {
                         if (c.getResponseCode() >= 400) continue;
                         data = readAll(c.getInputStream());
                         if (data.length > 12 * 1024 * 1024) continue;
-                        bmp = decodeImgBytesHq(data, 1400);
+                        bmp = decodeImgBytesHq(data, 1600);
                         if (bmp != null && ci < cands.size() - 1
-                                && bmp.getWidth() < 300) {
+                                && bmp.getWidth() < 544) {
                             bmp.recycle(); bmp = null; continue;
                         }
                         if (bmp != null) diskCacheWrite("img", cu, data);
@@ -22726,7 +24109,7 @@ public class MainActivity extends Activity {
         coverBox.addView(cover,
             new FrameLayout.LayoutParams(-1, -1));
         if (image != null && !image.isEmpty())
-            loadImg(cover, img500(image), s(size));
+            loadImg(cover, image, s(Math.max(size, 768)));
         return cover;
     }
     View tvCoverCard(final Song song, int size, boolean center,
@@ -22929,7 +24312,8 @@ public class MainActivity extends Activity {
         seek.setFocusable(true);
         seek.setClickable(true);
         seek.setColors(0xFFFFFFFF, 0x40FFFFFF);
-        seek.setAppleStyle(true);
+        seek.setProgressMode(PersonalizationCore
+            .specOf(playerPreset()).progressMode);
         seek.setPlaying(false);
         seek.setPadding(s(6), 0, s(6), 0);
         seek.setBackground(round(0x00000000, 20));
@@ -23035,7 +24419,7 @@ public class MainActivity extends Activity {
         final boolean clipArt = clipActive
             && clipVideoId != null && clipVideoId.length() == 11;
         Bitmap cached = clipArt ? null
-            : imgCache.get(nz(x.id) + "@hq1400");
+            : imgCache.get(nz(x.id) + "@hq1600v2");
         if (cached == null && !clipArt) {
             for (String u : coverCandidates(x.image)) {
                 cached = imgCache.get(u + "@512");
@@ -23313,12 +24697,9 @@ public class MainActivity extends Activity {
         tvCircleIconSize(menu, 44);
         actions.addView(menu, lpM(s(68), s(68), 22, 0, 0, 0));
         body.addView(actions, lpM(-1, s(68), 0, 0, 0, 0));
-        expNext = tv("", 13, 0xFF9A9A9A, false);
-        expNext.setGravity(Gravity.CENTER);
-        expNext.setLines(1);
-        expNext.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        if (clipActive) expNext.setVisibility(View.GONE);
-        body.addView(expNext, lpM(s(1100), -2, 0, 10, 0, 0));
+        // Sem linha "A seguir" embutida: fila so no
+        // painel sob demanda (botao/painel da TV).
+        expNext = null;
         return body;
     }
     View tvLyricsBody(final Song x) {
@@ -23622,6 +25003,10 @@ public class MainActivity extends Activity {
         if (idx >= 0 && idx < lyricLines.size()) {
             String line = lyricLines.get(idx);
             if ("{note}".equals(line)) line = "";
+            if (orbLyricRow != null) orbLyricRow.setVisibility(
+                PersonalizationCore.lyricRowVisible(
+                    true, line)
+                    ? View.VISIBLE : View.GONE);
             long start = lyricTimes.get(idx)[0];
             long end = idx + 1 < lyricTimes.size()
                 ? lyricTimes.get(idx + 1)[0] : start + 4000;
@@ -24204,12 +25589,18 @@ public class MainActivity extends Activity {
         FrameLayout fr = new FrameLayout(this);
         expandedRoot = fr;
         fr.setClipChildren(true); fr.setClipToPadding(true);
-        fr.setBackgroundColor(SKIN == 1 ? 0xFF000000 : tvCurrentBase);
+        PersonalizationCore.PresetSpec tvPreset =
+            PersonalizationCore.specOf(playerPreset());
+        fr.setBackgroundColor(SKIN == 1 || tvPreset.pureBlack
+            ? 0xFF000000 : tvCurrentBase);
         // Fundo ambiente igual Apple Music TV: blur da capa +
         // cor dela mandando na tela, cruzando suave entre
         // faixas. Antes um veu azul-marinho fixo por cima
         // apagava a cor de qualquer capa.
         tvBackdrop = new OrbBackdrop(this);
+        tvBackdrop.setPresetArt(tvPreset.bleedArt,
+            tvPreset.discArt, tvPreset.pureBlack,
+            tvPreset.backdropArt);
         tvBackdrop.setAmbientOnly(true);
         tvBackdrop.setAmbientVeil(tvLyricsMode ? 1.15f : 1f);
         fr.addView(tvBackdrop, new FrameLayout.LayoutParams(-1, -1));
@@ -24221,7 +25612,7 @@ public class MainActivity extends Activity {
         // Sem clip: item focado cresce e a sombra aparece
         // inteira, sem corte nas bordas do botao/capa.
         page.setClipChildren(false); page.setClipToPadding(false);
-        pad(page, 72, 28, 72, 26);
+        pad(page, tvPreset.sidePad, 28, tvPreset.sidePad, 26);
         page.addView(tvTopBar(x), lpM(-1, s(92), 0, 0, 0, 0));
         View body = tvLyricsMode ? tvLyricsBody(x) : tvCarouselBody(x);
         page.addView(body, lpM(-1, 0, 0, 8, 0, 0));
@@ -24893,6 +26284,8 @@ public class MainActivity extends Activity {
                 }
             }
             if (!lyricTimes.isEmpty()) {
+                if (orbPlayerOpen && orbLyricRow != null)
+                    orbLyricRow.setVisibility(View.GONE);
                 lyricIdx = -2;
                 tvLyricShownIdx = Integer.MIN_VALUE;
                 refreshExpanded();
@@ -24907,6 +26300,8 @@ public class MainActivity extends Activity {
         }
         tvLyricShownIdx = Integer.MIN_VALUE;
         tvPlainShown = -1;
+        if (orbPlayerOpen && orbLyricRow != null)
+            orbLyricRow.setVisibility(View.GONE);
         if (!plainLines.isEmpty() && expLyricNow != null) {
             expLyricNow.setText(plainLines.get(0));
             if (expLyricNext != null)
@@ -24920,6 +26315,8 @@ public class MainActivity extends Activity {
         refreshExpanded();
     }
     void fetchLyrics(final Song x) {
+        if (orbPlayerOpen && orbLyricRow != null)
+            orbLyricRow.setVisibility(View.GONE);
         lyricTimes = new ArrayList<>(); lyricLines = new ArrayList<>();
         plainLines = new ArrayList<>(); lyricIdx = -1;
         tvLyricShownIdx = Integer.MIN_VALUE; tvPlainShown = -1;
@@ -26686,7 +28083,7 @@ public class MainActivity extends Activity {
                         it.title = clean(o.optString("author"));
                         JSONArray th = o.optJSONArray("authorThumbnails");
                         if (th != null && th.length() > 0)
-                            it.image = th.optJSONObject(th.length() - 1).optString("url");
+                            it.image = largestThumbUrl(th);
                         it.sub = "Artista";
                         artists.add(it);
                     }
@@ -28460,7 +29857,7 @@ public class MainActivity extends Activity {
     }
     void showAlbum(final Item it) {
         final LinearLayout page = col();
-        page.setPadding(0, 0, 0, s(170));
+        page.setPadding(0, 0, 0, s(28));
         final LinearLayout headSlot = col();
         headSlot.addView(detailHeader(it.image, "Álbum", it.title, it.sub, null));
         page.addView(headSlot);
@@ -28496,7 +29893,7 @@ public class MainActivity extends Activity {
     }
     void showPlaylist(final Item it) {
         final LinearLayout page = col();
-        page.setPadding(0, 0, 0, s(60));
+        page.setPadding(0, 0, 0, s(36));
         final LinearLayout headSlot = col();
         headSlot.addView(detailHeader(it.image, "Playlist", it.title, it.sub, null));
         page.addView(headSlot);
@@ -28611,8 +30008,7 @@ public class MainActivity extends Activity {
             JSONArray thumbs = inner == null ? null
                 : inner.optJSONArray("thumbnails");
             if (thumbs != null && thumbs.length() > 0)
-                return thumbs.optJSONObject(thumbs.length() - 1)
-                    .optString("url");
+                return largestThumbUrl(thumbs);
         } catch (Exception ignored) {}
         return "";
     }
@@ -29084,7 +30480,7 @@ public class MainActivity extends Activity {
     }
     void showArtist(final Item it) {
         final LinearLayout page = col();
-        page.setPadding(0, 0, 0, s(60));
+        page.setPadding(0, 0, 0, s(36));
         final LinearLayout heroSlot = col();
         heroSlot.addView(artistHero(it, null));
         page.addView(heroSlot);
@@ -32353,6 +33749,8 @@ public class MainActivity extends Activity {
                 + "https://iptv-org.github.io/iptv/categories/documentary.m3u", "0"},
             {"tv_src_fast", "FAST · LG Channels (mundial)",
                 "https://apsattv.com/lg.m3u", "0"},
+            {"tv_src_zintv", "ZinTV BR · addon Stremio",
+                "addon:https://streambr.onrender.com", "1"},
             {"tv_src_usa", "USA TV · addon Stremio",
                 "addon:https://raw.githubusercontent.com/yowmamasita/usa-tv-next/main", "0"},
         };
@@ -32431,42 +33829,239 @@ public class MainActivity extends Activity {
         }
     }
 
+    // Catalogos tv/channel de qualquer addon: filme/serie com
+    // TV (FrostStream e afins) entra junto. Extras do protocolo
+    // Stremio: skip (paginacao), genre obrigatorio, search e
+    // date/epgProvider (metasDetailed com videos = grade).
+    static class AddonExtra {
+        boolean required;
+        List<String> options = new ArrayList<>();
+    }
+    java.util.Map<String, AddonExtra> addonExtraDefs(JSONObject cat) {
+        java.util.Map<String, AddonExtra> out =
+            new java.util.LinkedHashMap<>();
+        JSONArray extras = cat == null ? null : cat.optJSONArray("extra");
+        if (extras == null) return out;
+        for (int i = 0; i < extras.length(); i++) {
+            Object raw = extras.opt(i);
+            String name = raw instanceof JSONObject
+                ? ((JSONObject) raw).optString("name")
+                : String.valueOf(raw);
+            if (name.isEmpty() || "null".equals(name)) continue;
+            AddonExtra def = new AddonExtra();
+            if (raw instanceof JSONObject) {
+                JSONObject o = (JSONObject) raw;
+                def.required = o.optBoolean("isRequired", false);
+                JSONArray opts = o.optJSONArray("options");
+                List<String> vals = new ArrayList<>();
+                if (opts != null) for (int j = 0; j < opts.length(); j++)
+                    vals.add(opts.optString(j));
+                def.options = AddonTvCore.genreOptions(vals, 32);
+            }
+            out.put(name, def);
+        }
+        return out;
+    }
+    String addonTvProgramsJson(String key, String channelName,
+            JSONObject meta) {
+        JSONArray raw = null;
+        String[] fields = {"videos", "programs", "programmes",
+            "epg", "timeline", "timelines", "guide"};
+        for (String f : fields) {
+            raw = meta.optJSONArray(f);
+            if (raw != null && raw.length() > 0) break;
+        }
+        if (raw == null || raw.length() == 0) return "";
+        List<Bloco4Core.Prog> progs = new ArrayList<>();
+        JSONArray clean = new JSONArray();
+        for (int i = 0; i < raw.length() && progs.size() < 120; i++) {
+            JSONObject v = raw.optJSONObject(i);
+            if (v == null) continue;
+            String title = v.optString("title");
+            if (title.isEmpty()) title = v.optString("name");
+            long start = 0, stop = 0;
+            String[] starts = {"startTime", "start", "begin", "from"};
+            String[] stops = {"endTime", "stopTime", "end", "stop", "to"};
+            for (String f : starts) if (start == 0)
+                start = AddonTvCore.parseTime(v.opt(f));
+            for (String f : stops) if (stop == 0)
+                stop = AddonTvCore.parseTime(v.opt(f));
+            if (title.isEmpty() || start <= 0) continue;
+            Bloco4Core.Prog prog = new Bloco4Core.Prog(
+                key, channelName, title, start, stop);
+            prog.desc = v.optString("description");
+            if (prog.desc.isEmpty()) prog.desc = v.optString("desc");
+            JSONArray genres = v.optJSONArray("genres");
+            prog.category = genres != null && genres.length() > 0
+                ? genres.optString(0) : v.optString("category");
+            prog.ageRating = v.optString("ageRating");
+            if (prog.ageRating.isEmpty())
+                prog.ageRating = v.optString("rating");
+            progs.add(prog);
+            try {
+                JSONObject o = new JSONObject();
+                o.put("title", title); o.put("start", start);
+                o.put("stop", stop); o.put("desc", prog.desc);
+                o.put("category", prog.category);
+                o.put("ageRating", prog.ageRating);
+                clean.put(o);
+            } catch (Exception ignored) {}
+        }
+        if (progs.isEmpty()) return "";
+        if (hub != null) hub.epgPluto.put(key,
+            Bloco4Core.normalizeTimeline(progs,
+                System.currentTimeMillis()));
+        return clean.toString();
+    }
+    void addonTvRestoreEpg(Item it) {
+        if (hub == null || it == null || nz(it.epgJson).isEmpty())
+            return;
+        try {
+            JSONArray raw = new JSONArray(it.epgJson);
+            List<Bloco4Core.Prog> progs = new ArrayList<>();
+            for (int i = 0; i < raw.length(); i++) {
+                JSONObject v = raw.optJSONObject(i);
+                if (v == null) continue;
+                Bloco4Core.Prog prog = new Bloco4Core.Prog(
+                    it.url, it.title, v.optString("title"),
+                    v.optLong("start"), v.optLong("stop"));
+                prog.desc = v.optString("desc");
+                prog.category = v.optString("category");
+                prog.ageRating = v.optString("ageRating");
+                progs.add(prog);
+            }
+            if (!progs.isEmpty()) hub.epgPluto.put(it.url,
+                Bloco4Core.normalizeTimeline(progs,
+                    System.currentTimeMillis()));
+        } catch (Exception ignored) {}
+    }
+    int addonTvAddMetas(String base, String label, String type,
+            JSONObject cat, JSONArray metas, List<Item> out,
+            java.util.Set<String> seen) {
+        int added = 0;
+        if (metas == null) return 0;
+        for (int k = 0; k < metas.length(); k++) {
+            JSONObject meta = metas.optJSONObject(k);
+            if (meta == null) continue;
+            String mid = meta.optString("id");
+            if (mid.isEmpty()) continue;
+            String key = "addon-tv:" + base + ":" + type + ":" + mid;
+            if (!seen.add(key)) continue;
+            Item it = new Item();
+            it.id = mid; it.kind2 = "addon-tv";
+            it.title = meta.optString("name", "Canal");
+            it.image = meta.optString("poster");
+            if (it.image.isEmpty()) it.image = meta.optString("logo");
+            if (it.image.isEmpty())
+                it.image = meta.optString("background");
+            it.backdrop = meta.optString("background");
+            it.url = key;
+            it.sub = label;
+            it.origSyn = meta.optString("description");
+            it.ageRating = meta.optString("ageRating");
+            if (it.ageRating.isEmpty())
+                it.ageRating = meta.optString("rating");
+            JSONArray genres = meta.optJSONArray("genres");
+            it.extra = genres != null && genres.length() > 0
+                && !genres.optString(0).isEmpty()
+                ? genres.optString(0) : cat.optString("name", label);
+            it.extra2 = base + "\n" + type + "\n"
+                + cat.optString("id");
+            it.epgJson = addonTvProgramsJson(key, it.title, meta);
+            out.add(it);
+            added++;
+        }
+        return added;
+    }
+    void addonTvFetchCatalog(String base, String label, String type,
+            JSONObject cat, java.util.Map<String,String> fixed,
+            int maxItems, List<Item> out,
+            java.util.Set<String> seen) throws Exception {
+        java.util.Map<String, AddonExtra> defs = addonExtraDefs(cat);
+        boolean supportsSkip = defs.containsKey("skip");
+        int skip = 0;
+        for (int page = 0; page < 20; page++) {
+            java.util.Map<String,String> extras =
+                new java.util.LinkedHashMap<>(fixed);
+            if (skip > 0) extras.put("skip", String.valueOf(skip));
+            JSONObject r = new JSONObject(httpGet(
+                AddonTvCore.catalogUrl(base, type,
+                    cat.optString("id"), extras)));
+            JSONArray metas = r.optJSONArray("metasDetailed");
+            if (metas == null) metas = r.optJSONArray("metas");
+            int pageSize = metas == null ? 0 : metas.length();
+            int added = addonTvAddMetas(base, label, type, cat,
+                metas, out, seen);
+            int next = AddonTvCore.nextSkip(skip, pageSize, added,
+                supportsSkip, maxItems);
+            if (next < 0) break;
+            skip = next;
+        }
+    }
     void parseAddonTv(String base, String label, List<Item> out,
             java.util.Set<String> seen) throws Exception {
+        parseAddonTvQuery(base, label, null, out, seen);
+    }
+    void searchAddonTv(String base, String label, String query,
+            List<Item> out, java.util.Set<String> seen)
+            throws Exception {
+        parseAddonTvQuery(base, label, query, out, seen);
+    }
+    void parseAddonTvQuery(String base, String label, String query,
+            List<Item> out, java.util.Set<String> seen)
+            throws Exception {
         JSONObject m = new JSONObject(httpGet(base + "/manifest.json"));
         JSONArray cats = m.optJSONArray("catalogs");
         if (cats == null) return;
+        JSONObject bh = m.optJSONObject("behaviorHints");
+        boolean epgProvider = bh != null
+            && bh.optBoolean("epgProvider", false);
+        String today = new java.text.SimpleDateFormat(
+            "yyyy-MM-dd", Locale.ROOT).format(new java.util.Date());
         for (int j = 0; j < cats.length(); j++) {
             JSONObject c = cats.optJSONObject(j);
             if (c == null) continue;
             String type = c.optString("type");
-            if (!type.equals("tv") && !type.equals("channel")) continue;
+            if (!AddonTvCore.isTvType(type)) continue;
             String cid = c.optString("id");
             if (cid.isEmpty()) continue;
-            JSONObject r = new JSONObject(httpGet(base
-                + "/catalog/" + type + "/" + enc(cid) + ".json"));
-            JSONArray metas = r.optJSONArray("metas");
-            if (metas == null) continue;
-            for (int k = 0; k < metas.length(); k++) {
-                JSONObject meta = metas.optJSONObject(k);
-                if (meta == null) continue;
-                String mid = meta.optString("id");
-                if (mid.isEmpty()) continue;
-                String key = "addon-tv:" + base + ":" + type + ":" + mid;
-                if (!seen.add(key)) continue;
-                Item it = new Item();
-                it.id = mid; it.kind2 = "addon-tv";
-                it.title = meta.optString("name", "Canal");
-                it.image = meta.optString("poster");
-                if (it.image.isEmpty()) it.image = meta.optString("logo");
-                it.url = key;
-                it.sub = label;
-                JSONArray genres = meta.optJSONArray("genres");
-                it.extra = genres != null && genres.length() > 0
-                    && !genres.optString(0).isEmpty()
-                    ? genres.optString(0) : c.optString("name", label);
-                it.extra2 = base + "\n" + type;
-                out.add(it);
+            java.util.Map<String, AddonExtra> defs =
+                addonExtraDefs(c);
+            boolean searching = query != null && !query.trim().isEmpty();
+            if (searching && !defs.containsKey("search")) continue;
+            List<java.util.Map<String,String>> variants =
+                new ArrayList<>();
+            AddonExtra genre = defs.get("genre");
+            List<String> genres = genre != null && genre.required
+                && !genre.options.isEmpty()
+                ? genre.options : java.util.Collections.singletonList("");
+            for (String g : genres) {
+                java.util.Map<String,String> fixed =
+                    new java.util.LinkedHashMap<>();
+                if (!g.isEmpty()) fixed.put("genre", g);
+                if (searching) fixed.put("search", query.trim());
+                variants.add(fixed);
+            }
+            for (java.util.Map<String,String> fixed : variants) {
+                int max = searching ? 200 : 1000;
+                if (!searching && epgProvider
+                        && defs.containsKey("date")) {
+                    java.util.Map<String,String> dated =
+                        new java.util.LinkedHashMap<>(fixed);
+                    dated.put("date", today);
+                    int before = out.size();
+                    try {
+                        addonTvFetchCatalog(base, label, type, c,
+                            dated, max, out, seen);
+                    } catch (Exception ignored) {}
+                    if (out.size() > before) continue;
+                }
+                try {
+                    addonTvFetchCatalog(base, label, type, c, fixed,
+                        max, out, seen);
+                } catch (Exception ignored) {
+                    // Um catalogo morto nao derruba os outros.
+                }
             }
         }
     }
@@ -32485,15 +34080,11 @@ public class MainActivity extends Activity {
         for (String[] def : tvSourceDefs())
             if (prefs.getBoolean(def[0], def[3].equals("1")))
                 b.append(def[0]).append(';');
-        b.append("vistoria19dez;");
+        b.append("vistoria19dez;addons-tv-v2;");
         b.append(prefs.getString("tv_custom_m3u", ""));
         try {
-            JSONArray stored = addonsStored();
-            for (int i = 0; i < stored.length(); i++) {
-                JSONObject o = stored.optJSONObject(i);
-                if (o != null && o.optBoolean("enabled", true))
-                    b.append(o.optString("base")).append(';');
-            }
+            for (JamAddon a : cineAddons())
+                b.append(a.base).append(';');
         } catch (Exception ignored) {}
         return b.toString();
     }
@@ -32562,6 +34153,8 @@ public class MainActivity extends Activity {
                 o.put("i", it.image); o.put("u", it.url);
                 o.put("id", it.id); o.put("e", it.extra);
                 o.put("e2", it.extra2); o.put("k", it.kind2);
+                o.put("epg", it.epgJson); o.put("bd", it.backdrop);
+                o.put("syn", it.origSyn); o.put("age", it.ageRating);
                 if (it.headers != null && !it.headers.isEmpty())
                     o.put("h", new JSONObject(it.headers));
                 a.put(o);
@@ -32589,6 +34182,11 @@ public class MainActivity extends Activity {
                 it.image = o.optString("i"); it.url = o.optString("u");
                 it.id = o.optString("id"); it.extra = o.optString("e");
                 it.extra2 = o.optString("e2"); it.kind2 = o.optString("k");
+                it.epgJson = o.optString("epg");
+                it.backdrop = o.optString("bd");
+                it.origSyn = o.optString("syn");
+                it.ageRating = o.optString("age");
+                addonTvRestoreEpg(it);
                 JSONObject h = o.optJSONObject("h");
                 if (h != null) {
                     it.headers = new java.util.HashMap<>();
@@ -32604,6 +34202,48 @@ public class MainActivity extends Activity {
             return new Object[]{out,
                 System.currentTimeMillis() - at};
         } catch (Exception e) { return null; }
+    }
+    void searchAddonTvAll(final String query,
+            final Cb<List<Item>> cb) {
+        net.execute(new Runnable() { public void run() {
+            final List<Item> out =
+                Collections.synchronizedList(new ArrayList<Item>());
+            final java.util.Set<String> seen =
+                Collections.synchronizedSet(new java.util.HashSet<String>());
+            java.util.Map<String,String> bases =
+                new java.util.LinkedHashMap<>();
+            for (String[] def : tvSourceDefs())
+                if (prefs.getBoolean(def[0], def[3].equals("1"))
+                        && def[2].startsWith("addon:"))
+                    bases.put(def[2].substring(6), def[1]);
+            try {
+                for (JamAddon a : cineAddons())
+                    if (!bases.containsKey(a.base))
+                        bases.put(a.base, a.origin);
+            } catch (Exception ignored) {}
+            final java.util.concurrent.CountDownLatch latch =
+                new java.util.concurrent.CountDownLatch(bases.size());
+            for (final java.util.Map.Entry<String,String> e
+                    : bases.entrySet()) {
+                net.execute(new Runnable() { public void run() {
+                    try {
+                        List<Item> mine = new ArrayList<>();
+                        searchAddonTv(e.getKey(), e.getValue(), query,
+                            mine, new java.util.HashSet<String>());
+                        for (Item it : mine)
+                            if (seen.add(it.url)) out.add(it);
+                    } catch (Exception ignored) {}
+                    finally { latch.countDown(); }
+                }});
+            }
+            try {
+                latch.await(12, java.util.concurrent.TimeUnit.SECONDS);
+            } catch (Exception ignored) {}
+            final List<Item> done = new ArrayList<>(out);
+            ui.post(new Runnable() { public void run() {
+                cb.ok(done);
+            }});
+        }});
     }
     void loadTvChannels(final Cb<List<Item>> cb) {
         if (tvAll != null) { cb.ok(tvAll); return; }
@@ -32720,15 +34360,17 @@ public class MainActivity extends Activity {
                 }});
             }
             try {
-                JSONArray stored = addonsStored();
-                for (int i = 0; i < stored.length(); i++) {
-                    JSONObject o = stored.optJSONObject(i);
-                    if (o == null || !o.optBoolean("enabled", true))
-                        continue;
-                    final String base =
-                        cineManifestBase(o.optString("base"));
-                    if (base.isEmpty()) continue;
-                    final String label = o.optString("name", "Addon");
+                java.util.Set<String> sourceAddonBases =
+                    new java.util.HashSet<>();
+                for (String[] def : tvSourceDefs())
+                    if (prefs.getBoolean(def[0], def[3].equals("1"))
+                            && def[2].startsWith("addon:"))
+                        sourceAddonBases.add(def[2].substring(6));
+                for (JamAddon addon : cineAddons()) {
+                    final String base = cineManifestBase(addon.base);
+                    if (base.isEmpty()
+                            || sourceAddonBases.contains(base)) continue;
+                    final String label = addon.origin;
                     final int ord = order++;
                     jobs.add(new Runnable() { public void run() {
                         List<Item> mine = new ArrayList<>();
@@ -32878,6 +34520,7 @@ public class MainActivity extends Activity {
                 + "perfil infantil.");
             return;
         }
+        tvStreamFallbacks.clear(); tvFallbackChannel = "";
         recordTvHistory(it);
         if (taste != null) taste.recordChannel(it.title, it.extra, 1.0);
         prefs.edit().putString("tv_last_channel", it.title).apply();
@@ -32910,40 +34553,63 @@ public class MainActivity extends Activity {
             return;
         }
         if ("addon-tv".equals(it.kind2)) {
-            // Canal de addon Stremio: resolve o stream ao tocar.
+            // Canal de addon: todas as fontes entram ordenadas;
+            // se a primeira falhar, a proxima do mesmo canal toca.
             showLoading();
-            String[] bt = it.extra2.split("\n", 2);
+            String[] bt = it.extra2.split("\n", 3);
             final String base = bt.length > 0 ? bt[0] : "";
             final String type = bt.length > 1 ? bt[1] : "tv";
-            getJson(base + "/stream/" + type + "/" + enc(it.id) + ".json",
+            getJson(base + "/stream/" + AddonTvCore.enc(type) + "/"
+                + AddonTvCore.enc(it.id) + ".json",
                 new Cb<JSONObject>() { public void ok(JSONObject o) {
-                    JSONArray streams = o == null ? null : o.optJSONArray("streams");
-                    String url = "";
-                    java.util.Map<String,String> hdrs = null;
-                    if (streams != null) for (int i = 0; i < streams.length(); i++) {
+                    JSONArray streams = o == null ? null
+                        : o.optJSONArray("streams");
+                    final List<Item> candidates = new ArrayList<>();
+                    java.util.Set<String> seenUrls =
+                        new java.util.HashSet<>();
+                    if (streams != null) for (int i = 0;
+                            i < streams.length(); i++) {
                         JSONObject st = streams.optJSONObject(i);
-                        if (st != null && !st.optString("url").isEmpty()
-                                && NetGuard.isHttpUrl(cineEncodeUrl(
-                                    st.optString("url")))) {
-                            url = cineEncodeUrl(st.optString("url"));
-                            hdrs = cineStreamHeaders(st);
-                            break;
-                        }
+                        if (st == null) continue;
+                        String raw = st.optString("url");
+                        if (raw.isEmpty()) raw = st.optString("externalUrl");
+                        String url = cineEncodeUrl(raw);
+                        if (!NetGuard.isHttpUrl(url)
+                                || !seenUrls.add(url)) continue;
+                        Item play = new Item();
+                        play.id = it.id; play.kind2 = it.kind2;
+                        play.title = it.title; play.image = it.image;
+                        play.backdrop = it.backdrop;
+                        play.url = url; play.sub = it.sub;
+                        play.extra = it.extra; play.extra2 = it.extra2;
+                        play.epgJson = it.epgJson;
+                        play.headers = cineStreamHeaders(st);
+                        String label = st.optString("name") + " "
+                            + st.optString("title") + " "
+                            + st.optString("description");
+                        play.rating = AddonTvCore.streamRank(url, label);
+                        candidates.add(play);
                     }
+                    Collections.sort(candidates,
+                        new Comparator<Item>() {
+                            public int compare(Item a, Item b) {
+                                return Double.compare(a.rating, b.rating);
+                            }});
                     hideLoading();
-                    if (url.isEmpty()) {
+                    if (candidates.isEmpty()) {
                         toast("Este canal do addon não devolveu stream agora.");
                         tvMarkDead(it); return;
                     }
-                    Item play = new Item();
-                    play.title = it.title; play.image = it.image;
-                    play.url = url; play.sub = it.sub; play.extra = it.extra;
-                    play.headers = hdrs;
+                    Item play = candidates.remove(0);
                     if (externalPlayer()) {
                         setNowKind("tv"); nowItem = play; extDurMs = 0;
-                        launchExternal(url, it.title, 0, "", hdrs, "tv");
+                        launchExternal(play.url, it.title, 0, "",
+                            play.headers, "tv");
                         return;
                     }
+                    tvStreamFallbacks.clear();
+                    tvStreamFallbacks.addAll(candidates);
+                    tvFallbackChannel = it.url;
                     playStreamItem(play, "tv");
                     showTvPlayer();
                 }});
@@ -33860,7 +35526,9 @@ public class MainActivity extends Activity {
         TextView v = tv(iconToken, size, color, true);
         v.setGravity(Gravity.CENTER);
         v.setBackground(roundStroke(0x33FFFFFF, 100, 0x55FFFFFF, 2));
-        focusable(v, CARD2, 100);
+        // Contorno forte igual ao principal: icone circular
+        // focado tem que se ver de longe na TV.
+        focusableLight(v, CARD2, 100);
         return v;
     }
     DetailUi buildAuroraDetail(final Item it, String badge,
@@ -33896,7 +35564,7 @@ public class MainActivity extends Activity {
         TextView back = tv("{chevronLeft}", PHONE ? 30 : 32, TXT, true);
         back.setGravity(Gravity.CENTER);
         back.setBackground(roundStroke(0x66000000, 100, 0x33FFFFFF, 2));
-        focusable(back, CARD2, 100);
+        focusableLight(back, CARD2, 100);
         ui2.back = back;
         back.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) { closeOverlay(); } });
@@ -33908,7 +35576,7 @@ public class MainActivity extends Activity {
         TextView search = tv("{search}", PHONE ? 24 : 26, TXT, true);
         search.setGravity(Gravity.CENTER);
         search.setBackground(roundStroke(0x66000000, 100, 0x33FFFFFF, 2));
-        focusable(search, CARD2, 100);
+        focusableLight(search, CARD2, 100);
         search.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
                 closeOverlay(); showSearchMode("cine");
@@ -34273,7 +35941,7 @@ public class MainActivity extends Activity {
         CineAvail known = cineAvailCached(it, season, episode);
         if (known == null || force) {
             ui2.avail.setText(cineAvailText(null, isSeries, season, episode));
-            ui2.avail.setTextColor(MUT);
+            ui2.avail.setTextColor(0xFFD8E6E2);
         }
         cineAvailCheck(it, season, episode, force,
             new Cb<CineAvail>() { public void ok(final CineAvail a) {
@@ -34468,7 +36136,8 @@ public class MainActivity extends Activity {
         // dubbed = rotulo da fonte (NAO e prova: "dual" latino vinha
         // rotulado dublado PT e tocava espanhol). verified = faixa de
         // audio portugues brasileiro confirmada por ffprobe.
-        boolean dubbed, compatible, incompatible, probed;
+        boolean dubbed, dubProbable, compatible, incompatible, probed;
+        String infoHash = ""; int fileIdx = -1;
         // failed = ja tentou tocar e nao carregou nesta sessao;
         // probeOkAt/probeDeadAt = sondagem rapida de resposta.
         boolean failed;
@@ -34508,7 +36177,7 @@ public class MainActivity extends Activity {
         if (w.contains("HTTP 403") || w.contains("HTTP 429")
                 || w.contains("HTTP 500") || w.contains("HTTP 503"))
             cineAddonBackoff.put(NetGuard.hostOfUrl(base),
-                System.currentTimeMillis() + 60000L);
+                System.currentTimeMillis() + 20000L);
     }
     final java.util.Set<String> cinePrefetching =
         java.util.Collections.newSetFromMap(
@@ -34943,6 +36612,163 @@ public class MainActivity extends Activity {
             }
         });
     }
+
+    // Cliente generico Stremio: stream pode vir com url direta
+    // OU infoHash+fileIdx (Torrentio sem debrid, Mico Leao,
+    // Brazuca). Antes infoHash era descartado em silencio e o
+    // addon "nao funcionava" aqui, embora funcionasse no
+    // Nuvio. Com token RD do usuario, resolve pelo RD dele;
+    // sem token, nao inventa link nem embute credencial.
+    final Map<String,String> cineRdHashCache =
+        new java.util.concurrent.ConcurrentHashMap<>();
+    String cineRdResolveHash(String infoHash, int fileIdx,
+            JSONArray trackers) {
+        String rd = hub == null ? "" : hub.secretPref("rd_token").trim();
+        if (rd.isEmpty() || !CineSourceCore.validInfoHash(infoHash))
+            return "";
+        String key = infoHash.toLowerCase(Locale.ROOT) + "|" + fileIdx;
+        String hit = cineRdHashCache.get(key);
+        if (hit != null) return hit;
+        try {
+            java.util.Map<String,String> h = new HashMap<>();
+            h.put("Authorization", "Bearer " + rd);
+            StringBuilder magnet = new StringBuilder(
+                "magnet:?xt=urn:btih:" + infoHash.trim());
+            if (trackers != null) for (int i = 0;
+                    i < trackers.length() && i < 12; i++) {
+                String t = trackers.optString(i);
+                if (t.startsWith("tracker:"))
+                    magnet.append("&tr=").append(enc(t.substring(8)));
+            }
+            JSONObject added = new JSONObject(httpReq(
+                "https://api.real-debrid.com/rest/1.0/torrents/addMagnet",
+                "POST", h, "magnet=" + enc(magnet.toString())));
+            String id = added.optString("id");
+            if (id.isEmpty()) return "";
+            JSONObject info = new JSONObject(httpReq(
+                "https://api.real-debrid.com/rest/1.0/torrents/info/" + enc(id),
+                "GET", h, null));
+            JSONArray files = info.optJSONArray("files");
+            if ("waiting_files_selection".equals(info.optString("status"))
+                    && files != null && files.length() > 0) {
+                int pick = fileIdx >= 0 && fileIdx < files.length()
+                    ? fileIdx : 0;
+                long best = -1;
+                if (fileIdx < 0) for (int i = 0; i < files.length(); i++) {
+                    JSONObject f = files.optJSONObject(i);
+                    if (f == null) continue;
+                    String path = f.optString("path").toLowerCase(Locale.ROOT);
+                    if (!(path.endsWith(".mkv") || path.endsWith(".mp4")
+                            || path.endsWith(".avi") || path.endsWith(".webm")))
+                        continue;
+                    if (f.optLong("bytes") > best) {
+                        best = f.optLong("bytes"); pick = i;
+                    }
+                }
+                JSONObject f = files.optJSONObject(pick);
+                httpReq("https://api.real-debrid.com/rest/1.0/torrents/selectFiles/"
+                    + enc(id), "POST", h,
+                    "files=" + (f == null ? "all" : f.optInt("id", pick + 1)));
+                info = new JSONObject(httpReq(
+                    "https://api.real-debrid.com/rest/1.0/torrents/info/" + enc(id),
+                    "GET", h, null));
+            }
+            JSONArray links = info.optJSONArray("links");
+            if (links == null || links.length() == 0) return "";
+            JSONObject un = new JSONObject(httpReq(
+                "https://api.real-debrid.com/rest/1.0/unrestrict/link",
+                "POST", h, "link=" + enc(links.optString(0))));
+            String link = un.optString("download");
+            if (!link.isEmpty()) cineRdHashCache.put(key, link);
+            return link;
+        } catch (Exception e) {
+            android.util.Log.i("LilHub", "lilcine RD hash falhou "
+                + httpErr(e));
+            return "";
+        }
+    }
+    // Parse + resolucao fora da UI; cb recebe quantas entraram.
+    void cineAddonStreams(final JSONObject o, final JamAddon addon,
+            final List<CineSource> all, final Cb<Integer> cb) {
+        net.execute(new Runnable() { public void run() {
+            int found = 0, resolved = 0;
+            try {
+                JSONArray streams = o == null ? null
+                    : o.optJSONArray("streams");
+                List<CineSource> pending = new ArrayList<>();
+                if (streams != null) for (int i = 0;
+                        i < streams.length(); i++) {
+                    JSONObject st = streams.optJSONObject(i);
+                    if (st == null) continue;
+                    String name = st.optString("name").replace("\n", " · ");
+                    String title = st.optString("title");
+                    if (title.isEmpty()) title = st.optString("description");
+                    JSONObject bh = st.optJSONObject("behaviorHints");
+                    String filename = bh == null ? ""
+                        : bh.optString("filename");
+                    String label = name + " " + title + " " + filename;
+                    String low = label.toLowerCase(Locale.ROOT);
+                    if (low.contains("donation") || low.contains("discord")
+                            || low.contains("rd error")
+                            || low.contains("invalid")) continue;
+                    CineSource src = new CineSource();
+                    src.origin = addon.origin;
+                    src.name = addon.origin + " · " + name;
+                    src.title = title + (filename.isEmpty()
+                        ? "" : "\n" + filename);
+                    src.infoHash = st.optString("infoHash").trim();
+                    src.fileIdx = st.optInt("fileIdx", -1);
+                    src.url = cineEncodeUrl(st.optString("url"));
+                    src.headers = cineStreamHeaders(st);
+                    if (addon.dubbedOnly
+                            || cineDubbedOnlyOrigin(addon.origin)) {
+                        src.dubbed = true; src.dubbedOnly = true;
+                    }
+                    cineClassify(src);
+                    if (addon.dubbedOnly
+                            || cineDubbedOnlyOrigin(addon.origin)) {
+                        src.dubbed = true; src.dubbedOnly = true;
+                        src.dubProbable = false;
+                    }
+                    if (src.dubProbable)
+                        src.name += " · português (provável)";
+                    if (NetGuard.isHttpUrl(src.url)) pending.add(src);
+                    else if (CineSourceCore.validInfoHash(src.infoHash)) {
+                        src.title += "\n__trackers__"
+                            + (st.optJSONArray("sources") == null ? "[]"
+                                : st.optJSONArray("sources").toString());
+                        pending.add(src);
+                    }
+                }
+                Collections.sort(pending, new Comparator<CineSource>() {
+                    public int compare(CineSource a, CineSource b) {
+                        return b.score - a.score; }});
+                for (CineSource src : pending) {
+                    if (!NetGuard.isHttpUrl(src.url)) {
+                        if (resolved >= 10) continue;
+                        JSONArray trackers = null;
+                        int cut = src.title.lastIndexOf("\n__trackers__");
+                        if (cut >= 0) {
+                            try { trackers = new JSONArray(
+                                src.title.substring(cut + 13)); }
+                            catch (Exception ignored) {}
+                            src.title = src.title.substring(0, cut);
+                        }
+                        src.url = cineRdResolveHash(
+                            src.infoHash, src.fileIdx, trackers);
+                        resolved++;
+                        if (!NetGuard.isHttpUrl(src.url)) continue;
+                    }
+                    all.add(src); found++;
+                }
+            } catch (Exception e) {
+                android.util.Log.i("LilHub", "lilcine addon parse "
+                    + addon.origin + " " + httpErr(e));
+            }
+            final int f = found;
+            ui.post(new Runnable() { public void run() { cb.ok(f); }});
+        }});
+    }
     interface CineRawDone {
         void done(List<CineSource> raw, boolean complete);
     }
@@ -35001,51 +36827,21 @@ public class MainActivity extends Activity {
                 }
             }
         }};
-        ui.postDelayed(finish, remotePatch == null ? 9000 : remotePatch.config().sourceProbeTimeoutMs);
+        ui.postDelayed(finish, Math.max(12000, remotePatch == null ? 9000 : remotePatch.config().sourceProbeTimeoutMs));
         for (final JamAddon addon : addons) {
             String url = addon.base + "/stream/" + it.kind2 + "/"
-                + streamId + ".json";
+                + CineSourceCore.encodeStreamId(streamId) + ".json";
             getJsonErr(url, new Cb<JSONObject>() {
                 public void ok(JSONObject o) {
                     if (o == null)
                         synchronized (addonErrors) { addonErrors[0]++; }
-                    JSONArray streams = o == null ? null
-                        : o.optJSONArray("streams");
-                    if (streams != null)
-                        for (int i = 0; i < streams.length(); i++) {
-                            JSONObject st = streams.optJSONObject(i);
-                            if (st == null
-                                    || st.optString("url").isEmpty())
-                                continue;
-                            String name = st.optString("name")
-                                .replace("\n", " · ");
-                            String title = st.optString("title");
-                            if (title.isEmpty())
-                                title = st.optString("description");
-                            String low = (name + " " + title)
-                                .toLowerCase(Locale.ROOT);
-                            if (low.contains("donation")
-                                    || low.contains("discord")
-                                    || low.contains("rd error")
-                                    || low.contains("invalid")) continue;
-                            CineSource src = new CineSource();
-                            src.origin = addon.origin;
-                            src.name = addon.origin + " · " + name;
-                            src.title = title;
-                            src.url = cineEncodeUrl(st.optString("url"));
-                            if (!NetGuard.isHttpUrl(src.url)) continue;
-                            src.headers = cineStreamHeaders(st);
-                            cineClassify(src);
-                            if (addon.dubbedOnly
-                                    || cineDubbedOnlyOrigin(addon.origin)) {
-                                src.dubbed = true; src.dubbedOnly = true;
-                            }
-                            all.add(src);
-                        }
-                    oneDone.run();
+                    cineAddonStreams(o, addon, all,
+                        new Cb<Integer>() { public void ok(Integer n) {
+                            oneDone.run();
+                        }});
                 }
             }, new Cb<String>() { public void ok(String w) {
-                cineAddonNoteError(addon.base, w);
+                if (!addon.user) cineAddonNoteError(addon.base, w);
             }});
         }
         cineExtraArchive(it, season, episode, all, oneDone);
@@ -35063,7 +36859,7 @@ public class MainActivity extends Activity {
     }
     List<CineSource> cineDubList(List<CineSource> raw) {
         List<CineSource> out = new ArrayList<>();
-        for (int tier = 0; tier <= 1; tier++)
+        for (int tier = 0; tier <= 2; tier++)
             for (CineSource x : raw)
                 if (CineSourceCore.dubTier(x.dubbedOnly, x.dubbed,
                         x.name + " " + x.title) == tier)
@@ -35335,6 +37131,22 @@ public class MainActivity extends Activity {
         public String clean(String t) { return MainActivity.this.clean(t); }
     };
     final ExecutorService ptNet = Executors.newFixedThreadPool(4);
+    // Titulo de card tem fila propria (25/12): antes disputava
+    // o ptNet(4) com sinopse/episodios do detalhe e o nome PT
+    // demorava atras de trabalho pesado. Timeout curto: host
+    // lento nao segura o card; negativo/falha ja tem cache.
+    final PtMeta.Host ptHostFast = new PtMeta.Host() {
+        public String httpGet(String url) throws Exception {
+            return MainActivity.this.httpGet(url, 3000, 4500);
+        }
+        public String enc(String q) { return MainActivity.this.enc(q); }
+        public String genrePt(String g) {
+            return MainActivity.this.genrePt(g);
+        }
+        public String clean(String t) { return MainActivity.this.clean(t); }
+    };
+    final ExecutorService ptTitleNet =
+        Executors.newFixedThreadPool(6);
     final Map<String, PtMeta.Info> ptMem = new HashMap<>();
     final Map<String, List<Object[]>> ptWaiters = new HashMap<>();
 
@@ -35549,7 +37361,7 @@ public class MainActivity extends Activity {
             first.add(new Object[]{it, refresh});
             ptTitleWaiters.put(key, first);
         }
-        ptNet.execute(new Runnable() { public void run() {
+        ptTitleNet.execute(new Runnable() { public void run() {
             String title = ""; int state = 0;
             try {
                 byte[] data = diskCacheRead("pttitle1", key,
@@ -35568,7 +37380,7 @@ public class MainActivity extends Activity {
             } catch (Exception ignored) {}
             if (state == 0) {
                 PtMeta.Info info = null;
-                try { info = PtMeta.fetchTitle(ptHost, it); }
+                try { info = PtMeta.fetchTitle(ptHostFast, it); }
                 catch (Exception ignored) {}
                 if (info != null) {
                     if (!nz(info.title).isEmpty()
@@ -36055,7 +37867,7 @@ public class MainActivity extends Activity {
         // inicial: entrar no Lil Cine mostra o destaque atual,
         // sem reiniciar a rotacao do zero.
         LinearLayout page = col();
-        page.setPadding(0, 0, 0, s(60));
+        page.setPadding(0, 0, 0, s(36));
         page.addView(buildJamHero());
         final LinearLayout body = col();
         if (PHONE) pad(body, 36, 10, 36, 0); else pad(body, 64, 10, 64, 0);
@@ -37786,6 +39598,18 @@ public class MainActivity extends Activity {
                 ui.postDelayed(buildChunk[0], 16);
         }};
         buildChunk[0].run();
+        // Prefetch (25/12): os proximos cards da fileira
+        // (capa + titulo PT) entram em segundo plano logo
+        // depois da 1a leva, pra D-pad/rolagem nao cair em
+        // placeholder. So se a tela continua no Lil Cine;
+        // infantil ja veio filtrado em kidsFilter acima.
+        ui.postDelayed(new Runnable() { public void run() {
+            if (!screen.equals("lilcine")) return;
+            if (PHONE && gen != cinePhoneGen) return;
+            for (int i = 6; i < Math.min(12, r.getChildCount());
+                    i++)
+                runLazyCard(r.getChildAt(i));
+        }}, 700);
     }
 
     // ---------- detalhe + episódios ----------
@@ -38204,6 +40028,8 @@ public class MainActivity extends Activity {
     void cineClassify(CineSource src) {
         String x = (src.name + " " + src.title).toLowerCase(Locale.ROOT);
         src.dubbed = cineIsDubbed(x);
+        src.dubProbable = CineSourceCore.isDubbedProbableLabel(
+            src.name + " " + src.title);
         // HLS dos backends PT-BR (King/Kydra/Pluto): audio AAC
         // confirmado na varredura, toca direto sem transcode.
         if (CineSourceCore.isHlsUrl(src.url)) {
@@ -38228,6 +40054,7 @@ public class MainActivity extends Activity {
         int s = 0;
         if (cineLabelSpanish(x) && !cineIsDubbed(x)) s -= 500;
         if (src.dubbedOnly || cineDubbedOnlyOrigin(src.origin)) s += 80; // so dublados: caminho rapido
+        if (src.dubProbable && !src.dubbedOnly) s -= 35; // portugues provavel atras do confirmado
         // Fontes PT-BR diretas aprovadas: HLS AAC, sem torrent/RD.
         String org = nz(src.origin).toLowerCase(Locale.ROOT);
         if (org.contains("king")) s += 65;
@@ -38286,7 +40113,7 @@ public class MainActivity extends Activity {
     // HdHub (links diretos), Brazuca Torrents, MediaFusion.
     // Com link pessoal do usuario (Ajustes): FrostStream, FastCine e
     // manifests extras (Comet, AIOStreams, Jackettio etc. configurados).
-    static class JamAddon { String origin, base; boolean enabled = true, dubbedOnly; }
+    static class JamAddon { String origin, base; boolean enabled = true, dubbedOnly, user; }
     String cineManifestBase(String manifest) {
         // Normalizacao no CineSourceCore: esquema em maiusculas,
         // quebra de linha do colar e /manifest.json/ com barra
@@ -38567,6 +40394,7 @@ public class MainActivity extends Activity {
             a.base = base;
             a.dubbedOnly = o.optBoolean("dubbedOnly", false)
                 || cineDubbedOnlyOrigin(a.origin);
+            a.user = !o.optBoolean("builtin", false);
             out.add(a);
         }
         java.util.List<JamAddon> alive = new ArrayList<>();
@@ -39048,52 +40876,20 @@ public class MainActivity extends Activity {
         }};
         // Deadline: addon lento (ex.: extra que nao responde) nao pode
         // travar a busca inteira por 20s.
-        ui.postDelayed(finish, 9000);
+        ui.postDelayed(finish, 12000);
         for (final JamAddon addon : addons) {
-            String url = addon.base + "/stream/" + it.kind2 + "/" + streamId + ".json";
+            String url = addon.base + "/stream/" + it.kind2 + "/"
+                + CineSourceCore.encodeStreamId(streamId) + ".json";
             final long t0 = System.currentTimeMillis();
             final String[] why = {""};
             getJsonErr(url, new Cb<JSONObject>() { public void ok(JSONObject o) {
                 if (o == null)
                     synchronized (addonErrors) { addonErrors[0]++; }
-                int found = 0;
-                JSONArray streams = o == null ? null : o.optJSONArray("streams");
-                if (streams != null) for (int i = 0; i < streams.length(); i++) {
-                    JSONObject st = streams.optJSONObject(i);
-                    if (st == null || st.optString("url").isEmpty()) continue;
-                    String name = st.optString("name").replace("\n", " · ");
-                    String title = st.optString("title");
-                    if (title.isEmpty()) title = st.optString("description");
-                    String low = (name + " " + title).toLowerCase(Locale.ROOT);
-                    if (low.contains("donation") || low.contains("discord")
-                            || low.contains("rd error") || low.contains("invalid")) continue;
-                    CineSource src = new CineSource();
-                    src.origin = addon.origin;
-                    src.name = addon.origin + " · " + name;
-                    src.title = title;
-                    src.url = cineEncodeUrl(st.optString("url"));
-                    if (!NetGuard.isHttpUrl(src.url)) continue;
-                    src.headers = cineStreamHeaders(st);
-                    if (src.headers != null && !src.headers.isEmpty())
-                        android.util.Log.i("LilHub", "lilcine headers origem="
-                            + addon.origin + " nomes=" + src.headers.keySet());
-                    cineClassify(src);
-                    // FrostStream/FastCine/Brazuca: catalogos PT, mas o
-                    // rotulo NAO prova idioma. So prioriza na sonda.
-                    if (addon.dubbedOnly || cineDubbedOnlyOrigin(addon.origin)) {
-                        src.dubbed = true; src.dubbedOnly = true;
-                    }
-                    all.add(src); found++;
-                }
+                cineAddonStreams(o, addon, all,
+                    new Cb<Integer>() { public void ok(Integer found) {
                 android.util.Log.i("LilHub", "lilcine addon " + addon.origin
                     + " fontes=" + found + " ms=" + (System.currentTimeMillis() - t0)
                     + (o == null ? " ERRO motivo=" + why[0] : ""));
-                if (o == null && addon.origin.equals("FrostStream"))
-                    android.util.Log.i("LilHub", "FrostStream nao respondeu (conferir link em Ajustes)");
-                // Caminho rapido de verdade: addon so de dublados (ou
-                // King/Kydra com fonte dublada) ja respondeu -> nao
-                // espera addon lento (deadline era 9s). Carencia
-                // curta p/ os outros rapidos entrarem na lista.
                 String orgLow = addon.origin.toLowerCase(Locale.ROOT);
                 if (!pickSource && found > 0
                         && (addon.dubbedOnly || cineDubbedOnlyOrigin(addon.origin)
@@ -39108,9 +40904,10 @@ public class MainActivity extends Activity {
                 }
                 ui.removeCallbacks(finish);
                 finish.run();
+                    }});
             }}, new Cb<String>() { public void ok(String w) {
                 why[0] = w;
-                cineAddonNoteError(addon.base, w);
+                if (!addon.user) cineAddonNoteError(addon.base, w);
             }});
         }
         final Runnable extraDone = new Runnable() { public void run() {
@@ -41203,9 +43000,14 @@ public class MainActivity extends Activity {
             cineSaveProgress();
             boolean playing = player != null
                 && player.getPlayWhenReady();
-            if (hub != null) hub.castShowDevices(cineItem,
-                cineSeason, cineEpisode, cineEffectivePos(),
-                playing);
+            if (hub != null) {
+                hub.castPendingItem = cineItem;
+                hub.castPendingSeason = cineSeason;
+                hub.castPendingEpisode = cineEpisode;
+                hub.castPendingPos = cineEffectivePos();
+                hub.castPendingPlaying = playing;
+                hub.castChoice(false);
+            }
         } catch (Exception e) {
             toast("Não consegui transmitir agora. Tente de novo.");
         }
@@ -41554,6 +43356,8 @@ public class MainActivity extends Activity {
             android.content.res.Configuration cfg) {
         super.onPictureInPictureModeChanged(inPip, cfg);
         if (inPip) {
+            cineSaverHide(false);
+            cineSaverPausedAt = 0;
             pipActive = true;
             if (pipKind.isEmpty())
                 pipKind = cinePlayerOpen ? "cine" : "tv";
@@ -41612,6 +43416,8 @@ public class MainActivity extends Activity {
         }
     }
     void showJamPlayer() {
+        cineSaverHide(false);
+        cineSaverPausedAt = 0;
         cinePlayerOpen = true;
         updateKeepScreenOn();
         overlayKind = "cinePlayer";
@@ -41872,6 +43678,188 @@ public class MainActivity extends Activity {
             if (cineLockBtn != null) cineLockBtn.setVisibility(View.GONE);
         }
     }};
+    // ---------- descanso de tela (estilo Netflix, 25/12) ----------
+    // Pausado por mais de 1 min sem interacao: cartao com
+    // nome da obra, episodio (serie), resumo, meta e tempo
+    // restante sobre o quadro pausado escurecido. Qualquer
+    // tecla/toque/movimento acorda e a tecla que acordou
+    // nao executa acao. Nao rouba foco (overlay nao focavel)
+    // e nunca entra em PiP, segundo plano, tela travada ou
+    // com ajustes/modal aberto (ScreensaverCore decide).
+    FrameLayout cineSaverHost;
+    boolean cineSaverShown = false;
+    boolean cineSaverSwallowTouch = false;
+    long cineSaverPausedAt = 0;
+    boolean cineSaverEligible() {
+        if (player == null) return false;
+        boolean blocked = !activityResumed || pipActive
+            || cineLocked || screenLocked || cineSettingsOpen
+            || !"cinePlayer".equals(overlayKind);
+        boolean ended = player.getPlaybackState()
+                == Player.STATE_ENDED
+            || player.getPlaybackState() == Player.STATE_IDLE;
+        return ScreensaverCore.eligible(cinePlayerOpen,
+            !player.getPlayWhenReady(), cineStarted, ended,
+            blocked);
+    }
+    void cineSaverTick() {
+        long now = System.currentTimeMillis();
+        boolean ok = cineSaverEligible();
+        if (ok && cineSaverPausedAt == 0)
+            cineSaverPausedAt = now;
+        if (!ok) cineSaverPausedAt = 0;
+        int d = ScreensaverCore.decide(now,
+            cineSaverPausedAt, ok, cineSaverShown);
+        if (d == ScreensaverCore.SHOW) cineSaverShow();
+        else if (d == ScreensaverCore.HIDE) cineSaverHide(false);
+    }
+    // Interacao com o player aberto: reinicia a contagem
+    // do descanso. Se ele esta na tela, acorda (controles
+    // de volta) e devolve true pra quem chamou consumir
+    // o evento sem executar a acao dele.
+    boolean cineSaverNoteActivity() {
+        if (!cinePlayerOpen) return false;
+        if (cineSaverShown) {
+            cineSaverHide(true);
+            cineSaverPausedAt = System.currentTimeMillis();
+            return true;
+        }
+        if (cineSaverPausedAt > 0)
+            cineSaverPausedAt = System.currentTimeMillis();
+        return false;
+    }
+    void cineSaverHide(boolean wake) {
+        cineSaverShown = false;
+        if (cineSaverHost != null
+                && cineSaverHost.getParent() != null)
+            ((ViewGroup) cineSaverHost.getParent())
+                .removeView(cineSaverHost);
+        cineSaverHost = null;
+        if (cineSubView != null && cinePlayerOpen && !pipActive)
+            cineSubView.setVisibility(View.VISIBLE);
+        if (wake && cinePlayerOpen && !cineLocked)
+            cineShowControls();
+    }
+    void cineSaverShow() {
+        if (cineSaverShown || cinePlayerRoot == null
+                || cineItem == null) return;
+        cineSaverHide(false);
+        // Controles somem junto: descanso e so o cartao.
+        ui.removeCallbacks(cineHideCtrl);
+        ui.removeCallbacks(cineLockHide);
+        if (cineControls != null)
+            cineControls.setVisibility(View.INVISIBLE);
+        if (cineTopBar != null)
+            cineTopBar.setVisibility(View.INVISIBLE);
+        if (cineLockBtn != null)
+            cineLockBtn.setVisibility(View.GONE);
+        if (cineSubView != null)
+            cineSubView.setVisibility(View.INVISIBLE);
+        boolean series = "series".equals(cineItem.kind2);
+        // Episodio atual na lista carregada (dono conferido):
+        // nome/resumo reais; sem lista, so T/E + sinopse da
+        // serie. Nunca inventa nome de episodio.
+        CineEp ep = null;
+        String epOwner = nz(cineItem.imdbId).isEmpty()
+            ? nz(cineItem.id) : cineItem.imdbId;
+        if (series && epOwner.equals(cineEpisodesForId))
+            for (CineEp x : cineEpisodes)
+                if (x.season == cineSeason
+                        && x.episode == cineEpisode) {
+                    ep = x; break;
+                }
+        String epLine = ScreensaverCore.episodeLine(series,
+            cineSeason, cineEpisode, ep == null ? "" : ep.name);
+        String syn = ep != null && !nz(ep.overview).isEmpty()
+            ? ep.overview : nz(cineItem.extra2);
+        FrameLayout host = new FrameLayout(this);
+        host.setFocusable(false);
+        host.setDescendantFocusability(
+            ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+        host.setClickable(true);
+        View dim = new View(this);
+        dim.setBackgroundColor(0x59000000);
+        host.addView(dim, new FrameLayout.LayoutParams(-1, -1));
+        View gradV = new View(this);
+        gradV.setBackground(new GradientDrawable(
+            GradientDrawable.Orientation.BOTTOM_TOP,
+            new int[]{0xE6000000, 0x80000000, 0x00000000}));
+        host.addView(gradV,
+            new FrameLayout.LayoutParams(-1, -1));
+        LinearLayout box = col();
+        if (PHONE) pad(box, 40, 0, 40, 64);
+        else pad(box, 84, 0, 84, 72);
+        TextView eye = tv("LIL CINE", 14, GREEN, true);
+        eye.setLetterSpacing(0.22f);
+        box.addView(eye);
+        TextView title = tv(nz(cineItem.title),
+            PHONE ? 38 : 56, TXT, true);
+        title.setMaxLines(2);
+        title.setEllipsize(
+            android.text.TextUtils.TruncateAt.END);
+        title.setShadowLayer(8, 2, 2, Color.BLACK);
+        box.addView(title, lpM(-1, -2, 0, 10, 0, 0));
+        if (!epLine.isEmpty()) {
+            TextView epl = tv(epLine, PHONE ? 19 : 23,
+                0xFF9BE29B, true);
+            epl.setMaxLines(1);
+            epl.setEllipsize(
+                android.text.TextUtils.TruncateAt.END);
+            box.addView(epl, lpM(-1, -2, 0, 12, 0, 0));
+        }
+        String meta = detailMeta(cineItem, series, 0);
+        if (cineItem.rating > 0)
+            meta = (meta.isEmpty() ? "" : meta + "  \u2022  ")
+                + "Nota " + String.format(Locale.US, "%.1f",
+                    cineItem.rating).replace('.', ',');
+        if (!meta.isEmpty()) {
+            TextView mv = tv(meta, PHONE ? 16 : 18, MUT, false);
+            mv.setMaxLines(1);
+            mv.setEllipsize(
+                android.text.TextUtils.TruncateAt.END);
+            box.addView(mv, lpM(-1, -2, 0, 10, 0, 0));
+        }
+        if (!syn.trim().isEmpty()) {
+            TextView sv = tv(syn.trim(), PHONE ? 17 : 20,
+                0xFFE8E8E8, false);
+            sv.setLineSpacing(s(7), 1f);
+            sv.setMaxLines(3);
+            sv.setEllipsize(
+                android.text.TextUtils.TruncateAt.END);
+            box.addView(sv, lpM(-1, -2, 0, 14, 0, 0));
+        }
+        long pos = cineEffectivePos(), dur = cineEffectiveDur();
+        String left = ScreensaverCore.remainingLabel(pos, dur);
+        if (dur > 0) {
+            FrameLayout track = new FrameLayout(this);
+            track.setBackground(round(0x55FFFFFF, 6));
+            clipRound(track, 6);
+            View fill = new View(this);
+            fill.setBackground(round(GREEN, 6));
+            int trackW = PHONE ? s(680) : s(980);
+            track.addView(fill, new FrameLayout.LayoutParams(
+                Math.max(s(10), Math.round(trackW
+                    * ScreensaverCore.progressFrac(pos, dur))),
+                -1));
+            box.addView(track, lpM(PHONE ? s(680) : s(980),
+                s(10), 0, 26, 0, 0));
+        }
+        if (!left.isEmpty())
+            box.addView(tv(left + "  \u00b7  Pausado em "
+                + fmtTime(pos), PHONE ? 16 : 18, MUT, true),
+                lpM(-1, -2, 0, 12, 0, 0));
+        FrameLayout.LayoutParams blp =
+            new FrameLayout.LayoutParams(
+                PHONE ? -1 : s(1180), -2);
+        blp.gravity = Gravity.BOTTOM | Gravity.LEFT;
+        host.addView(box, blp);
+        host.setAlpha(0f);
+        cinePlayerRoot.addView(host,
+            new FrameLayout.LayoutParams(-1, -1));
+        cineSaverHost = host;
+        cineSaverShown = true;
+        host.animate().alpha(1f).setDuration(450).start();
+    }
     void cineShowControls() {
         if (cineControls == null || cineLocked) return;
         cineShowLockBtn();
@@ -41911,6 +43899,7 @@ public class MainActivity extends Activity {
     }
     final Runnable cineSubTick = new Runnable() { public void run() {
         if (!cinePlayerOpen) return;
+        cineSaverTick();
         cineFeatureTick();
         if (cineABa >= 0 && cineABb > cineABa && cineSeekTarget < 0
                 && cineEffectivePos() >= cineABb)
@@ -43957,14 +45946,10 @@ public class MainActivity extends Activity {
             }
         } else if (!"poster_card".equals(focused.getTag()))
             return false;
-        if (!onPlay && code == KeyEvent.KEYCODE_DPAD_DOWN) {
-            View play = posterPlayOf(cardFocused);
-            if (play != null) {
-                play.requestFocus();
-                ensureFocusedVisible(cardFocused);
-                return true;
-            }
-        }
+        // Descer de uma categoria/fileira vai pro PRIMEIRO
+        // filme da proxima linha (pedido 25/12, TV/HY320):
+        // nao cai na mesma coluna (5o/6o filme) nem para no
+        // play dentro da capa.
         android.view.ViewParent par = cardFocused.getParent();
         if (!(par instanceof ViewGroup)) return false;
         ViewGroup rowV = (ViewGroup) par;
@@ -44015,8 +46000,10 @@ public class MainActivity extends Activity {
                 ? -1 : 1);
             if (next >= 0 && next < rows.size()) {
                 ViewGroup nr = rows.get(next);
-                View t = nr.getChildAt(Math.min(colIdx,
-                    nr.getChildCount() - 1));
+                // Primeiro filme da linha vizinha, sempre:
+                // descer e subir previsiveis, sem herdar a
+                // coluna de onde veio.
+                View t = nr.getChildAt(0);
                 t.requestFocus();
                 ensureFocusedVisible(t);
             } else if (next < 0) {
@@ -44059,6 +46046,21 @@ public class MainActivity extends Activity {
     }
     // ---------- teclas ----------
     @Override public boolean dispatchTouchEvent(MotionEvent e) {
+        // Descanso de tela: toque acorda e morre aqui (nao
+        // pausa/toca nem abre controles por gesto); o gesto
+        // inteiro e engolido pra nao virar tap no player.
+        if (cineSaverSwallowTouch) {
+            if (e.getAction() == MotionEvent.ACTION_UP
+                    || e.getAction()
+                        == MotionEvent.ACTION_CANCEL)
+                cineSaverSwallowTouch = false;
+            return true;
+        }
+        if (e.getAction() == MotionEvent.ACTION_DOWN
+                && cineSaverNoteActivity()) {
+            cineSaverSwallowTouch = true;
+            return true;
+        }
         // Portao ativo: toque so existe dentro da tela de
         // entrar. Lugar vazio nao atravessa pro app atras.
         if (hub != null && hub.loginGateActive && hub.loginRequired()
@@ -44076,7 +46078,26 @@ public class MainActivity extends Activity {
     // Volume primeiro no Connect: seguidor ajusta o volume do
     // aparelho ativo e consome a tecla; lider/sem Connect
     // segue o volume normal do aparelho.
+    @Override public boolean dispatchGenericMotionEvent(
+            MotionEvent e) {
+        // Mouse/controle com ponteiro: movimento acorda o
+        // descanso igual tecla, sem executar nada.
+        if (cineSaverShown
+                && (e.getAction() == MotionEvent.ACTION_HOVER_MOVE
+                    || e.getAction()
+                        == MotionEvent.ACTION_MOVE)) {
+            cineSaverNoteActivity();
+            return true;
+        }
+        return super.dispatchGenericMotionEvent(e);
+    }
     @Override public boolean dispatchKeyEvent(KeyEvent e) {
+        // Descanso de tela: qualquer tecla acorda e morre
+        // aqui (inclusive volume/Voltar); interagindo com
+        // o player pausado, a contagem de 1 min recomeca.
+        if (e.getAction() == KeyEvent.ACTION_DOWN
+                && cineSaverNoteActivity())
+            return true;
         int code = e.getKeyCode();
         if ((code == KeyEvent.KEYCODE_VOLUME_UP
                 || code == KeyEvent.KEYCODE_VOLUME_DOWN)
