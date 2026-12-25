@@ -493,6 +493,8 @@ public class MainActivity extends Activity {
     int tvAutoZap = 0;
     final List<Item> tvStreamFallbacks = new ArrayList<>();
     String tvFallbackChannel = "";
+    int tvPlayGen = 0; // troca de canal invalida resolucao velha
+    Item tvCurrentSource; // fonte tocando agora (morto/limpo nela)
     long cineBufferingSince = 0;
     // Tolerancia pos-seek do filme (PlayerGuardCore): seek
     // arma a graca; buffering/erro transitorio dentro dela
@@ -588,6 +590,10 @@ public class MainActivity extends Activity {
         String ageRating = "";
         java.util.Map<String,String> headers; // Referer/UA do canal/fonte
         String epgJson = ""; // programas do addon (cache da grade)
+        // Mesmo canal em outras fontes (25/12): grade mostra um
+        // card so; ao apertar, testa representante + reservas em
+        // ordem ate uma tocar, igual filme/serie.
+        List<Item> tvAlts;
         int seasonHint, episodeHint;
         double rating;
     }
@@ -744,7 +750,10 @@ public class MainActivity extends Activity {
             if (st == Player.STATE_READY) { hideLoading();
                 if (nowKind.equals("cine")) cineStarted = true;
                 if (nowKind.equals("tv")) { tvAutoZap = 0;
-                    if (tvIndex >= 0 && tvIndex < tvChannels.size())
+                    if (tvCurrentSource != null)
+                        tvClearDead(tvCurrentSource);
+                    else if (tvIndex >= 0
+                            && tvIndex < tvChannels.size())
                         tvClearDead(tvChannels.get(tvIndex)); } }
             if (st == Player.STATE_ENDED) hideLoading();
             if (st == Player.STATE_ENDED && nowKind.equals("music")) onSongEnded();
@@ -881,18 +890,14 @@ public class MainActivity extends Activity {
             }
             else if (nowKind.equals("tv")) {
                 hideLoading();
-                if (!tvStreamFallbacks.isEmpty()
-                        && tvIndex >= 0 && tvIndex < tvChannels.size()
-                        && tvFallbackChannel.equals(
-                            tvChannels.get(tvIndex).url)) {
-                    Item next = tvStreamFallbacks.remove(0);
-                    toast("Fonte falhou, tentando outra do mesmo canal…");
-                    playStreamItem(next, "tv");
-                    showTvPlayer();
-                    return;
-                }
-                if (tvIndex >= 0 && tvIndex < tvChannels.size())
-                    tvMarkDead(tvChannels.get(tvIndex), e);
+                // Fonte falhou: marca SO ela e testa a proxima
+                // do mesmo canal antes de pular de canal.
+                if (tvCurrentSource != null)
+                    tvMarkDead(tvCurrentSource, e);
+                if (!tvStreamFallbacks.isEmpty())
+                    toast("Fonte falhou, tentando outra do "
+                        + "mesmo canal…");
+                if (tvAdvanceSource()) return;
                 if (prefs.getBoolean("set_auto_source", true)
                         && tvChannels.size() > 1 && tvAutoZap < 5) {
                     tvAutoZap++;
@@ -1640,8 +1645,15 @@ public class MainActivity extends Activity {
             else if (System.currentTimeMillis() - cineBufferingSince
                     > Bloco2Core.weakStallMs(12000, weakNet())) {
                 cineBufferingSince = 0;
-                android.util.Log.i("LilHub", "stall tv, proximo canal");
-                if (tvAutoZap < 5) { tvAutoZap++; tvZap(1); }
+                // Travou carregando: proxima fonte do mesmo
+                // canal; so sem fonte viva pula de canal.
+                android.util.Log.i("LilHub",
+                    "stall tv, proxima fonte");
+                if (tvCurrentSource != null)
+                    tvMarkDead(tvCurrentSource);
+                if (!tvAdvanceSource() && tvAutoZap < 5) {
+                    tvAutoZap++; tvZap(1);
+                }
             }
         } else cineBufferingSince = 0;
         // Fila infinita: vigia a reposicao a cada segundo enquanto
@@ -10886,13 +10898,13 @@ public class MainActivity extends Activity {
             public void ok(final List<Item> addonHits) {
         loadTvChannels(new Cb<List<Item>>() {
             public void ok(List<Item> allIn) {
-                List<Item> all = new ArrayList<>();
-                java.util.Set<String> seenTv =
-                    new java.util.HashSet<>();
-                if (allIn != null) for (Item it : allIn)
-                    if (seenTv.add(it.url)) all.add(it);
-                if (addonHits != null) for (Item it : addonHits)
-                    if (seenTv.add(it.url)) all.add(it);
+                // Busca tambem agrupa: canal do addon que ja
+                // esta na grade vira fonte reserva, nao card
+                // repetido.
+                List<Item> merged = new ArrayList<>();
+                if (allIn != null) merged.addAll(allIn);
+                if (addonHits != null) merged.addAll(addonHits);
+                List<Item> all = tvGroupChannels(merged);
                 if (!universalAlive(gen, q, pid)) return;
                 LinearLayout slot = slots.get(
                     Bloco2Core.CAT_TV);
@@ -15949,8 +15961,6 @@ public class MainActivity extends Activity {
                         ? "Esportes, desenhos e séries conferidos um a um"
                     : def[0].equals("tv_src_cats")
                         ? "Canais internacionais por categoria"
-                    : def[0].equals("tv_src_zintv")
-                        ? "Canais abertos brasileiros e rádios do addon ZinTV BR"
                     : "Canais de TV do addon USA TV";
                     LinearLayout right = col();
                     right.setGravity(Gravity.RIGHT);
@@ -33483,6 +33493,7 @@ public class MainActivity extends Activity {
             }
             if (tvPhoneCat.equals("Todos") && q.isEmpty()) {
                 List<Item> favs = tvFavChannels(all);
+                List<Item> mineShown = new ArrayList<>();
                 if (!favs.isEmpty())
                     addChannelRow(results, "Favoritos", favs);
                 if (taste != null && taste.enabled() && taste.hasTaste()
@@ -33495,19 +33506,19 @@ public class MainActivity extends Activity {
                                 && !isTvFav(it)
                                 && mineSeen.add(tvFavKey(it.title)))
                             mine.add(it);
-                    if (!mine.isEmpty())
+                    if (!mine.isEmpty()) {
+                        mineShown = mine;
                         addChannelRow(results,
                             "Seus canais · " + taste.profileName(), mine);
+                    }
                 }
                 results.addView(sectionTitle("Em destaque"));
-                // Favorito ja esta na fileira de cima (uma copia
-                // confiavel por nome): destaque nao repete.
-                List<Item> destaque = new ArrayList<>();
-                for (Item it : found) {
-                    if (destaque.size() >= 40) break;
-                    if (!isTvFav(it)) destaque.add(it);
-                }
-                addChannelGridPaged(results, destaque, 2);
+                // Destaque variado, sem repetir favorito nem
+                // Seus canais das fileiras de cima.
+                List<Item> shown = new ArrayList<>(favs);
+                shown.addAll(mineShown);
+                addChannelGridPaged(results,
+                    tvDestaque(found, 40, tvShownKeys(shown)), 2);
             } else {
                 results.addView(sectionTitle(tvPhoneCat.equals("Todos")
                     ? "Resultados" : tvPhoneCat));
@@ -33577,6 +33588,27 @@ public class MainActivity extends Activity {
             }
         });
     }
+    // Destaque variado (25/12): mistura emissoras, noticias,
+    // esportes, filmes, infantil, musica e variedades em
+    // rodadas, sem repetir card de favorito/Seus canais.
+    List<Item> tvDestaque(List<Item> all, int cap,
+            java.util.Set<String> excludeKeys) {
+        List<String[]> rows = new ArrayList<>();
+        for (Item it : all)
+            rows.add(new String[]{it.title, tvCatName(it.extra)});
+        List<Item> out = new ArrayList<>();
+        for (int idx : LiveTvCore.destaqueIndices(rows, cap,
+                excludeKeys))
+            out.add(all.get(idx));
+        return out;
+    }
+    java.util.Set<String> tvShownKeys(List<Item>... lists) {
+        java.util.Set<String> keys = new HashSet<>();
+        for (List<Item> list : lists)
+            if (list != null) for (Item it : list)
+                keys.add(LiveTvCore.channelKey(it.title));
+        return keys;
+    }
     void renderTvBody(final LinearLayout body,
             final List<Item> all,
             final Map<String, List<Item>> cats) {
@@ -33601,6 +33633,7 @@ public class MainActivity extends Activity {
         }};
         int[] colors = {0xFFEC4899, 0xFF8B5CF6, 0xFF3B82F6, GREEN, 0xFFF59E0B, 0xFFEF4444, 0xFF14B8A6, 0xFFF97316};
         List<Item> favs = tvFavChannels(all);
+        List<Item> mineShown = new ArrayList<>();
         if (!favs.isEmpty())
             addChannelRow(body, "Favoritos", favs);
         if (taste != null && taste.enabled() && taste.hasTaste()
@@ -33612,16 +33645,19 @@ public class MainActivity extends Activity {
                 if (favCh.contains(it.title) && !isTvFav(it)
                         && mineSeen.add(tvFavKey(it.title)))
                     mine.add(it);
-            if (!mine.isEmpty()) addChannelRow(body, "Seus canais · " + taste.profileName(), mine);
+            if (!mine.isEmpty()) {
+                mineShown = mine;
+                addChannelRow(body, "Seus canais · " + taste.profileName(), mine);
+            }
         }
         body.addView(sectionTitle("Em destaque"));
-        // Uma copia confiavel por favorito (tvFavChannels),
-        // sem truncar favoritos em 20; resto completa ate 20.
-        List<Item> destaque = new ArrayList<>(favs);
-        for (Item it : all)
-            if (!isTvFav(it) && destaque.size() < 20)
-                destaque.add(it);
-        addChannelGrid(body, destaque);
+        // Destaque variado (nao so Globo/emissora): rodadas de
+        // noticias, esportes, filmes, infantil, musica e
+        // variedades, sem repetir favorito/Seus canais.
+        List<Item> shown = new ArrayList<>(favs);
+        shown.addAll(mineShown);
+        addChannelGrid(body,
+            tvDestaque(all, 20, tvShownKeys(shown)));
         body.addView(sectionTitle("Categorias"));
         LinearLayout grid = col();
         List<String> keys = new ArrayList<>(cats.keySet());
@@ -33749,8 +33785,8 @@ public class MainActivity extends Activity {
                 + "https://iptv-org.github.io/iptv/categories/documentary.m3u", "0"},
             {"tv_src_fast", "FAST · LG Channels (mundial)",
                 "https://apsattv.com/lg.m3u", "0"},
-            {"tv_src_zintv", "ZinTV BR · addon Stremio",
-                "addon:https://streambr.onrender.com", "1"},
+            // ZinTV BR saiu em 25/12: servico suspenso pelo
+            // dono (503 "Service Suspended"), sem correcao.
             {"tv_src_usa", "USA TV · addon Stremio",
                 "addon:https://raw.githubusercontent.com/yowmamasita/usa-tv-next/main", "0"},
         };
@@ -34080,7 +34116,7 @@ public class MainActivity extends Activity {
         for (String[] def : tvSourceDefs())
             if (prefs.getBoolean(def[0], def[3].equals("1")))
                 b.append(def[0]).append(';');
-        b.append("vistoria19dez;addons-tv-v2;");
+        b.append("vistoria25dez;fontes-v3;destaque-v1;");
         b.append(prefs.getString("tv_custom_m3u", ""));
         try {
             for (JamAddon a : cineAddons())
@@ -34088,49 +34124,139 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) {}
         return b.toString();
     }
-    List<Item> tvSortAlive(List<Item> out) {
+    // Agrupa o mesmo canal de fontes diferentes num card so
+    // (25/12): representante = fonte mais confiavel viva; as
+    // outras ficam em tvAlts, na ordem de tentativa. Canal so
+    // some da grade se TODAS as fontes estiverem mortas
+    // (favorito nunca some). Morto confirmado da varredura sai
+    // das reservas; na Segura, http publico nem entra.
+    List<Item> tvGroupChannels(List<Item> out) {
         JSONObject deadMap = tvDeadMap();
         boolean hideDead = prefs.getBoolean("set_tv_hide_dead", true);
-        // Favorito (nome normalizado) e imune ao esconde-morto:
-        // URL morta nao faz o canal da pessoa sumir da grade.
         final java.util.Set<String> favKeys = new HashSet<>();
-        for (String n : tvFavNames()) favKeys.add(tvFavKey(n));
-        List<Item> alive = new ArrayList<>();
+        for (String n : tvFavNames())
+            favKeys.add(LiveTvCore.channelKey(n));
+        Map<String, List<Item>> groups = new LinkedHashMap<>();
+        java.util.Set<String> seenUrls = new HashSet<>();
         for (Item it : out) {
-            boolean fav = favKeys.contains(tvFavKey(it.title));
-            boolean dead = TvVistoria.isDead(it.url)
-                || tvIsDead(it.url, deadMap);
-            if (dead && !fav && (TvVistoria.isDead(it.url)
-                    || hideDead)) continue;
-            if (dead && !nz(it.sub).contains("offline?"))
-                it.sub = it.sub + " · offline?";
-            alive.add(it);
+            if (it == null || nz(it.title).isEmpty()
+                    || nz(it.url).isEmpty())
+                continue;
+            List<Item> copies = new ArrayList<>();
+            copies.add(it);
+            if (it.tvAlts != null) copies.addAll(it.tvAlts);
+            for (Item c : copies) {
+                if (c == null || nz(c.url).isEmpty()
+                        || !seenUrls.add(c.url))
+                    continue;
+                if (Edition.SECURE_ONLY
+                        && c.url.startsWith("http://")
+                        && !"addon-tv".equals(c.kind2))
+                    continue;
+                String key = LiveTvCore.channelKey(c.title);
+                if (key.isEmpty()) key = LiveTvCore.norm(c.title);
+                List<Item> g = groups.get(key);
+                if (g == null) {
+                    g = new ArrayList<>();
+                    groups.put(key, g);
+                }
+                Item copy = new Item();
+                copy.id = c.id; copy.title = c.title;
+                copy.sub = nz(c.sub).replace(" · offline?", "");
+                copy.image = c.image; copy.url = c.url;
+                copy.extra = c.extra; copy.extra2 = c.extra2;
+                copy.kind2 = c.kind2; copy.backdrop = c.backdrop;
+                copy.origSyn = c.origSyn;
+                copy.ageRating = c.ageRating;
+                copy.headers = c.headers; copy.epgJson = c.epgJson;
+                g.add(copy);
+            }
         }
+        List<Item> alive = new ArrayList<>();
+        for (Map.Entry<String, List<Item>> e : groups.entrySet()) {
+            List<Item> g = e.getValue();
+            boolean fav = favKeys.contains(e.getKey());
+            Collections.sort(g, new Comparator<Item>() {
+                public int compare(Item a, Item b) {
+                    return tvSourceRank(a, deadMap)
+                        - tvSourceRank(b, deadMap);
+                }});
+            boolean hasAlive = false;
+            for (Item x : g)
+                if (!TvVistoria.isDead(x.url)
+                        && !tvIsDead(x.url, deadMap))
+                    hasAlive = true;
+            List<Item> usable = new ArrayList<>();
+            for (Item c : g) {
+                boolean confirmed = TvVistoria.isDead(c.url);
+                boolean marked = tvIsDead(c.url, deadMap);
+                if (confirmed && g.size() > 1) continue;
+                if (marked && hideDead && !fav && hasAlive) continue;
+                usable.add(c);
+            }
+            if (usable.isEmpty()) usable.add(g.get(0));
+            boolean allDead = true;
+            for (Item c : usable)
+                if (!TvVistoria.isDead(c.url)
+                        && !tvIsDead(c.url, deadMap))
+                    allDead = false;
+            if (allDead && !fav && hideDead) continue;
+            Item rep = usable.get(0);
+            for (Item c : usable) {
+                if (nz(rep.image).isEmpty()) rep.image = c.image;
+                if (nz(rep.backdrop).isEmpty())
+                    rep.backdrop = c.backdrop;
+                if (nz(rep.epgJson).isEmpty()) {
+                    rep.epgJson = c.epgJson;
+                    addonTvRestoreEpg(rep);
+                }
+                if (nz(rep.ageRating).isEmpty())
+                    rep.ageRating = c.ageRating;
+                if ((nz(rep.extra).isEmpty()
+                        || nz(rep.extra).equals(nz(rep.sub)))
+                        && !nz(c.extra).isEmpty()
+                        && !nz(c.extra).equals(nz(c.sub)))
+                    rep.extra = c.extra;
+            }
+            if (usable.size() > 1) {
+                rep.tvAlts = new ArrayList<>(
+                    usable.subList(1, usable.size()));
+                String baseSub = nz(rep.sub)
+                    .replaceAll(" · \\d+ fontes", "");
+                rep.sub = baseSub + " · " + usable.size()
+                    + " fontes";
+            } else rep.tvAlts = null;
+            if (allDead && !nz(rep.sub).contains("offline?"))
+                rep.sub = rep.sub + " · offline?";
+            alive.add(rep);
+        }
+        return alive;
+    }
+    int tvSourceRank(Item it, JSONObject deadMap) {
+        boolean dead = TvVistoria.isDead(it.url)
+            || tvIsDead(it.url, deadMap);
+        return LiveTvCore.sourceRank(it.sub, it.kind2, it.url, dead);
+    }
+    List<Item> tvSortAlive(List<Item> out) {
+        final java.util.Set<String> favKeys = new HashSet<>();
+        for (String n : tvFavNames())
+            favKeys.add(LiveTvCore.channelKey(n));
+        List<Item> alive = tvGroupChannels(out);
         final String[] fav = {"Globo", "GloboNews", "SBT", "Record",
             "Band", "TV Cultura", "Cultura", "TV Brasil", "CNN",
             "Jovem Pan", "RedeTV", "Gazeta", "Futura", "Senado",
             "Câmara"};
         Collections.sort(alive, new Comparator<Item>() {
             public int compare(Item a, Item b) {
-                int d = (favKeys.contains(tvFavKey(b.title)) ? 1 : 0)
-                    - (favKeys.contains(tvFavKey(a.title)) ? 1 : 0);
+                int d = (favKeys.contains(
+                        LiveTvCore.channelKey(b.title)) ? 1 : 0)
+                    - (favKeys.contains(
+                        LiveTvCore.channelKey(a.title)) ? 1 : 0);
                 if (d != 0) return d;
                 d = rank(a) - rank(b);
                 if (d != 0) return d;
-                // Mesmo canal em varias fontes: a fonte mais
-                // confiavel primeiro (favorito pega a primeira),
-                // em vez da copia bloqueada da iptv-org.
-                d = PtMeta.norm(a.title).compareTo(PtMeta.norm(b.title));
-                if (d != 0) return d;
-                return srcPrio(a) - srcPrio(b);
-            }
-            int srcPrio(Item it) {
-                String s = nz(it.sub);
-                if (s.startsWith("Samsung")) return 0;
-                if (s.startsWith("LG Channels")) return 1;
-                if (s.startsWith("Pluto")) return 2;
-                if (s.startsWith("Mais canais")) return 3;
-                return 4;
+                return PtMeta.norm(a.title)
+                    .compareTo(PtMeta.norm(b.title));
             }
             int rank(Item it) {
                 String t = it.title.toLowerCase(Locale.ROOT);
@@ -34157,6 +34283,27 @@ public class MainActivity extends Activity {
                 o.put("syn", it.origSyn); o.put("age", it.ageRating);
                 if (it.headers != null && !it.headers.isEmpty())
                     o.put("h", new JSONObject(it.headers));
+                if (it.tvAlts != null && !it.tvAlts.isEmpty()) {
+                    JSONArray alts = new JSONArray();
+                    for (Item alt : it.tvAlts) {
+                        JSONObject ao = new JSONObject();
+                        ao.put("t", alt.title); ao.put("s", alt.sub);
+                        ao.put("i", alt.image); ao.put("u", alt.url);
+                        ao.put("id", alt.id); ao.put("e", alt.extra);
+                        ao.put("e2", alt.extra2);
+                        ao.put("k", alt.kind2);
+                        ao.put("epg", alt.epgJson);
+                        ao.put("bd", alt.backdrop);
+                        ao.put("syn", alt.origSyn);
+                        ao.put("age", alt.ageRating);
+                        if (alt.headers != null
+                                && !alt.headers.isEmpty())
+                            ao.put("h",
+                                new JSONObject(alt.headers));
+                        alts.put(ao);
+                    }
+                    o.put("alts", alts);
+                }
                 a.put(o);
             }
             root.put("ch", a);
@@ -34194,6 +34341,37 @@ public class MainActivity extends Activity {
                     while (ks.hasNext()) {
                         String k = ks.next();
                         it.headers.put(k, h.optString(k));
+                    }
+                }
+                JSONArray alts = o.optJSONArray("alts");
+                if (alts != null && alts.length() > 0) {
+                    it.tvAlts = new ArrayList<>();
+                    for (int j = 0; j < alts.length(); j++) {
+                        JSONObject ao = alts.optJSONObject(j);
+                        if (ao == null) continue;
+                        Item alt = new Item();
+                        alt.title = ao.optString("t");
+                        alt.sub = ao.optString("s");
+                        alt.image = ao.optString("i");
+                        alt.url = ao.optString("u");
+                        alt.id = ao.optString("id");
+                        alt.extra = ao.optString("e");
+                        alt.extra2 = ao.optString("e2");
+                        alt.kind2 = ao.optString("k");
+                        alt.epgJson = ao.optString("epg");
+                        alt.backdrop = ao.optString("bd");
+                        alt.origSyn = ao.optString("syn");
+                        alt.ageRating = ao.optString("age");
+                        JSONObject ah = ao.optJSONObject("h");
+                        if (ah != null) {
+                            alt.headers = new java.util.HashMap<>();
+                            java.util.Iterator<String> aks = ah.keys();
+                            while (aks.hasNext()) {
+                                String k = aks.next();
+                                alt.headers.put(k, ah.optString(k));
+                            }
+                        }
+                        if (!alt.url.isEmpty()) it.tvAlts.add(alt);
                     }
                 }
                 if (!it.title.isEmpty() && !it.url.isEmpty()) out.add(it);
@@ -34511,6 +34689,12 @@ public class MainActivity extends Activity {
         java.util.regex.Matcher m = java.util.regex.Pattern.compile(key + "=\"([^\"]*)\"").matcher(line);
         return m.find() ? m.group(1) : "";
     }
+    // Apertou no canal: testa as fontes dele em ordem ate uma
+    // tocar (25/12, igual filme/serie). Fila = representante +
+    // reservas agrupadas; addon expande pros streams dele e
+    // Pluto resolve a sessao, cada um na sua vez. Erro/stall do
+    // player chama tvAdvanceSource; so sem fonte viva o canal
+    // e dado como fora do ar e pula pro proximo.
     void playTvChannel() {
         if (tvIndex < 0 || tvIndex >= tvChannels.size()) return;
         final Item it = tvChannels.get(tvIndex);
@@ -34520,24 +34704,63 @@ public class MainActivity extends Activity {
                 + "perfil infantil.");
             return;
         }
-        tvStreamFallbacks.clear(); tvFallbackChannel = "";
+        tvPlayGen++;
+        tvStreamFallbacks.clear();
+        tvFallbackChannel = LiveTvCore.channelKey(it.title);
+        tvCurrentSource = null;
         recordTvHistory(it);
         if (taste != null) taste.recordChannel(it.title, it.extra, 1.0);
         prefs.edit().putString("tv_last_channel", it.title).apply();
-        if ("pluto-tv".equals(it.kind2)) {
-            // Pluto: JWT da sessao anonima resolve na hora de tocar.
+        List<Item> queue = new ArrayList<>();
+        queue.add(it);
+        if (it.tvAlts != null) queue.addAll(it.tvAlts);
+        // Infantil: reserva de outro grupo nao entra escondida.
+        if (kidsActive()) {
+            List<Item> safe = new ArrayList<>();
+            for (Item c : queue)
+                if (Bloco2Core.tvKidsAllowed(c.title, c.extra))
+                    safe.add(c);
+            queue = safe;
+        }
+        if (queue.isEmpty()) {
+            toast("Este canal não está disponível no "
+                + "perfil infantil.");
+            return;
+        }
+        tvStreamFallbacks.addAll(queue);
+        if (!tvAdvanceSource())
+            toast("Canal fora do ar agora.");
+    }
+    // Proxima fonte da fila; true se alguma foi disparada.
+    boolean tvAdvanceSource() {
+        if (tvStreamFallbacks.isEmpty()) return false;
+        final int gen = tvPlayGen;
+        final Item src = tvStreamFallbacks.remove(0);
+        final Item channel = tvIndex >= 0
+                && tvIndex < tvChannels.size()
+            ? tvChannels.get(tvIndex) : src;
+        tvCurrentSource = src;
+        cineBufferingSince = 0;
+        if ("pluto-tv".equals(src.kind2)) {
             showLoading();
             net.execute(new Runnable() { public void run() {
                 try {
-                    final String url = plutoStitchChannel(it.id);
+                    final String url = plutoStitchChannel(src.id);
                     ui.post(new Runnable() { public void run() {
+                        if (gen != tvPlayGen) return;
                         hideLoading();
                         Item play = new Item();
-                        play.title = it.title; play.image = it.image;
-                        play.url = url; play.sub = it.sub; play.extra = it.extra;
+                        play.title = channel.title;
+                        play.image = channel.image;
+                        play.url = url; play.sub = src.sub;
+                        play.extra = channel.extra;
+                        play.kind2 = src.kind2; play.id = src.id;
+                        tvCurrentSource = play;
                         if (externalPlayer()) {
-                            setNowKind("tv"); nowItem = play; extDurMs = 0;
-                            launchExternal(url, it.title, 0, "", null, "tv");
+                            setNowKind("tv"); nowItem = play;
+                            extDurMs = 0;
+                            launchExternal(url, channel.title, 0,
+                                "", null, "tv");
                             return;
                         }
                         playStreamItem(play, "tv");
@@ -34545,23 +34768,25 @@ public class MainActivity extends Activity {
                     }});
                 } catch (Exception e) {
                     ui.post(new Runnable() { public void run() {
+                        if (gen != tvPlayGen) return;
                         hideLoading();
-                        toast("Pluto TV não respondeu agora. Tente de novo.");
+                        if (!tvAdvanceSource())
+                            toast("Pluto TV não respondeu agora. "
+                                + "Tente de novo.");
                     }});
                 }
             }});
-            return;
+            return true;
         }
-        if ("addon-tv".equals(it.kind2)) {
-            // Canal de addon: todas as fontes entram ordenadas;
-            // se a primeira falhar, a proxima do mesmo canal toca.
+        if ("addon-tv".equals(src.kind2)) {
             showLoading();
-            String[] bt = it.extra2.split("\n", 3);
+            String[] bt = nz(src.extra2).split("\n", 3);
             final String base = bt.length > 0 ? bt[0] : "";
             final String type = bt.length > 1 ? bt[1] : "tv";
             getJson(base + "/stream/" + AddonTvCore.enc(type) + "/"
-                + AddonTvCore.enc(it.id) + ".json",
+                + AddonTvCore.enc(src.id) + ".json",
                 new Cb<JSONObject>() { public void ok(JSONObject o) {
+                    if (gen != tvPlayGen) return;
                     JSONArray streams = o == null ? null
                         : o.optJSONArray("streams");
                     final List<Item> candidates = new ArrayList<>();
@@ -34576,13 +34801,18 @@ public class MainActivity extends Activity {
                         String url = cineEncodeUrl(raw);
                         if (!NetGuard.isHttpUrl(url)
                                 || !seenUrls.add(url)) continue;
+                        if (Edition.SECURE_ONLY
+                                && url.startsWith("http://"))
+                            continue;
                         Item play = new Item();
-                        play.id = it.id; play.kind2 = it.kind2;
-                        play.title = it.title; play.image = it.image;
-                        play.backdrop = it.backdrop;
-                        play.url = url; play.sub = it.sub;
-                        play.extra = it.extra; play.extra2 = it.extra2;
-                        play.epgJson = it.epgJson;
+                        play.id = src.id; play.kind2 = "addon-stream";
+                        play.title = channel.title;
+                        play.image = channel.image;
+                        play.backdrop = channel.backdrop;
+                        play.url = url; play.sub = src.sub;
+                        play.extra = channel.extra;
+                        play.extra2 = src.extra2;
+                        play.epgJson = src.epgJson;
                         play.headers = cineStreamHeaders(st);
                         String label = st.optString("name") + " "
                             + st.optString("title") + " "
@@ -34597,31 +34827,28 @@ public class MainActivity extends Activity {
                             }});
                     hideLoading();
                     if (candidates.isEmpty()) {
-                        toast("Este canal do addon não devolveu stream agora.");
-                        tvMarkDead(it); return;
-                    }
-                    Item play = candidates.remove(0);
-                    if (externalPlayer()) {
-                        setNowKind("tv"); nowItem = play; extDurMs = 0;
-                        launchExternal(play.url, it.title, 0, "",
-                            play.headers, "tv");
+                        tvMarkDead(src);
+                        if (!tvAdvanceSource())
+                            toast("Este canal não devolveu "
+                                + "stream agora.");
                         return;
                     }
-                    tvStreamFallbacks.clear();
-                    tvStreamFallbacks.addAll(candidates);
-                    tvFallbackChannel = it.url;
-                    playStreamItem(play, "tv");
-                    showTvPlayer();
+                    // Streams do addon entram na frente das
+                    // reservas dos outros provedores.
+                    tvStreamFallbacks.addAll(0, candidates);
+                    tvAdvanceSource();
                 }});
-            return;
+            return true;
         }
         if (externalPlayer()) {
-            setNowKind("tv"); nowItem = it; extDurMs = 0;
-            launchExternal(it.url, it.title, 0, "", it.headers, "tv");
-            return;
+            setNowKind("tv"); nowItem = src; extDurMs = 0;
+            launchExternal(src.url, channel.title, 0, "",
+                src.headers, "tv");
+            return true;
         }
-        playStreamItem(it, "tv");
+        playStreamItem(src, "tv");
         showTvPlayer();
+        return true;
     }
     boolean phoneFullscreen = false;
     // Tela cheia de verdade no celular (pedido dele 16/12, troca o
@@ -36997,6 +37224,8 @@ public class MainActivity extends Activity {
     SeekBar cineSeek;
     List<long[]> subTimes = new ArrayList<>();
     List<String> subTexts = new ArrayList<>();
+    List<SubtitleCore.Cue> subCues = new ArrayList<>();
+    int subGen = 0; // troca de titulo/idioma invalida download velho
     int subMode = 0; // 0=PT 1=EN 2=off
     long subOffset = 0;
     final List<String[]> subUrls = new ArrayList<>(); // [lang, url, encoding]
@@ -43907,13 +44136,9 @@ public class MainActivity extends Activity {
         cineRefreshCtrl();
         if (cineSubView != null && subMode != 3) {
             String line = "";
-            if (subMode != 2 && !subTimes.isEmpty()) {
+            if (subMode != 2 && !subCues.isEmpty()) {
                 long pos = cineEffectivePos() + subOffset;
-                for (int i = 0; i < subTimes.size(); i++) {
-                    long[] t = subTimes.get(i);
-                    if (pos >= t[0] && pos <= t[1]) { line = subTexts.get(i); break; }
-                    if (t[0] > pos) break;
-                }
+                line = SubtitleCore.cueAt(subCues, pos);
             }
             if (!line.equals(cineSubView.getText().toString())) cineSubView.setText(line);
         }
@@ -43946,6 +44171,8 @@ public class MainActivity extends Activity {
             android.util.TypedValue.COMPLEX_UNIT_PX,
             subSize() * S * 1.9f);
         cineSubView.setTextColor(subColor());
+        cineSubView.setMaxLines(4);
+        cineSubView.setLineSpacing(0, 1.12f);
         int alpha = SubtitleStyleCore.bgAlpha(subBg());
         cineSubView.setBackground(alpha == 0 ? null
             : round((alpha << 24), 10));
@@ -44157,25 +44384,23 @@ public class MainActivity extends Activity {
         body.addView(cineSettingHead("Legendas"));
         body.addView(cineSettingRow("Desligadas", subMode == 2,
             new View.OnClickListener() { public void onClick(View v) {
-                subMode = 2; if (cineSubView != null) cineSubView.setText("");
-                try {
-                    player.setTrackSelectionParameters(
-                        player.getTrackSelectionParameters().buildUpon()
-                        .clearOverridesOfType(
-                            androidx.media3.common.C.TRACK_TYPE_TEXT)
-                        .setTrackTypeDisabled(
-                            androidx.media3.common.C.TRACK_TYPE_TEXT, true)
-                        .build());
-                } catch (Exception ignored) {}
+                subMode = 2; subGen++;
+                subCues = new ArrayList<>();
+                if (cineSubView != null) cineSubView.setText("");
+                cineDisableEmbeddedSubs();
                 cineOpenSettings(section);
             }}));
         body.addView(cineSettingRow("Português (externa)", subMode == 0,
             new View.OnClickListener() { public void onClick(View v) {
-                subMode = 0; cineLoadSub(true); cineOpenSettings(section);
+                subMode = 0; subGen++;
+                cineDisableEmbeddedSubs();
+                cineLoadSub(true); cineOpenSettings(section);
             }}));
         body.addView(cineSettingRow("Inglês (externa)", subMode == 1,
             new View.OnClickListener() { public void onClick(View v) {
-                subMode = 1; cineLoadSub(false); cineOpenSettings(section);
+                subMode = 1; subGen++;
+                cineDisableEmbeddedSubs();
+                cineLoadSub(false); cineOpenSettings(section);
             }}));
         // faixas de legenda embutidas (direto)
         try {
@@ -44189,7 +44414,8 @@ public class MainActivity extends Activity {
                         + (f.label == null || f.label.isEmpty() ? "" : " · " + f.label),
                         g.isTrackSelected(i), new View.OnClickListener() {
                         public void onClick(View v) {
-                            subMode = 3;
+                            subMode = 3; subGen++;
+                            subCues = new ArrayList<>();
                             if (cineSubView != null) cineSubView.setText("");
                             try {
                                 player.setTrackSelectionParameters(
@@ -45121,17 +45347,83 @@ public class MainActivity extends Activity {
         } else cineLowBufferTicks = 0;
         cineQualityRecoveryTick();
     }
+    // Externa e embutida nunca juntas (25/12: desenho
+    // legendado mostrava duas legendas / travava). Quem liga
+    // uma desliga a outra de verdade no player.
+    void cineDisableEmbeddedSubs() {
+        try {
+            player.setTrackSelectionParameters(
+                player.getTrackSelectionParameters().buildUpon()
+                .clearOverridesOfType(
+                    androidx.media3.common.C.TRACK_TYPE_TEXT)
+                .setTrackTypeDisabled(
+                    androidx.media3.common.C.TRACK_TYPE_TEXT, true)
+                .build());
+        } catch (Exception ignored) {}
+    }
+    boolean cineEnableEmbeddedPt() {
+        try {
+            for (androidx.media3.common.Tracks.Group g
+                    : player.getCurrentTracks().getGroups()) {
+                if (g.getType()
+                        != androidx.media3.common.C.TRACK_TYPE_TEXT)
+                    continue;
+                for (int i = 0; i < g.length; i++) {
+                    androidx.media3.common.Format f =
+                        g.getTrackFormat(i);
+                    String lang = f.language == null ? ""
+                        : f.language.toLowerCase(Locale.ROOT);
+                    if (!(lang.startsWith("pt")
+                            || lang.equals("por")
+                            || lang.equals("pob")))
+                        continue;
+                    subGen++;
+                    subMode = 3;
+                    subCues = new ArrayList<>();
+                    subTimes = new ArrayList<>();
+                    subTexts = new ArrayList<>();
+                    if (cineSubView != null) cineSubView.setText("");
+                    player.setTrackSelectionParameters(
+                        player.getTrackSelectionParameters()
+                        .buildUpon()
+                        .setTrackTypeDisabled(
+                            androidx.media3.common.C
+                                .TRACK_TYPE_TEXT, false)
+                        .setOverrideForType(
+                            new androidx.media3.common
+                                .TrackSelectionOverride(
+                                    g.getMediaTrackGroup(), i))
+                        .build());
+                    cineApplySubStyle();
+                    return true;
+                }
+            }
+        } catch (Exception ignored) {}
+        return false;
+    }
     void cineCycleSubs() {
-        // Dublado: legenda comeca desligada; ciclo off -> PT -> EN.
-        subMode = subMode == 2 ? 0 : subMode == 0 ? 1 : 2;
+        // Ciclo PT externa -> EN externa -> desligada. Embutida
+        // (3) volta pro PT externo sem deixar as duas ligadas.
+        subMode = subMode == 2 || subMode == 3 ? 0
+            : subMode == 0 ? 1 : 2;
         if (cineSubBtn != null)
             cineSubBtn.setText("Legendas");
-        if (subMode != 2) cineLoadSub(subMode == 0);
-        else if (cineSubView != null) cineSubView.setText("");
+        subGen++;
+        if (subMode != 2) {
+            cineDisableEmbeddedSubs();
+            cineLoadSub(subMode == 0);
+        } else {
+            cineDisableEmbeddedSubs();
+            subCues = new ArrayList<>();
+            if (cineSubView != null) cineSubView.setText("");
+        }
     }
     void cineFetchSubtitles() {
         if (cineItem != null && nz(cineItem.kind2).startsWith("pluto-")) return;
-        subUrls.clear(); subTimes = new ArrayList<>(); subTexts = new ArrayList<>();
+        subGen++;
+        final int gen = subGen;
+        subUrls.clear(); subTimes = new ArrayList<>();
+        subTexts = new ArrayList<>(); subCues = new ArrayList<>();
         int subDef = subDefaultMode();
         subMode = subDef == 1 ? 0 : subDef == 2 ? 2 : (cineLegendado ? 0 : 2); subOffset = subOffsetPref();
         if (cineItem == null || "archive".equals(cineItem.kind2)) return;
@@ -45139,8 +45431,12 @@ public class MainActivity extends Activity {
             ? cineItem.id + ":" + cineSeason + ":" + cineEpisode : cineItem.id;
         getJson("https://opensubtitles-v3.strem.io/subtitles/" + cineItem.kind2 + "/" + id + ".json",
             new Cb<JSONObject>() { public void ok(JSONObject o) {
+                if (gen != subGen) return;
                 JSONArray subs = o == null ? null : o.optJSONArray("subtitles");
-                if (subs == null) return;
+                if (subs == null) {
+                    if (subMode == 0) cineEnableEmbeddedPt();
+                    return;
+                }
                 // Ate 3 candidatas por idioma, na ordem
                 // pob (PT-BR) > por > eng: a primeira pode
                 // estar morta/vazia e a proxima entra sozinha
@@ -45149,7 +45445,7 @@ public class MainActivity extends Activity {
                 String[] wanted = {"pob", "por", "eng"};
                 for (String lang : wanted) {
                     int added = 0;
-                    for (int i = 0; i < subs.length() && added < 3; i++) {
+                    for (int i = 0; i < subs.length() && added < 5; i++) {
                         JSONObject s = subs.optJSONObject(i);
                         if (s == null) continue;
                         if (!lang.equals(CineSourceCore
@@ -45164,7 +45460,17 @@ public class MainActivity extends Activity {
                     }
                 }
                 android.util.Log.i("LilHub", "lilcine legendas=" + subUrls.size());
-                if (cineLegendado && subMode == 0) cineLoadSub(true);
+                // Padrao PT vale tambem no dublado (antes so
+                // carregava no legendado e o botao parecia morto).
+                if (subMode == 0) {
+                    cineDisableEmbeddedSubs();
+                    cineLoadSub(true);
+                } else if (subMode == 1) {
+                    cineDisableEmbeddedSubs();
+                    cineLoadSub(false);
+                } else if (subMode == 2) {
+                    cineDisableEmbeddedSubs();
+                }
             }});
     }
     void cineLoadSub(final boolean pt) {
@@ -45174,6 +45480,7 @@ public class MainActivity extends Activity {
     // timeout curto ou SRT sem nenhuma linha pula pra
     // proxima; sem PT de verdade, cai pro EN avisando.
     void cineLoadSubTry(final boolean pt, final int attempt) {
+        final int gen = subGen;
         final List<String[]> cands = new ArrayList<>();
         for (String[] u : subUrls) {
             if (pt && (u[0].equals("pob") || u[0].equals("por")))
@@ -45181,12 +45488,19 @@ public class MainActivity extends Activity {
             if (!pt && u[0].equals("eng")) cands.add(u);
         }
         if (attempt >= cands.size()) {
-            if (pt) { // sem PT viva: cai pro EN avisando
+            if (pt) {
+                // Sem PT externa viva: embutida PT da fonte
+                // entra antes de desistir pra EN.
+                if (cineEnableEmbeddedPt()) {
+                    toast("Usando legenda embutida em português");
+                    return;
+                }
                 boolean hasEng = false;
                 for (String[] u : subUrls)
                     if (u[0].equals("eng")) hasEng = true;
                 if (hasEng) {
                     toast("Sem legenda PT nesta fonte, usando EN");
+                    subMode = 1;
                     cineLoadSubTry(false, 0);
                     return;
                 }
@@ -45202,40 +45516,52 @@ public class MainActivity extends Activity {
                 c.setRequestProperty("User-Agent", "Mozilla/5.0 LilHub/1.0");
                 int code = c.getResponseCode();
                 if (code >= 400) throw new java.io.IOException("HTTP " + code);
-                byte[] data = readAll(c.getInputStream());
-                if (data.length > ArchiveCore.SUB_MAX_BYTES)
-                    throw new java.io.IOException("legenda grande demais");
-                String charset = fp[2] != null && fp[2].toUpperCase(Locale.ROOT).contains("1252")
-                    ? "windows-1252" : "UTF-8";
-                final String srt = new String(data, charset);
+                // Teto DURANTE a leitura: arquivo gigante nao
+                // estoura a memoria do projetor antes do corte.
+                byte[] data = readAll(c.getInputStream(),
+                    ArchiveCore.SUB_MAX_BYTES);
+                final String srt = SubtitleCore.decode(data, fp[2]);
+                // Parse fora da thread da tela (desenho com
+                // legenda grande nao congela o player).
+                final List<SubtitleCore.Cue> cues =
+                    SubtitleCore.parse(srt);
                 ui.post(new Runnable() { public void run() {
-                    if (parseSrt(srt) == 0)
+                    if (gen != subGen) return;
+                    if (cues.isEmpty()) {
                         cineLoadSubTry(pt, attempt + 1);
+                        return;
+                    }
+                    subCues = cues;
+                    subTimes = new ArrayList<>();
+                    subTexts = new ArrayList<>();
+                    for (SubtitleCore.Cue cue : cues) {
+                        subTimes.add(new long[]{cue.start, cue.end});
+                        subTexts.add(cue.text);
+                    }
+                    cineApplySubStyle();
+                    android.util.Log.i("LilHub",
+                        "lilcine legenda linhas=" + cues.size());
                 }});
             } catch (Exception e) {
                 android.util.Log.e("LilHub", "legenda falhou, proxima candidata");
                 ui.post(new Runnable() { public void run() {
-                    cineLoadSubTry(pt, attempt + 1);
+                    if (gen == subGen)
+                        cineLoadSubTry(pt, attempt + 1);
                 }});
             }
         }});
     }
     int parseSrt(String srt) {
-        List<long[]> times = new ArrayList<>();
-        List<String> texts = new ArrayList<>();
-        java.util.regex.Matcher m = java.util.regex.Pattern.compile(
-            "(\\d+):(\\d+):(\\d+)[,.](\\d+)\\s*-->\\s*(\\d+):(\\d+):(\\d+)[,.](\\d+)\\s*\\n([\\s\\S]*?)(?=\\n\\s*\\n|$)").matcher(srt);
-        while (m.find()) {
-            long start = ((Long.parseLong(m.group(1)) * 60 + Long.parseLong(m.group(2))) * 60
-                + Long.parseLong(m.group(3))) * 1000 + Long.parseLong(m.group(4));
-            long end = ((Long.parseLong(m.group(5)) * 60 + Long.parseLong(m.group(6))) * 60
-                + Long.parseLong(m.group(7))) * 1000 + Long.parseLong(m.group(8));
-            String text = m.group(9).replaceAll("<[^>]+>", "").replaceAll("\\{[^}]+\\}", "").trim();
-            if (!text.isEmpty()) { times.add(new long[]{start, end}); texts.add(text); }
+        subCues = SubtitleCore.parse(srt);
+        subTimes = new ArrayList<>();
+        subTexts = new ArrayList<>();
+        for (SubtitleCore.Cue cue : subCues) {
+            subTimes.add(new long[]{cue.start, cue.end});
+            subTexts.add(cue.text);
         }
-        subTimes = times; subTexts = texts;
-        android.util.Log.i("LilHub", "lilcine legenda linhas=" + times.size());
-        return times.size();
+        android.util.Log.i("LilHub",
+            "lilcine legenda linhas=" + subCues.size());
+        return subCues.size();
     }
 
     // ---------- continuar assistindo ----------
