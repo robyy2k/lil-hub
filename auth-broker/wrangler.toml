@@ -68,3 +68,9 @@ namespace_id = "61005"
   [ratelimits.simple]
   limit = 90
   period = 60
+
+# Erros do app: criar o namespace e descomentar com o id real.
+# Sem isto /debug/report responde 503 e a fila fica no aparelho.
+# [[kv_namespaces]]
+# binding = "DEBUG_KV"
+# id = "COLE_O_ID_DO_NAMESPACE"

@@ -534,7 +534,10 @@ export default {
       return json({ ok: true, service: 'lil-hub-login',
         google: !!(env.GOOGLE_CLIENT_ID
           && env.GOOGLE_CLIENT_SECRET && env.BROKER_KEY),
-        trakt: !!(traktClientId(env) && env.BROKER_KEY) });
+        trakt: !!(traktClientId(env) && env.BROKER_KEY),
+        // debug:true = recebendo erros do app (KV ligado).
+        debug: !!(env.DEBUG_KV
+          && typeof env.DEBUG_KV.put === 'function') });
     if (url.pathname.length > 1)
       url.pathname = url.pathname.replace(/\/+$/, '');
     if (url.pathname === '/desktop/exchange') {

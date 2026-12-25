@@ -171,3 +171,19 @@ campo `session` (nunca pro aparelho), o QR/código aponta
 só pra `auth.trakt.tv/activate`, e os tokens voltam só pro
 aparelho que pediu. Deploy continua sendo etapa aprovada
 separada (`wrangler deploy`).
+
+## Erros do app (POST /debug/report)
+
+O app (Android e PC, só com o envio ligado pela pessoa)
+manda eventos sanitizados pra cá. Eles só são guardados se
+existir o binding KV `DEBUG_KV`; sem ele a rota responde
+`503 not_configured`, a fila fica no aparelho e nada se
+perde — foi exatamente o que travou a fila em 25/12/2026.
+Ativar (uma vez, no painel ou wrangler):
+
+    wrangler kv namespace create lil-hub-debug
+    # colar o id retornado em [[kv_namespaces]] no
+    # wrangler.toml (binding = "DEBUG_KV") e fazer deploy
+
+Conferir depois: `GET /` deve trazer `"debug":true`.
+Eventos expiram sozinhos em 30 dias.
