@@ -27,14 +27,17 @@ final class CoverAnimCore {
     static final String PARALLAX = "parallax";
     static final String BRILHO = "brilho";
     static final String INCLINADO = "inclinado";
+    static final String AURORA = "aurora";
+    static final String LOOP = "loop";
     static final String ESTATICO = "estatico";
     static final String[] STYLES = {SUAVE, FLUTUAR,
         RESPIRANDO, PULSO, PARALLAX, BRILHO, INCLINADO,
-        ESTATICO};
+        AURORA, LOOP, ESTATICO};
     static final String[] LABELS = {
         "Suave", "Flutuar", "Zoom respirando",
         "Pulso no ritmo", "Parallax leve",
         "Brilho varrendo", "Inclinar 3D leve",
+        "Aurora / Atmosfera", "Canvas / Loop",
         "Desligado"};
     static final String[] DESCRIPTIONS = {
         "Desliza e aproxima bem devagar",
@@ -44,6 +47,9 @@ final class CoverAnimCore {
         "Desloca devagar em diagonal",
         "Um brilho passa pela capa",
         "Inclina de leve, efeito 3D discreto",
+        "Luz suave acompanhando a cor da capa",
+        "Arte animada em loop quando a fonte entrega; "
+            + "sem ela, movimento suave na capa",
         "Capa parada, sem movimento"};
 
     static final int LEVEL_OFF = 0;
@@ -73,6 +79,9 @@ final class CoverAnimCore {
         if ("parallaxleve".equals(s)) return PARALLAX;
         if ("brilhovarrendo".equals(s)) return BRILHO;
         if ("inclinar3dleve".equals(s)) return INCLINADO;
+        if ("atmosfera".equals(s)) return AURORA;
+        if ("canvas".equals(s) || "canvas/loop".equals(s))
+            return LOOP;
         for (String st : STYLES) if (st.equals(s)) return st;
         return SUAVE;
     }
@@ -134,6 +143,10 @@ final class CoverAnimCore {
      *  movimento continuo. Desligado: escala 1, sem anim. */
     static Params params(String style, int level,
             boolean playing) {
+        return params(style, level, playing, 1f);
+    }
+    static Params params(String style, int level,
+            boolean playing, float intensity) {
         Params p = new Params();
         p.style = styleOf(style);
         p.level = level;
@@ -188,6 +201,29 @@ final class CoverAnimCore {
             p.motionMs = 5200;
             p.zoomFrom = 1.02f; p.zoomTo = 1.02f;
             p.tiltY = 7f; p.rotZ = 1.2f;
+        } else if (AURORA.equals(p.style)) {
+            // Luz/gradiente da paleta respirando atras da
+            // capa contida (sem blur): brilho lento + zoom
+            // minimo. Quem desenha usa o tint da capa.
+            p.motionMs = 7000;
+            p.zoomFrom = 1.01f; p.zoomTo = 1.03f;
+            p.shine = true;
+        } else if (LOOP.equals(p.style)) {
+            // Sem midia animada compativel o loop vira Ken
+            // Burns local; com midia, o player toca o loop
+            // por cima e este movimento fica de reserva.
+            p.kenBurns = true;
+            p.motionMs = 14000;
+            p.zoomFrom = 1.02f; p.zoomTo = 1.07f;
+            p.panX = 0.014f; p.panY = 0.010f;
+        }
+        float f = Math.max(0.2f, Math.min(2f, intensity));
+        if (f != 1f) {
+            p.zoomFrom = 1f + (p.zoomFrom - 1f) * f;
+            p.zoomTo = 1f + (p.zoomTo - 1f) * f;
+            p.panX *= f; p.panY *= f;
+            p.pulseScale = 1f + (p.pulseScale - 1f) * f;
+            p.tiltY *= f; p.rotZ *= f;
         }
         return p;
     }

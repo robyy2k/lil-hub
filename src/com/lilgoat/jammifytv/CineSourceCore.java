@@ -19,7 +19,9 @@ import java.util.Map;
  *   legendado: latino/castellano/espanol/doblado/ESP sao
  *   barrados pelo rotulo, e a trava de faixa do player
  *   continua sendo a ultima palavra.
- * - Portugues europeu (PT-PT) nao e dublagem PT-BR.
+ * - Portugues com bandeira PT/Portugal entra como provavel:
+ *   muito release marcado PT e na pratica PT-BR (Torrentio).
+ *   Confirmado e provavel ficam separados no ranking/UI.
  * - "Legendado PT-BR" e legenda, nao audio dublado: so vira
  *   dublado se o rotulo tambem disser dublado/dublagem.
  */
@@ -66,30 +68,37 @@ final class CineSourceCore {
         return hasToken(x, "esp") || hasToken(x, "spa");
     }
 
-    /** Dublagem PT-BR pelo rotulo (dica; faixa real decide). */
-    static boolean isDubbedPtBrLabel(String label) {
-        if (label == null) return false;
-        if (label.contains("\uD83C\uDDE7\uD83C\uDDF7")) return true;
+    /** Confianca de dublagem portuguesa pelo rotulo:
+     *  2=PT-BR confirmado, 1=portugues provavel (bandeira
+     *  PT/Portugal, PT-PT, portugues sem pais), 0=sem sinal.
+     *  Espanhol/legendado nao vira dublado aqui; quem chama
+     *  veta espanhol antes. */
+    static int dubConfidence(String label) {
+        if (label == null) return 0;
+        boolean brFlag = label.contains("\uD83C\uDDE7\uD83C\uDDF7");
+        boolean ptFlag = label.contains("\uD83C\uDDF5\uD83C\uDDF9");
         String x = normLabel(label);
-        boolean brazil = hasAny(x, new String[]{"pt br", "ptbr",
+        boolean brazil = brFlag || hasAny(x, new String[]{"pt br", "ptbr",
             "brazilian", "brasileiro", "brasileira", "portugues br"})
             || hasToken(x, "pob") || hasToken(x, "bra");
-        // PT-PT/europeu sem sinal brasileiro: nao e PT-BR,
-        // mesmo se disser "dublado".
-        if (!brazil && hasAny(x, new String[]{"pt pt",
-                "portugues europeu", "european portuguese",
-                "portugal"}))
-            return false;
         boolean dubbedWord = hasAny(x, new String[]{"dublado",
-            "dublada", "dublagem"});
-        // So legenda em portugues nao e audio dublado.
-        if (!dubbedWord && isLegendadoLabel(label)) return false;
-        if (dubbedWord || brazil) return true;
-        if (hasAny(x, new String[]{"portuguese", "portugues"}))
-            return true;
-        // Token solto PT/POR em nome de release ("Filme.PT.1080p",
-        // "[PT]"), sem casar dentro de outra palavra.
-        return hasToken(x, "pt") || hasToken(x, "por");
+            "dublada", "dublagem", "dual audio", "dual"});
+        if (!dubbedWord && isLegendadoLabel(label)) return 0;
+        if (brazil) return 2;
+        boolean portuguese = ptFlag || hasAny(x, new String[]{
+            "portuguese", "portugues", "pt pt", "portugal",
+            "european portuguese", "portugues europeu"})
+            || hasToken(x, "pt") || hasToken(x, "por");
+        if (portuguese) return 1;
+        // "Dublado" sozinho em addon brasileiro/Torrentio e
+        // candidato provavel; faixa real do player decide.
+        return dubbedWord ? 1 : 0;
+    }
+    static boolean isDubbedPtBrLabel(String label) {
+        return dubConfidence(label) > 0;
+    }
+    static boolean isDubbedProbableLabel(String label) {
+        return dubConfidence(label) == 1;
     }
 
     /**
@@ -104,22 +113,25 @@ final class CineSourceCore {
         if (x.isEmpty()) return false;
         return x.equals("froststream") || x.equals("fastcine")
             || x.equals("brazuca") || x.contains("fenix")
+            || x.contains("mico leao") || x.contains("micoleao")
             || x.equals("sessao fechada")
             || x.equals("sessaofechada")
             || hasToken(x, "nika");
     }
 
     /**
-     * Nivel da fonte na lista dublada: 0 = addon so de
-     * dublados, 1 = rotulo PT-BR, -1 = nao entra. Espanhol e
-     * legendado nunca entram.
+     * Nivel: 0=addon so dublados, 1=PT-BR confirmado,
+     * 2=portugues provavel, -1=nao entra. Espanhol/legendado fora.
      */
     static int dubTier(boolean dubbedOnly, boolean dubbed,
                        String label) {
         if (isSpanishLabel(label) || isLegendadoLabel(label))
             return -1;
         if (dubbedOnly) return 0;
-        return dubbed ? 1 : -1;
+        int c = dubConfidence(label);
+        if (c == 2) return 1;
+        if (c == 1 || dubbed) return 2;
+        return -1;
     }
 
     /**
@@ -171,6 +183,23 @@ final class CineSourceCore {
                 return true;
         }
         return false;
+    }
+
+    /** ID no caminho /stream: codifica sem quebrar tt:1:1. */
+    static String encodeStreamId(String id) {
+        if (id == null) return "";
+        StringBuilder b = new StringBuilder();
+        for (byte by : id.trim().getBytes(java.nio.charset.StandardCharsets.UTF_8)) {
+            int c = by & 0xff;
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9') || c == ':' || c == '-'
+                    || c == '_' || c == '.' || c == '~') b.append((char) c);
+            else b.append(String.format(Locale.US, "%%%02X", c));
+        }
+        return b.toString();
+    }
+    static boolean validInfoHash(String h) {
+        return h != null && h.trim().matches("(?i)[0-9a-f]{40}|[a-z2-7]{32}");
     }
 
     /**

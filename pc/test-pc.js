@@ -1508,6 +1508,17 @@ assert.deepStrictEqual(restored.map(s => s.id),
       'Filme 720p Dublado').dubbed, true);
     assert.strictEqual(F.sourceLang(
       'Movie 720p Legendado').dubbed, false);
+    const ptFlag = F.sourceLang(
+      'Torrentio 1080p \u{1F1F5}\u{1F1F9} Português');
+    assert.strictEqual(ptFlag.dubbed, true,
+      'bandeira PT entra como portugues provavel');
+    assert.strictEqual(ptFlag.dubProbable, true);
+    assert.strictEqual(F.sourceLang(
+      'Filme PT-PT Dublado').dubProbable, true);
+    assert.strictEqual(F.sourceLang(
+      'Filme \u{1F1E7}\u{1F1F7} Português').dubProbable, false);
+    assert.strictEqual(F.sourceLang(
+      'Pelicula Espanol Latino').dubbed, false);
     assert.strictEqual(F.sourceLang(
       'Pelicula 720p', true).spanish, true,
       'addon dubbedOnly nao salva rotulo espanhol');
@@ -4553,7 +4564,8 @@ assert.deepStrictEqual(restored.map(s => s.id),
   const CA = require('./cover-anim');
   assert.deepStrictEqual(CA.STYLES,
     ['suave', 'flutuar', 'respirando', 'pulso',
-     'parallax', 'brilho', 'inclinado', 'estatico']);
+     'parallax', 'brilho', 'inclinado', 'aurora', 'loop',
+     'estatico']);
   assert.strictEqual(CA.LABELS.suave, 'Suave');
   assert.strictEqual(CA.LABELS.pulso, 'Pulso no ritmo');
   assert.strictEqual(CA.LABELS.estatico, 'Desligado');
@@ -4645,6 +4657,149 @@ assert.deepStrictEqual(restored.map(s => s.id),
     && cssCA.includes('#1B1926')
     && cssCA.includes('139, 92, 246'));
 
+  /* Central de Personalizacao: presets, canvas, scroll. */
+  const PZ = require('./personalization');
+  assert.deepStrictEqual(PZ.PRESETS,
+    ['classico', 'editorial', 'compacto', 'vinil',
+     'amoled', 'split']);
+  assert.strictEqual(PZ.presetOf('legado'), 'classico');
+  assert.ok(PZ.specOf('classico').bleedArt
+    && PZ.specOf('classico').floatingDock);
+  assert.ok(PZ.specOf('vinil').discArt
+    && PZ.specOf('amoled').pureBlack);
+  assert.strictEqual(PZ.coverStyleForMode('loop', false),
+    'suave', 'loop sem midia cai pro suave');
+  assert.strictEqual(PZ.coverStyleForMode('loop', true),
+    'loop');
+  assert.ok(!PZ.loopMayPlay(
+    'https://x/y.mp4?token=abc', 'full', true, true,
+    false, false), 'URL assinada nao entra');
+  assert.ok(PZ.loopMayPlay('https://x/y.mp4', 'full',
+    true, true, false, false));
+  assert.ok(!PZ.loopMayPlay('https://x/y.mp4', 'full',
+    true, false, false, false), 'background para loop');
+  assert.strictEqual(PZ.scrollBottomPad({ base: 28,
+    overlayBarH: 72, barOverlays: true, barVisible: false }),
+    28, 'sem barra, sem vao');
+  assert.strictEqual(PZ.scrollBottomPad({ base: 28,
+    overlayBarH: 72, barOverlays: true, barVisible: true }),
+    100, 'barra fixa soma uma vez');
+  assert.strictEqual(PZ.scrollBottomPad({ base: 28,
+    overlayBarH: 72, barOverlays: true, barVisible: true,
+    fullscreen: true }), 28);
+  assert.strictEqual(PZ.maxScroll(500, 800, 28), 0);
+  assert.strictEqual(PZ.clampScroll(9999, 2000, 800, 28),
+    1228);
+  assert.strictEqual(PZ.preview({ preset: 'vinil',
+    kids: true, skin: 3 }).skin, -1, 'infantil manda');
+  /* Editorial + ancora de scroll (24/12). */
+  assert.strictEqual(PZ.PRESET_CHIPS.classico, 'Clássico');
+  assert.strictEqual(PZ.PRESET_CHIPS.vinil, 'Disco');
+  assert.strictEqual(PZ.CANVAS_CHIPS.loop, 'Loop');
+  assert.deepStrictEqual(PZ.EDITORIAL_BLOCKS,
+    ['Aparência', 'Player & Capa',
+     'Comportamento & Espaço']);
+  assert.ok(PZ.EDITORIAL_SUPPORT.every(x =>
+    x.length <= 42 && !x.includes('...')));
+  assert.deepStrictEqual(PZ.PREVIEW_ICONS,
+    ['shuffle', 'repeat', 'queue', 'devices']);
+  assert.strictEqual(PZ.restoredScrollY(900, 2000, 800,
+    28, false), 900, 'rebind preserva scrollY');
+  assert.strictEqual(PZ.restoredScrollY(900, 2000, 800,
+    28, true), 0, 'abertura limpa volta ao topo');
+  assert.strictEqual(PZ.restoredScrollY(9999, 2000, 800,
+    28, false), 1228, 'ancora presa no fim real');
+  assert.ok(PZ.deferRebuild(false, true, 0, 1000),
+    'interagindo adia rebuild');
+  assert.ok(PZ.deferRebuild(false, false, 500, 1000),
+    'interacao recente adia rebuild');
+  assert.ok(!PZ.deferRebuild(false, false, 0, 5000));
+  assert.ok(!PZ.restoreFocus(true, false),
+    'toque: foco antigo nao puxa scroll');
+  assert.ok(PZ.restoreFocus(true, true));
+  assert.ok(PZ.restoreFocus(false, false), 'TV restaura');
+  /* Arquiteturas distintas + seletores sob demanda. */
+  const trees = PZ.PRESETS.map(pr =>
+    PZ.specOf(pr).arch.tree);
+  assert.strictEqual(new Set(trees).size, 6,
+    '6 arvores distintas, sem reskin');
+  assert.strictEqual(PZ.presetOf('deck'), 'compacto');
+  assert.strictEqual(PZ.presetOf('estudio'), 'split');
+  assert.strictEqual(PZ.selectorOf('preset').kind, 'grid');
+  assert.strictEqual(PZ.selectorOf('skin').kind, 'swatch');
+  assert.strictEqual(PZ.selectorOf('canvas').kind, 'radio');
+  for (const [w, h] of [[390, 844], [1920, 1080],
+      [1366, 768]]) {
+    for (const pr of PZ.PRESETS) {
+      const boxes = Object.entries(PZ.layoutBoxes(pr, w, h))
+        .filter(([, b]) => b[2] > 0 && b[3] > 0);
+      for (let i = 0; i < boxes.length; i++)
+        for (let j = i + 1; j < boxes.length; j++) {
+          const a = boxes[i][1], b = boxes[j][1];
+          const overlap = a[0] < b[0] + b[2]
+            && b[0] < a[0] + a[2] && a[1] < b[1] + b[3]
+            && b[1] < a[1] + a[3];
+          assert.ok(!overlap, pr + ' ' + boxes[i][0]
+            + ' x ' + boxes[j][0] + ' em ' + w + 'x' + h);
+        }
+    }
+  }
+  /* Geometria dos 6 players: esqueleto com pesos,
+     dock na base, vao final <=15%, transicao limpa. */
+  for (const [w, h] of [[840, 1814], [390, 844],
+      [1280, 800], [1366, 768], [1920, 1080]])
+    for (const pr of PZ.PRESETS) {
+      const b = PZ.layoutBoxes(pr, w, h);
+      assert.ok(PZ.bottomGapFraction(b, h) <= 0.15,
+        pr + ' sem buraco morto ' + w + 'x' + h);
+      assert.ok(b.dock[1] + b.dock[3] >= h * 0.85,
+        pr + ' dock ancorado na base');
+      assert.strictEqual(PZ.specOf(pr).backdropArt,
+        pr === 'classico', pr + ' backdrop so legado');
+      assert.deepStrictEqual(b.queue, [0, 0, 0, 0],
+        pr + ' sem fila embutida');
+      assert.strictEqual(PZ.specOf(pr).arch.queue,
+        'on-demand', pr + ' fila so sob demanda');
+    }
+  const legado = PZ.layoutBoxes('classico', 840, 1814);
+  assert.ok(legado.art[3] > 0
+    && legado.title[1] >= legado.art[1] + legado.art[3],
+    'artTouch empurra o meta pra baixo da capa');
+  assert.ok(legado.art[3] / 1814 >= 0.48
+    && legado.art[3] / 1814 <= 0.52, 'artTouch 48-52%');
+  for (const pr of PZ.PRESETS) {
+    const w = PZ.skeletonWeights(pr);
+    assert.ok(w[2] === 0, pr + ' sem peso de fila');
+    if (pr === 'compacto' || pr === 'split')
+      assert.ok(w[0] > 0 && w[1] > 0 && w[3] > 0,
+        pr + ' respiro distribuido sem fila');
+    else assert.ok(w[3] > 0
+      && w[3] <= w[0] + w[1], pr + ' flex baixo menor');
+  }
+  let sig = PZ.skeletonSig('classico', false);
+  for (const pr of ['editorial', 'compacto', 'vinil',
+      'amoled', 'split', 'classico'])
+    sig = PZ.skeletonSig(pr, false);
+  assert.strictEqual(sig, PZ.skeletonSig('classico', false),
+    'transicao entre os 6 sem vazamento');
+  assert.ok(appCA.includes('pz-stage')
+    && appCA.includes('data-pz-open')
+    && appCA.includes('pz-sheet-options')
+    && appCA.includes('Confirmar')
+    && !appCA.includes('Aleatório · Repetir · Fila')
+    && !appCA.includes('pz-preview-label'),
+    'stage editorial sem template');
+  assert.ok(CA.params('aurora', 'full', true).shine);
+  assert.ok(CA.params('loop', 'full', true).kenBurns);
+  assert.ok(CA.params('suave', 'full', true, 1.5).zoomTo
+    > CA.params('suave', 'full', true, 0.55).zoomTo,
+    'intensidade escala movimento');
+  assert.ok(appCA.includes('<h3>Personalização</h3>')
+    && appCA.includes('pz-preview')
+    && appCA.includes('syncScrollPad')
+    && idxCA.includes('personalization.js')
+    && pkgCA.includes('personalization.js'));
+
   /* Debug opt-in + patch remoto seguro. */
   const DR = require('./debug-remote');
   const evDR = DR.eventJson('crash', 'TypeError',
@@ -4709,7 +4864,7 @@ assert.deepStrictEqual(restored.map(s => s.id),
   const secs = F.groupCustomSources(customSrcs);
   assert.deepStrictEqual(secs.map(x => x.lang),
     ['dubbed', 'subbed'], 'secoes separadas, dublado antes');
-  assert.strictEqual(secs[0].label, 'Dublado PT-BR');
+  assert.strictEqual(secs[0].label, 'Dublado / português');
   assert.strictEqual(secs[1].label, 'Legendado');
   assert.strictEqual(secs[0].total, 4,
     'espanhol fora do Personalizado');
@@ -4759,7 +4914,7 @@ assert.deepStrictEqual(restored.map(s => s.id),
   assert.ok(F.shortUpdateSummary(
     ['x'.repeat(300)])[0].length <= 64);
   const PN = require('./patch-notes');
-  assert.strictEqual(PN.PATCH_NOTES.version, '2.0.45');
+  assert.strictEqual(PN.PATCH_NOTES.version, '2.0.56');
   assert.ok(PN.PATCH_NOTES.items.length >= 3
     && PN.PATCH_NOTES.items.every(it =>
       it.icon && it.title && it.text));
@@ -4775,7 +4930,7 @@ assert.deepStrictEqual(restored.map(s => s.id),
   assert.ok(idxPN.includes('patch-notes.js')
     && pkgPN.includes('"patch-notes.js"'),
     'patch-notes entra no pacote PC');
-  assert.ok(JSON.parse(pkgPN).version === '2.0.45',
+  assert.ok(JSON.parse(pkgPN).version === '2.0.56',
     'versao PC casa com patch notes');
   ['openCustomPicker', 'startCustomGroup',
    'customGroupSources', 'customFailMessage',
@@ -4786,6 +4941,39 @@ assert.deepStrictEqual(restored.map(s => s.id),
   assert.ok(cssPN.includes('@keyframes patch-rise')
     && cssPN.includes('#8B5CF6')
     && cssPN.includes('.custom-sec'));
+
+  /* TV de addons: extras, paginacao, EPG e fallback */
+  assert.strictEqual(F.addonTvType('tv'), true);
+  assert.strictEqual(F.addonTvType('channel'), true);
+  assert.strictEqual(F.addonTvType('movie'), false);
+  assert.strictEqual(F.addonTvCatalogUrl(
+    'https://x.test/config/manifest.json', 'tv', 'canais br',
+    { genre: 'Notícias', skip: '100' }),
+    'https://x.test/config/catalog/tv/canais%20br/'
+    + 'genre=Not%C3%ADcias&skip=100.json');
+  const tvDefs = F.addonTvExtraDefs({ extra: [
+    'skip', { name: 'search' },
+    { name: 'genre', isRequired: true, options: ['News'] },
+    { name: 'date' }] });
+  assert.ok(tvDefs.has('skip') && tvDefs.has('search')
+    && tvDefs.get('genre').required
+    && tvDefs.get('genre').options[0] === 'News');
+  assert.strictEqual(F.addonTvNextSkip(0, 100, 100, true, 1000), 100);
+  assert.strictEqual(F.addonTvNextSkip(900, 100, 100, true, 1000), -1);
+  assert.strictEqual(F.addonTvNextSkip(0, 100, 0, true, 1000), -1);
+  assert.ok(F.addonTvStreamRank('https://x/a.m3u8', '1080p')
+    < F.addonTvStreamRank('https://x/a.mp4', 'backup'));
+  assert.strictEqual(F.addonTvStreamRank('magnet:?x', ''), 99);
+  const tvNow = Date.parse('2026-12-25T12:00:00-03:00');
+  const tvProgs = F.addonTvPrograms({ videos: [{
+    title: 'Jornal', startTime: '2026-12-25T11:30:00-03:00',
+    endTime: '2026-12-25T12:30:00-03:00' }] }, tvNow);
+  assert.strictEqual(tvProgs.length, 1);
+  assert.strictEqual(tvProgs[0].title, 'Jornal');
+  ['BUILTIN_TV_ADDONS', 'fetchAllAddonTvChannels',
+   'addonTvPrograms', 'NexoTV', 'ZinTV BR']
+    .forEach(needle => assert.ok(appPN.includes(needle),
+      'TV addon liga: ' + needle));
 
   console.log('test-pc: tudo certo');
 })().catch(e => { console.error(e); process.exit(1); });
@@ -4823,4 +5011,183 @@ assert.deepStrictEqual(restored.map(s => s.id),
   assert.ok(F.subtitleState('').includes('Sem chave'), 'sem chave honesto');
   assert.strictEqual(F.subtitleBytesOk(new TextEncoder().encode('olá')), true, 'legenda UTF-8');
   assert.strictEqual(F.subtitleBytesOk(new Uint8Array([0xff, 0xfe])), false, 'legenda invalida fora');
+}
+
+/* DLNA/UPnP (TV sem app): helpers puros + ligacao
+   main/preload/app. Sem rede: SSDP/SOAP/proxy reais so
+   com TV de verdade; aqui parse, DIDL, HLS, IP e kids. */
+{
+  const hint = F.dlnaParseSsdp('HTTP/1.1 200 OK\r\n'
+    + 'LOCATION: http://192.168.1.20:49152/desc.xml\r\n'
+    + 'ST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n'
+    + 'USN: uuid:tv1::urn:schemas-upnp-org:device:'
+    + 'MediaRenderer:1\r\n\r\n');
+  assert.strictEqual(hint.location,
+    'http://192.168.1.20:49152/desc.xml');
+  assert.ok(F.dlnaIsRendererHint(hint));
+  assert.strictEqual(F.dlnaParseSsdp('HTTP/1.1 200 OK'),
+    null, 'SSDP sem LOCATION fora');
+  assert.ok(!F.dlnaIsRendererHint({ st:
+    'urn:schemas-upnp-org:device:MediaServer:1', usn: '' }),
+    'MediaServer nao e renderer');
+  const desc = '<?xml version="1.0"?><root>'
+    + '<URLBase>http://192.168.1.20:49152/</URLBase>'
+    + '<device><deviceType>'
+    + 'urn:schemas-upnp-org:device:MediaRenderer:1'
+    + '</deviceType><friendlyName>Sala &amp; TV'
+    + '</friendlyName><manufacturer>LG</manufacturer>'
+    + '<modelName>WebOS 5</modelName><UDN>uuid:tv1</UDN>'
+    + '<serviceList>'
+    + '<service><serviceType>'
+    + 'urn:schemas-upnp-org:service:AVTransport:1'
+    + '</serviceType><controlURL>/avt/control</controlURL>'
+    + '<eventSubURL>/avt/event</eventSubURL></service>'
+    + '<service><serviceType>'
+    + 'urn:schemas-upnp-org:service:RenderingControl:1'
+    + '</serviceType><controlURL>rc/control</controlURL>'
+    + '</service></serviceList></device></root>';
+  const renderer = F.dlnaParseDescription(desc,
+    'http://192.168.1.20:49152/desc.xml');
+  assert.strictEqual(renderer.friendlyName, 'Sala & TV');
+  assert.strictEqual(renderer.avTransport.controlUrl,
+    'http://192.168.1.20:49152/avt/control');
+  assert.strictEqual(renderer.renderingControl.controlUrl,
+    'http://192.168.1.20:49152/rc/control');
+  assert.strictEqual(F.dlnaParseDescription(
+    '<root><device><friendlyName>Servidor</friendlyName>'
+    + '<serviceList><service><serviceType>'
+    + 'urn:schemas-upnp-org:service:ContentDirectory:1'
+    + '</serviceType><controlURL>/cd</controlURL>'
+    + '</service></serviceList></device></root>',
+    'http://192.168.1.30/desc.xml'), null,
+    'sem AVTransport nao transmite');
+  const soap = F.dlnaSoapBody(F.DLNA_AVTRANSPORT, 'Seek',
+    [['InstanceID', 0], ['Unit', 'REL_TIME'],
+     ['Target', F.dlnaTime(3661)]]);
+  assert.ok(soap.includes('<u:Seek xmlns:u="'
+    + 'urn:schemas-upnp-org:service:AVTransport:1">')
+    && soap.includes('<Target>1:01:01</Target>'));
+  assert.strictEqual(F.dlnaParseTime('1:01:01'), 3661);
+  assert.strictEqual(F.dlnaParseTime('02:03'), 123);
+  assert.strictEqual(F.dlnaSoapValue(
+    '<s:Envelope><CurrentTransportState>PLAYING'
+    + '</CurrentTransportState></s:Envelope>',
+    'CurrentTransportState'), 'PLAYING');
+  const fault = F.dlnaSoapFault('<s:Envelope><s:Body>'
+    + '<s:Fault><faultstring>UPnPError</faultstring>'
+    + '<detail><errorCode>701</errorCode>'
+    + '<errorDescription>Transition not available'
+    + '</errorDescription></detail></s:Fault>'
+    + '</s:Body></s:Envelope>');
+  assert.strictEqual(fault.code, '701');
+  assert.strictEqual(F.dlnaSoapFault(soap), null);
+  /* DIDL: so proxy local + poster limpo; assinado some. */
+  const didl = F.dlnaDidl({ title: 'Filme & Cia',
+    url: 'http://192.168.1.10:9999/t/abc/media.mkv',
+    durationSec: 5400,
+    poster: 'https://img.exemplo/p.jpg?token=segredo' });
+  assert.ok(didl.includes('Filme &amp; Cia')
+    && didl.includes('http-get:*:video/x-matroska:')
+    && didl.includes('duration="1:30:00"')
+    && didl.includes('https://img.exemplo/p.jpg')
+    && !didl.includes('segredo'), 'DIDL sem segredo');
+  assert.strictEqual(F.dlnaMimeFor(
+    'https://cdn.exemplo/v/master.m3u8?token=x'),
+    'application/vnd.apple.mpegurl');
+  assert.strictEqual(F.dlnaMimeFor(
+    'https://cdn.exemplo/v/filme.mp4', 'video/mp4'),
+    'video/mp4');
+  /* HLS reescrito: segmento/chave viram proxy opaco,
+     URL assinada original nao aparece na saida. */
+  const rewritten = F.dlnaRewriteHls([
+    '#EXTM3U',
+    '#EXT-X-KEY:METHOD=AES-128,URI="key.bin?token=segredo"',
+    '#EXTINF:6,', 'seg1.ts?sig=segredo',
+    'https://outra.exemplo/seg2.ts?sig=segredo',
+  ].join('\n'), 'https://cdn.exemplo/a/master.m3u8',
+  abs => 'http://192.168.1.10:9999/t/abc/r/'
+    + Buffer.from(abs).toString('hex').slice(0, 12));
+  assert.ok(!rewritten.includes('cdn.exemplo')
+    && !rewritten.includes('outra.exemplo')
+    && rewritten.includes('/t/abc/r/')
+    && rewritten.includes('#EXT-X-KEY'), 'HLS so proxy');
+  /* Proxy restrito ao IP do renderer. */
+  assert.ok(F.dlnaIpAllowed('::ffff:192.168.1.20',
+    '192.168.1.20'));
+  assert.ok(!F.dlnaIpAllowed('192.168.1.21',
+    '192.168.1.20'));
+  assert.ok(!F.dlnaIpAllowed('', '192.168.1.20'));
+  /* Infantil/fonte: mesma trava do Cast Connect. */
+  assert.strictEqual(F.dlnaDecision({
+    profile: { kids: true }, contentAllowed: false,
+    mediaKind: 'cine', hasSource: true }).reason, 'kids');
+  assert.strictEqual(F.dlnaDecision({
+    profile: { kids: true }, contentAllowed: true,
+    mediaKind: 'cine', hasSource: true }).ok, true);
+  assert.strictEqual(F.dlnaDecision({
+    profile: null, contentAllowed: true,
+    mediaKind: 'tv', hasSource: true }).ok, true,
+    'canal ao vivo DLNA pela fonte HLS');
+  assert.strictEqual(F.dlnaDecision({
+    profile: null, contentAllowed: true,
+    mediaKind: 'cine', hasSource: false }).reason,
+    'no-source', 'offline nao sai do PC');
+  /* Ligacao: main SSDP/proxy/SOAP, preload e modal com
+     Connect + DLNA + limite Chromecast/AirPlay honesto. */
+  const fsDlna = require('fs');
+  const mainDlna = fsDlna.readFileSync(
+    __dirname + '/main.js', 'utf8');
+  const preloadDlna = fsDlna.readFileSync(
+    __dirname + '/preload.js', 'utf8');
+  const appDlna = fsDlna.readFileSync(
+    __dirname + '/app.js', 'utf8');
+  ['M-SEARCH', '239.255.255.250', 'dlna-discover',
+   'dlna-cast', 'dlna-control', 'SetAVTransportURI',
+   'dlnaIpAllowed', 'timingSafeEqual', 'dlnaRewriteHls',
+   'Range'].forEach(needle => assert.ok(
+     mainDlna.includes(needle), 'main DLNA ' + needle));
+  ['dlnaDiscover', 'dlnaCast', 'dlnaControl']
+    .forEach(needle => assert.ok(
+      preloadDlna.includes(needle), 'preload ' + needle));
+  ['TV sem o app (DLNA)', 'Chromecast e AirPlay',
+   'castToDlna', 'dlnaControlUi', 'castSafeImage(ctx.it',
+   'data-dlna-cast'].forEach(needle => assert.ok(
+     appDlna.includes(needle), 'app DLNA ' + needle));
+}
+
+/* Escolha cast: Enviar (DLNA/Connect) x Espelhar
+   (sistema do PC, limite honesto sem fingir). */
+{
+  const win = F.castMirrorGuide('win32');
+  assert.ok(win.title.includes('Win+K')
+    && win.steps.join(' ').includes('Win + K')
+    && win.note.includes('Miracast')
+    && win.note.includes('Chromecast não aparece no Win+K')
+    && win.note.includes('AirPlay')
+    && win.note.includes('não espelha a tela por '
+      + 'conta própria'), 'guia Windows honesto');
+  const linux = F.castMirrorGuide('linux');
+  assert.ok(linux.steps.join(' ')
+      .includes('GNOME Network Displays')
+    && linux.steps.join(' ').includes('Transmitir')
+    && linux.note.includes('AirPlay não tem suporte '
+      + 'oficial no Linux'), 'guia Linux honesto');
+  const mac = F.castMirrorGuide('darwin');
+  assert.ok(mac.title.includes('AirPlay')
+    && mac.steps.join(' ').includes('Espelhamento'),
+    'guia macOS AirPlay');
+  assert.strictEqual(F.castMirrorGuide('').platform,
+    'linux', 'desconhecido cai no guia generico Linux');
+  const fsChoice = require('fs');
+  const appChoice = fsChoice.readFileSync(
+    __dirname + '/app.js', 'utf8');
+  ['openCastChoiceModal', 'Enviar para TV',
+   'Espelhar tela', 'Só o filme vai pra TV',
+   'igual a um monitor', 'openMirrorGuideModal',
+   'castMirrorGuide'].forEach(needle => assert.ok(
+     appChoice.includes(needle), 'escolha cast ' + needle));
+  assert.ok(appChoice.includes(
+    "$('#vc-cast').onclick = () => "
+    + '{ openCastChoiceModal(); };'),
+    'icone cast abre a escolha, nao direto a lista');
 }
