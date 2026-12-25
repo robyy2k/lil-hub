@@ -185,6 +185,87 @@ final class CineSourceCore {
         return false;
     }
 
+    /**
+     * externalUrl de addon (Stremio): por contrato e pagina
+     * externa, nao stream. So entra como fonte do Cine se
+     * tiver sinal claro de midia (extensao de video/HLS/DASH,
+     * segmento playlist/hls/chunklist, format/type=hls|dash
+     * na query ou rotulo .m3u8/.mpd/HLS/DASH); pagina web
+     * (.html/.php/sem sinal) nunca vira fonte. Relativa
+     * resolve contra a base do addon.
+     */
+    static boolean isExternalMediaUrl(String url, String label) {
+        if (url == null) return false;
+        String u = url.trim().toLowerCase(Locale.ROOT);
+        int frag = u.indexOf('#');
+        if (frag >= 0) u = u.substring(0, frag);
+        String path = u, query = "";
+        int q = u.indexOf('?');
+        if (q >= 0) {
+            path = u.substring(0, q);
+            query = u.substring(q + 1);
+        }
+        String last = path.substring(path.lastIndexOf('/') + 1);
+        for (String ext : new String[]{".html", ".htm", ".php",
+                ".aspx", ".jsp", ".asp"})
+            if (last.endsWith(ext)) return false;
+        for (String ext : new String[]{".m3u8", ".m3u", ".mpd",
+                ".mp4", ".mkv", ".webm", ".mov", ".m4v", ".avi",
+                ".ts", ".m2ts"})
+            if (last.endsWith(ext)) return true;
+        if (query.contains(".m3u8") || query.contains(".mpd")
+                || query.contains("format=hls")
+                || query.contains("type=hls")
+                || query.contains("output=hls")
+                || query.contains("manifest=hls")
+                || query.contains("format=dash")
+                || query.contains("type=dash")
+                || query.contains("manifest=dash")
+                || query.contains("format=mpd"))
+            return true;
+        for (String seg : path.split("/"))
+            if (seg.equals("hls") || seg.equals("playlist")
+                    || seg.startsWith("chunklist")
+                    || seg.equals("master.txt")
+                    || seg.equals("dash")
+                    || seg.contains(".m3u8")
+                    || seg.contains(".mpd"))
+                return true;
+        String x = " " + (label == null ? ""
+            : label.toLowerCase(Locale.ROOT)) + " ";
+        return x.contains(".m3u8") || x.contains("m3u8")
+            || x.contains(".mpd") || x.contains("mpeg-dash")
+            || x.contains(" hls ") || x.contains("[hls]")
+            || x.contains("(hls)") || x.contains(" dash ")
+            || x.contains("[dash]") || x.contains("(dash)");
+    }
+
+    /**
+     * URL tocavel de uma stream de addon do Cine: url direta
+     * manda; sem url, externalUrl so se for midia (acima).
+     * "" = sem fonte tocavel (infoHash segue outro caminho).
+     * Quem chama (cineAddonStreams) usa isto em vez de ler
+     * so st.url e descartar externalUrl de midia.
+     */
+    static String streamUrl(String base, String url,
+            String externalUrl, String label) {
+        String direct = url == null ? "" : url.trim();
+        if (!direct.isEmpty()) return direct;
+        String ext = externalUrl == null ? ""
+            : externalUrl.trim();
+        if (ext.isEmpty() || !isExternalMediaUrl(ext, label))
+            return "";
+        String low = ext.toLowerCase(Locale.ROOT);
+        if (low.startsWith("http://")
+                || low.startsWith("https://"))
+            return ext;
+        if (base == null || base.trim().isEmpty()) return "";
+        try {
+            return new URL(new URL(base.trim()), ext)
+                .toExternalForm();
+        } catch (Exception e) { return ""; }
+    }
+
     /** ID no caminho /stream: codifica sem quebrar tt:1:1. */
     static String encodeStreamId(String id) {
         if (id == null) return "";
@@ -430,6 +511,30 @@ final class CineSourceCore {
             || n.equals("accept") || n.equals("accept-language");
     }
 
+    /** Manifesto DASH: <MPD no corpo e sinal de DASH no
+     *  caminho (.mpd) ou no content-type (dash+xml). XML
+     *  generico/de erro sem os dois sinais continua fora. */
+    static boolean isDashManifest(String url, String typeLower,
+            byte[] buf, int off, int len) {
+        String head = new String(buf, off,
+            Math.min(len - off, 4096),
+            java.nio.charset.StandardCharsets.UTF_8);
+        if (!head.contains("<MPD")) return false;
+        if (typeLower != null
+                && typeLower.contains("dash+xml")) return true;
+        String u = url == null ? ""
+            : url.toLowerCase(Locale.ROOT);
+        int cut = u.length();
+        int q = u.indexOf('?');
+        if (q >= 0) cut = Math.min(cut, q);
+        int f = u.indexOf('#');
+        if (f >= 0) cut = Math.min(cut, f);
+        String path = u.substring(0, cut);
+        return path.endsWith(".mpd")
+            || path.contains(".mpd/")
+            || path.contains("/dash/");
+    }
+
     /**
      * Sonda rapida da fonte: pede o comeco (Range) seguindo
      * redirect manualmente, igual ao player (cross-protocol
@@ -522,6 +627,14 @@ final class CineSourceCore {
                         || (buf[i] & 0xff) == 0xbb
                         || (buf[i] & 0xff) == 0xbf))
                     i++;
+                // DASH valido e XML: manifesto .mpd (pelo
+                // caminho final, apos redirect) ou
+                // application/dash+xml com <MPD no comeco nao
+                // e pagina de erro -- rejeitar aqui matava
+                // toda fonte DASH na sonda.
+                if (i < got && buf[i] == '<'
+                        && isDashManifest(current, tl, buf, i, got))
+                    return System.currentTimeMillis() - t0;
                 // Erro disfarcado de 200: HTML, JSON ou XML nao
                 // e midia nem playlist HLS (#EXTM3U).
                 if (i < got && (buf[i] == '<' || buf[i] == '{'))

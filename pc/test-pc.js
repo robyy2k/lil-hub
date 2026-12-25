@@ -9,6 +9,7 @@ const { isPrivateHost, parseHttpUrl, GITHUB_HOSTS,
 const { Firebase, CHUNK } = require('./firebase');
 const { Ytm, parseSearchRow, parseRadioRow, parseClock,
   parseAlbumSearch, parseAlbumSearchRow,
+  parsePlaylistSearch, parsePlaylistSearchRow,
   parseArtistPage, parseCollectionPage, parseDiscography } =
   require('./ytm');
 const { createSessionStore } = require('./session-store');
@@ -661,6 +662,34 @@ assert.deepStrictEqual(restored.map(s => s.id),
     'Álbum • Don Toliver • 2026');
   assert.strictEqual(parseAlbumSearchRow(
     albumRow('X', 'VLPL1').musicResponsiveListItemRenderer), null);
+  // busca de playlists: linha VL, dedupe, privada/radio fora
+  const playlistRow = (title, browseId, author) => ({
+    musicResponsiveListItemRenderer: {
+      navigationEndpoint: { browseEndpoint: { browseId } },
+      flexColumns: [flexCol(title),
+        { musicResponsiveListItemFlexColumnRenderer: { text: { runs: [
+          { text: 'Playlist' }, { text: ' \u2022 ' },
+          { text: author }, { text: ' \u2022 ' },
+          { text: '42 musicas' }] } } }],
+      thumbnail: { musicThumbnailRenderer: { thumbnail: {
+        thumbnails: [{ url: 'http://img/' + browseId }] } } },
+    } });
+  const foundPlaylists = parsePlaylistSearch({ contents: [
+    playlistRow('Trap Pesado', 'VLPL12345678', 'YouTube Music'),
+    playlistRow('Trap Pesado', 'VLPL12345678', 'YouTube Music'),
+    playlistRow('Assistir depois', 'VLWL12345678', 'Voce'),
+    playlistRow('Radio', 'VLRD12345678', 'Voce'),
+    twoRow('Funk Hits', 'Playlist', 'VLPL87654321'),
+    twoRow('Album solto', 'Album', 'MPREb_x')] });
+  assert.deepStrictEqual(
+    foundPlaylists.map(x => x.browseId),
+    ['VLPL12345678', 'VLPL87654321']);
+  assert.strictEqual(foundPlaylists[0].kind, 'playlist');
+  assert.strictEqual(foundPlaylists[0].artist, 'YouTube Music');
+  assert.ok(foundPlaylists[0].subtitle.includes('42'));
+  assert.strictEqual(parsePlaylistSearchRow(
+    playlistRow('X', 'MPREb_x', 'A')
+      .musicResponsiveListItemRenderer), null);
   // discografia: grade de twoRow sem duplicar
   const disco = parseDiscography({ contents: [
     twoRow('A', 'Álbum • 2020', 'MPREb_a'),
@@ -1700,6 +1729,113 @@ assert.deepStrictEqual(restored.map(s => s.id),
     assert.strictEqual(F.seekStallDecision(
       { seekActive: false, msSinceSeek: 99999 }).action,
       'watchdog');
+
+    /* Retomada Continuar/seek: limiar unico salvar/retomar,
+       alvo pendente nao e sobrescrito pelo comeco da fonte,
+       troca de fonte preserva posicao e Range ignorado pelo
+       servidor vira fatia 206 no proxy. */
+    assert.strictEqual(F.resumeTargetSec(45, false), 45,
+      'saiu aos 45s retoma (limiar nao e mais 60s)');
+    assert.strictEqual(F.resumeTargetSec(20, false), 0,
+      'comecinho guardado nao retoma');
+    assert.strictEqual(F.resumeTargetSec(20, true), 20,
+      'seek/troca exato abaixo do limiar vale');
+    assert.strictEqual(F.resumeTargetSec(0, true), 0);
+    assert.strictEqual(F.pendingResumeDecision(
+      { target: 2400, currentTime: 3, duration: 7200 })
+      .action, 'seek', 'fonte comecou do zero: busca o alvo');
+    assert.strictEqual(F.pendingResumeDecision(
+      { target: 2400, currentTime: 2395, duration: 7200 })
+      .action, 'done', 'startPosition assentou');
+    assert.strictEqual(F.pendingResumeDecision(
+      { target: 2400, currentTime: 0, duration: NaN })
+      .action, 'wait', 'sem duracao espera');
+    assert.strictEqual(F.pendingResumeDecision(
+      { target: 2400, currentTime: 0, duration: 120 })
+      .action, 'giveup', 'trailer nao recebe seek de 40min');
+    assert.strictEqual(F.pendingResumeDecision(
+      { target: 2400, currentTime: 0, duration: Infinity })
+      .action, 'seek', 'duracao aberta ainda busca');
+    assert.strictEqual(F.progressSaveAllowed(
+      { currentTime: 61, duration: 7200, pendingTarget: 2400 }),
+      false, 'comeco nao sobrescreve posicao guardada');
+    assert.strictEqual(F.progressSaveAllowed(
+      { currentTime: 2405, duration: 7200,
+        pendingTarget: 2400 }), true, 'no alvo salva');
+    assert.strictEqual(F.progressSaveAllowed(
+      { currentTime: 61, duration: 7200, pendingTarget: 2400,
+        pendingExpired: true }), true,
+      'pendencia vencida libera salvar do comeco');
+    assert.strictEqual(F.progressSaveAllowed(
+      { currentTime: 600, duration: Infinity }), false,
+      'duracao infinita nunca grava dur=null');
+    assert.deepStrictEqual(F.capturedResume(
+      { currentTime: 2, resume: 0, exact: false,
+        pendingTarget: 2400 }),
+      { resume: 2400, exact: true },
+      'troca com alvo pendente preserva o alvo');
+    assert.deepStrictEqual(F.capturedResume(
+      { currentTime: 1234, resume: 0, exact: false }),
+      { resume: 1234, exact: true },
+      'troca manual preserva onde estava tocando');
+    assert.deepStrictEqual(F.capturedResume(
+      { currentTime: 0, resume: 900, exact: false }),
+      { resume: 900, exact: false },
+      'sem tocar ainda, fica a retomada guardada');
+    assert.deepStrictEqual(F.rangeSlicePlan(
+      'bytes=1000-', 200, 5000),
+      { action: 'slice', start: 1000, end: 4999,
+        total: 5000, length: 4000 },
+      'servidor ignorou Range: fatia 206');
+    assert.deepStrictEqual(F.rangeSlicePlan(
+      'bytes=-500', 200, 5000),
+      { action: 'slice', start: 4500, end: 4999,
+        total: 5000, length: 500 }, 'range sufixo fatia');
+    assert.deepStrictEqual(F.rangeSlicePlan(
+      'bytes=6000-', 200, 5000),
+      { action: 'unsatisfiable', total: 5000 },
+      'range alem do arquivo e 416');
+    assert.strictEqual(F.rangeSlicePlan(
+      'bytes=1000-', 206, 4000), null,
+      '206 do servidor passa como veio');
+    assert.strictEqual(F.rangeSlicePlan(
+      'bytes=1000-', 200, 0), null,
+      'aberto sem tamanho nao fatia');
+    assert.strictEqual(F.rangeSlicePlan(
+      'bytes=0-99,200-299', 200, 5000), null,
+      'multi-range passa como veio');
+    /* Fiacao: Continuar passa a posicao do card, troca de
+       fonte captura, pause salva e convidado usa o mesmo
+       jam_continue local (namespace guest do sync.js). */
+    const fsR = require('fs');
+    const appR = fsR.readFileSync(
+      __dirname + '/app.js', 'utf8');
+    const mainR = fsR.readFileSync(
+      __dirname + '/main.js', 'utf8');
+    const syncR = fsR.readFileSync(
+      __dirname + '/sync.js', 'utf8');
+    assert.ok(appR.includes('continueResumeSec(cont,'),
+      'Continuar carrega a posicao salva');
+    assert.ok(appR.includes('capturePlayPosition();\n'
+      + '    playSourceAt(Number(e.target.value));'),
+      'troca manual de fonte preserva posicao');
+    assert.ok(appR.includes('playCtx.pendingResume = target > 0'),
+      'seek manual vira alvo pendente');
+    assert.ok(appR.includes('F.progressSaveAllowed({'),
+      'salvar nao sobrescreve retomada pendente');
+    assert.ok(appR.includes('applyPendingResume();'),
+      'retomada aplicada/conferida na fonte');
+    const pauseAt = appR.indexOf('v.onpause = () => {');
+    assert.ok(appR.slice(pauseAt, pauseAt + 700)
+      .includes('saveVideoProgress();'),
+      'pausar guarda a posicao');
+    assert.ok(mainR.includes('rangeSlicePlan(range, r.status')
+      && mainR.includes('sliceMediaStream(r.body, plan)'),
+      'proxy fatia Range ignorado');
+    assert.ok(syncR.includes("'guest:' + id.guestId"),
+      'convidado tem namespace local proprio');
+    assert.ok(!/guestActive\(\)[^\n]*jam_continue/.test(appR),
+      'convidado nao e barrado do Continuar');
   }
 
   /* Bloco 2: home por perfil, historico unificado, busca
@@ -1871,6 +2007,53 @@ assert.deepStrictEqual(restored.map(s => s.id),
     }, { profile: { kids: false } });
     assert.strictEqual(adultGrouped.music.length, 1);
     assert.strictEqual(adultGrouped.tv.length, 1);
+
+    // playlists YTM: dedupe, castSafe, infantil, sementes, TTL
+    const plDedupe = F.dedupeYtmPlaylists([
+      { browseId: 'VLPL12345678', title: 'Trap',
+        image: 'https://i.ytimg.com/a.jpg?sig=segredo' },
+      { browseId: 'VLPL12345678', title: 'Trap de novo' },
+      { browseId: 'VLPL87654321', title: 'trap' },
+      { browseId: 'VLWL12345678', title: 'Privada' },
+      { browseId: 'VLPL11111111', title: 'Funk',
+        image: 'file:///capa-local.jpg' },
+    ], ['VLPL11111111']);
+    assert.strictEqual(plDedupe.length, 1);
+    assert.strictEqual(plDedupe[0].image,
+      'https://i.ytimg.com/a.jpg',
+      'imagem salva sem assinatura (castSafe)');
+    assert.ok(F.kidsPlaylistAllowed(
+      { browseId: 'VLPL12345678',
+        title: 'Musicas infantis' }, { kids: true }));
+    assert.ok(!F.kidsPlaylistAllowed(
+      { browseId: 'VLPL12345678', title: 'Trap pesado' },
+      { kids: true }));
+    assert.ok(!F.kidsPlaylistAllowed(
+      { browseId: 'VLPL12345678', title: 'Hits brasil' },
+      { kids: true }), 'sem sinal infantil fica fora');
+    assert.deepStrictEqual(F.playlistForYouQueries(
+      { artists: [], terms: [] }),
+      ['hits brasil playlist', 'top brasil playlist',
+       'musicas em alta playlist'], 'comeco frio');
+    assert.ok(F.playlistForYouQueries({ kids: true })
+      .every(q => q.includes('infantis')));
+    assert.strictEqual(F.playlistForYouQueries(
+      { artists: ['A', 'B', 'C'], terms: ['trap'],
+        seed: 1 }).length, 3);
+    assert.ok(F.playlistCacheFresh(
+      { at: 1000, items: [{}] }, 1000 + 60 * 1000));
+    assert.ok(!F.playlistCacheFresh(
+      { at: 1000, items: [{}] },
+      1000 + F.PLAYLIST_FOR_YOU_TTL_MS + 1), 'TTL vencido');
+    const groupedPl = F.groupUniversalResults({
+      playlists: [{ browseId: 'VLPL12345678',
+        title: 'Trap' }] }, { profile: { kids: false } });
+    assert.strictEqual(groupedPl.playlists.length, 1);
+    assert.deepStrictEqual(F.groupUniversalResults({
+      playlists: [{ browseId: 'VLPL12345678',
+        title: 'Trap' }] },
+      { profile: { kids: true } }).playlists, [],
+      'playlist fora da busca universal infantil');
 
     const weak = F.weakNetProfile(true);
     const normal = F.weakNetProfile(false);
@@ -3534,12 +3717,15 @@ assert.deepStrictEqual(restored.map(s => s.id),
         /* Schema do embrulho: limites e amarras. */
         const doc3b = keysE.exportKeysDoc('uidE');
         assert.ok(doc3b
+          && doc3b.format === 'lilhub-e2e-keys'
           && doc3b.version === 1
           && doc3b.keyId === E2E.keyIdOf(dek3b)
-          && doc3b.password && doc3b.recovery
-          && doc3b.password.updatedAt > 0
-          && doc3b.recovery.updatedAt > 0,
-          'schema e2e_keys igual Android: mapa por metodo');
+          && typeof doc3b.passwordWrap === 'string'
+          && typeof doc3b.recoveryWrap === 'string'
+          && doc3b.updatedAt > 0
+          && !('password' in doc3b)
+          && !('recovery' in doc3b),
+          'schema e2e_keys canonico igual Android');
         const parsed3b = E2E.parseKeysDoc(doc3b);
         assert.ok(parsed3b.passwordWrap
           && parsed3b.recoveryWrap);
@@ -3573,29 +3759,34 @@ assert.deepStrictEqual(restored.map(s => s.id),
            errado nos campos tipados. */
         [Object.assign({}, doc3b, { extra: 'x' }),
          Object.assign({}, doc3b,
-           { password: undefined, recovery: undefined }),
+           { passwordWrap: undefined,
+             recoveryWrap: undefined }),
          Object.assign({}, doc3b,
            { keyId: '0000000000000000' }),
          Object.assign({}, doc3b, { updatedAt: 0 }),
          Object.assign({}, doc3b, { version: 2 }),
          Object.assign({}, doc3b,
-           { password: 'x'.repeat(3000) }),
+           { passwordWrap: 'x'.repeat(3000) }),
          Object.assign({}, doc3b,
-           { password: { format: 'x' } }),
-         Object.assign({}, doc3b, { password:
-           Object.assign({}, doc3b.password,
-             { iterations: 1000 }) }),
-         Object.assign({}, doc3b, { password:
-           Object.assign({}, doc3b.password,
+           { passwordWrap: { format: 'x' } }),
+         Object.assign({}, doc3b, { passwordWrap:
+           JSON.stringify(Object.assign({},
+             JSON.parse(doc3b.passwordWrap),
+             { iterations: 1000 })) }),
+         Object.assign({}, doc3b, { passwordWrap:
+           JSON.stringify(Object.assign({},
+             JSON.parse(doc3b.passwordWrap),
              { salt: Buffer.alloc(32)
-                 .toString('base64') }) }),
+                 .toString('base64') })) }),
+         Object.assign({}, doc3b,
+           { password: {} }),
         ].forEach(bad => assert.throws(
           () => E2E.parseKeysDoc(bad),
           e => e.code === 'e2e-keys-invalid',
           'documento e2e_keys invalido recusa'));
         assert.throws(() => E2E.keysDocFromFields(
           Object.assign({}, E2E.keysDocToFields(doc3b),
-            { password: { integerValue: '1' } })),
+            { passwordWrap: { integerValue: '1' } })),
           e => e.code === 'e2e-keys-invalid',
           'campo tipado errado recusa');
         assert.throws(() => E2E.keysDocFromFields(
@@ -4915,7 +5106,7 @@ assert.deepStrictEqual(restored.map(s => s.id),
   assert.ok(F.shortUpdateSummary(
     ['x'.repeat(300)])[0].length <= 64);
   const PN = require('./patch-notes');
-  assert.strictEqual(PN.PATCH_NOTES.version, '2.0.57');
+  assert.strictEqual(PN.PATCH_NOTES.version, '2.0.61');
   assert.ok(PN.PATCH_NOTES.items.length >= 3
     && PN.PATCH_NOTES.items.every(it =>
       it.icon && it.title && it.text));
@@ -4931,22 +5122,56 @@ assert.deepStrictEqual(restored.map(s => s.id),
   assert.ok(idxPN.includes('patch-notes.js')
     && pkgPN.includes('"patch-notes.js"'),
     'patch-notes entra no pacote PC');
-  assert.ok(JSON.parse(pkgPN).version === '2.0.57',
+  assert.ok(JSON.parse(pkgPN).version === '2.0.61',
     'versao PC casa com patch notes');
   ['openCustomPicker', 'startCustomGroup',
    'customGroupSources', 'customFailMessage',
    'patch_notes_seen_version', 'maybeShowPatchNotes',
-   'avatars/preset-goat.jpg', 'shortUpdateSummary']
+   'avatars/preset-goat.png', 'shortUpdateSummary',
+   'ytmPlaylists', 'Playlists para você',
+   'loadPlaylistsForYou', 'pc_playlists_for_you_',
+   'toggleSaveCollection', 'savedPlaylistsSection',
+   'Playlist salva na aba Playlists']
     .forEach(needle => assert.ok(appPN.includes(needle),
       'app liga: ' + needle));
   assert.ok(cssPN.includes('@keyframes patch-rise')
     && cssPN.includes('#8B5CF6')
     && cssPN.includes('.custom-sec'));
+  assert.ok(!JSON.stringify(PN.PATCH_NOTES)
+    .toLowerCase().includes('zintv'),
+    'nota antiga/ZinTV fora do O que mudou');
+  assert.ok(PN.PATCH_NOTES.items.length <= 4,
+    'so notas da versao atual, sem vazio enorme');
+  const goatPng = fsPN.readFileSync(
+    __dirname + '/avatars/preset-goat.png');
+  assert.ok(goatPng.length > 1000
+    && goatPng[0] === 0x89 && goatPng[25] === 6,
+    'Lil Goat PNG com transparencia (RGBA)');
+  assert.ok(cssPN.includes('.patch-goat-wrap')
+    && cssPN.includes('background: transparent')
+    && !cssPN.includes('preset-goat.jpg'),
+    'goat transparente sobre fundo premium, sem quadrado');
 
   /* TV de addons: extras, paginacao, EPG e fallback */
   assert.strictEqual(F.addonTvType('tv'), true);
   assert.strictEqual(F.addonTvType('channel'), true);
   assert.strictEqual(F.addonTvType('movie'), false);
+  assert.ok(F.addonTvType('live-tv') && F.addonTvType('Live')
+    && F.addonTvType('TV Channels'));
+  assert.strictEqual(F.addonEncId('a%3Ab/c d'), 'a:b%2Fc%20d');
+  assert.deepStrictEqual(F.addonTvMetas(
+    { data: { channels: [{ id: 7 }] } }), [{ id: 7 }]);
+  assert.deepStrictEqual(F.addonStreamsOf(
+    { data: { stream: { url: '/x' } } }), [{ url: '/x' }]);
+  assert.deepStrictEqual(F.addonStreamsOf(
+    [{ externalUrl: 'https://x.example/a.m3u8' }]).length, 1);
+  const defsOld = F.addonTvExtraDefs({
+    extraSupported: ['skip', { name: 'country',
+      isRequired: true, options: [{ value: 'BR' }] }],
+    genres: [{ name: 'News' }] });
+  assert.ok(defsOld.has('skip')
+    && defsOld.get('country').options[0] === 'BR'
+    && defsOld.get('genre').options[0] === 'News');
   assert.strictEqual(F.addonTvCatalogUrl(
     'https://x.test/config/manifest.json', 'tv', 'canais br',
     { genre: 'Notícias', skip: '100' }),
@@ -4961,7 +5186,7 @@ assert.deepStrictEqual(restored.map(s => s.id),
     && tvDefs.get('genre').options[0] === 'News');
   assert.strictEqual(F.addonTvNextSkip(0, 100, 100, true, 1000), 100);
   assert.strictEqual(F.addonTvNextSkip(900, 100, 100, true, 1000), -1);
-  assert.strictEqual(F.addonTvNextSkip(0, 100, 0, true, 1000), -1);
+  assert.strictEqual(F.addonTvNextSkip(0, 100, 0, true, 1000), 100);
   assert.ok(F.addonTvStreamRank('https://x/a.m3u8', '1080p')
     < F.addonTvStreamRank('https://x/a.mp4', 'backup'));
   assert.strictEqual(F.addonTvStreamRank('magnet:?x', ''), 99);
@@ -5281,4 +5506,492 @@ assert.deepStrictEqual(restored.map(s => s.id),
     "$('#vc-cast').onclick = () => "
     + '{ openCastChoiceModal(); };'),
     'icone cast abre a escolha, nao direto a lista');
+}
+
+/* Canais de addon (FrostStream e afins) no PC: tipo/id com
+   fallback, meta/videos, URL relativa/externalUrl, headers
+   pelo proxy lhmedia com filhos reescritos, HLS sem
+   extensao farejado, DASH/DRM com aviso honesto. */
+{
+  /* tentativas: catalogo, manifest, tv/channel sem repetir */
+  assert.deepStrictEqual(
+    F.addonStreamAttempts('channel', 'c1', ['tv', 'movie'])
+      .map(a => a.type),
+    ['channel', 'tv', 'movie']);
+  assert.deepStrictEqual(
+    F.addonStreamAttempts('tv', 'c1').map(a => a.type),
+    ['tv', 'channel']);
+  /* meta: streams embutidas + video sem horario; EPG fora */
+  const metaStreams = F.addonMetaStreams({ meta: {
+    streams: [{ externalUrl: 'https://x.example/a.m3u8' }],
+    videos: [
+      { id: 'live1', streams: [{ url: '/live/b' }] },
+      { id: 'prog1', startTime: '2026-12-25T10:00:00Z',
+        endTime: '2026-12-25T11:00:00Z' },
+      { id: 'live2', url: 'https://x.example/c' },
+    ] } });
+  assert.strictEqual(metaStreams.streams.length, 3);
+  assert.deepStrictEqual(metaStreams.videoIds,
+    ['live1', 'live2']);
+  /* URL relativa ao addon (config no caminho), absoluta,
+     protocol-relative e relativa a lista M3U */
+  assert.strictEqual(F.resolveStreamUrl('/live/x',
+    'https://addon.example/cfg'), 'https://addon.example/live/x');
+  assert.strictEqual(F.resolveStreamUrl('live/x',
+    'https://addon.example/cfg'),
+    'https://addon.example/cfg/live/x');
+  assert.strictEqual(F.resolveStreamUrl('//cdn.example/x.m3u8',
+    'https://addon.example/cfg'), 'https://cdn.example/x.m3u8');
+  assert.strictEqual(F.resolveStreamUrl('canal.m3u8',
+    'https://lista.example/pastas/br.m3u'),
+    'https://lista.example/pastas/canal.m3u8');
+  assert.strictEqual(F.resolveStreamUrl(
+    'https://user:pass@x.example/a', ''), '');
+  assert.strictEqual(F.resolveStreamUrl('magnet:?xt=1',
+    'https://addon.example/cfg'), '');
+  /* tipo: extensao, query, rotulo, sem extensao, DASH */
+  assert.strictEqual(F.streamKind('https://x/a.m3u8?t=1'), 'hls');
+  assert.strictEqual(F.streamKind('https://x/play?format=hls'),
+    'hls');
+  assert.strictEqual(F.streamKind('https://x/live/abc'),
+    'unknown');
+  assert.strictEqual(F.streamKind('https://x/live/abc',
+    'Canal HLS 1080p'), 'hls');
+  assert.strictEqual(F.streamKind('https://x/a.mpd'), 'dash');
+  assert.strictEqual(F.streamKind('https://x/filme.mp4'), 'file');
+  assert.strictEqual(F.playlistKindFromContent(
+    'application/octet-stream', '#EXTM3U\n#EXTINF:6,'), 'hls');
+  assert.strictEqual(F.playlistKindFromContent(
+    'application/dash+xml', ''), 'dash');
+  assert.strictEqual(F.playlistKindFromContent(
+    'video/mp4', ''), 'file');
+  /* headers: proxyHeaders/headers/requestHeaders, X-*
+     inofensivo entra, credencial/forjado nao */
+  assert.deepStrictEqual(F.streamHeadersOf({
+    behaviorHints: { proxyHeaders: { request: {
+      Referer: 'https://ref.example/',
+      'X-Canal-Token': 'abc' } } },
+    headers: { 'User-Agent': 'Agente TV',
+      Cookie: 'sessao=1', 'X-Forwarded-For': '1.2.3.4' },
+  }), { Referer: 'https://ref.example/',
+    'X-Canal-Token': 'abc', 'User-Agent': 'Agente TV' });
+  /* proxy: headers ida e volta limpos, kind na URL */
+  const proxy = F.mediaProxyUrl('https://x.example/live',
+    { Referer: 'https://ref.example/', Cookie: 'x' }, 'hls');
+  assert.ok(proxy.startsWith('lhmedia://s/?u=')
+    && proxy.endsWith('&k=hls') && !proxy.includes('Cookie'));
+  const hParam = new URL(proxy).searchParams.get('h');
+  assert.deepStrictEqual(F.parseMediaProxyHeaders(hParam),
+    { Referer: 'https://ref.example/' });
+  assert.strictEqual(F.parseMediaProxyHeaders('{quebrado'),
+    null);
+  const proxyLive = F.mediaProxyUrl('https://x.example/live',
+    { Cookie: 's=1', 'X-Canal': '9' }, 'hls', true);
+  assert.ok(proxyLive.includes('&s=1'));
+  assert.deepStrictEqual(F.parseMediaProxyHeaders(
+    new URL(proxyLive).searchParams.get('h'), true),
+    { Cookie: 's=1', 'X-Canal': '9' });
+  assert.deepStrictEqual(F.parseMediaProxyHeaders(
+    new URL(proxyLive).searchParams.get('h')),
+    { 'X-Canal': '9' });
+  /* playlist reescrita: variante sem extensao e playlist,
+     chave e segmento com papel proprio, relativo resolvido */
+  const rewritten = F.rewriteHlsPlaylist([
+    '#EXTM3U',
+    '#EXT-X-MEDIA:TYPE=AUDIO,URI="audio/main"',
+    '#EXT-X-STREAM-INF:BANDWIDTH=1000',
+    'variant-720',
+    '#EXT-X-KEY:METHOD=AES-128,URI="key.bin"',
+    '#EXTINF:6,',
+    'seg1.ts',
+  ].join('\n'), 'https://cdn.example/live/master.m3u8',
+    (abs, role) => role + ':' + abs);
+  assert.ok(rewritten.includes(
+    'URI="playlist:https://cdn.example/live/audio/main"'));
+  assert.ok(rewritten.includes(
+    '\nplaylist:https://cdn.example/live/variant-720'));
+  assert.ok(rewritten.includes(
+    'URI="key:https://cdn.example/live/key.bin"'));
+  assert.ok(rewritten.includes(
+    '\nsegment:https://cdn.example/live/seg1.ts'));
+  /* DRM: SAMPLE-AES/FairPlay/Widevine sim, AES-128 nao */
+  assert.strictEqual(F.hlsDrmKind(
+    '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="x"'), 'drm');
+  assert.strictEqual(F.hlsDrmKind(
+    '#EXT-X-KEY:METHOD=AES-128,URI="x"'), '');
+  assert.strictEqual(F.dashDrmKind(
+    '<ContentProtection schemeIdUri="urn:uuid:'
+    + 'edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"/>'), 'drm');
+  assert.strictEqual(F.dashDrmKind('<MPD></MPD>'), '');
+  /* rank: HLS < sem extensao < arquivo < DASH */
+  assert.ok(F.addonTvStreamRank('https://x/a.m3u8', '')
+    < F.addonTvStreamRank('https://x/live/abc', ''));
+  assert.ok(F.addonTvStreamRank('https://x/live/abc', '')
+    < F.addonTvStreamRank('https://x/a.mp4', ''));
+  assert.ok(F.addonTvStreamRank('https://x/a.mp4', '')
+    < F.addonTvStreamRank('https://x/a.mpd', ''));
+  /* aviso final honesto por motivo */
+  assert.ok(F.sourceFailMessage([{ failReason: 'dash' }])
+    .includes('DASH'));
+  assert.ok(F.sourceFailMessage([{ failReason: 'drm' }])
+    .includes('DRM'));
+  assert.ok(F.sourceFailMessage([{ failReason: '' }])
+    .includes('Nenhuma fonte tocou'));
+  /* ligacao no app/main: player usa proxy/headers/probe,
+     canal tenta tipos e meta, main reescreve e barra DRM */
+  const fsTv = require('fs');
+  const appTv = fsTv.readFileSync(__dirname + '/app.js', 'utf8');
+  const mainTv = fsTv.readFileSync(__dirname + '/main.js', 'utf8');
+  ['probeSourceKind', 'mediaProxyUrl', 'addonStreamAttempts',
+   'addonMetaStreams', 'streamHeadersOf', 'resolveStreamUrl',
+   'sourceFailMessage', 'retryViaProxy', 'addonStreamTypes']
+    .forEach(needle => assert.ok(appTv.includes(needle),
+      'app canal addon liga: ' + needle));
+  ['parseMediaProxyHeaders', 'rewriteHlsPlaylist',
+   'playlistKindFromContent', 'hlsDrmKind', 'X-Lil-Kind',
+   'X-Lil-Drm', "status: 451"]
+    .forEach(needle => assert.ok(mainTv.includes(needle),
+      'main proxy liga: ' + needle));
+  assert.ok(!appTv.includes('hls.loadSource(s.url)'),
+    'player nao ignora headers carregando URL crua');
+}
+{
+  const TVP = require('./tv-player');
+  assert.strictEqual(TVP.PRESETS.length, 6);
+  assert.strictEqual(new Set(TVP.PRESETS.map(p =>
+    TVP.specOf(p).layout)).size, 6);
+  assert.strictEqual(TVP.surfaceKey('tv', 'p1'),
+    'set_tv_player_preset_p1');
+  assert.strictEqual(TVP.surfaceKey('phone', 'p1'),
+    'set_player_preset_p1');
+  assert.strictEqual(TVP.surfaceKey('pc', 'p1'),
+    'set_pc_player_preset_p1');
+  assert.notStrictEqual(TVP.surfaceKey('tv', 'p1'),
+    TVP.surfaceKey('tv', 'p2'));
+  TVP.PRESETS.forEach(p => {
+    const boxes = TVP.layoutBoxes(p, 1920, 1080);
+    const cover = boxes[0];
+    boxes.slice(1).forEach(b => {
+      if (!b[2] || !b[3]) return;
+      const overlap = cover[0] < b[0] + b[2]
+        && b[0] < cover[0] + cover[2]
+        && cover[1] < b[1] + b[3]
+        && b[1] < cover[1] + cover[3];
+      assert.ok(!overlap, p + ' capa nao sobrepoe');
+    });
+  });
+  const fsQ = require('fs');
+  const appQ = fsQ.readFileSync(__dirname + '/app.js', 'utf8');
+  ['openPlayerQuickSwitch', 'np-player-switch',
+   'setSurfacePlayerPreset', 'tvpreset', 'phonepreset',
+   'A música continua tocando'].forEach(needle =>
+    assert.ok(appQ.includes(needle),
+      'troca rapida liga: ' + needle));
+  assert.ok(fsQ.readFileSync(__dirname + '/index.html',
+    'utf8').includes('tv-player.js'));
+  assert.ok(fsQ.readFileSync(__dirname + '/package.json',
+    'utf8').includes('tv-player.js'));
+}
+
+{
+  /* P1 25/12: personalizacao sem perda, modal/teclado,
+     geracoes TV/Trakt, previa celular, foco players. */
+  const PZ2 = require('./personalization');
+  for (const mode of PZ2.CANVAS_MODES) {
+    assert.strictEqual(
+      PZ2.canvasModeForCoverStyle(
+        PZ2.coverStyleForCanvasMode(mode)), mode,
+      'canvas roundtrip sem perda: ' + mode);
+  }
+  assert.strictEqual(PZ2.coverStyleForCanvasMode('loop'),
+    'loop', 'Loop guardado nao vira suave');
+  assert.strictEqual(PZ2.canvasModeForCoverStyle('loop'),
+    'loop');
+  for (const style of ['suave', 'flutuar', 'respirando',
+      'brilho', 'inclinado'])
+    assert.strictEqual(
+      PZ2.canvasModeForCoverStyle(style), null,
+      style + ' sem modo exato nao finge outro');
+  const fsP1 = require('fs');
+  const appP1 = fsP1.readFileSync(__dirname + '/app.js',
+    'utf8');
+  const cssP1 = fsP1.readFileSync(__dirname + '/style.css',
+    'utf8');
+  const has = (needle, label) => assert.ok(
+    appP1.includes(needle), label + ': ' + needle);
+  /* Seletor: snapshot exato + Esc/fora reverte. */
+  has('snapshot: () => coverStyle()', 'snapshot capa');
+  has('restore: v => setCoverStyle(v)', 'restore capa');
+  has('{ onDismiss: () => finish(false) }',
+    'Esc/fora seletor reverte');
+  has('PZ.coverStyleForCanvasMode(v)', 'loop sem perda');
+  assert.ok(!appP1.includes(
+    'PZ.coverStyleForMode(v, false)'),
+    'seletor nao usa mapeamento lossy');
+  /* Modal generico: foco inicial, trap, restauracao,
+     token e dispensa separada do fechamento programado. */
+  has('function dismissModal()', 'dismiss modal');
+  has('function closeModalIf(id)', 'token modal');
+  has('modalFocusables', 'foco modal');
+  has('returnFocus', 'restaura foco modal');
+  has("e.key === 'Tab' && shown('#modal')", 'trap Tab');
+  has('dismissModal();\n  };', 'clique fora dispensa');
+  /* Teclado global nao age atras de overlay; Espaco em
+     botao e do botao; Ctrl+K bloqueado em overlay. */
+  has("const overlay = shown('#modal')", 'overlay teclado');
+  has('if (overlay || typing) return;', 'atalho atras');
+  has("'[role=\"switch\"], [role=\"radio\"]",
+    'espaco em controle');
+  has("shown('#nowplaying')) return;", 'ctrlk overlay');
+  /* TV: geracao cancela resolucao velha. */
+  has('const gen = ++tvPlayGen;', 'gen canal');
+  assert.ok((appP1.match(/if \(!alive\(\)\) return;/g)
+    || []).length >= 6, 'alive em cada await do canal');
+  has('function closePlayer() {\n  tvPlayGen++;',
+    'fechar cancela canal');
+  /* Trakt: Esc/fora cancela poll, so fecha o proprio
+     modal, desconectar invalida em voo. */
+  has('{ onDismiss: () => { traktLoginGen++; } }',
+    'Esc/fora cancela poll trakt');
+  has('closeModalIf(loginModalId)', 'poll fecha o seu');
+  assert.ok(!appP1.includes(
+    "traktSaveTokens(poll.data)) {\n      closeModal();"),
+    'poll nao fecha outro modal');
+  has('traktBumpEpoch();\n        traktLoginGen++;',
+    'desconectar invalida em voo');
+  has('epoch === traktEpoch(profileId)', 'epoca trakt');
+  has('traktSaveTokens(r.data, epoch, profileId)',
+    'refresh nao ressuscita');
+  /* Previa celular usa preset do celular. */
+  has("surfacePlayerPreset('phone') : playerPreset()",
+    'previa celular preset certo');
+  has('data-pz-preset', 'previa marca preset');
+  /* Player video: Tab revela, redraw foco, Esc subpainel. */
+  has("e.key === 'Tab' && shown('#player')",
+    'Tab revela UI video');
+  assert.ok(cssP1.includes('#player.idle:focus-within'),
+    'idle nao esconde foco');
+  has("restoreFocusKey(c, focusKey, 'vc-play')",
+    'redraw controles foco');
+  has("restoreFocusKey(panel, focusKey, 'sub-close')",
+    'redraw subpainel foco');
+  has('Esc fecha o subpainel', 'Esc subpainel');
+  /* Nowplaying/fila/painel: redraw preserva foco. */
+  has('const npFocusKey = captureFocusKey(np);',
+    'nowplaying foco');
+  has("restoreFocusKey(fresh, focusKey, 'qd-clear')",
+    'fila foco');
+  has('data-song-id', 'fila chave por musica');
+  has("restoreFocusKey(panel, focusKey, 'side-play')",
+    'painel foco');
+}
+
+/* Download inteligente + local prioritario + audio
+   primeiro: logica pura e ligacao app/main. */
+{
+  const nowS = 1700000000000;
+  const dayS = 86400000;
+  /* Ranking: contagem e recencia mandam. */
+  assert.ok(F.smartScore({ c: 20, at: nowS }, nowS)
+    > F.smartScore({ c: 1, at: nowS }, nowS));
+  assert.ok(F.smartScore({ c: 5, at: nowS }, nowS)
+    > F.smartScore({ c: 5, at: nowS - 60 * dayS }, nowS));
+  const rankedS = F.smartRank({
+    velha: { c: 30, at: nowS - 90 * dayS,
+      song: { id: 'velha' } },
+    nova: { c: 3, at: nowS, song: { id: 'nova' } },
+    media: { c: 10, at: nowS - 7 * dayS,
+      song: { id: 'media' } },
+  }, nowS);
+  assert.strictEqual(rankedS[0].id, 'media');
+  assert.strictEqual(rankedS.length, 3);
+  /* Cooldown cresce e tem teto. */
+  assert.strictEqual(F.smartCooldownMs(1), 6 * 3600000);
+  assert.strictEqual(F.smartCooldownMs(2), 12 * 3600000);
+  assert.strictEqual(F.smartCooldownMs(99), 7 * dayS);
+  assert.strictEqual(F.smartInCooldown(
+    { failAt: nowS - 3600000, fails: 1 }, nowS), true);
+  assert.strictEqual(F.smartInCooldown(
+    { failAt: nowS - 7 * 3600000, fails: 1 }, nowS), false);
+  /* Pick: manual/pronta/opt-out/cooldown bloqueiam;
+     pausada inteligente retoma primeiro. */
+  const statsS = {
+    a: { c: 9, at: nowS, song: { id: 'a', title: 'A' } },
+    b: { c: 8, at: nowS, song: { id: 'b', title: 'B' } },
+    c: { c: 7, at: nowS, optOut: true,
+      song: { id: 'c', title: 'C' } },
+    d: { c: 6, at: nowS, failAt: nowS, fails: 1,
+      song: { id: 'd', title: 'D' } },
+    e: { c: 5, at: nowS, song: { id: 'e', title: 'E' } },
+  };
+  const rankS = F.smartRank(statsS, nowS);
+  let pickS = F.smartPick(rankS, [
+    { id: 'a', profile: 'p1', state: 'done' },
+    { id: 'b', profile: 'p1', state: 'failed' },
+  ], { profileId: 'p1', now: nowS });
+  assert.strictEqual(pickS.id, 'e',
+    'manual falhada nao e sobrescrita; opt-out/cooldown fora');
+  pickS = F.smartPick(rankS, [
+    { id: 'e', profile: 'p1', state: 'paused',
+      smart: true, title: 'E' },
+  ], { profileId: 'p1', now: nowS });
+  assert.deepStrictEqual(
+    { id: pickS.id, resume: pickS.resume },
+    { id: 'e', resume: true },
+    'pausada inteligente retoma antes do topo');
+  pickS = F.smartPick(rankS, [
+    { id: 'e', profile: 'p1', state: 'paused',
+      smart: true, userPaused: true, title: 'E' },
+    { id: 'a', profile: 'p1', state: 'done', smart: true },
+    { id: 'b', profile: 'p1', state: 'done', smart: true },
+  ], { profileId: 'p1', now: nowS });
+  assert.strictEqual(pickS, null,
+    'pausa do usuario nao retoma sozinha');
+  pickS = F.smartPick(rankS, [
+    { id: 'a', profile: 'p2', state: 'done' },
+  ], { profileId: 'p1', now: nowS });
+  assert.strictEqual(pickS.id, 'a',
+    'entrada de outro perfil nao bloqueia este perfil');
+  /* Infantil: so faixa permitida entra na fila. */
+  const kidsS = { id: 'pk', kids: true, kidsMaxAge: 12 };
+  const rankKids = F.smartRank({
+    adulto: { c: 9, at: nowS,
+      song: { id: 'adulto', genres: ['Rock'] } },
+    infantil: { c: 1, at: nowS,
+      song: { id: 'infantil', genres: ['Kids'] } },
+  }, nowS);
+  pickS = F.smartPick(rankKids, [],
+    { profileId: 'pk', profile: kidsS, now: nowS });
+  assert.strictEqual(pickS.id, 'infantil');
+  /* Despejo: so inteligente pronta do perfil, menos
+     ouvida primeiro; manual/outro perfil/protegida ficam. */
+  const MBs = 1024 * 1024;
+  const entriesS = [
+    { id: 'manual', profile: 'p1', state: 'done',
+      size: 900 * MBs },
+    { id: 'outro', profile: 'p2', state: 'done',
+      smart: true, size: 900 * MBs },
+    { id: 's1', profile: 'p1', state: 'done',
+      smart: true, size: 300 * MBs, smartAt: 1 },
+    { id: 's2', profile: 'p1', state: 'done',
+      smart: true, size: 300 * MBs, smartAt: 2 },
+    { id: 's3', profile: 'p1', state: 'done',
+      smart: true, size: 300 * MBs, smartAt: 3 },
+    { id: 'baixando', profile: 'p1', state: 'downloading',
+      smart: true, size: 0 },
+  ];
+  const rankEvict = F.smartRank({
+    s3: { c: 20, at: nowS, song: { id: 's3' } },
+    s2: { c: 5, at: nowS, song: { id: 's2' } },
+    s1: { c: 1, at: nowS - 30 * dayS, song: { id: 's1' } },
+  }, nowS);
+  let planS = F.smartEvictPlan(entriesS, rankEvict,
+    { profileId: 'p1', protectIds: ['s3'] });
+  assert.deepStrictEqual(planS.evict.map(e => e.id),
+    ['s1', 's2'], 'teto de bytes despeja menos ouvidas');
+  assert.ok(planS.bytes <= F.SMART_DL_CAP_BYTES);
+  planS = F.smartEvictPlan(entriesS, rankEvict,
+    { profileId: 'p1', maxCount: 2,
+      capBytes: 4096 * MBs, protectIds: [] });
+  assert.deepStrictEqual(planS.evict.map(e => e.id),
+    ['s1'], 'teto de contagem despeja so o excedente');
+  /* Portoes da fila silenciosa. */
+  assert.deepStrictEqual(F.smartGate({ enabled: true }),
+    { ok: true, reason: '' });
+  assert.strictEqual(F.smartGate({}).reason, 'off');
+  assert.strictEqual(F.smartGate(
+    { enabled: true, hidden: true }).reason, 'hidden');
+  assert.strictEqual(F.smartGate(
+    { enabled: true, weak: true }).reason, 'weak');
+  assert.strictEqual(F.smartGate(
+    { enabled: true, offline: true }).reason, 'offline');
+  assert.strictEqual(F.smartGate(
+    { enabled: true, streamLoading: true }).reason,
+    'stream-loading');
+  assert.strictEqual(F.smartGate(
+    { enabled: true, videoLoading: true }).reason,
+    'video-loading');
+  assert.strictEqual(F.smartGate(
+    { enabled: true, saveData: true }).reason, 'save-data');
+  assert.strictEqual(F.smartGate(
+    { enabled: true, batteryLow: true }).reason, 'battery');
+  assert.strictEqual(F.smartGate(
+    { enabled: true, anon: true }).reason, 'anon');
+  /* Audio estavel + portao do clipe. */
+  assert.strictEqual(F.audioStable(
+    { playing: true, readyState: 3, bufferedAhead: 1 }),
+    false, 'buffer curto nao e estavel');
+  assert.strictEqual(F.audioStable(
+    { playing: true, readyState: 3, bufferedAhead: 9 }),
+    true);
+  assert.strictEqual(F.audioStable(
+    { playing: true, readyState: 3, bufferedAhead: 0,
+      local: true }), true, 'local estavel na hora');
+  assert.strictEqual(F.audioStable(
+    { playing: false, readyState: 4, bufferedAhead: 99 }),
+    false);
+  assert.strictEqual(F.audioStable(
+    { pausedLoaded: true }), true);
+  assert.strictEqual(F.clipPreloadGate(
+    { minimized: true }).reason, 'minimized');
+  assert.strictEqual(F.clipPreloadGate(
+    { hidden: true, explicit: true }).reason, 'hidden');
+  assert.strictEqual(F.clipPreloadGate(
+    { weak: true }).reason, 'weak');
+  assert.strictEqual(F.clipPreloadGate(
+    { weak: true, explicit: true }).ok, true,
+    'clipe explicito passa na internet fraca');
+  assert.strictEqual(F.clipPreloadGate(
+    { memoryLow: true }).reason, 'memory');
+  assert.strictEqual(F.clipPreloadGate({}).ok, true);
+  /* Infantil local: so proprio perfil + permitido. */
+  const kidsProfS = { id: 'pk', kids: true, kidsMaxAge: 12 };
+  const ownKids = { id: 'k1', profile: 'pk', state: 'done',
+    genres: ['Kids'] };
+  assert.strictEqual(F.downloadVisible(ownKids, 'music',
+    kidsProfS, 'pa'), true,
+    'musica infantil do proprio perfil aparece');
+  assert.strictEqual(F.downloadVisible(
+    Object.assign({}, ownKids, { genres: ['Rock'] }),
+    'music', kidsProfS, 'pa'), false,
+    'sem sinal seguro nao entra no infantil');
+  assert.strictEqual(F.downloadVisible(
+    Object.assign({}, ownKids, { explicit: true }),
+    'music', kidsProfS, 'pa'), false);
+  assert.strictEqual(F.downloadVisible(
+    Object.assign({}, ownKids, { profile: 'pa' }),
+    'music', kidsProfS, 'pa'), false,
+    'musica de outro perfil nao vaza pro infantil');
+  assert.strictEqual(F.downloadVisible(
+    { id: 'k2', state: 'done', genres: ['Kids'] },
+    'music', kidsProfS, 'pk'), false,
+    'legada sem dono nao entra no infantil');
+  assert.strictEqual(F.downloadVisible(ownKids, 'music',
+    { id: 'pa' }, 'pa'), false,
+    'download do infantil nao aparece no adulto');
+  /* Ligacao app/main (sem DOM/Electron). */
+  const fsS = require('fs');
+  const appS = fsS.readFileSync(__dirname + '/app.js',
+    'utf8');
+  const mainS = fsS.readFileSync(__dirname + '/main.js',
+    'utf8');
+  ['smartDlKey()', "'Download inteligente'",
+   'scheduleSmartDownloads', 'abortSmartDownloads',
+   'recordSmartPlay(s)', 'smart: true', 'silent: true',
+   'localCandidate', 'removeBrokenLocal',
+   'localOnly: !clipPref && !onlyClips',
+   'scheduleClipAfterAudio(s, gen)',
+   'prewarmClip', 'clipPrewarmEl',
+   'Promove a manual sem baixar de novo',
+  ].forEach(needle => assert.ok(appS.includes(needle),
+    'app liga ' + needle));
+  assert.ok(!appS.includes('detectClip(next)'),
+    'crossfade nao detecta clipe antes do audio');
+  assert.ok(!appS.includes('dataset.url'),
+    'URL assinada nao vai pra dataset');
+  assert.ok(mainS.includes('silent: !!job.silent'),
+    'main aceita job silencioso');
+  assert.ok(mainS.includes(
+    'if (!job.silent && Notification.isSupported())'),
+    'inteligente sem notificacao do sistema');
 }

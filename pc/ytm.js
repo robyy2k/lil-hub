@@ -175,6 +175,68 @@ function parseAlbumSearchRow(row) {
     params: browse.params || '', videoId: '', kind: 'album',
     type: type || 'Álbum', artist, artistId, year };
 }
+/* Busca com filtro Playlist: linha responsiva (VLPL...) ou
+   item de prateleira. Lista privada da conta (WL/LM) e radio
+   (RD...) nao entram: sem login nao abrem e nao sao playlist
+   publica pra recomendar/salvar. */
+function playlistBrowseOk(browseId) {
+  const id = String(browseId || '');
+  return /^VL[A-Za-z0-9_-]{8,}$/.test(id)
+    && !/^VL(WL|LM|RD)/.test(id);
+}
+function parsePlaylistSearchRow(row) {
+  const nav = row.navigationEndpoint || {};
+  const browse = nav.browseEndpoint || {};
+  const browseId = browse.browseId || '';
+  if (!playlistBrowseOk(browseId)) return null;
+  const cols = row.flexColumns || [];
+  const col = i => {
+    const r = (cols[i] || {})
+      .musicResponsiveListItemFlexColumnRenderer || {};
+    return { text: runsText(r.text),
+      runs: (r.text && r.text.runs) || [] };
+  };
+  const title = col(0).text;
+  if (!title) return null;
+  let author = '', count = '';
+  col(1).text.split('\u2022').map(clean).forEach(part => {
+    if (!part || /^playlist$/i.test(part)) return;
+    if (/\d/.test(part)
+        && /(musica|faixa|video|song|track)/i.test(
+          normTitle(part))) count = part;
+    else if (!author) author = part;
+    else if (!count) count = part;
+  });
+  const subtitle = ['Playlist', author, count]
+    .filter(Boolean).join(' \u2022 ');
+  return { title, subtitle, image: thumbOf(row), browseId,
+    params: browse.params || '', videoId: '',
+    kind: 'playlist', type: 'Playlist', artist: author,
+    artistId: '', year: '', count };
+}
+function parsePlaylistSearch(o, n) {
+  if (!o) return [];
+  const rows = [], two = [];
+  collect(o, 'musicResponsiveListItemRenderer', rows, null);
+  collect(o, 'musicTwoRowItemRenderer', two, null);
+  const seen = new Set(), titles = new Set(), out = [];
+  const push = item => {
+    if (!item || out.length >= (n || 20)) return;
+    const tk = normTitle(item.title);
+    if (seen.has(item.browseId) || titles.has(tk)) return;
+    seen.add(item.browseId); titles.add(tk); out.push(item);
+  };
+  rows.forEach(row => push(parsePlaylistSearchRow(row)));
+  two.forEach(item => {
+    const it = parseTwoRow(item);
+    if (it && it.kind === 'playlist'
+        && playlistBrowseOk(it.browseId))
+      push(Object.assign({}, it, { type: 'Playlist',
+        artist: '', artistId: '', year: '', count: '',
+        subtitle: it.subtitle || 'Playlist' }));
+  });
+  return out;
+}
 function parseAlbumSearch(o, n) {
   if (!o) return [];
   const rows = [];
@@ -545,6 +607,13 @@ class Ytm {
       params: 'EgWKAQIYAWoKEAkQBRAKEAMQBA==',
     }, 8000);
     return parseAlbumSearch(o, n);
+  }
+  async searchPlaylists(q, n) {
+    const o = await this.post('search', {
+      context: this.context(), query: q,
+      params: 'EgWKAQIoAWoKEAkQBRAKEAMQBA==',
+    }, 8000);
+    return parsePlaylistSearch(o, n);
   }
   async browse(browseId, params) {
     if (!browseId) return null;
@@ -1020,5 +1089,7 @@ class Ytm {
 
 module.exports = { Ytm, parseSearchRow, parseRadioRow, parseClock,
   parseAlbumSearchRow, parseAlbumSearch,
+  parsePlaylistSearchRow, parsePlaylistSearch,
+  playlistBrowseOk,
   parseBrowseRow, parseTwoRow, parseArtistPage,
   parseCollectionPage, parseDiscography, INVIDIOUS, UA };

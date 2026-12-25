@@ -327,42 +327,135 @@ class E2eHub {
         }
     }
 
+    // Schema canonico unico (Android + regras + PC):
+    // {format,version,keyId,updatedAt,passwordWrap:string,
+    // recoveryWrap:string}. Leitura compativel com o schema
+    // antigo do PC ({version,keyId,updatedAt,
+    // password:mapa,recovery:mapa}, embrulho com updatedAt
+    // dentro): converte pro canonico e valida igual.
+    // Misto (canonico + legado) e campo extra recusam.
     private E2eCore.KeysDoc parseKeysFields(JSONObject fields) {
         try {
             if (fields == null) return null;
+            boolean canonical = fields.has("format")
+                || fields.has("passwordWrap")
+                || fields.has("recoveryWrap");
+            boolean legacy = fields.has("password")
+                || fields.has("recovery");
+            if (canonical && legacy) return null;
             java.util.Iterator<String> it = fields.keys();
             while (it.hasNext()) {
                 String k = it.next();
-                if (!k.equals("format") && !k.equals("version")
-                        && !k.equals("keyId")
-                        && !k.equals("updatedAt")
-                        && !k.equals("passwordWrap")
-                        && !k.equals("recoveryWrap"))
-                    return null;
+                boolean ok = canonical
+                    ? (k.equals("format") || k.equals("version")
+                        || k.equals("keyId")
+                        || k.equals("updatedAt")
+                        || k.equals("passwordWrap")
+                        || k.equals("recoveryWrap"))
+                    : (k.equals("version") || k.equals("keyId")
+                        || k.equals("updatedAt")
+                        || k.equals("password")
+                        || k.equals("recovery"));
+                if (!ok) return null;
             }
-            String format = fsTypedString(fields, "format");
             Long version = fsTypedInt(fields, "version");
             String kid = fsTypedString(fields, "keyId");
             Long at = fsTypedInt(fields, "updatedAt");
-            String pw = fsTypedString(fields, "passwordWrap");
-            String rec = fsTypedString(fields, "recoveryWrap");
-            if (!E2eCore.KEYS_FORMAT.equals(format)
-                    || version == null
+            if (version == null
                     || version.longValue()
                         != E2eCore.KEYS_DOC_VERSION
                     || kid == null || at == null)
                 return null;
-            // Campo presente com tipo errado: fsTyped devolve
-            // null igual a ausente; distingue pela presenca.
-            if ((fields.has("passwordWrap") && pw == null)
-                    || (fields.has("recoveryWrap")
-                        && rec == null))
-                return null;
-            return E2eCore.validateKeysDoc(kid,
-                at.longValue(), pw, rec);
+            String pw = null, rec = null;
+            long docAt = at.longValue();
+            if (canonical) {
+                String format = fsTypedString(fields, "format");
+                if (!E2eCore.KEYS_FORMAT.equals(format))
+                    return null;
+                pw = fsTypedString(fields, "passwordWrap");
+                rec = fsTypedString(fields, "recoveryWrap");
+                // Campo presente com tipo errado: fsTyped
+                // devolve null igual a ausente; distingue
+                // pela presenca.
+                if ((fields.has("passwordWrap") && pw == null)
+                        || (fields.has("recoveryWrap")
+                            && rec == null))
+                    return null;
+            } else {
+                long[] methodAt = new long[2];
+                if (fields.has("password")) {
+                    pw = legacyWrapJson(fields, "password",
+                        methodAt, 0);
+                    if (pw == null) return null;
+                }
+                if (fields.has("recovery")) {
+                    rec = legacyWrapJson(fields, "recovery",
+                        methodAt, 1);
+                    if (rec == null) return null;
+                }
+                docAt = Math.max(docAt,
+                    Math.max(methodAt[0], methodAt[1]));
+            }
+            return E2eCore.validateKeysDoc(kid, docAt, pw, rec);
         } catch (Exception e) {
             return null;
         }
+    }
+
+    // Embrulho legado do PC (mapValue com updatedAt dentro)
+    // -> JSON canonico de 9 campos, ou null se tipo/campo
+    // errado. A validacao fina (faixa/tamanho/keyId) e do
+    // E2eCore.validateKeysDoc, igual ao canonico.
+    private String legacyWrapJson(JSONObject fields,
+            String name, long[] methodAt, int slot) {
+        JSONObject f = fields.optJSONObject(name);
+        if (f == null || f.length() != 1
+                || !f.has("mapValue")) return null;
+        JSONObject map = f.optJSONObject("mapValue");
+        JSONObject inner = map == null ? null
+            : map.optJSONObject("fields");
+        if (inner == null) return null;
+        String[] allowed = {"format", "version", "kind",
+            "kdf", "iterations", "salt", "iv", "keyId",
+            "data", "updatedAt"};
+        java.util.Iterator<String> it = inner.keys();
+        while (it.hasNext()) {
+            String k = it.next();
+            boolean ok = false;
+            for (String a : allowed) if (a.equals(k)) ok = true;
+            if (!ok) return null;
+        }
+        String format = fsTypedString(inner, "format");
+        Long version = fsTypedInt(inner, "version");
+        String kind = fsTypedString(inner, "kind");
+        String kdf = fsTypedString(inner, "kdf");
+        Long iterations = fsTypedInt(inner, "iterations");
+        String salt = fsTypedString(inner, "salt");
+        String iv = fsTypedString(inner, "iv");
+        String kid = fsTypedString(inner, "keyId");
+        String data = fsTypedString(inner, "data");
+        Long at = fsTypedInt(inner, "updatedAt");
+        if (format == null || version == null || kind == null
+                || kdf == null || iterations == null
+                || salt == null || iv == null || kid == null
+                || data == null || at == null
+                || at.longValue() <= 0
+                || at.longValue() >= 4102444800000L)
+            return null;
+        methodAt[slot] = at.longValue();
+        try {
+            JSONObject wrap = new JSONObject();
+            wrap.put("format", format);
+            wrap.put("version", version.longValue());
+            wrap.put("kind", kind);
+            wrap.put("kdf", kdf);
+            wrap.put("iterations", iterations.longValue());
+            wrap.put("salt", salt);
+            wrap.put("iv", iv);
+            wrap.put("keyId", kid);
+            wrap.put("data", data);
+            return wrap.toString();
+        } catch (Exception e) { return null; }
     }
 
     /** stringValue estrito: campo com um unico tipo certo. */
@@ -417,8 +510,8 @@ class E2eHub {
         return ed.commit();
     }
 
-    /** PATCH do documento inteiro (mascara com os 6 campos:
-     *  metodo ausente no documento apaga o campo na nuvem).
+    /** PATCH do documento inteiro (mascara canonica +
+     *  legados: metodo ausente apaga o campo na nuvem).
      *  Trava desligada recusa ANTES de qualquer pedido. */
     private int putKeysDoc(String token, String uid, long gen,
             E2eCore.KeysDoc doc) {
@@ -441,12 +534,17 @@ class E2eHub {
             body.put("fields", fields);
             String path = "users/" + a.enc(uid)
                 + "/security/e2e_keys";
+            // Mascara canonica + campos legados do PC: a
+            // primeira escrita canonica apaga password/
+            // recovery antigos (mascara sem campo = delete).
             String mask = "?updateMask.fieldPaths=format"
                 + "&updateMask.fieldPaths=version"
                 + "&updateMask.fieldPaths=keyId"
                 + "&updateMask.fieldPaths=updatedAt"
                 + "&updateMask.fieldPaths=passwordWrap"
-                + "&updateMask.fieldPaths=recoveryWrap";
+                + "&updateMask.fieldPaths=recoveryWrap"
+                + "&updateMask.fieldPaths=password"
+                + "&updateMask.fieldPaths=recovery";
             HubFeatures.Resp r = h.http(
                 h.firestoreDocUrl(path) + mask, "PATCH",
                 body.toString(), "application/json",
