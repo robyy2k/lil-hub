@@ -10356,14 +10356,21 @@ class HubFeatures {
             int limit) {
         if (channel == null) return new ArrayList<>();
         long now = System.currentTimeMillis();
-        if ("pluto-tv".equals(channel.kind2)
-                || "addon-tv".equals(channel.kind2)) {
-            String key = "addon-tv".equals(channel.kind2)
-                ? channel.url : channel.id;
-            List<Bloco4Core.Prog> tl = epgPluto.get(key);
-            if (tl != null && !tl.isEmpty())
-                return Bloco4Core.scheduleFor(tl, key,
-                    channel.title, now, limit);
+        // Canal agrupado: a grade pode vir de qualquer fonte
+        // dele (Pluto/addon), nao so do representante do card.
+        List<MainActivity.Item> copies = new ArrayList<>();
+        copies.add(channel);
+        if (channel.tvAlts != null) copies.addAll(channel.tvAlts);
+        for (MainActivity.Item copy : copies) {
+            if ("pluto-tv".equals(copy.kind2)
+                    || "addon-tv".equals(copy.kind2)) {
+                String key = "addon-tv".equals(copy.kind2)
+                    ? copy.url : copy.id;
+                List<Bloco4Core.Prog> tl = epgPluto.get(key);
+                if (tl != null && !tl.isEmpty())
+                    return Bloco4Core.scheduleFor(tl, key,
+                        channel.title, now, limit);
+            }
         }
         if (epgIndex != null)
             return Bloco4Core.scheduleIndexed(epgIndex,
@@ -10386,12 +10393,17 @@ class HubFeatures {
     }
     boolean epgKnownFor(MainActivity.Item channel) {
         if (channel == null) return false;
-        if ("pluto-tv".equals(channel.kind2)
-                && epgPluto.containsKey(channel.id))
-            return true;
-        if ("addon-tv".equals(channel.kind2)
-                && epgPluto.containsKey(channel.url))
-            return true;
+        List<MainActivity.Item> copies = new ArrayList<>();
+        copies.add(channel);
+        if (channel.tvAlts != null) copies.addAll(channel.tvAlts);
+        for (MainActivity.Item copy : copies) {
+            if ("pluto-tv".equals(copy.kind2)
+                    && epgPluto.containsKey(copy.id))
+                return true;
+            if ("addon-tv".equals(copy.kind2)
+                    && epgPluto.containsKey(copy.url))
+                return true;
+        }
         return epgState != 0;
     }
     // Rotulo curto p/ card/player, so com a grade ja em
