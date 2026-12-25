@@ -351,6 +351,7 @@ function applySubStyle() {
   player.style.setProperty('--sub-bg',
     'rgba(0,0,0,' + (s.bg / 100).toFixed(2) + ')');
   applySubCueLine();
+  if (typeof extSubTick === 'function') extSubTick();
 }
 function applySubCueLine() {
   const v = $('#video');
@@ -362,6 +363,160 @@ function applySubCueLine() {
       if (cue.snapToLines !== false) cue.snapToLines = false;
       if (cue.line !== line) cue.line = line;
     }
+  }
+}
+
+/* Legenda externa (25/12): o PC nao buscava nenhuma, entao
+   desenho legendado sem faixa embutida ficava sem legenda.
+   Busca no addon publico OpenSubtitles (PT-BR > PT > EN,
+   ate 5 candidatas por idioma), parse SRT/VTT/ASS do
+   features.js, overlay com o estilo do perfil e sincronia
+   ajustavel. Externa e embutida nunca juntas. */
+let extSub = { cues: [], mode: 'off', gen: 0,
+  candidates: [], timer: 0 };
+function extSubEl() {
+  let el = $('#ext-sub');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'ext-sub';
+    el.className = 'hidden';
+    $('#player').appendChild(el);
+  }
+  return el;
+}
+function extSubClear() {
+  extSub.gen++;
+  extSub.cues = [];
+  extSub.mode = 'off';
+  clearInterval(extSub.timer);
+  extSub.timer = 0;
+  const el = $('#ext-sub');
+  if (el) { el.textContent = ''; el.classList.add('hidden'); }
+}
+function extSubTick() {
+  const v = $('#video');
+  const el = extSubEl();
+  if (!v || !extSub.cues.length || extSub.mode === 'off'
+      || extSub.mode === 'embedded') {
+    el.classList.add('hidden');
+    return;
+  }
+  const pos = v.currentTime * 1000 + (subPrefs().offset || 0);
+  const line = F.subtitleCueAt(extSub.cues, pos);
+  if (line) {
+    if (el.dataset.line !== line) {
+      el.dataset.line = line;
+      el.innerHTML = '<span>' + esc(line) + '</span>';
+    }
+    el.style.bottom = Math.max(4,
+      Math.round((100 - subPrefs().line) * 0.9)) + '%';
+    el.classList.remove('hidden');
+  } else {
+    el.dataset.line = '';
+    el.classList.add('hidden');
+  }
+}
+function disableEmbeddedSubs() {
+  const v = $('#video');
+  if (v && v.textTracks)
+    for (const t of v.textTracks) t.mode = 'disabled';
+  if (hls && hls.subtitleTracks && hls.subtitleTracks.length)
+    hls.subtitleTrack = -1;
+}
+function enableEmbeddedPt() {
+  const tracks = subTracks();
+  const at = tracks.findIndex(({ track }) => {
+    const lang = String(track.language || '').toLowerCase();
+    return lang.startsWith('pt') || lang === 'por'
+      || lang === 'pob';
+  });
+  if (at < 0) return false;
+  extSubClear();
+  extSub.mode = 'embedded';
+  selectSubTrack(at);
+  return true;
+}
+async function loadExtSub(lang, attempt) {
+  const gen = extSub.gen;
+  const cands = extSub.candidates.filter(u =>
+    lang === 'pt' ? (u.lang === 'pob' || u.lang === 'por')
+      : u.lang === 'eng');
+  attempt = attempt || 0;
+  if (attempt >= cands.length) {
+    if (lang === 'pt') {
+      if (enableEmbeddedPt()) {
+        toast('Usando legenda embutida em português');
+        return;
+      }
+      if (extSub.candidates.some(u => u.lang === 'eng')) {
+        toast('Sem legenda PT nesta fonte, usando EN');
+        extSub.mode = 'en';
+        return loadExtSub('en', 0);
+      }
+    }
+    extSub.cues = [];
+    extSubTick();
+    return;
+  }
+  const cand = cands[attempt];
+  try {
+    const ctl = new AbortController();
+    const to = setTimeout(() => ctl.abort(), 10000);
+    const r = await fetch(cand.url, { signal: ctl.signal });
+    clearTimeout(to);
+    if (!r.ok) throw new Error('http');
+    const buf = await r.arrayBuffer();
+    if (gen !== extSub.gen) return;
+    if (!buf.byteLength || buf.byteLength > F.SUB_MAX_BYTES)
+      throw new Error('size');
+    const cues = F.parseSubtitles(
+      F.decodeSubtitleBytes(new Uint8Array(buf), cand.enc));
+    if (!cues.length) throw new Error('empty');
+    extSub.cues = cues;
+    extSub.mode = lang;
+    disableEmbeddedSubs();
+    clearInterval(extSub.timer);
+    extSub.timer = setInterval(extSubTick, 250);
+    extSubTick();
+  } catch (e) {
+    if (gen === extSub.gen) return loadExtSub(lang, attempt + 1);
+  }
+}
+async function fetchExternalSubs(it, season, episode, mode) {
+  extSubClear();
+  extSub.candidates = [];
+  if (!it || it.type === 'tv') return;
+  const id = String(it.imdbId || it.id || '');
+  if (!/^tt\d+$/.test(id)) return;
+  const gen = extSub.gen;
+  const fullId = it.type === 'series'
+    ? id + ':' + season + ':' + episode : id;
+  const data = await getJson(
+    'https://opensubtitles-v3.strem.io/subtitles/'
+    + (it.type === 'series' ? 'series' : 'movie') + '/'
+    + fullId + '.json', 15000).catch(() => null);
+  if (gen !== extSub.gen || !data
+      || !Array.isArray(data.subtitles)) {
+    if (mode === 'subbed') enableEmbeddedPt();
+    return;
+  }
+  for (const lang of ['pob', 'por', 'eng']) {
+    let added = 0;
+    for (const sub of data.subtitles) {
+      if (added >= 5) break;
+      if (!sub || F.subtitleLangGroup(sub.lang) !== lang)
+        continue;
+      if (!/^https?:\/\//.test(String(sub.url || '')))
+        continue;
+      extSub.candidates.push({ lang, url: sub.url,
+        enc: sub.SubEncoding || 'UTF-8' });
+      added++;
+    }
+  }
+  if (mode === 'subbed') {
+    extSub.mode = 'pt';
+    disableEmbeddedSubs();
+    loadExtSub('pt', 0);
   }
 }
 
@@ -4264,10 +4419,9 @@ async function runUniversalSearch(rawQ) {
         loadTvChannels(),
         fetchAllAddonTvChannels(q).catch(() => [])]);
       if (!alive()) return;
-      const seenTv = new Set();
-      const all = (loaded || []).concat(addonHits || [])
-        .filter(c => c && c.url && !seenTv.has(c.url)
-          && seenTv.add(c.url));
+      const all = F.groupTvChannels(
+        (loaded || []).concat(addonHits || []),
+        { deadUrls: TV_DEAD, favKeys: tvFavKeys() });
       const tokens = nq.split(' ').filter(Boolean);
       const favKeys = tvFavKeys();
       const found = (all || []).filter(c => {
@@ -6071,12 +6225,29 @@ function drawSubPanel() {
         + 'fontes com faixa.')
     + '</p></div></div>'
     + '<select id="sub-track" aria-label="Faixa de legenda">'
-    + '<option value="-1"' + (showing < 0 ? ' selected' : '')
+    + '<option value="-1"'
+    + (showing < 0 && extSub.mode === 'off' ? ' selected' : '')
     + '>Desligada</option>'
+    + (extSub.candidates.some(u => u.lang !== 'eng')
+      ? '<option value="ext-pt"'
+        + (extSub.mode === 'pt' ? ' selected' : '')
+        + '>Português (externa)</option>' : '')
+    + (extSub.candidates.some(u => u.lang === 'eng')
+      ? '<option value="ext-en"'
+        + (extSub.mode === 'en' ? ' selected' : '')
+        + '>Inglês (externa)</option>' : '')
     + tracks.map((t, i) => '<option value="' + i + '"'
-      + (i === showing ? ' selected' : '') + '>'
+      + (i === showing ? ' selected' : '') + '>Embutida: '
       + esc(t.label) + '</option>').join('')
     + '</select>'
+    + '<div class="sub-row"><span class="set-ico">'
+    + icon('clock') + '</span><div class="grow">'
+    + '<b>Sincronia da legenda</b><p id="sub-offset-val">'
+    + ((s.offset || 0) / 1000) + 's</p></div>'
+    + '<button class="sub-step" id="sub-offset-minus"'
+    + ' aria-label="Legenda mais cedo">-</button>'
+    + '<button class="sub-step" id="sub-offset-plus"'
+    + ' aria-label="Legenda mais tarde">+</button></div>'
     + '<div class="sub-row"><span class="set-ico sub-aa">Aa'
     + '</span><div class="grow"><b>Tamanho da legenda</b>'
     + '<p>Grande ou compacta na tela</p></div>'
@@ -6148,8 +6319,35 @@ function drawSubPanel() {
     preview();
   };
   $('#sub-close').onclick = toggleSubPanel;
-  $('#sub-track').onchange = e =>
-    selectSubTrack(Number(e.target.value));
+  $('#sub-track').onchange = e => {
+    const v = e.target.value;
+    if (v === 'ext-pt' || v === 'ext-en') {
+      extSub.gen++;
+      extSub.mode = v === 'ext-pt' ? 'pt' : 'en';
+      disableEmbeddedSubs();
+      loadExtSub(extSub.mode, 0);
+    } else if (v === '-1') {
+      extSubClear();
+      selectSubTrack(-1);
+    } else {
+      extSubClear();
+      extSub.mode = 'embedded';
+      selectSubTrack(Number(v));
+    }
+  };
+  const stepOffset = delta => {
+    const next = Math.max(-10000, Math.min(10000,
+      (subPrefs().offset || 0) + delta));
+    saveSubPrefs(Object.assign({}, subPrefs(),
+      { offset: next }));
+    const label = $('#sub-offset-val');
+    if (label) label.textContent = (next / 1000) + 's';
+    extSubTick();
+  };
+  const offMinus = $('#sub-offset-minus');
+  const offPlus = $('#sub-offset-plus');
+  if (offMinus) offMinus.onclick = () => stepOffset(-500);
+  if (offPlus) offPlus.onclick = () => stepOffset(500);
   const sizeNameOf = v => v <= 85 ? 'Pequena'
     : v >= 130 ? 'Grande' : 'Normal';
   const applySize = v => {
@@ -6876,6 +7074,7 @@ async function playTitle(it, season, episode, mode, preSources,
   skipExternalKey = ''; skipExternal = [];
   skipExternalLoaded = false; lastSkipAt = 0; burstFrom = -1;
   fetchExternalSegs();
+  fetchExternalSubs(it, season, episode, mode);
   openPlayerUi(title);
   $('#player-src').innerHTML = '';
   $('#player-msg').textContent = 'Buscando fontes '
@@ -7035,6 +7234,7 @@ function openCustomPicker(notice) {
   if (first) first.focus();
 }
 function closePlayer() {
+  extSubClear();
   saverHide();
   saverPausedAt = 0;
   clearInterval(saverTimer);
@@ -7072,8 +7272,8 @@ const TV_LISTS = [
    mortos = 404/manifesto vazio nas duas tentativas.
    Timeout/403 ficaram: trava de regiao pode abrir no
    Brasil. Favorito e por nome e nao some. */
-const TV_EXTRAS = [{"name": "A&E Latin America", "group": "Variedades", "url": "http://138.121.15.230:9002/A&E/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/d/df/A%26E_Network_logo.svg/960px-A%26E_Network_logo.svg.png", "source": "Mais canais"}, {"name": "AMC Series Latin America", "group": "Séries", "url": "http://45.171.64.30:6060/play/a005/index.m3u8", "logo": "https://amc-series.s3.amazonaws.com/menu/hbfen1Gom0_k1cyqi7rw4-amc-series-train-w.png", "source": "Mais canais"}, {"name": "AXN Latin America", "group": "Filmes", "url": "http://138.121.15.230:9002/AXN/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/5/52/AXN_logo_%282015%29.svg/960px-AXN_logo_%282015%29.svg.png", "source": "Mais canais"}, {"name": "AXN Latin America South", "group": "Filmes", "url": "http://45.184.109.10/live/69393EAE6ADBC65A68F942022362A202/10.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/5/52/AXN_logo_%282015%29.svg/960px-AXN_logo_%282015%29.svg.png", "source": "Mais canais"}, {"name": "Animal Planet Latin America HD", "group": "Documentários", "url": "https://cdnbarinas.tvzamora.com/animal_planet/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/2/20/2018_Animal_Planet_logo.svg/960px-2018_Animal_Planet_logo.svg.png", "source": "Mais canais"}, {"name": "CNN International Latin America", "group": "Notícias", "url": "http://168.228.44.241:9997/play/a073/index.m3u8", "logo": "https://thumb.wikimedia.org/wikipedia/commons/thumb/b/b8/CNN-International-Logo.svg/960px-CNN-International-Logo.svg.png", "source": "Mais canais"}, {"name": "Cartoon Network Latin America South Pacific", "group": "Animação", "url": "https://cdnbarinas.tvzamora.com/cartoon_network/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/8/80/Cartoon_Network_2010_logo.svg/960px-Cartoon_Network_2010_logo.svg.png", "source": "Mais canais"}, {"name": "Cinemax Latin America", "group": "Filmes", "url": "https://streaming.onnethn.com/CINEMAX/playlist.m3u8", "logo": "https://i.imgur.com/cZWoJWD.png", "source": "Mais canais"}, {"name": "Cinemax Latin America HD", "group": "Filmes", "url": "https://cdnbarinas.tvzamora.com/cinemax/index.m3u8", "logo": "https://i.imgur.com/cZWoJWD.png", "source": "Mais canais"}, {"name": "De Pelicula Latin America", "group": "Filmes", "url": "http://15.204.196.147:22880/RECEPCION-DPELICULA-LATAM-FHD/video.m3u8", "logo": "https://i.imgur.com/aksM8pa.png", "source": "Mais canais"}, {"name": "Discovery Kids Latin America", "group": "Infantil", "url": "http://181.224.200.5:2277/play/a00o/index.m3u8", "logo": "https://thumb.wikimedia.org/wikipedia/commons/thumb/7/7f/Discovery_Kids_2021_2D_sin_wordmark.svg/960px-Discovery_Kids_2021_2D_sin_wordmark.svg.png", "source": "Mais canais"}, {"name": "Discovery Kids Latin America Chile", "group": "Infantil", "url": "http://38.224.231.176:8000/play/a01j/index.m3u8", "logo": "https://thumb.wikimedia.org/wikipedia/commons/thumb/7/7f/Discovery_Kids_2021_2D_sin_wordmark.svg/960px-Discovery_Kids_2021_2D_sin_wordmark.svg.png", "source": "Mais canais"}, {"name": "Discovery Kids Latin America Colombia", "group": "Infantil", "url": "http://38.134.250.110:8000/play/a003/index.m3u8", "logo": "https://thumb.wikimedia.org/wikipedia/commons/thumb/7/7f/Discovery_Kids_2021_2D_sin_wordmark.svg/960px-Discovery_Kids_2021_2D_sin_wordmark.svg.png", "source": "Mais canais"}, {"name": "Disney Channel Latin America Center", "group": "Animação", "url": "http://181.78.8.199:8000/play/a0dn/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/f/ff/2024_Disney_Channel_text_logo.svg", "source": "Mais canais"}, {"name": "Disney Channel Latin America North", "group": "Animação", "url": "http://138.121.15.230:9002/DISNEY-CHANNEL/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/f/ff/2024_Disney_Channel_text_logo.svg", "source": "Mais canais"}, {"name": "Disney Jr. Latin America South", "group": "Animação", "url": "http://45.185.163.75:8000/play/a016/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/e/e3/2024_Disney_Jr._Logo.svg", "source": "Mais canais"}, {"name": "ESPN 5 Latin America", "group": "Esportes", "url": "http://181.78.12.119:16123/play/ch19/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/c/c7/ESPN_5_logo.svg/960px-ESPN_5_logo.svg.png", "source": "Mais canais"}, {"name": "ESPN 6 Latin America", "group": "Esportes", "url": "http://38.250.174.39:8199/play/a01a/index.m3u8", "logo": "https://thumb.wikimedia.org/wikipedia/commons/thumb/3/33/ESPN_6_logo.svg/960px-ESPN_6_logo.svg.png", "source": "Mais canais"}, {"name": "FX Latin America", "group": "Variedades", "url": "http://15.204.246.24:8080/FXHD/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/4/4d/FX_International_logo.svg/960px-FX_International_logo.svg.png", "source": "Mais canais"}, {"name": "Golf Channel Latin America", "group": "Esportes", "url": "http://15.204.246.24:8080/GolfChannelHD/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/2/23/Golf_Channel_Logo_2018.png/960px-Golf_Channel_Logo_2018.png", "source": "Mais canais"}, {"name": "HBO 2 Latin America HD", "group": "Filmes", "url": "http://45.171.64.30:6060/play/a00i/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/6/6c/HBO2_logo.svg/960px-HBO2_logo.svg.png", "source": "Mais canais"}, {"name": "HBO Latin America", "group": "Filmes", "url": "https://cdnbarinas.tvzamora.com/hbohd/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/d/de/HBO_logo.svg/960px-HBO_logo.svg.png", "source": "Mais canais"}, {"name": "HBO Latin America SD", "group": "Filmes", "url": "https://streaming.onnethn.com/HBO/playlist.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/d/de/HBO_logo.svg/960px-HBO_logo.svg.png", "source": "Mais canais"}, {"name": "HBO Xtreme Latin America", "group": "Filmes", "url": "https://cdnbarinas.tvzamora.com/hboxtreme/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/f/fc/HBO_Xtreme.svg/960px-HBO_Xtreme.svg.png", "source": "Mais canais"}, {"name": "HBO+ Latin America", "group": "Filmes", "url": "https://cdnbarinas.tvzamora.com/hbomas/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/f/f9/Logohboplus2019.svg/960px-Logohboplus2019.svg.png", "source": "Mais canais"}, {"name": "History 2 Latin America", "group": "Documentários", "url": "http://138.121.15.230:9002/HISTORY-2/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/c/c9/History2_logo_%282022%29.svg/500px-History2_logo_%282022%29.svg.png", "source": "Mais canais"}, {"name": "History Latin America", "group": "Documentários", "url": "http://15.204.246.24:8080/HistoryHD/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/0/01/History_%282021%29.svg/500px-History_%282021%29.svg.png", "source": "Mais canais"}, {"name": "Investigation Discovery Latin America", "group": "Documentários", "url": "http://38.250.174.39:8199/play/a03f/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/3/35/InvestigationDiscoveryLogo2020.svg/960px-InvestigationDiscoveryLogo2020.svg.png", "source": "Mais canais"}, {"name": "Lifetime Latin America", "group": "Variedades", "url": "http://138.121.15.230:9002/LIFETIME/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/9/9c/Logo_Lifetime_2020.svg/960px-Logo_Lifetime_2020.svg.png", "source": "Mais canais"}, {"name": "Lifetime Latin America Mexico", "group": "Variedades", "url": "https://streaming.onnethn.com/LIFETIME/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/9/9c/Logo_Lifetime_2020.svg/960px-Logo_Lifetime_2020.svg.png", "source": "Mais canais"}, {"name": "MTV Latin America", "group": "Variedades", "url": "http://15.204.246.24:8080/MTVHD/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/6/68/MTV_2021_%28brand_version%29.svg/960px-MTV_2021_%28brand_version%29.svg.png", "source": "Mais canais"}, {"name": "National Geographic Latin America", "group": "Documentários", "url": "http://15.204.246.24:8080/NatGeoHD/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/f/fc/Natgeologo.svg/960px-Natgeologo.svg.png", "source": "Mais canais"}, {"name": "Nick Jr. Latin America", "group": "Infantil", "url": "https://streaming.onnethn.com/NICK_JR/playlist.m3u8", "logo": "https://i.imgur.com/KT4tdQs.png", "source": "Mais canais"}, {"name": "Nickelodeon Latin America", "group": "Infantil", "url": "http://181.78.79.131:8000/play/a0qm", "logo": "https://i.imgur.com/E84jnP8.png", "source": "Mais canais"}, {"name": "Pasiones Latin America", "group": "Variedades", "url": "http://15.204.246.24:8080/PasionesHD/index.m3u8", "logo": "https://i.imgur.com/VGnbWjO.png", "source": "Mais canais"}, {"name": "Pasiones Latin America HD", "group": "Variedades", "url": "https://cdnbarinas.tvzamora.com/pasiones/index.m3u8", "logo": "https://i.imgur.com/VGnbWjO.png", "source": "Mais canais"}, {"name": "Sony Movies Latin America", "group": "Filmes", "url": "https://cdnbarinas.tvzamora.com/sonymovies/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/9/9b/Sony_Movies_Logo.svg/500px-Sony_Movies_Logo.svg.png", "source": "Mais canais"}, {"name": "Star Channel Latin America", "group": "Filmes", "url": "http://15.204.246.24:8080/STARCHANNELHD/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/8/89/Star_Channel_2020.svg/960px-Star_Channel_2020.svg.png", "source": "Mais canais"}, {"name": "TNT Latin America", "group": "Variedades", "url": "http://45.171.64.30:6060/play/a03i/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/2/24/TNT_Logo_2016.svg/960px-TNT_Logo_2016.svg.png", "source": "Mais canais"}, {"name": "TNT Latin America Colombia", "group": "Variedades", "url": "http://181.78.211.244:8005/play/a09g/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/2/24/TNT_Logo_2016.svg/960px-TNT_Logo_2016.svg.png", "source": "Mais canais"}, {"name": "TNT Latin America Pacific", "group": "Variedades", "url": "https://cdnbarinas.tvzamora.com/tnthd/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/2/24/TNT_Logo_2016.svg/960px-TNT_Logo_2016.svg.png", "source": "Mais canais"}, {"name": "Tlnovelas Latin America", "group": "Séries", "url": "http://138.121.15.230:9002/TELENOVELAS/index.m3u8", "logo": "https://i.imgur.com/Rvm38Mu.png", "source": "Mais canais"}, {"name": "Adult Swim Samurai Jack", "group": "Animação", "url": "https://adultswim-vodlive.cdn.turner.com/live/samurai-jack/stream.m3u8", "logo": "https://i.imgur.com/UOZ4VTH.png", "source": "Mais canais"}, {"name": "Cartoon Cartoons", "group": "Animação", "url": "https://cartooncartoons.thatsoretro.com/hls/stream.m3u8", "logo": "https://cartooncartoons.thatsoretro.com/logo", "source": "Mais canais"}, {"name": "Cartoon Network (United States)", "group": "Animação", "url": "https://turnerlive.warnermediacdn.com/hls/live/2023160/tooneast/noslate/VIDEO_1_5128000.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/8/80/Cartoon_Network_2010_logo.svg/960px-Cartoon_Network_2010_logo.svg.png", "source": "Mais canais"}, {"name": "MAX Anime", "group": "Animação", "url": "https://cdnlive.klicgo.net/maxanime/live/playlist.m3u8", "logo": "https://i.imgur.com/Oj3hEBh.jpg", "source": "Mais canais"}, {"name": "MeTV Toons", "group": "Animação", "url": "https://sr-live-weigel1.akamaized.net/out/v1/0d1dbf29e64e47bc991796cc24fbeb97/index_2.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/2/2b/MeTV_Toons.png/250px-MeTV_Toons.png", "source": "Mais canais"}, {"name": "Mr Bean Animated", "group": "Animação", "url": "https://amg00627-amg00627c23-samsung-au-4110.playouts.now.amagi.tv/playlist.m3u8", "logo": "https://static.wikia.nocookie.net/logopedia/images/2/25/Mr._Bean_Animated_Series_stacked_logo.png", "source": "Mais canais"}, {"name": "Naruto", "group": "Animação", "url": "https://d21vn5eki5qsdi.cloudfront.net/playlist.m3u8", "logo": "https://i.imgur.com/M8X3Kvc.png", "source": "Mais canais"}, {"name": "RetroCrush", "group": "Animação", "url": "https://linear-899.frequency.stream/dist/cineverse/899/hls/master/playlist.m3u8", "logo": "https://i.imgur.com/M40b4YI.png", "source": "Mais canais"}, {"name": "Sonic TV", "group": "Animação", "url": "https://stream-us-east-1.getpublica.com/playlist.m3u8?network_id=2260", "logo": "https://i.imgur.com/TKhRlrR.png", "source": "Mais canais"}, {"name": "Toon Time", "group": "Animação", "url": "https://playout.vidiyo.com/api/v1/streams/m9a4ueygv2dtetpxmjicauwey8mn3e0c/playlist/1080p.m3u8", "logo": "https://static.wikia.nocookie.net/logofanon2/images/8/8c/ToonTime_%28Europe%29_%282004-2007%29.png/revision/latest?cb=20240424122956", "source": "Mais canais"}, {"name": "Xtrema Cartoons", "group": "Animação", "url": "https://stmv6.voxtvhd.com.br/xtremacartoons/xtremacartoons/playlist.m3u8", "logo": "https://i.imgur.com/X2d8y4e.png", "source": "Mais canais"}, {"name": "Yu-Gi-Oh!", "group": "Animação", "url": "https://amg01796-amg01796c19-rakuten-gb-7486.playouts.now.amagi.tv/playlist/amg01796-fastmediafast-yugioh2en-rakutengb/playlist.m3u8", "logo": "https://i.imgur.com/Tl6aW2u.png", "source": "Mais canais"}, {"name": "Yu-Gi-Oh! en espanol", "group": "Animação", "url": "https://amg01796-amg01796c18-rakuten-es-7491.playouts.now.amagi.tv/playlist/amg01796-fastmediafast-yugiohees-rakutenes/playlist.m3u8", "logo": "https://i.imgur.com/VH8RiHg.png", "source": "Mais canais"}];
-const TV_DEAD = new Set(["https://cdn.live.br1.jmvstream.com/w/LVW-11668/ngrp:LVW11668_wiJpjbMrks_all/playlist.m3u8", "https://stmv2.srvif.com/foratedio/foratedio/playlist.m3u8", "https://vs20.live.opencaster.com/globiosat_73a904af/index.m3u8", "http://168.205.87.198:8555/live/1368/123456/150.m3u8", "https://stmv1.video.brstream.com.br/retrotv/retrotv/chunklist_w1069200121.m3u8", "http://187.102.210.46/universo/index.m3u8", "https://183.giatvcdn.com/ssh101/ssh101/tele6/playlist.m3u8", "http://hls1.sua.tv/live/globotvbahiafhdbr2/s.m3u8", "https://stream3.camara.gov.br/tv2/manifest.m3u8", "https://tv02.zas.media:1936/tvfuturo/tvfuturo/playlist.m3u8", "https://5ad482a77183d.streamlock.net/tvnordesteegmail.com/tvnordesteegmail.com/playlist.m3u8", "https://5a2b083e9f360.streamlock.net/tvpantanal/tvpantanal.sdp/playlist.m3u8", "https://video09.logicahost.com.br/tvparaense/tvparaense/playlist.m3u", "https://5cf4a2c2512a2.streamlock.net/8104/8104/playlist.m3u8", "https://5cf4a2c2512a2.streamlock.net/8236/8236/playlist.m3u8", "http://streaming03.zas.media:1935/tvsol/tvsol/playlist.m3u8", "https://5cf4a2c2512a2.streamlock.net/tvsuldeminas/tvsuldeminas/playlist.m3u8", "http://flash.softhost.com.br:1935/ufg/tvufgweb/playlist.m3u8", "https://video05.logicahost.com.br/comunitariario/comunitariario/playlist.m3u8", "https://playout172.livextend.cloud/liveiframe/_definst_/liveartvabr/playlist.m3u8", "http://50.7.120.34:8080/DAZN1/index.m3u8", "https://www.khuwemultimedia.com/hls/mntv/mntv.m3u8", "https://streaming-live.rtp.pt/liverepeater/smil:rtpmem.smil/playlist.m3u8", "https://stmv1.srvif.com/tvvitoriamz/tvvitoriamz/playlist.m3u8", "https://f593663c.wurl.com/master/f36d25e7e52f1ba8d7e56eb859c636563214f541/TEctYnJfVGltZXNCcmFzaWxsaWNlbmNpYWRvZXhjbHVzaXZvQ05CQ19ITFM/playlist.m3u8", "https://jmp2.uk/plu-63dac28760bc8f0008a7654b.m3u8"]);
+const TV_EXTRAS = [{"name": "A&E Latin America", "group": "Variedades", "url": "http://138.121.15.230:9002/A&E/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/d/df/A%26E_Network_logo.svg/960px-A%26E_Network_logo.svg.png", "source": "Mais canais"}, {"name": "AMC Series Latin America", "group": "Séries", "url": "http://45.171.64.30:6060/play/a005/index.m3u8", "logo": "https://amc-series.s3.amazonaws.com/menu/hbfen1Gom0_k1cyqi7rw4-amc-series-train-w.png", "source": "Mais canais"}, {"name": "AXN Latin America", "group": "Filmes", "url": "http://138.121.15.230:9002/AXN/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/5/52/AXN_logo_%282015%29.svg/960px-AXN_logo_%282015%29.svg.png", "source": "Mais canais"}, {"name": "Animal Planet Latin America HD", "group": "Documentários", "url": "https://cdnbarinas.tvzamora.com/animal_planet/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/2/20/2018_Animal_Planet_logo.svg/960px-2018_Animal_Planet_logo.svg.png", "source": "Mais canais"}, {"name": "CNN International Latin America", "group": "Notícias", "url": "http://168.228.44.241:9997/play/a073/index.m3u8", "logo": "https://thumb.wikimedia.org/wikipedia/commons/thumb/b/b8/CNN-International-Logo.svg/960px-CNN-International-Logo.svg.png", "source": "Mais canais"}, {"name": "Cartoon Network Latin America South Pacific", "group": "Animação", "url": "https://cdnbarinas.tvzamora.com/cartoon_network/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/8/80/Cartoon_Network_2010_logo.svg/960px-Cartoon_Network_2010_logo.svg.png", "source": "Mais canais"}, {"name": "Cinemax Latin America", "group": "Filmes", "url": "https://streaming.onnethn.com/CINEMAX/playlist.m3u8", "logo": "https://i.imgur.com/cZWoJWD.png", "source": "Mais canais"}, {"name": "Cinemax Latin America HD", "group": "Filmes", "url": "https://cdnbarinas.tvzamora.com/cinemax/index.m3u8", "logo": "https://i.imgur.com/cZWoJWD.png", "source": "Mais canais"}, {"name": "De Pelicula Latin America", "group": "Filmes", "url": "http://15.204.196.147:22880/RECEPCION-DPELICULA-LATAM-FHD/video.m3u8", "logo": "https://i.imgur.com/aksM8pa.png", "source": "Mais canais"}, {"name": "Discovery Kids Latin America", "group": "Infantil", "url": "http://181.224.200.5:2277/play/a00o/index.m3u8", "logo": "https://thumb.wikimedia.org/wikipedia/commons/thumb/7/7f/Discovery_Kids_2021_2D_sin_wordmark.svg/960px-Discovery_Kids_2021_2D_sin_wordmark.svg.png", "source": "Mais canais"}, {"name": "Discovery Kids Latin America Chile", "group": "Infantil", "url": "http://38.224.231.176:8000/play/a01j/index.m3u8", "logo": "https://thumb.wikimedia.org/wikipedia/commons/thumb/7/7f/Discovery_Kids_2021_2D_sin_wordmark.svg/960px-Discovery_Kids_2021_2D_sin_wordmark.svg.png", "source": "Mais canais"}, {"name": "Discovery Kids Latin America Colombia", "group": "Infantil", "url": "http://38.134.250.110:8000/play/a003/index.m3u8", "logo": "https://thumb.wikimedia.org/wikipedia/commons/thumb/7/7f/Discovery_Kids_2021_2D_sin_wordmark.svg/960px-Discovery_Kids_2021_2D_sin_wordmark.svg.png", "source": "Mais canais"}, {"name": "Disney Channel Latin America Center", "group": "Animação", "url": "http://181.78.8.199:8000/play/a0dn/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/f/ff/2024_Disney_Channel_text_logo.svg", "source": "Mais canais"}, {"name": "Disney Channel Latin America North", "group": "Animação", "url": "http://138.121.15.230:9002/DISNEY-CHANNEL/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/f/ff/2024_Disney_Channel_text_logo.svg", "source": "Mais canais"}, {"name": "Disney Jr. Latin America South", "group": "Animação", "url": "http://45.185.163.75:8000/play/a016/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/e/e3/2024_Disney_Jr._Logo.svg", "source": "Mais canais"}, {"name": "ESPN 5 Latin America", "group": "Esportes", "url": "http://181.78.12.119:16123/play/ch19/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/c/c7/ESPN_5_logo.svg/960px-ESPN_5_logo.svg.png", "source": "Mais canais"}, {"name": "ESPN 6 Latin America", "group": "Esportes", "url": "http://38.250.174.39:8199/play/a01a/index.m3u8", "logo": "https://thumb.wikimedia.org/wikipedia/commons/thumb/3/33/ESPN_6_logo.svg/960px-ESPN_6_logo.svg.png", "source": "Mais canais"}, {"name": "FX Latin America", "group": "Variedades", "url": "http://15.204.246.24:8080/FXHD/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/4/4d/FX_International_logo.svg/960px-FX_International_logo.svg.png", "source": "Mais canais"}, {"name": "Golf Channel Latin America", "group": "Esportes", "url": "http://15.204.246.24:8080/GolfChannelHD/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/2/23/Golf_Channel_Logo_2018.png/960px-Golf_Channel_Logo_2018.png", "source": "Mais canais"}, {"name": "HBO 2 Latin America HD", "group": "Filmes", "url": "http://45.171.64.30:6060/play/a00i/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/6/6c/HBO2_logo.svg/960px-HBO2_logo.svg.png", "source": "Mais canais"}, {"name": "HBO Latin America", "group": "Filmes", "url": "https://cdnbarinas.tvzamora.com/hbohd/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/d/de/HBO_logo.svg/960px-HBO_logo.svg.png", "source": "Mais canais"}, {"name": "HBO Latin America SD", "group": "Filmes", "url": "https://streaming.onnethn.com/HBO/playlist.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/d/de/HBO_logo.svg/960px-HBO_logo.svg.png", "source": "Mais canais"}, {"name": "HBO Xtreme Latin America", "group": "Filmes", "url": "https://cdnbarinas.tvzamora.com/hboxtreme/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/f/fc/HBO_Xtreme.svg/960px-HBO_Xtreme.svg.png", "source": "Mais canais"}, {"name": "HBO+ Latin America", "group": "Filmes", "url": "https://cdnbarinas.tvzamora.com/hbomas/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/f/f9/Logohboplus2019.svg/960px-Logohboplus2019.svg.png", "source": "Mais canais"}, {"name": "History 2 Latin America", "group": "Documentários", "url": "http://138.121.15.230:9002/HISTORY-2/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/c/c9/History2_logo_%282022%29.svg/500px-History2_logo_%282022%29.svg.png", "source": "Mais canais"}, {"name": "History Latin America", "group": "Documentários", "url": "http://15.204.246.24:8080/HistoryHD/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/0/01/History_%282021%29.svg/500px-History_%282021%29.svg.png", "source": "Mais canais"}, {"name": "Investigation Discovery Latin America", "group": "Documentários", "url": "http://38.250.174.39:8199/play/a03f/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/3/35/InvestigationDiscoveryLogo2020.svg/960px-InvestigationDiscoveryLogo2020.svg.png", "source": "Mais canais"}, {"name": "Lifetime Latin America", "group": "Variedades", "url": "http://138.121.15.230:9002/LIFETIME/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/9/9c/Logo_Lifetime_2020.svg/960px-Logo_Lifetime_2020.svg.png", "source": "Mais canais"}, {"name": "Lifetime Latin America Mexico", "group": "Variedades", "url": "https://streaming.onnethn.com/LIFETIME/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/9/9c/Logo_Lifetime_2020.svg/960px-Logo_Lifetime_2020.svg.png", "source": "Mais canais"}, {"name": "MTV Latin America", "group": "Variedades", "url": "http://15.204.246.24:8080/MTVHD/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/6/68/MTV_2021_%28brand_version%29.svg/960px-MTV_2021_%28brand_version%29.svg.png", "source": "Mais canais"}, {"name": "National Geographic Latin America", "group": "Documentários", "url": "http://15.204.246.24:8080/NatGeoHD/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/f/fc/Natgeologo.svg/960px-Natgeologo.svg.png", "source": "Mais canais"}, {"name": "Nick Jr. Latin America", "group": "Infantil", "url": "https://streaming.onnethn.com/NICK_JR/playlist.m3u8", "logo": "https://i.imgur.com/KT4tdQs.png", "source": "Mais canais"}, {"name": "Nickelodeon Latin America", "group": "Infantil", "url": "http://181.78.79.131:8000/play/a0qm", "logo": "https://i.imgur.com/E84jnP8.png", "source": "Mais canais"}, {"name": "Pasiones Latin America", "group": "Variedades", "url": "http://15.204.246.24:8080/PasionesHD/index.m3u8", "logo": "https://i.imgur.com/VGnbWjO.png", "source": "Mais canais"}, {"name": "Pasiones Latin America HD", "group": "Variedades", "url": "https://cdnbarinas.tvzamora.com/pasiones/index.m3u8", "logo": "https://i.imgur.com/VGnbWjO.png", "source": "Mais canais"}, {"name": "Sony Movies Latin America", "group": "Filmes", "url": "https://cdnbarinas.tvzamora.com/sonymovies/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/9/9b/Sony_Movies_Logo.svg/500px-Sony_Movies_Logo.svg.png", "source": "Mais canais"}, {"name": "Star Channel Latin America", "group": "Filmes", "url": "http://15.204.246.24:8080/STARCHANNELHD/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/8/89/Star_Channel_2020.svg/960px-Star_Channel_2020.svg.png", "source": "Mais canais"}, {"name": "TNT Latin America", "group": "Variedades", "url": "http://45.171.64.30:6060/play/a03i/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/2/24/TNT_Logo_2016.svg/960px-TNT_Logo_2016.svg.png", "source": "Mais canais"}, {"name": "TNT Latin America Colombia", "group": "Variedades", "url": "http://181.78.211.244:8005/play/a09g/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/2/24/TNT_Logo_2016.svg/960px-TNT_Logo_2016.svg.png", "source": "Mais canais"}, {"name": "TNT Latin America Pacific", "group": "Variedades", "url": "https://cdnbarinas.tvzamora.com/tnthd/index.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/2/24/TNT_Logo_2016.svg/960px-TNT_Logo_2016.svg.png", "source": "Mais canais"}, {"name": "Tlnovelas Latin America", "group": "Séries", "url": "http://138.121.15.230:9002/TELENOVELAS/index.m3u8", "logo": "https://i.imgur.com/Rvm38Mu.png", "source": "Mais canais"}, {"name": "Adult Swim Samurai Jack", "group": "Animação", "url": "https://adultswim-vodlive.cdn.turner.com/live/samurai-jack/stream.m3u8", "logo": "https://i.imgur.com/UOZ4VTH.png", "source": "Mais canais"}, {"name": "Cartoon Cartoons", "group": "Animação", "url": "https://cartooncartoons.thatsoretro.com/hls/stream.m3u8", "logo": "https://cartooncartoons.thatsoretro.com/logo", "source": "Mais canais"}, {"name": "Cartoon Network (United States)", "group": "Animação", "url": "https://turnerlive.warnermediacdn.com/hls/live/2023160/tooneast/noslate/VIDEO_1_5128000.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/8/80/Cartoon_Network_2010_logo.svg/960px-Cartoon_Network_2010_logo.svg.png", "source": "Mais canais"}, {"name": "MAX Anime", "group": "Animação", "url": "https://cdnlive.klicgo.net/maxanime/live/playlist.m3u8", "logo": "https://i.imgur.com/Oj3hEBh.jpg", "source": "Mais canais"}, {"name": "MeTV Toons", "group": "Animação", "url": "https://sr-live-weigel1.akamaized.net/out/v1/0d1dbf29e64e47bc991796cc24fbeb97/index_2.m3u8", "logo": "https://upload.wikimedia.org/wikipedia/commons/thumb/2/2b/MeTV_Toons.png/250px-MeTV_Toons.png", "source": "Mais canais"}, {"name": "Mr Bean Animated", "group": "Animação", "url": "https://amg00627-amg00627c23-samsung-au-4110.playouts.now.amagi.tv/playlist.m3u8", "logo": "https://static.wikia.nocookie.net/logopedia/images/2/25/Mr._Bean_Animated_Series_stacked_logo.png", "source": "Mais canais"}, {"name": "Naruto", "group": "Animação", "url": "https://d21vn5eki5qsdi.cloudfront.net/playlist.m3u8", "logo": "https://i.imgur.com/M8X3Kvc.png", "source": "Mais canais"}, {"name": "RetroCrush", "group": "Animação", "url": "https://linear-899.frequency.stream/dist/cineverse/899/hls/master/playlist.m3u8", "logo": "https://i.imgur.com/M40b4YI.png", "source": "Mais canais"}, {"name": "Sonic TV", "group": "Animação", "url": "https://stream-us-east-1.getpublica.com/playlist.m3u8?network_id=2260", "logo": "https://i.imgur.com/TKhRlrR.png", "source": "Mais canais"}, {"name": "Toon Time", "group": "Animação", "url": "https://playout.vidiyo.com/api/v1/streams/m9a4ueygv2dtetpxmjicauwey8mn3e0c/playlist/1080p.m3u8", "logo": "https://static.wikia.nocookie.net/logofanon2/images/8/8c/ToonTime_%28Europe%29_%282004-2007%29.png/revision/latest?cb=20240424122956", "source": "Mais canais"}, {"name": "Xtrema Cartoons", "group": "Animação", "url": "https://stmv6.voxtvhd.com.br/xtremacartoons/xtremacartoons/playlist.m3u8", "logo": "https://i.imgur.com/X2d8y4e.png", "source": "Mais canais"}, {"name": "Yu-Gi-Oh!", "group": "Animação", "url": "https://amg01796-amg01796c19-rakuten-gb-7486.playouts.now.amagi.tv/playlist/amg01796-fastmediafast-yugioh2en-rakutengb/playlist.m3u8", "logo": "https://i.imgur.com/Tl6aW2u.png", "source": "Mais canais"}, {"name": "Yu-Gi-Oh! en espanol", "group": "Animação", "url": "https://amg01796-amg01796c18-rakuten-es-7491.playouts.now.amagi.tv/playlist/amg01796-fastmediafast-yugiohees-rakutenes/playlist.m3u8", "logo": "https://i.imgur.com/VH8RiHg.png", "source": "Mais canais"}];
+const TV_DEAD = new Set(["https://cdn.live.br1.jmvstream.com/w/LVW-11668/ngrp:LVW11668_wiJpjbMrks_all/playlist.m3u8", "https://stmv2.srvif.com/foratedio/foratedio/playlist.m3u8", "https://vs20.live.opencaster.com/globiosat_73a904af/index.m3u8", "http://168.205.87.198:8555/live/1368/123456/150.m3u8", "https://stmv1.video.brstream.com.br/retrotv/retrotv/chunklist_w1069200121.m3u8", "http://187.102.210.46/universo/index.m3u8", "https://183.giatvcdn.com/ssh101/ssh101/tele6/playlist.m3u8", "http://hls1.sua.tv/live/globotvbahiafhdbr2/s.m3u8", "https://stream3.camara.gov.br/tv2/manifest.m3u8", "https://tv02.zas.media:1936/tvfuturo/tvfuturo/playlist.m3u8", "https://5ad482a77183d.streamlock.net/tvnordesteegmail.com/tvnordesteegmail.com/playlist.m3u8", "https://5a2b083e9f360.streamlock.net/tvpantanal/tvpantanal.sdp/playlist.m3u8", "https://video09.logicahost.com.br/tvparaense/tvparaense/playlist.m3u", "https://5cf4a2c2512a2.streamlock.net/8104/8104/playlist.m3u8", "https://5cf4a2c2512a2.streamlock.net/8236/8236/playlist.m3u8", "http://streaming03.zas.media:1935/tvsol/tvsol/playlist.m3u8", "https://5cf4a2c2512a2.streamlock.net/tvsuldeminas/tvsuldeminas/playlist.m3u8", "http://flash.softhost.com.br:1935/ufg/tvufgweb/playlist.m3u8", "https://video05.logicahost.com.br/comunitariario/comunitariario/playlist.m3u8", "https://playout172.livextend.cloud/liveiframe/_definst_/liveartvabr/playlist.m3u8", "http://50.7.120.34:8080/DAZN1/index.m3u8", "https://www.khuwemultimedia.com/hls/mntv/mntv.m3u8", "https://streaming-live.rtp.pt/liverepeater/smil:rtpmem.smil/playlist.m3u8", "https://stmv1.srvif.com/tvvitoriamz/tvvitoriamz/playlist.m3u8", "https://f593663c.wurl.com/master/f36d25e7e52f1ba8d7e56eb859c636563214f541/TEctYnJfVGltZXNCcmFzaWxsaWNlbmNpYWRvZXhjbHVzaXZvQ05CQ19ITFM/playlist.m3u8", "https://jmp2.uk/plu-63dac28760bc8f0008a7654b.m3u8", "https://cpbr.appflux.com.br:2000/hls/1001noites/1001noites.m3u8", "https://5b7f3c45ab7c2.streamlock.net/arapuan/ngrp:arapuan_all/playlist.m3u8", "http://wz4.dnip.com.br/fratevitv/fratevitv.sdp/playlist.m3u8", "http://50.7.120.34:8080/AXN_BLACK/index.m3u8", "http://45.184.109.10/live/69393EAE6ADBC65A68F942022362A202/69.m3u8", "http://45.184.109.10/live/69393EAE6ADBC65A68F942022362A202/10.m3u8"]);
 const TV_CAT_PT = { General: 'Geral', Undefined: 'Outros',
   Movies: 'Filmes', Entertainment: 'Variedades', News: 'Notícias',
   Series: 'Séries', Kids: 'Infantil', Religious: 'Religioso',
@@ -7181,6 +7381,7 @@ async function loadTvEpg(all) {
 function parseM3u(text, def) {
   const out = [];
   let name = '', logo = '', group = '', tvgId = '';
+  let headers = null;
   String(text || '').split('\n').forEach(raw => {
     const line = raw.trim();
     if (line.startsWith('#EXTM3U')) {
@@ -7196,6 +7397,37 @@ function parseM3u(text, def) {
       const ext = F.parseExtinf(line);
       name = ext.name; logo = ext.logo;
       group = ext.group; tvgId = ext.tvgId;
+      headers = null;
+    } else if (line.startsWith('#EXTVLCOPT:')) {
+      /* Referer/UA que a lista pede (antes o PC ignorava e
+         o canal caia em 403). */
+      const opt = line.slice(11);
+      const eq = opt.indexOf('=');
+      if (eq > 0) {
+        const k = opt.slice(0, eq).trim().toLowerCase();
+        const v = opt.slice(eq + 1).trim();
+        const hk = (k === 'http-referrer' || k === 'http-referer')
+          ? 'Referer' : k === 'http-user-agent'
+          ? 'User-Agent' : '';
+        if (hk && v) {
+          headers = headers || {};
+          headers[hk] = v;
+        }
+      }
+    } else if (line.startsWith('#EXTHTTP:')) {
+      try {
+        const o = JSON.parse(line.slice(9));
+        Object.entries(o || {}).forEach(([k, v]) => {
+          const lk = String(k).toLowerCase();
+          const hk = lk === 'referer' || lk === 'referrer'
+            ? 'Referer' : lk === 'user-agent' ? 'User-Agent'
+            : lk === 'cookie' ? 'Cookie' : '';
+          if (hk && v) {
+            headers = headers || {};
+            headers[hk] = String(v);
+          }
+        });
+      } catch (e) {}
     } else if (/^https?:/.test(line) && name) {
       const isBr = name.includes('(BR)');
       if (!def.filterBr || isBr) {
@@ -7210,9 +7442,11 @@ function parseM3u(text, def) {
           url: line.replace(
             'cdn.live.br1.jmvstream.com/w/LVW-10801/LVW10801_Xvg4R0u57n/chunklist.m3u8',
             'cdn.jmvstream.com/w/LVW-10801/LVW10801_Xvg4R0u57n/playlist.m3u8'),
-          source: def.label });
+          source: def.label,
+          ...(headers ? { headers } : {}) });
       }
       name = ''; logo = ''; group = ''; tvgId = '';
+      headers = null;
     }
   });
   return out;
@@ -7313,8 +7547,10 @@ const tvRank = c => {
 /* Favorito por nome normalizado (igual Android): acento/
    caixa/pontuacao nao orfanam o canal. */
 const tvFavNames = () => P.getJson('tv_favorites', []);
-const tvFavKeys = () => new Set(tvFavNames().map(norm));
-const tvIsFav = (c, keys) => (keys || tvFavKeys()).has(norm(c.name));
+const tvFavKeys = () => new Set(tvFavNames()
+  .map(n => F.tvChannelKey(n)));
+const tvIsFav = (c, keys) => (keys || tvFavKeys())
+  .has(F.tvChannelKey(c.name));
 /* Fonte mais confiavel primeiro (igual Android). */
 const tvSrcPrio = c => {
   const src = String(c.source || '');
@@ -7329,13 +7565,13 @@ function tvFavChannels(all) {
   const keys = tvFavKeys();
   const best = new Map();
   (all || []).forEach(c => {
-    const k = norm(c.name);
+    const k = F.tvChannelKey(c.name);
     if (!keys.has(k)) return;
     const cur = best.get(k);
     if (!cur || tvSrcPrio(c) < tvSrcPrio(cur)) best.set(k, c);
   });
-  return tvFavNames().map(n => best.get(norm(n)))
-    .filter(Boolean);
+  return tvFavNames()
+    .map(n => best.get(F.tvChannelKey(n))).filter(Boolean);
 }
 let tvChannels = null, tvCat = 'Todos', tvSort = 'destaque';
 let tvLoading = null;
@@ -7346,9 +7582,10 @@ let tvLoading = null;
    abertos. Todo addon instalado tambem e consultado: se o
    manifest tiver catalogo tv/channel (filme/serie com TV,
    ex.: FrostStream), os canais entram na grade. */
-const BUILTIN_TV_ADDONS = [
-  { name: 'ZinTV BR', base: 'https://streambr.onrender.com' },
-];
+/* ZinTV BR saiu em 25/12: servico suspenso pelo dono
+   (503), sem correcao. Addon instalado da pessoa continua
+   entrando pela lista dela. */
+const BUILTIN_TV_ADDONS = [];
 function tvAddonSources() {
   const seen = new Set(), out = [];
   BUILTIN_TV_ADDONS.concat(addonList()).forEach(a => {
@@ -7462,22 +7699,24 @@ async function fetchTvChannels() {
       () => fetchAllAddonTvChannels().catch(() => [])]);
   const lists = await runLimited(tasks,
     weakNet().concurrency);
-  const seen = new Set();
-  const favKeys = tvFavKeys();
-  const chans = lists.flat().filter(c => {
-    /* Favorito imune ao esconde-morto. */
-    if (!c || !c.name || seen.has(c.url)
-        || (TV_DEAD.has(c.url) && !tvIsFav(c, favKeys)))
-      return false;
-    seen.add(c.url); return true;
-  });
+  /* Um card por canal: copias viram fontes reservas na
+     ordem de tentativa; morto confirmado sai das reservas
+     e canal so some se todas as fontes morreram. */
+  const chans = F.groupTvChannels(lists.flat(), {
+    deadUrls: TV_DEAD, favKeys: tvFavKeys() });
   if (chans.length) {
     tvChannels = chans;
     try {
+      /* Cache sem canal de addon pessoal (link da pessoa
+         nao fica guardado); reservas publicas ficam. */
+      const cacheChans = F.groupTvChannels(
+        chans.flatMap(c => [c].concat(c.alts || []))
+          .filter(c => !c.addonBase),
+        { deadUrls: TV_DEAD, favKeys: tvFavKeys() });
       P.setJson('tv_channels_cache',
-        { at: Date.now(), v: 3, vistoria: '19dez',
+        { at: Date.now(), v: 4, vistoria: '25dez',
           guideUrls: [...tvEpgStore.guideUrls].slice(0, 4),
-          channels: chans.filter(c => !c.addonBase) });
+          channels: cacheChans });
     } catch (e) {}
   }
   return tvChannels || chans;
@@ -7489,9 +7728,10 @@ async function loadTvChannels() {
       let cached = null;
       try { cached = P.getJson('tv_channels_cache', null); }
       catch (e) {}
-      if (cached && cached.v === 3 && cached.vistoria === '19dez'
+      if (cached && cached.v === 4 && cached.vistoria === '25dez'
           && cached.channels && cached.channels.length) {
-        tvChannels = cached.channels;
+        tvChannels = F.groupTvChannels(cached.channels, {
+          deadUrls: TV_DEAD, favKeys: tvFavKeys() });
         (Array.isArray(cached.guideUrls)
           ? cached.guideUrls : []).forEach(u => {
           if (/^https:\/\//.test(String(u || '')))
@@ -7503,10 +7743,12 @@ async function loadTvChannels() {
           }).catch(() => {});
         else fetchAllAddonTvChannels().then(addonChans => {
           if (!addonChans.length || !tvChannels) return;
-          const seen = new Set(tvChannels.map(c => c.url));
-          const fresh = addonChans.filter(c => !seen.has(c.url));
-          if (!fresh.length) return;
-          tvChannels = tvChannels.concat(fresh);
+          const before = tvChannels.length;
+          tvChannels = F.groupTvChannels(
+            tvChannels.concat(addonChans),
+            { deadUrls: TV_DEAD, favKeys: tvFavKeys() });
+          if (tvChannels.length === before
+              && !addonChans.length) return;
           if (view === 'tv') setView('tv', { preserve: true });
         }).catch(() => {});
         return tvChannels;
@@ -7524,53 +7766,67 @@ async function playTvChannel(c) {
   if (!F.epgChannelAllowed(
       Object.assign({}, c, { group: tvGroup(c) }),
       activeProfileSafe())) { kidsBlock(); return; }
-  let url = c.url;
-  let addonSources = null;
-  if (c.addonBase && c.addonId) {
-    const data = await getJson(c.addonBase + '/stream/'
-      + encodeURIComponent(c.addonType || 'tv') + '/'
-      + encodeURIComponent(c.addonId) + '.json', 15000);
-    const seen = new Set();
-    addonSources = ((data && data.streams) || [])
-      .map(st => {
-        const raw = st && (st.url || st.externalUrl);
-        if (!raw || !/^https?:\/\//.test(raw) || seen.has(raw))
-          return null;
-        seen.add(raw);
-        const label = [st.name, st.title, st.description]
-          .filter(Boolean).join(' ');
-        const headers = F.cleanStreamHeaders(
-          (st.behaviorHints && st.behaviorHints.proxyHeaders)
-          || st.headers);
-        return { url: raw, origin: c.source,
-          label: label || c.name,
-          rank: F.addonTvStreamRank(raw, label),
-          ...(headers ? { headers } : {}) };
-      }).filter(Boolean)
-      .sort((a, b) => a.rank - b.rank);
-    if (!addonSources.length) {
-      toast('Este canal do addon não devolveu stream agora.');
-      return;
+  /* Apertou: testa as fontes do canal em ordem ate tocar
+     (igual filme/serie: erro/stall do player avanca pra
+     proxima fonte da lista). Addon expande pros streams
+     dele, Pluto resolve a sessao, M3U entra direto com os
+     headers que a lista pediu. */
+  const copies = [c].concat(c.alts || []).filter(x =>
+    F.epgChannelAllowed(
+      Object.assign({}, x, { group: tvGroup(x) }),
+      activeProfileSafe()));
+  const sources = [];
+  const seenUrls = new Set();
+  const push = src => {
+    if (!src || !src.url || seenUrls.has(src.url)) return;
+    seenUrls.add(src.url);
+    sources.push(src);
+  };
+  for (const copy of copies) {
+    if (sources.length >= 12) break;
+    if (copy.addonBase && copy.addonId) {
+      const data = await getJson(copy.addonBase + '/stream/'
+        + encodeURIComponent(copy.addonType || 'tv') + '/'
+        + encodeURIComponent(copy.addonId) + '.json', 15000)
+        .catch(() => null);
+      const streams = ((data && data.streams) || [])
+        .map(st => {
+          const raw = st && (st.url || st.externalUrl);
+          if (!raw || !/^https?:\/\//.test(raw)) return null;
+          const label = [st.name, st.title, st.description]
+            .filter(Boolean).join(' ');
+          const headers = F.cleanStreamHeaders(
+            (st.behaviorHints && st.behaviorHints.proxyHeaders)
+            || st.headers);
+          return { url: raw, origin: copy.source,
+            label: label || c.name,
+            rank: F.addonTvStreamRank(raw, label),
+            ...(headers ? { headers } : {}) };
+        }).filter(Boolean)
+        .sort((a, b) => a.rank - b.rank);
+      streams.forEach(push);
+      continue;
     }
-    url = addonSources[0].url;
-  }
-  if (String(url || '').startsWith('pluto-tv:')) {
-    try { url = await plutoChannelUrl(url.slice(9)); }
-    catch (err) {
-      toast('Pluto TV não respondeu agora. Tente de novo.');
-      return;
+    let url = copy.url;
+    if (String(url || '').startsWith('pluto-tv:')) {
+      try { url = await plutoChannelUrl(url.slice(9)); }
+      catch (err) { continue; }
     }
+    if (!url || !/^https?:\/\//.test(url)) continue;
+    const headers = F.cleanStreamHeaders(copy.headers);
+    push({ url, origin: copy.source, label: c.name,
+      ...(headers ? { headers } : {}) });
   }
-  if (!url) { toast('Esse canal não está disponível agora.'); return; }
+  if (!sources.length) {
+    toast('Esse canal não está disponível agora.');
+    return;
+  }
   recordTvHistory(c);
   const epgNow = epgForChannelPc(c);
   const playTitle = epgNow.state === 'now'
     ? c.name + ' · ' + epgNow.now.title : c.name;
   playCtx = { it: null, title: playTitle,
-    tvGroupName: tvGroup(c),
-    sources: addonSources && addonSources.length
-      ? addonSources
-      : [{ url, origin: c.source, label: c.name }],
+    tvGroupName: tvGroup(c), sources: sources.slice(0, 12),
     at: 0, resume: 0, season: 0, episode: 0 };
   openPlayerUi(playTitle);
   fillPlayerSrc(playCtx.sources);
@@ -7603,6 +7859,19 @@ async function renderTv(el) {
           || tvGroup(c) === tvCat)
         && (!q || norm(c.name + ' ' + tvGroup(c) + ' ' + c.source)
           .includes(norm(q))));
+    /* Destaque variado (nao so Globo): emissoras, noticias,
+       esportes, filmes, infantil, musica e variedades em
+       rodadas, sem repetir favorito nem o card na grade. */
+    const destaque = (tvCat === 'Todos' && !q
+        && tvMode === 'channels')
+      ? F.tvDestaque(all, 14,
+          new Set(favChans.map(c => F.tvChannelKey(c.name))))
+      : [];
+    const destaqueKeys = new Set(
+      destaque.map(c => F.tvChannelKey(c.name)));
+    if (destaque.length)
+      items = items.filter(c =>
+        !destaqueKeys.has(F.tvChannelKey(c.name)));
     items = items.slice().sort((a, b) => tvSort === 'az'
       ? a.name.localeCompare(b.name, 'pt-BR')
         || tvSrcPrio(a) - tvSrcPrio(b)
@@ -7689,6 +7958,26 @@ async function renderTv(el) {
       + '<div class="muted tv-count">' + items.length
       + (items.length === 1 ? ' canal' : ' canais')
       + (tvCat !== 'Todos' ? ' em ' + esc(tvCat) : '') + '</div>'
+      + (destaque.length
+        ? '<h3 class="sec">Em destaque</h3>'
+          + '<div class="chan-grid">'
+          + destaque.map((c, i) =>
+            '<div class="chan" data-dest="' + i
+            + '" tabindex="0" role="button" aria-label="'
+            + esc(c.name) + '">'
+            + (c.logo ? '<img loading="lazy" decoding="async" src="'
+              + esc(c.logo) + '" alt="" class="js-remove-on-error">'
+              : '<div class="chan-noimg">'
+                + esc(c.name.slice(0, 1).toUpperCase())
+                + '</div>')
+            + '<div class="chan-meta"><div class="ct">'
+            + esc(c.name)
+            + '</div><div class="cs">' + esc(tvGroup(c)) + ' · '
+            + esc(c.source) + '</div>'
+            + '<div class="chan-epg">'
+            + epgLineHtml(c) + '</div></div></div>').join('')
+          + '</div><h3 class="sec">Todos os canais</h3>'
+        : '')
       + (tvMode === 'grade'
         ? '<div class="epg-list">'
           + items.map(epgRowHtml).join('') + '</div>'
@@ -7745,7 +8034,17 @@ async function renderTv(el) {
         if (c) playTvChannel(c);
       };
     });
-    el.querySelectorAll('.chan').forEach(ch => {
+    el.querySelectorAll('[data-dest]').forEach(ch => {
+      const c = destaque[Number(ch.dataset.dest)];
+      ch.onclick = () => playTvChannel(c);
+      ch.onkeydown = e => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          playTvChannel(c);
+        }
+      };
+    });
+    el.querySelectorAll('.chan[data-i]').forEach(ch => {
       const c = items[Number(ch.dataset.i)];
       ch.onclick = async e => {
         if (e.target.closest('[data-fav]')) {
