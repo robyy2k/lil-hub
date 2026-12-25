@@ -2067,6 +2067,320 @@ class HubFeatures {
     long castPendingPos = 0;
     boolean castPendingPlaying = true;
 
+
+    // ---------- Cast pra TV SEM o app (DLNA/UPnP) ----------
+    // Samsung Tizen/LG/Sony: descoberta SSDP + AVTransport.
+    // A TV puxa de um proxy local efemero; URL assinada e
+    // headers da fonte nunca saem deste aparelho.
+    final LanCast.Proxy lanProxy = new LanCast.Proxy();
+    LanCast.Device lanDevice;
+    LanCast.Media lanMedia;
+    volatile boolean lanPlaying = false;
+    volatile int lanVolume = 30;
+
+    LanCast.Media lanMediaForCine() {
+        if (a.cineItem == null || a.cineSources == null
+                || a.cineSourceIdx < 0
+                || a.cineSourceIdx >= a.cineSources.size())
+            return null;
+        MainActivity.CineSource src =
+            a.cineSources.get(a.cineSourceIdx);
+        if (src == null || !LanCast.compatible(src.url))
+            return null;
+        LanCast.Media m = new LanCast.Media();
+        m.url = src.url;
+        m.headers = src.headers;
+        m.kind = "video";
+        m.title = a.cineItem.title
+            + ("series".equals(a.cineItem.kind2)
+                ? " · T" + a.cineSeason + ":E" + a.cineEpisode
+                : "");
+        m.artUrl = AndroidBlocksCore.signedUrlLike(
+            nz(a.cineItem.image)) ? "" : nz(a.cineItem.image);
+        m.posMs = Math.max(0, a.cineEffectivePos());
+        m.durationMs = a.player != null
+            && a.player.getDuration() > 0
+            ? a.player.getDuration() : src.durMs;
+        m.playing = a.player != null
+            && a.player.getPlayWhenReady();
+        m.kidsOk = !a.kidsActive()
+            || a.kidsAllowed(a.cineItem);
+        return m;
+    }
+
+    LanCast.Media lanMediaForMusic() {
+        MainActivity.Song x = a.currentSong();
+        if (x == null || !"music".equals(a.nowKind)) return null;
+        String url = nz(x.stream);
+        if (url.isEmpty()) url = nz(a.streamUrl(x));
+        if (!LanCast.compatible(url)) return null;
+        LanCast.Media m = new LanCast.Media();
+        m.url = url;
+        m.kind = "audio";
+        m.title = a.songTitle(x);
+        m.artist = a.songArtist(x);
+        m.album = nz(x.album);
+        m.artUrl = AndroidBlocksCore.signedUrlLike(nz(x.image))
+            ? "" : nz(x.image);
+        m.posMs = a.player != null
+            ? Math.max(0, a.player.getCurrentPosition()) : 0;
+        m.durationMs = x.duration > 0 ? x.duration * 1000L
+            : (a.player != null ? a.player.getDuration() : 0);
+        m.playing = a.player != null
+            && a.player.getPlayWhenReady();
+        m.kidsOk = !a.kidsActive() || a.kidsSongAllowed(x);
+        return m;
+    }
+
+    // Escolha leiga do icone de cast: espelhar a tela inteira
+    // (sistema/Smart View, so TV compativel) ou enviar so o
+    // filme/musica (DLNA, TV sem app, celular livre).
+    void castChoice(final boolean music) {
+        List<ConnectRow> rows = new ArrayList<ConnectRow>();
+        rows.add(new ConnectRow("devices", "Enviar para a TV",
+            "Só o filme ou a música vai pra TV, mesmo sem o "
+                + "Lil Hub nela (Samsung e outras smart TVs). "
+                + "O celular fica livre.",
+            new Runnable() { public void run() {
+                if (music) lanCastShowDevices(
+                    lanMediaForMusic());
+                else castShowDevices(castPendingItem,
+                    castPendingSeason, castPendingEpisode,
+                    castPendingPos, castPendingPlaying);
+            }}));
+        rows.add(new ConnectRow("devices", "Espelhar a tela",
+            "Mostra a tela inteira do celular na TV. Usa o "
+                + "espelhamento do Android/Smart View e só "
+                + "funciona em TV compatível.",
+            new Runnable() { public void run() {
+                mirrorScreen();
+            }}));
+        connectShowDialog("Transmitir para a TV",
+            "Como você quer assistir na TV?", rows);
+    }
+
+    void mirrorScreen() {
+        // Espelhamento de verdade e do sistema (Wi-Fi Display/
+        // Smart View/Miracast): nenhum app consegue espelhar
+        // pra Samsung sem passar por ele. Abrimos a tela certa
+        // e explicamos o passo na TV.
+        String[] actions = {
+            "android.settings.CAST_SETTINGS",
+            "android.settings.WIFI_DISPLAY_SETTINGS",
+            android.provider.Settings.ACTION_WIFI_SETTINGS};
+        for (String action : actions) {
+            try {
+                Intent i = new Intent(action);
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                a.startActivity(i);
+                a.toast("Escolha a TV na lista. Na Samsung, "
+                    + "aceite em Smart View se ela perguntar. "
+                    + "Celular e TV no mesmo Wi-Fi.");
+                return;
+            } catch (Exception ignored) {}
+        }
+        a.toast("Este celular não abriu o espelhamento. "
+            + "Use o Smart View nos atalhos do celular.");
+    }
+
+    void lanCastShowDevices(final LanCast.Media media) {
+        if (media == null) {
+            a.toast("Esta mídia não dá pra enviar pra TV sem "
+                + "o app. Tente outra fonte ou o espelhamento.");
+            return;
+        }
+        if (!media.kidsOk) {
+            a.toast("Este título não está disponível no "
+                + "perfil infantil.");
+            return;
+        }
+        final Runnable go = new Runnable() { public void run() {
+            a.toast("Procurando TVs na rede...");
+            final long gen = accountGeneration;
+            final String profile = connectProfileId();
+            a.net.execute(new Runnable() { public void run() {
+                android.net.wifi.WifiManager.MulticastLock lock = null;
+                try {
+                    android.net.wifi.WifiManager wm =
+                        (android.net.wifi.WifiManager)
+                        a.getApplicationContext().getSystemService(
+                            Context.WIFI_SERVICE);
+                    if (wm != null) {
+                        lock = wm.createMulticastLock("lilhub-dlna");
+                        lock.setReferenceCounted(false);
+                        lock.acquire();
+                    }
+                } catch (Exception ignored) {}
+                final List<LanCast.Device> devices;
+                try { devices = LanCast.discover(3500); }
+                finally {
+                    if (lock != null) try { lock.release(); }
+                        catch (Exception ignored) {}
+                }
+                a.ui.post(new Runnable() { public void run() {
+                    if (gen != accountGeneration
+                            || !profile.equals(
+                                connectProfileId()))
+                        return;
+                    List<ConnectRow> rows =
+                        new ArrayList<ConnectRow>();
+                    for (final LanCast.Device d : devices) {
+                        rows.add(new ConnectRow("devices",
+                            d.label(), d.sub(),
+                            new Runnable() { public void run() {
+                                lanCastSend(d, media);
+                            }}, 3));
+                    }
+                    if (rows.isEmpty()) {
+                        rows.add(new ConnectRow("check",
+                            "Entendi", "", null));
+                        connectShowDialog(
+                            "TVs sem o aplicativo",
+                            "Nenhuma TV encontrada na rede. "
+                                + "Confira se a TV está ligada, "
+                                + "no mesmo Wi-Fi do celular, e "
+                                + "se ela aceita DLNA/Smart View. "
+                                + "TV em standby some da rede.",
+                            rows);
+                        return;
+                    }
+                    connectShowDialog("TVs sem o aplicativo",
+                        "Escolha a TV. Se ela perguntar, "
+                            + "aceite a conexão nela.", rows);
+                }});
+            }});
+        }};
+        // TV externa nao tem perfil infantil: com PIN definido,
+        // um adulto confirma antes de enviar.
+        if (a.kidsActive()
+                && a.kidsPinSet(connectProfileId())) {
+            a.kidsPinPrompt(connectProfileId(),
+                "Enviar para a TV",
+                new MainActivity.Cb<Boolean>() {
+                    public void ok(Boolean v) {
+                        if (Boolean.TRUE.equals(v)) go.run();
+                    }});
+        } else go.run();
+    }
+
+    void lanCastSend(final LanCast.Device device,
+            final LanCast.Media media) {
+        a.toast("Enviando para " + device.label() + "...");
+        a.net.execute(new Runnable() { public void run() {
+            try {
+                String proxyUrl = lanProxy.start(media,
+                    device.host);
+                LanCast.play(device, media, proxyUrl);
+                lanDevice = device;
+                lanMedia = media;
+                lanPlaying = media.playing;
+                int v = LanCast.getVolume(device);
+                if (v >= 0) lanVolume = v;
+                a.ui.post(new Runnable() { public void run() {
+                    try {
+                        if (a.player != null) a.player.pause();
+                    } catch (Exception ignored) {}
+                    a.toast("Tocando em " + device.label()
+                        + ".");
+                    lanCastControls();
+                }});
+            } catch (final Exception e) {
+                lanProxy.stop();
+                a.ui.post(new Runnable() { public void run() {
+                    a.toast("A TV não aceitou agora. Se ela "
+                        + "perguntou, aceite a conexão e tente "
+                        + "de novo. Formato ou rede também "
+                        + "podem barrar.");
+                }});
+            }
+        }});
+    }
+
+    void lanCastControls() {
+        if (lanDevice == null) return;
+        final LanCast.Device d = lanDevice;
+        List<ConnectRow> rows = new ArrayList<ConnectRow>();
+        rows.add(new ConnectRow(lanPlaying ? "pause" : "play",
+            lanPlaying ? "Pausar na TV" : "Continuar na TV",
+            d.label(), new Runnable() { public void run() {
+                lanCastCommand(lanPlaying ? "pause" : "resume");
+            }}));
+        rows.add(new ConnectRow("rew", "Voltar 30 segundos",
+            "", new Runnable() { public void run() {
+                lanCastSeekBy(-30000);
+            }}));
+        rows.add(new ConnectRow("fwd", "Avançar 30 segundos",
+            "", new Runnable() { public void run() {
+                lanCastSeekBy(30000);
+            }}));
+        rows.add(new ConnectRow("devices",
+            "Volume da TV: " + lanVolume,
+            "Toque para aumentar; segure no controle da TV "
+                + "para ajustar fino",
+            new Runnable() { public void run() {
+                lanVolume = lanVolume >= 100 ? 20
+                    : Math.min(100, lanVolume + 10);
+                lanCastCommand("volume");
+            }}));
+        rows.add(new ConnectRow("check", "Parar na TV",
+            "Encerra a transmissão",
+            new Runnable() { public void run() {
+                lanCastCommand("stop");
+            }}));
+        connectShowDialog("Controlando a TV",
+            lanMedia == null ? d.label() : lanMedia.title,
+            rows);
+    }
+
+    void lanCastCommand(final String cmd) {
+        final LanCast.Device d = lanDevice;
+        if (d == null) return;
+        a.net.execute(new Runnable() { public void run() {
+            try {
+                if ("pause".equals(cmd)) {
+                    LanCast.pause(d); lanPlaying = false;
+                } else if ("resume".equals(cmd)) {
+                    LanCast.resume(d); lanPlaying = true;
+                } else if ("volume".equals(cmd)) {
+                    LanCast.setVolume(d, lanVolume);
+                } else if ("stop".equals(cmd)) {
+                    try { LanCast.stop(d); }
+                    catch (Exception ignored) {}
+                    lanProxy.stop();
+                    lanDevice = null; lanMedia = null;
+                    lanPlaying = false;
+                }
+                a.ui.post(new Runnable() { public void run() {
+                    if (!"stop".equals(cmd)) lanCastControls();
+                    else a.toast("Transmissão encerrada.");
+                }});
+            } catch (Exception e) {
+                a.ui.post(new Runnable() { public void run() {
+                    a.toast("A TV não respondeu ao comando.");
+                }});
+            }
+        }});
+    }
+
+    void lanCastSeekBy(final long deltaMs) {
+        final LanCast.Device d = lanDevice;
+        if (d == null) return;
+        a.net.execute(new Runnable() { public void run() {
+            try {
+                long pos = LanCast.positionMs(d);
+                LanCast.seek(d, Math.max(0, pos + deltaMs));
+                a.ui.post(new Runnable() { public void run() {
+                    lanCastControls();
+                }});
+            } catch (Exception e) {
+                a.ui.post(new Runnable() { public void run() {
+                    a.toast("Esta TV não aceitou buscar "
+                        + "nessa mídia.");
+                }});
+            }
+        }});
+    }
+
     void castShowDevices(MainActivity.Item item, int season,
             int episode, long posMs, boolean playing) {
         castPendingItem = item;
@@ -2076,17 +2390,8 @@ class HubFeatures {
         castPendingPlaying = playing;
         if (!musicLiveOn()
                 || Taste.GUEST_ID.equals(connectProfileId())) {
-            List<ConnectRow> rows = new ArrayList<ConnectRow>();
-            rows.add(new ConnectRow("check", "Entendi", "", null));
-            connectShowDialog("Transmitir para a TV",
-                guestActive()
-                    ? "Como convidado, o vídeo fica só neste "
-                        + "aparelho. Entre na conta pra "
-                        + "transmitir pra TV."
-                    : "Entre na conta e ligue a música "
-                        + "sincronizada nos Ajustes pra "
-                        + "transmitir pra TV no mesmo perfil.",
-                rows);
+            // Sem conta/Connect ainda da pra TV sem app (DLNA).
+            lanCastShowDevices(lanMediaForCine());
             return;
         }
         if (msRemoteUnreadable
@@ -2124,12 +2429,16 @@ class HubFeatures {
                     castSend(d);
                 }}, 3));
         }
-        if (rows.isEmpty()) {
-            rows.add(new ConnectRow("check", "Entendi", "", null));
+        rows.add(new ConnectRow("devices",
+            "TV sem o aplicativo",
+            "Samsung e outras smart TVs na rede (DLNA)",
+            new Runnable() { public void run() {
+                lanCastShowDevices(lanMediaForCine());
+            }}, 3));
+        if (rows.size() == 1) {
             connectShowDialog("Transmitir para a TV",
-                "Nenhuma TV ou projetor online neste perfil "
-                    + "agora. Abra o Lil Hub na TV, na mesma "
-                    + "conta e no mesmo perfil, e tente de novo.",
+                "Nenhuma TV com o Lil Hub online neste perfil. "
+                    + "Pra TV sem o app, escolha abaixo.",
                 rows);
             return;
         }
@@ -2669,6 +2978,11 @@ class HubFeatures {
     // Botao de aparelhos dos players: lista os online do mesmo
     // perfil, transfere nos dois sentidos e pausa o remoto.
     void connectShowDevices() {
+        if (!musicLiveOn()
+                && lanMediaForMusic() != null) {
+            castChoice(true);
+            return;
+        }
         if (!musicLiveOn()) {
             List<ConnectRow> rows = new ArrayList<ConnectRow>();
             rows.add(new ConnectRow("check", "Entendi", "", null));
@@ -2788,6 +3102,19 @@ class HubFeatures {
                     connectPauseRemote();
                 }}));
         }
+        rows.add(new ConnectRow("devices",
+            "TV sem o aplicativo",
+            "Enviar a música pra Samsung/smart TV (DLNA)",
+            new Runnable() { public void run() {
+                lanCastShowDevices(lanMediaForMusic());
+            }}, 3));
+        if (lanDevice != null)
+            rows.add(new ConnectRow("devices",
+                "Controlar " + lanDevice.label(),
+                "Pausar, buscar, volume e parar na TV",
+                new Runnable() { public void run() {
+                    lanCastControls();
+                }}));
         String subtitle = online.isEmpty()
             ? "Nenhum outro aparelho online neste perfil agora."
                 + " Abra o Lil Hub no outro aparelho, na mesma"
@@ -10029,10 +10356,13 @@ class HubFeatures {
             int limit) {
         if (channel == null) return new ArrayList<>();
         long now = System.currentTimeMillis();
-        if ("pluto-tv".equals(channel.kind2)) {
-            List<Bloco4Core.Prog> tl = epgPluto.get(channel.id);
+        if ("pluto-tv".equals(channel.kind2)
+                || "addon-tv".equals(channel.kind2)) {
+            String key = "addon-tv".equals(channel.kind2)
+                ? channel.url : channel.id;
+            List<Bloco4Core.Prog> tl = epgPluto.get(key);
             if (tl != null && !tl.isEmpty())
-                return Bloco4Core.scheduleFor(tl, channel.id,
+                return Bloco4Core.scheduleFor(tl, key,
                     channel.title, now, limit);
         }
         if (epgIndex != null)
@@ -10058,6 +10388,9 @@ class HubFeatures {
         if (channel == null) return false;
         if ("pluto-tv".equals(channel.kind2)
                 && epgPluto.containsKey(channel.id))
+            return true;
+        if ("addon-tv".equals(channel.kind2)
+                && epgPluto.containsKey(channel.url))
             return true;
         return epgState != 0;
     }
