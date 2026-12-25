@@ -39,6 +39,7 @@ const toast = window.toast;
 const F = window.LilFeatures;
 const SR = window.LilStreamRace;
 const CA = window.LilCoverAnim;
+const PZ = window.LilPersonalization;
 const PN = window.LilPatchNotes;
 
 /* ---------- Bloco 1: diagnostico, infantil, legenda ----------
@@ -405,6 +406,43 @@ function setCoverStyle(v) {
     CA.styleOf(v));
   applyCoverAnim();
 }
+function playerPreset() {
+  return PZ.presetOf(P.get(
+    'pc_player_preset_' + activeProfileId(), 'classico'));
+}
+function setPlayerPreset(v) {
+  P.set('pc_player_preset_' + activeProfileId(),
+    PZ.presetOf(v));
+  document.documentElement.dataset.playerPreset =
+    playerPreset();
+  npDrawnSig = '';
+  if (!$('#nowplaying').classList.contains('hidden'))
+    drawNowPlaying();
+}
+function coverIntensity() {
+  return PZ.intensityOf(P.get(
+    'pc_cover_intensity_' + activeProfileId(), 1));
+}
+function setCoverIntensity(v) {
+  P.set('pc_cover_intensity_' + activeProfileId(),
+    PZ.intensityOf(v));
+  applyCoverAnim();
+}
+/* Limite real de scroll: #view so ganha respiro da barra
+   fixa quando ela esta visivel (altura real, uma vez);
+   sem barra, para no fim do ultimo item + respiro base. */
+function syncScrollPad() {
+  const view = $('#view'), bar = $('#musicbar');
+  if (!view) return;
+  const barVisible = bar
+    && !bar.classList.contains('hidden');
+  const pad = PZ.scrollBottomPad({ base: 28,
+    overlayBarH: barVisible ? bar.offsetHeight : 0,
+    barOverlays: true, barVisible,
+    fullscreen: !$('#nowplaying')
+      .classList.contains('hidden') });
+  view.style.paddingBottom = pad + 'px';
+}
 function coverAnimCtx() {
   const conn = navigator.connection || {};
   const mem = Number(navigator.deviceMemory) || 0;
@@ -424,14 +462,16 @@ function coverAnimNow(playing) {
   // So efeito de movimento na capa contida em alta
   // qualidade (24/12/2026): sem canvas/selo.
   return CA.params(coverStyle(),
-    CA.levelOf(coverStyle(), coverAnimCtx()), playing);
+    CA.levelOf(coverStyle(), coverAnimCtx()), playing,
+    PZ.intensityFactor(coverIntensity()));
 }
 let coverAnimSig = '';
 function applyCoverAnim() {
   const playing = typeof cnEffectivePlaying === 'function'
     ? cnEffectivePlaying() : false;
   const p = coverAnimNow(playing);
-  const sig = [p.style, p.level, playing].join('|');
+  const sig = [p.style, p.level, playing,
+    coverIntensity(), playerPreset()].join('|');
   const els = [$('#np-cover'),
     document.querySelector('.side-cover'), $('#mb-cover')]
     .filter(Boolean);
@@ -446,6 +486,9 @@ function applyCoverAnim() {
     el.dataset.coverLevel = p.level;
   });
   coverAnimSig = sig;
+  const npEl = $('#nowplaying');
+  if (npEl) npEl.classList.toggle('np-playing',
+    !!playing && p.level === 'full');
   return p;
 }
 document.addEventListener('visibilitychange', () => {
@@ -1064,7 +1107,8 @@ function localize(it, refresh, priority) {
     if (job.it !== it && !job.also.includes(it)) job.also.push(it);
     return job.promise;
   }
-  job = { it, also: [], callbacks: refresh ? [refresh] : [] };
+  job = { it, also: [], priority: !!priority,
+    callbacks: refresh ? [refresh] : [] };
   job.promise = new Promise(resolve => { job.resolve = resolve; });
   localizeJobs.set(key, job);
   if (priority) localizeQueue.unshift(job);
@@ -1073,7 +1117,10 @@ function localize(it, refresh, priority) {
   return job.promise;
 }
 function pumpLocalize() {
-  while (localizeActive < 4 && localizeQueue.length) {
+  /* 25/12: 4 -> 8. Titulo de card esperava atras de
+     sinopse/episodios; com hosts em corrida (runLocalize)
+     cada job e curto e a fila anda. */
+  while (localizeActive < 8 && localizeQueue.length) {
     const job = localizeQueue.shift();
     localizeActive++;
     runLocalize(job).catch(() => {}).finally(() => {
@@ -1102,22 +1149,39 @@ async function runLocalize(job) {
   it.ptBusy = true;
   try {
     let info = null;
-    const ids = [it.id, it.imdbId].filter(Boolean);
+    const ids = [...new Set([it.id, it.imdbId].filter(Boolean))];
+    /* Hosts TMDB em corrida (25/12): antes era sequencial
+       id x host, ate 4 esperas de 8s por card. Agora os dois
+       hosts do mesmo id correm juntos e o primeiro util
+       vence; card (sem prioridade) desiste em 5s, detalhe
+       mantem 8s. Titulo oficial continua vindo do TMDB
+       pt-BR/conhecido, nunca traducao literal. */
+    const timeout = job.priority ? 8000 : 5000;
+    const useful = m => {
+      if (!m) return null;
+      const syn = String(m.description || m.overview || '')
+        .replace(/<[^>]+>/g, ' ').trim();
+      const cand = { title: m.name || '',
+        syn: looksPt(syn) ? syn : '',
+        imdbId: m.imdb_id || (String(m.id).startsWith('tt')
+          ? m.id : ''), videos: m.videos || null };
+      return (cand.syn || (cand.title
+          && norm(cand.title) !== norm(it.origTitle)))
+        ? cand : null;
+    };
     for (const id of ids) {
-      for (const host of TMDB_HOSTS) {
-        const o = await getJson(tmdbBase(host) + '/meta/'
-          + it.type + '/' + encodeURIComponent(id) + '.json', 8000);
-        const m = o && o.meta;
-        if (!m) continue;
-        const syn = String(m.description || m.overview || '')
-          .replace(/<[^>]+>/g, ' ').trim();
-        info = { title: m.name || '', syn: looksPt(syn) ? syn : '',
-          imdbId: m.imdb_id || (String(m.id).startsWith('tt')
-            ? m.id : ''), videos: m.videos || null };
-        if (info.syn || (info.title
-            && norm(info.title) !== norm(it.origTitle))) break;
-        info = null;
-      }
+      const tries = TMDB_HOSTS.map(host =>
+        getJson(tmdbBase(host) + '/meta/' + it.type + '/'
+          + encodeURIComponent(id) + '.json', timeout)
+          .then(o => useful(o && o.meta)).catch(() => null));
+      info = await new Promise(resolve => {
+        let left = tries.length;
+        if (!left) resolve(null);
+        tries.forEach(t => t.then(v => {
+          if (v) resolve(v);
+          else if (--left === 0) resolve(null);
+        }));
+      });
       if (info) break;
     }
     const anime = isStrongAnimePc(it);
@@ -1279,7 +1343,7 @@ function backdropSmall(url) {
     .replace(/image\.tmdb\.org\/t\/p\/(w780|original)\//,
       'image.tmdb.org/t/p/w500/');
 }
-function cardHtml(it) {
+function cardHtml(it, eager) {
   const cont = it.continueInfo;
   const dur = cont ? numOr0(cont.dur) : 0;
   const pos = cont ? numOr0(cont.pos) : 0;
@@ -1287,8 +1351,10 @@ function cardHtml(it) {
     ? Math.max(0, Math.min(100, pos / dur * 100)) : 0;
   return '<div class="card" data-id="' + esc(it.id)
     + '" data-type="' + esc(normType(it.type)) + '">'
-    + '<div class="poster-wrap"><img loading="lazy" '
-    + 'decoding="async" fetchpriority="low" src="'
+    + '<div class="poster-wrap"><img '
+    + (eager ? 'loading="eager" fetchpriority="high" '
+        : 'loading="lazy" fetchpriority="low" ')
+    + 'decoding="async" src="'
     + esc(posterSmall(it.poster)) + '" alt="">'
     + (it.has4k ? '<span class="badge4k">4K</span>' : '')
     + '<button type="button" class="card-play'
@@ -1316,13 +1382,15 @@ function rowHtml(title, items) {
     + hscrollArrowsHtml(title)
     + '<div class="row hscroll" tabindex="0" aria-label="'
     + esc(title) + '">'
-    + items.map(cardHtml).join('') + '</div></div>';
+    + items.map((it, i) => cardHtml(it, i < 8)).join('')
+    + '</div></div>';
 }
 function gridHtml(title, items) {
   if (!items.length) return '';
   items.forEach(it => { itemByKey[it.type + '|' + it.id] = it; });
   return '<h2 class="sec">' + esc(title) + '</h2>'
-    + '<div class="cine-grid">' + items.map(cardHtml).join('')
+    + '<div class="cine-grid">'
+    + items.map((it, i) => cardHtml(it, i < 12)).join('')
     + '</div>';
 }
 /* ---------- rolagem lateral sem pilula (20/12) ----------
@@ -1525,20 +1593,70 @@ function rerenderPreservingScroll(el, fn) {
   const top = el ? el.scrollTop : 0;
   const lefts = el ? [...el.querySelectorAll('.hscroll')]
     .map(x => x.scrollLeft) : [];
+  /* Foco ancorado por identidade estavel do controle:
+     rebind nao joga o foco (nem o scroll) pro topo. */
+  const ae = document.activeElement;
+  const focusKey = ae && el && el.contains(ae)
+    ? ['data-theme-kind', 'data-theme-value',
+       'data-player-preset', 'data-pz-canvas',
+       'data-cover-intensity', 'data-cover-style',
+       'data-switch', 'id']
+      .map(k => k === 'id' ? ae.id
+        : ae.getAttribute(k) || '').join('|')
+    : '';
   markViewScrollIntentional(true);
   try { fn(); } finally {
-    if (el) {
-      el.scrollTop = top;
+    const restore = () => {
+      if (!el || !el.isConnected) return;
+      el.scrollTop = PZ.restoredScrollY(top,
+        el.scrollHeight, el.clientHeight, 0, false);
       el.querySelectorAll('.hscroll').forEach((x, i) => {
         if (lefts[i]) x.scrollLeft = lefts[i];
       });
-    }
-    viewScrollSettled(el);
+      if (focusKey.replace(/\|/g, '')) {
+        const parts = focusKey.split('|');
+        const cand = [...el.querySelectorAll(
+          'button, [tabindex], input, select, a[href]')]
+          .find(x => ['data-theme-kind',
+            'data-theme-value', 'data-player-preset',
+            'data-pz-canvas', 'data-cover-intensity',
+            'data-cover-style', 'data-switch', 'id']
+            .map(k => k === 'id' ? x.id
+              : x.getAttribute(k) || '').join('|')
+              === focusKey && parts.some(Boolean));
+        if (cand) cand.focus({ preventScroll: true });
+        el.scrollTop = PZ.restoredScrollY(top,
+          el.scrollHeight, el.clientHeight, 0, false);
+      }
+      viewScrollSettled(el);
+    };
+    restore();
+    requestAnimationFrame(restore);
   }
 }
 function bindCards(root) {
+  /* Placeholder -> capa com fade (25/12): listener global
+     em captura, uma vez, cobre card de qualquer fileira. */
+  if (!bindCards.imgFade) {
+    bindCards.imgFade = true;
+    document.addEventListener('load', e => {
+      const t = e.target;
+      if (t && t.tagName === 'IMG'
+          && t.closest && t.closest('.poster-wrap'))
+        t.classList.add('loaded');
+    }, true);
+    document.addEventListener('error', e => {
+      const t = e.target;
+      if (t && t.tagName === 'IMG'
+          && t.closest && t.closest('.poster-wrap'))
+        t.classList.add('loaded');
+    }, true);
+  }
   // So liga o que ainda nao foi ligado: religar tudo a cada leva
   // da rolagem infinita (com localize por card) congelava a tela.
+  root.querySelectorAll('.poster-wrap img:not(.loaded)')
+    .forEach(img => { if (img.complete && img.naturalWidth)
+      img.classList.add('loaded'); });
   root.querySelectorAll('.row.hscroll:not([data-hbound])')
     .forEach(row => bindHScroll(row));
   root.querySelectorAll('.card:not([data-bound])').forEach(c => {
@@ -4142,8 +4260,14 @@ async function runUniversalSearch(rawQ) {
   };
   const tvJob = async () => {
     try {
-      const all = await loadTvChannels();
+      const [loaded, addonHits] = await Promise.all([
+        loadTvChannels(),
+        fetchAllAddonTvChannels(q).catch(() => [])]);
       if (!alive()) return;
+      const seenTv = new Set();
+      const all = (loaded || []).concat(addonHits || [])
+        .filter(c => c && c.url && !seenTv.has(c.url)
+          && seenTv.add(c.url));
       const tokens = nq.split(' ').filter(Boolean);
       const favKeys = tvFavKeys();
       const found = (all || []).filter(c => {
@@ -5198,7 +5322,7 @@ const BUILTIN_ADDONS = [
 ];
 /* Addons que exigem link pessoal: nao da pra embutir. */
 const PERSONAL_ADDONS = [
-  { name: 'FrostStream', desc: 'Filmes e séries dublados PT-BR',
+  { name: 'FrostStream', desc: 'Filmes, séries e TV ao vivo dublados PT-BR',
     get: 'https://froststream.cc', dubbedOnly: true },
   { name: 'Sessão Fechada',
     desc: 'Filmes e séries dublados, acesso grátis',
@@ -5212,6 +5336,13 @@ const PERSONAL_ADDONS = [
   { name: 'NoirPlus', desc: 'Filme, série, anime e dorama' },
   { name: 'FastCine', desc: 'Filmes e séries dublados PT-BR',
     dubbedOnly: true },
+  { name: 'Mico Leão Dublado',
+    desc: 'Filmes dublados PT-BR · cole o link do addon',
+    get: 'https://stremio-addons.net/addons/mico-leao-dublado',
+    dubbedOnly: true },
+  { name: 'NexoTV',
+    desc: 'TV ao vivo da sua lista M3U/Xtream ou iptv-org, com guia',
+    get: 'https://263f84288ddb-nexotv.baby-beamup.club/configure' },
 ];
 /* Normalizacao em features.js (testavel): stremio://,
    /manifest.json com barra/query/hash e query solta nao
@@ -5350,7 +5481,7 @@ function sourceInfo(st, addon) {
      nem com legenda em portugues no rotulo. */
   const lang = F.sourceLang(rawLabel, !!addon.dubbedOnly);
   let s = 0;
-  if (lang.dubbed) s += 100;
+  if (lang.dubbed) s += lang.dubProbable ? 65 : 100;
   const org = norm(addon.name || '');
   if (org.includes('king')) s += 30;
   else if (org.includes('animesfhd')) s += 28;
@@ -5364,6 +5495,7 @@ function sourceInfo(st, addon) {
   if (/cam|tsrip|hdcam/.test(label)) s -= 60;
   return { score: lang.spanish ? -999 : s,
     dubbed: lang.dubbed, subbed: lang.subbed,
+    dubProbable: !!lang.dubProbable,
     spanish: lang.spanish };
 }
 /* Stream de addon -> fonte do player, num lugar so
@@ -5373,25 +5505,98 @@ function sourceInfo(st, addon) {
    aplicado no download (main); no player o Chromium
    nao deixa a pagina mandar Referer/Origin/UA. */
 function streamToSource(st, addon) {
-  if (!st || !st.url) return null;
-  let u;
-  try { u = new URL(String(st.url)); } catch (e) { return null; }
-  if ((u.protocol !== 'http:' && u.protocol !== 'https:')
-      || u.username || u.password) return null;
+  if (!st || (!st.url && !st.infoHash)) return null;
+  let u = null;
+  if (st.url) {
+    try { u = new URL(String(st.url)); } catch (e) { return null; }
+    if ((u.protocol !== 'http:' && u.protocol !== 'https:')
+        || u.username || u.password) return null;
+  } else if (!/^(?:[0-9a-f]{40}|[a-z2-7]{32})$/i
+      .test(String(st.infoHash).trim())) return null;
   const info = sourceInfo(st, addon);
   if (info.score <= -900) return null;
   const headers = F.cleanStreamHeaders(
     st.behaviorHints && st.behaviorHints.proxyHeaders);
-  return { url: u.href, origin: addon.name,
+  const filename = st.behaviorHints
+    && st.behaviorHints.filename || '';
+  return { url: u ? u.href : '', origin: addon.name,
+    infoHash: st.infoHash || '', fileIdx: st.fileIdx,
+    sources: st.sources || [],
     label: String(st.name || addon.name).replace(/\n/g, ' ')
-      + (st.title ? ' · ' + String(st.title).split('\n')[0] : ''),
+      + (st.title ? ' · ' + String(st.title).split('\n')[0] : '')
+      + (filename ? ' · ' + filename : '')
+      + (info.dubProbable ? ' · português (provável)' : ''),
     score: info.score, dubbed: info.dubbed,
+    dubProbable: info.dubProbable,
     subbed: info.subbed, spanish: false,
     ...(headers ? { headers } : {}) };
 }
-const streamsToSources = (o, addon) =>
-  ((o && o.streams) || [])
-    .map(st => streamToSource(st, addon)).filter(Boolean);
+async function rdResolveHash(src) {
+  const rd = String(P.get('rd_token', '') || '').trim();
+  if (!rd || !src.infoHash) return null;
+  const api = 'https://api.real-debrid.com/rest/1.0';
+  const headers = { Authorization: 'Bearer ' + rd };
+  const post = async (path, body) => {
+    const r = await fetch(api + path, { method: 'POST',
+      headers: { ...headers,
+        'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams(body) });
+    return r.ok ? r.json().catch(() => ({})) : null;
+  };
+  const get = async path => {
+    const r = await fetch(api + path, { headers });
+    return r.ok ? r.json().catch(() => null) : null;
+  };
+  try {
+    let magnet = 'magnet:?xt=urn:btih:' + src.infoHash;
+    (src.sources || []).slice(0, 12).forEach(t => {
+      if (String(t).startsWith('tracker:'))
+        magnet += '&tr=' + encodeURIComponent(String(t).slice(8));
+    });
+    const added = await post('/torrents/addMagnet', { magnet });
+    if (!added || !added.id) return null;
+    let info = await get('/torrents/info/'
+      + encodeURIComponent(added.id));
+    if (info && info.status === 'waiting_files_selection'
+        && Array.isArray(info.files) && info.files.length) {
+      let pick = Number.isInteger(src.fileIdx)
+        && info.files[src.fileIdx] ? src.fileIdx : 0;
+      if (!Number.isInteger(src.fileIdx)) {
+        let best = -1;
+        info.files.forEach((f, i) => {
+          if (/\.(mkv|mp4|avi|webm)$/i.test(f.path || '')
+              && (f.bytes || 0) > best) {
+            best = f.bytes || 0; pick = i;
+          }
+        });
+      }
+      await post('/torrents/selectFiles/'
+        + encodeURIComponent(added.id),
+        { files: String(info.files[pick].id || pick + 1) });
+      info = await get('/torrents/info/'
+        + encodeURIComponent(added.id));
+    }
+    const link = info && info.links && info.links[0];
+    if (!link) return null;
+    const un = await post('/unrestrict/link', { link });
+    return un && un.download ? { ...src, url: un.download } : null;
+  } catch (e) { return null; }
+}
+async function streamsToSources(o, addon) {
+  const list = ((o && o.streams) || [])
+    .map(st => streamToSource(st, addon)).filter(Boolean)
+    .sort((a, b) => b.score - a.score);
+  const out = [];
+  let resolved = 0;
+  for (const src of list) {
+    if (src.url) { out.push(src); continue; }
+    if (resolved >= 10) continue;
+    resolved++;
+    const r = await rdResolveHash(src);
+    if (r) out.push(r);
+  }
+  return out;
+}
 /* AnimesFHD usa IDs proprios (afhd:): casa o titulo no catalogo
    dele (dublado primeiro), pega o episodio no meta e a fonte. */
 async function animesFhdSources(it, season, episode, mode, signal) {
@@ -5638,7 +5843,7 @@ async function fetchSourcesOnce(it, season, episode, mode) {
       && addonBase(a.base) !== 'https://animesfhd.net/stremio');
     const jobs = addons.map(async addon => {
       const o = await getJson(addon.base + '/stream/' + it.type
-        + '/' + encodeURIComponent(streamId) + '.json',
+        + '/' + streamId.split(':').map(encodeURIComponent).join(':') + '.json',
         8000, ctl.signal);
       return streamsToSources(o, addon);
     });
@@ -5763,6 +5968,9 @@ let lastSkipAt = 0, lastSkipTarget = -1, lastSkipKind = -1,
 let burstFrom = -1, burstTarget = -1, burstAt = 0, burstKey = '',
   burstTimer = 0;
 function openPlayerUi(title) {
+  saverHide();
+  saverPausedAt = 0;
+  saverArm();
   $('#player').classList.remove('hidden');
   $('#player-title').textContent = title;
   $('#player-msg').textContent = '';
@@ -5996,6 +6204,102 @@ function pokePlayerUi() {
     if (!$('#video').paused) p.classList.add('idle');
   }, 3200);
 }
+/* Descanso de tela (estilo Netflix, 25/12): pausado por
+   mais de 1 min sem interacao mostra o cartao da obra
+   sobre o quadro escurecido. Qualquer tecla/mouse/clique
+   acorda sem executar a acao. Nunca em PiP, janela oculta
+   ou modal/painel aberto. Logica pura em features.js. */
+let saverPausedAt = 0, saverShown = false, saverTimer = 0;
+function saverBlocked() {
+  const panel = $('#sub-panel');
+  return document.hidden
+    || !!document.pictureInPictureElement
+    || !$('#modal').classList.contains('hidden')
+    || !$('#detail').classList.contains('hidden')
+    || (panel && !panel.classList.contains('hidden'));
+}
+function saverEligibleNow() {
+  const v = $('#video');
+  return F.saverEligible({
+    playerOpen: !$('#player').classList.contains('hidden')
+      && !!playCtx,
+    paused: v.paused, started: v.readyState >= 2
+      && v.currentTime > 0,
+    ended: v.ended, blocked: saverBlocked() });
+}
+function saverHide() {
+  saverShown = false;
+  const el = $('#player-saver');
+  if (el) { el.classList.remove('on');
+    el.classList.add('hidden'); el.innerHTML = ''; }
+}
+function saverShow() {
+  const el = $('#player-saver');
+  const v = $('#video');
+  if (!el || !playCtx || !playCtx.it) return;
+  const it = playCtx.it;
+  const series = it.type === 'series';
+  const ep = series && Array.isArray(it.ptVideos)
+    ? it.ptVideos.find(x => x.season === playCtx.season
+        && (x.episode || x.number) === playCtx.episode)
+    : null;
+  const epLine = F.saverEpisodeLine(series, playCtx.season,
+    playCtx.episode, ep ? ep.name : '');
+  const syn = (ep && ep.overview) || it.syn || '';
+  const meta = [it.year || '',
+    it.rating > 0 ? 'Nota ' + it.rating.toFixed(1)
+      .replace('.', ',') : '',
+    (it.genres || []).slice(0, 3).map(genrePt).join(', ')]
+    .filter(Boolean).join('  ·  ');
+  const left = F.saverRemainingLabel(v.currentTime, v.duration);
+  const frac = F.saverProgressFrac(v.currentTime, v.duration);
+  el.innerHTML = '<div class="saver-box">'
+    + '<div class="saver-eye">LIL CINE</div>'
+    + '<h2>' + esc(it.title) + '</h2>'
+    + (epLine ? '<div class="saver-ep">' + esc(epLine)
+        + '</div>' : '')
+    + (meta ? '<div class="saver-meta">' + esc(meta)
+        + '</div>' : '')
+    + (syn ? '<p class="saver-syn">' + esc(syn) + '</p>' : '')
+    + (v.duration > 0
+        ? '<div class="saver-track"><i style="width:'
+          + Math.round(frac * 100) + '%"></i></div>' : '')
+    + (left ? '<div class="saver-left">' + esc(left)
+        + '  ·  Pausado em ' + fmtT(v.currentTime)
+        + '</div>' : '')
+    + '</div>';
+  el.classList.remove('hidden');
+  requestAnimationFrame(() => el.classList.add('on'));
+  saverShown = true;
+  $('#player').classList.add('idle');
+}
+function saverTick() {
+  const ok = saverEligibleNow();
+  if (ok && !saverPausedAt) saverPausedAt = Date.now();
+  if (!ok) saverPausedAt = 0;
+  const d = F.saverDecide(Date.now(), saverPausedAt, ok,
+    saverShown);
+  if (d === 'show') saverShow();
+  else if (d === 'hide') saverHide();
+}
+/* Interacao: reinicia a contagem; se o descanso esta na
+   tela, acorda (controles de volta) e devolve true pra
+   quem chamou consumir o evento sem executar a acao. */
+function saverNoteActivity() {
+  if ($('#player').classList.contains('hidden')) return false;
+  if (saverShown) {
+    saverHide();
+    saverPausedAt = Date.now();
+    pokePlayerUi();
+    return true;
+  }
+  if (saverPausedAt) saverPausedAt = Date.now();
+  return false;
+}
+function saverArm() {
+  clearInterval(saverTimer);
+  saverTimer = setInterval(saverTick, 1000);
+}
 function stopVideo() {
   const v = $('#video');
   videoGen++;
@@ -6030,8 +6334,8 @@ function drawPlayerControls() {
       ? '<button class="ctl" id="vc-next" title="Próximo episódio">'
         + icon('next') + '</button>' : '')
     + '<button class="ctl" id="vc-cast" '
-    + 'title="Transmitir pra TV" '
-    + 'aria-label="Transmitir pra TV">'
+    + 'title="Mostrar na TV: enviar ou espelhar" '
+    + 'aria-label="Mostrar na TV: enviar ou espelhar">'
     + icon('cast') + '</button>'
     + '<button class="ctl" id="vc-subs" title="Legenda">'
     + icon('subs') + '</button>'
@@ -6052,7 +6356,7 @@ function drawPlayerControls() {
   };
   const nx = $('#vc-next');
   if (nx) nx.onclick = () => playNextEpisode();
-  $('#vc-cast').onclick = () => { openCastModal(); };
+  $('#vc-cast').onclick = () => { openCastChoiceModal(); };
   $('#vc-subs').onclick = toggleSubPanel;
   $('#vc-speed').onclick = () => {
     const opts = [0.75, 1, 1.25, 1.5, 2];
@@ -6731,6 +7035,9 @@ function openCustomPicker(notice) {
   if (first) first.focus();
 }
 function closePlayer() {
+  saverHide();
+  saverPausedAt = 0;
+  clearInterval(saverTimer);
   saveVideoProgress();
   stopVideo();
   playCtx = null;
@@ -7035,11 +7342,124 @@ let tvLoading = null;
 /* TV rapida: cache local mostra na hora e atualiza por tras;
    sem cache, fontes em paralelo com timeout curto (antes
    esperava a mais lenta, ate 25s). */
+/* Addons de TV embutidos: so fonte publica focada em canais
+   abertos. Todo addon instalado tambem e consultado: se o
+   manifest tiver catalogo tv/channel (filme/serie com TV,
+   ex.: FrostStream), os canais entram na grade. */
+const BUILTIN_TV_ADDONS = [
+  { name: 'ZinTV BR', base: 'https://streambr.onrender.com' },
+];
+function tvAddonSources() {
+  const seen = new Set(), out = [];
+  BUILTIN_TV_ADDONS.concat(addonList()).forEach(a => {
+    const base = validAddonBase(a && a.base);
+    if (!base || seen.has(base)) return;
+    seen.add(base);
+    out.push({ name: a.name || 'Addon', base });
+  });
+  return out;
+}
+function tvAddonKey(base, type, id) {
+  let h = 2166136261;
+  const raw = base + '|' + type + '|' + id;
+  for (let i = 0; i < raw.length; i++) {
+    h ^= raw.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return 'addon-tv:' + (h >>> 0).toString(36) + ':'
+    + encodeURIComponent(id);
+}
+async function fetchAddonTvCatalog(addon, catalog, fixed,
+    maxItems, out, seen) {
+  const defs = F.addonTvExtraDefs(catalog);
+  let skip = 0;
+  for (let page = 0; page < 20; page++) {
+    const extras = Object.assign({}, fixed);
+    if (skip > 0) extras.skip = String(skip);
+    const data = await getJson(F.addonTvCatalogUrl(
+      addon.base, catalog.type, catalog.id, extras), 15000);
+    const metas = data && (data.metasDetailed || data.metas);
+    if (!Array.isArray(metas) || !metas.length) break;
+    let added = 0;
+    metas.forEach(meta => {
+      if (!meta || !meta.id) return;
+      const url = tvAddonKey(addon.base, catalog.type, meta.id);
+      if (seen.has(url)) return;
+      seen.add(url); added++;
+      const genres = Array.isArray(meta.genres) ? meta.genres : [];
+      out.push({
+        name: meta.name || 'Canal',
+        logo: meta.poster || meta.logo || meta.background || '',
+        group: tvCatPt(genres[0] || catalog.name || addon.name),
+        tvgId: '', url, source: addon.name,
+        addonBase: addon.base, addonType: catalog.type,
+        addonId: String(meta.id),
+        desc: meta.description || '',
+        ageRating: meta.ageRating || meta.rating || '',
+        programs: F.addonTvPrograms(meta, Date.now()),
+      });
+    });
+    const next = F.addonTvNextSkip(skip, metas.length, added,
+      defs.has('skip'), maxItems);
+    if (next < 0) break;
+    skip = next;
+  }
+}
+async function fetchAddonTvChannels(addon, query) {
+  const manifest = await getJson(addon.base + '/manifest.json',
+    15000);
+  if (!manifest || !Array.isArray(manifest.catalogs)) return [];
+  const epgProvider = !!(manifest.behaviorHints
+    && manifest.behaviorHints.epgProvider);
+  const today = new Date().toISOString().slice(0, 10);
+  const out = [], seen = new Set();
+  const catalogs = manifest.catalogs.filter(c => c && c.id
+    && F.addonTvType(c.type));
+  await runLimited(catalogs.map(catalog => async () => {
+    const defs = F.addonTvExtraDefs(catalog);
+    const searching = !!(query && String(query).trim());
+    if (searching && !defs.has('search')) return;
+    const genre = defs.get('genre');
+    const genres = genre && genre.required && genre.options.length
+      ? genre.options.slice(0, 32) : [''];
+    for (const g of genres) {
+      const fixed = {};
+      if (g) fixed.genre = g;
+      if (searching) fixed.search = String(query).trim();
+      const max = searching ? 200 : 1000;
+      if (!searching && epgProvider && defs.has('date')) {
+        const before = out.length;
+        await fetchAddonTvCatalog(addon, catalog,
+          Object.assign({}, fixed, { date: today }),
+          max, out, seen).catch(() => {});
+        if (out.length > before) continue;
+      }
+      await fetchAddonTvCatalog(addon, catalog, fixed, max,
+        out, seen).catch(() => {});
+    }
+  }), weakNet().concurrency);
+  return out;
+}
+async function fetchAllAddonTvChannels(query) {
+  const parts = await runLimited(tvAddonSources().map(addon =>
+    () => fetchAddonTvChannels(addon, query).catch(() => [])),
+    weakNet().concurrency);
+  const seen = new Set();
+  return parts.flat().filter(c => c && c.url
+    && !seen.has(c.url) && seen.add(c.url));
+}
 async function fetchTvChannels() {
+  const customM3u = String(P.get('tv_custom_m3u', '') || '')
+    .split(/[,\s]+/).map(x => x.trim())
+    .filter(x => /^https?:\/\//.test(x));
   const tasks = TV_LISTS.map(def => async () =>
     parseM3u(await getText(def.url, 8000), def))
+    .concat(customM3u.map(url => async () =>
+      parseM3u(await getText(url, 12000),
+        { label: 'Minha lista', group: '' })))
     .concat([() => plutoChannelsPc().catch(() => []),
-      () => Promise.resolve(TV_EXTRAS)]);
+      () => Promise.resolve(TV_EXTRAS),
+      () => fetchAllAddonTvChannels().catch(() => [])]);
   const lists = await runLimited(tasks,
     weakNet().concurrency);
   const seen = new Set();
@@ -7057,7 +7477,7 @@ async function fetchTvChannels() {
       P.setJson('tv_channels_cache',
         { at: Date.now(), v: 3, vistoria: '19dez',
           guideUrls: [...tvEpgStore.guideUrls].slice(0, 4),
-          channels: chans });
+          channels: chans.filter(c => !c.addonBase) });
     } catch (e) {}
   }
   return tvChannels || chans;
@@ -7081,6 +7501,14 @@ async function loadTvChannels() {
           fetchTvChannels().then(() => {
             if (view === 'tv') setView('tv', { preserve: true });
           }).catch(() => {});
+        else fetchAllAddonTvChannels().then(addonChans => {
+          if (!addonChans.length || !tvChannels) return;
+          const seen = new Set(tvChannels.map(c => c.url));
+          const fresh = addonChans.filter(c => !seen.has(c.url));
+          if (!fresh.length) return;
+          tvChannels = tvChannels.concat(fresh);
+          if (view === 'tv') setView('tv', { preserve: true });
+        }).catch(() => {});
         return tvChannels;
       }
       return fetchTvChannels();
@@ -7097,6 +7525,35 @@ async function playTvChannel(c) {
       Object.assign({}, c, { group: tvGroup(c) }),
       activeProfileSafe())) { kidsBlock(); return; }
   let url = c.url;
+  let addonSources = null;
+  if (c.addonBase && c.addonId) {
+    const data = await getJson(c.addonBase + '/stream/'
+      + encodeURIComponent(c.addonType || 'tv') + '/'
+      + encodeURIComponent(c.addonId) + '.json', 15000);
+    const seen = new Set();
+    addonSources = ((data && data.streams) || [])
+      .map(st => {
+        const raw = st && (st.url || st.externalUrl);
+        if (!raw || !/^https?:\/\//.test(raw) || seen.has(raw))
+          return null;
+        seen.add(raw);
+        const label = [st.name, st.title, st.description]
+          .filter(Boolean).join(' ');
+        const headers = F.cleanStreamHeaders(
+          (st.behaviorHints && st.behaviorHints.proxyHeaders)
+          || st.headers);
+        return { url: raw, origin: c.source,
+          label: label || c.name,
+          rank: F.addonTvStreamRank(raw, label),
+          ...(headers ? { headers } : {}) };
+      }).filter(Boolean)
+      .sort((a, b) => a.rank - b.rank);
+    if (!addonSources.length) {
+      toast('Este canal do addon não devolveu stream agora.');
+      return;
+    }
+    url = addonSources[0].url;
+  }
   if (String(url || '').startsWith('pluto-tv:')) {
     try { url = await plutoChannelUrl(url.slice(9)); }
     catch (err) {
@@ -7110,11 +7567,13 @@ async function playTvChannel(c) {
   const playTitle = epgNow.state === 'now'
     ? c.name + ' · ' + epgNow.now.title : c.name;
   playCtx = { it: null, title: playTitle,
-    tvGroupName: tvGroup(c), sources: [{
-    url, origin: c.source, label: c.name }],
+    tvGroupName: tvGroup(c),
+    sources: addonSources && addonSources.length
+      ? addonSources
+      : [{ url, origin: c.source, label: c.name }],
     at: 0, resume: 0, season: 0, episode: 0 };
-  $('#player-src').innerHTML = '';
   openPlayerUi(playTitle);
+  fillPlayerSrc(playCtx.sources);
   pauseMusic();
   playSourceAt(0);
 }
@@ -12010,6 +12469,267 @@ function castTvTargets(profileId) {
     profileId, myDeviceId: msDeviceId(),
     nowMs: Date.now(), onlineMs: CN.ONLINE_MS });
 }
+/* DLNA ativo neste PC (TV sem o app): sessao do main
+   (proxy efemero). Troca de perfil encerra (cnOnProfile
+   Switch) pra conteudo de um perfil nao seguir tocando
+   sob outro, infantil incluido; parar sempre pode. */
+let dlnaActive = null;
+let castModalSeq = 0;
+function dlnaCurrentSource(ctx) {
+  const s = ctx && ctx.sources && ctx.sources[ctx.at];
+  if (!s || !/^https?:\/\//i.test(String(s.url || '')))
+    return null;
+  return s;
+}
+function dlnaControlsHtml() {
+  if (!dlnaActive) return '';
+  const sameProfile = dlnaActive.profileId === cnProfileId();
+  const profile = activeProfileSafe();
+  const kidsBlocked = !!(profile && profile.kids
+    && !dlnaActive.kidsAllowed);
+  const canControl = sameProfile && !kidsBlocked;
+  return '<div class="choice-list" id="dlna-controls">'
+    + '<div class="choice on">' + icon('cast')
+    + '<span>' + esc(dlnaActive.name)
+    + '<small id="dlna-status">Transmitindo sem o app'
+    + (dlnaActive.title
+      ? ' · ' + esc(dlnaActive.title) : '')
+    + '</small></span></div>'
+    + (canControl
+      ? '<div style="display:flex;gap:8px;flex-wrap:wrap">'
+        + '<button class="choice" data-dlna="pause" '
+        + 'style="width:auto;flex:1">Pausar</button>'
+        + '<button class="choice" data-dlna="play" '
+        + 'style="width:auto;flex:1">Continuar</button>'
+        + '<button class="choice" data-dlna="back30" '
+        + 'style="width:auto;flex:1">Voltar 30s</button>'
+        + '<button class="choice" data-dlna="fwd30" '
+        + 'style="width:auto;flex:1">Avançar 30s</button>'
+        + (dlnaActive.hasVolume
+          ? '<button class="choice" data-dlna="vol-down" '
+            + 'style="width:auto;flex:1">Volume −</button>'
+            + '<button class="choice" data-dlna="vol-up" '
+            + 'style="width:auto;flex:1">Volume +</button>'
+          : '')
+        + '</div>'
+      : '<p class="sub">Controles ficam no perfil que '
+        + 'começou a transmissão. Dá pra parar daqui.</p>')
+    + '<button class="choice" data-dlna="stop">'
+    + icon('cast') + '<span>Parar transmissão'
+    + '<small>Encerra o proxy local neste PC</small>'
+    + '</span></button></div>';
+}
+function wireDlnaControls() {
+  document.querySelectorAll('#modal [data-dlna]')
+    .forEach(b => {
+      b.onclick = () => dlnaControlUi(b.dataset.dlna);
+    });
+  if (dlnaActive && window.lilhub
+      && window.lilhub.dlnaControl) {
+    const seq = castModalSeq;
+    window.lilhub.dlnaControl('status').then(st => {
+      const el = document.getElementById('dlna-status');
+      if (!el || seq !== castModalSeq || !st || !st.ok)
+        return;
+      const state = /PLAYING/i.test(st.state || '')
+        ? 'Tocando' : /PAUSED/i.test(st.state || '')
+          ? 'Pausado' : /STOPPED/i.test(st.state || '')
+            ? 'Parado na TV' : 'Transmitindo sem o app';
+      el.textContent = state
+        + (st.durationSec > 0
+          ? ' · ' + fmtT(st.positionSec || 0) + ' de '
+            + fmtT(st.durationSec) : '')
+        + (st.volume != null
+          ? ' · volume ' + st.volume : '');
+      if (dlnaActive && st.positionSec >= 0)
+        dlnaActive.positionSec = st.positionSec;
+    }).catch(() => {});
+  }
+}
+async function dlnaControlUi(action) {
+  if (!window.lilhub || !window.lilhub.dlnaControl) return;
+  if (action === 'stop') {
+    await window.lilhub.dlnaControl('stop').catch(() => {});
+    dlnaActive = null;
+    toast('Transmissão pra TV encerrada.');
+    closeModal();
+    return;
+  }
+  if (!dlnaActive) return;
+  /* Recheck de perfil/infantil antes de controlar: sessao
+     de outro perfil ou conteudo fora do infantil so para. */
+  const profile = activeProfileSafe();
+  if (dlnaActive.profileId !== cnProfileId()
+      || (profile && profile.kids
+        && !dlnaActive.kidsAllowed)) {
+    toast('Controles ficam no perfil que começou a '
+      + 'transmissão.');
+    return;
+  }
+  let cmd = action;
+  let value = 0;
+  if (action === 'back30' || action === 'fwd30') {
+    const st = await window.lilhub.dlnaControl('status')
+      .catch(() => null);
+    const pos = st && st.ok ? st.positionSec
+      : (dlnaActive.positionSec || 0);
+    cmd = 'seek';
+    value = Math.max(0, pos
+      + (action === 'fwd30' ? 30 : -30));
+  } else if (action === 'vol-up'
+      || action === 'vol-down') {
+    const st = await window.lilhub.dlnaControl('status')
+      .catch(() => null);
+    const vol = st && st.ok && st.volume != null
+      ? st.volume : (dlnaActive.volume || 50);
+    cmd = 'volume';
+    value = Math.max(0, Math.min(100,
+      vol + (action === 'vol-up' ? 5 : -5)));
+    dlnaActive.volume = value;
+  }
+  const r = await window.lilhub.dlnaControl(cmd, value)
+    .catch(() => null);
+  if (!r || !r.ok)
+    toast((r && r.error)
+      || 'A TV não respondeu ao controle.');
+  else if (cmd === 'seek') dlnaActive.positionSec = value;
+  wireDlnaControls();
+}
+async function castToDlna(renderer, ctx, profileId, gen) {
+  if (castBusy) return;
+  /* Mesmos rechecks do Cast Connect + infantil: conta,
+     perfil e titulo iguais aos da escolha. */
+  if (playCtx !== ctx || cnProfileId() !== profileId
+      || gen !== window.Account.generation()
+      || !castContentAllowed()) {
+    toast('A transmissão foi cancelada porque a conta, '
+      + 'o perfil ou o título mudou.');
+    return;
+  }
+  const source = dlnaCurrentSource(ctx);
+  if (!source || !window.lilhub || !window.lilhub.dlnaCast) {
+    toast('A fonte atual não dá pra mandar pra TV sem '
+      + 'o app.');
+    return;
+  }
+  const v = $('#video');
+  castBusy = true;
+  try {
+    toast('Transmitindo para ' + renderer.name + '…');
+    /* URL assinada e headers vao so pro processo
+       principal (proxy local); a TV recebe a URL do
+       proxy, restrita ao IP dela. Poster limpo igual
+       ao Cast Connect (castSafeImage). */
+    const r = await window.lilhub.dlnaCast({
+      rendererId: renderer.id, url: source.url,
+      headers: source.headers || null,
+      title: ctx.title || 'Lil Hub',
+      poster: F.castSafeImage(ctx.it
+        ? (ctx.it.poster || ctx.it.image || '') : ''),
+      posSec: Math.max(0, v.currentTime || 0),
+      durationSec: v.duration > 0 ? v.duration : 0,
+      playing: !v.paused,
+      volume: Math.round((v.volume || 0) * 100),
+    });
+    if (!r || !r.ok) {
+      toast((r && r.error)
+        || 'A TV não aceitou a transmissão.');
+      return;
+    }
+    dlnaActive = { rendererId: renderer.id,
+      name: renderer.name, title: ctx.title || '',
+      profileId, kidsAllowed: castContentAllowed(),
+      hasVolume: !!r.hasVolume,
+      positionSec: Math.max(0, v.currentTime || 0),
+      volume: Math.round((v.volume || 0) * 100) };
+    if (playCtx === ctx) {
+      try { v.pause(); } catch (e) {}
+    }
+    toast('Transmitindo para ' + renderer.name
+      + (r.seekOk === false
+        ? ' (a TV não aceitou retomar do mesmo minuto)'
+        : '') + '.');
+    castBusy = false;
+    openCastModal();
+  } finally { castBusy = false; }
+}
+/* Escolha do icone cast, em linguagem leiga: Enviar
+   (so o filme vai pra TV, pelo Lil Hub Connect/DLNA)
+   ou Espelhar (TV vira monitor, quem faz e o sistema
+   do PC -- guia honesto em features.js, sem fingir
+   Miracast/AirPlay/Chromecast dentro do app). */
+function openCastChoiceModal() {
+  if (!playCtx || castBusy) return;
+  if (document.fullscreenElement)
+    document.exitFullscreen().catch(() => {});
+  const profile = activeProfileSafe();
+  openModal('<div class="set-scope">'
+    + '<div class="set-eyebrow">Lil Hub</div>'
+    + '<h1 class="set-modal-title">Mostrar na TV</h1>'
+    + '<p class="sub set-modal-sub">Como você quer '
+    + 'assistir na TV?</p>'
+    + (dlnaActive
+      ? '<p class="sub set-modal-sub">Já está '
+        + 'transmitindo para ' + esc(dlnaActive.name)
+        + '. Em Enviar para TV você controla ou para a '
+        + 'transmissão.</p>' : '')
+    + '<div class="choice-list">'
+    + '<button class="choice" id="cast-choice-send">'
+    + icon('cast') + '<span>Enviar para TV '
+    + '<small>Só o filme vai pra TV e você continua '
+    + 'usando o PC normalmente. Funciona em TV com o '
+    + 'Lil Hub aberto nela ou TV DLNA na mesma rede, '
+    + 'sem precisar de nada instalado nela.</small>'
+    + '</span></button>'
+    + '<button class="choice" id="cast-choice-mirror">'
+    + icon('devices') + '<span>Espelhar tela'
+    + '<small>A TV mostra tudo que aparece neste PC, '
+    + 'igual a um monitor. O filme continua tocando '
+    + 'aqui e quem espelha é o sistema do PC, não o '
+    + 'Lil Hub.</small></span></button>'
+    + '</div>'
+    + (profile && profile.kids
+      ? '<p class="sub set-modal-sub">No perfil '
+        + 'infantil, espelhar mostra a tela inteira do '
+        + 'PC na TV, inclusive avisos. Enviar manda só '
+        + 'o título permitido.</p>' : '')
+    + '<button class="link js-close-modal">Fechar</button>'
+    + '</div>');
+  document.getElementById('cast-choice-send').onclick =
+    () => openCastModal();
+  document.getElementById('cast-choice-mirror').onclick =
+    () => openMirrorGuideModal();
+}
+function openMirrorGuideModal() {
+  const guide = F.castMirrorGuide(
+    window.lilhub && window.lilhub.platform);
+  openModal('<div class="set-scope">'
+    + '<div class="set-eyebrow">Espelhar tela</div>'
+    + '<h1 class="set-modal-title">' + esc(guide.title)
+    + '</h1>'
+    + '<div class="choice-list">'
+    + guide.steps.map((step, i) =>
+      '<div class="choice">' + icon('check')
+      + '<span>Passo ' + (i + 1)
+      + '<small>' + esc(step) + '</small></span></div>')
+      .join('')
+    + '</div>'
+    + '<p class="sub set-modal-sub">' + esc(guide.note)
+    + '</p>'
+    + '<div class="choice-list">'
+    + '<button class="choice" id="mirror-to-send">'
+    + icon('cast') + '<span>Enviar para TV em vez disso'
+    + '<small>Só o filme vai pra TV, pelo Lil Hub.'
+    + '</small></span></button></div>'
+    + '<button class="link" id="mirror-back">Voltar'
+    + '</button>'
+    + '<button class="link js-close-modal">Fechar</button>'
+    + '</div>');
+  document.getElementById('mirror-to-send').onclick =
+    () => openCastModal();
+  document.getElementById('mirror-back').onclick =
+    () => openCastChoiceModal();
+}
 async function openCastModal() {
   if (!playCtx || castBusy) return;
   if (document.fullscreenElement)
@@ -12017,6 +12737,7 @@ async function openCastModal() {
   const ctx = playCtx;
   const profileId = cnProfileId();
   const gen = window.Account.generation();
+  const seq = ++castModalSeq;
   if (cnEnabled()) {
     try {
       await Promise.race([msPoll(),
@@ -12031,23 +12752,50 @@ async function openCastModal() {
     profile: activeProfileSafe(),
     mediaKind: ctx.it ? 'cine' : 'tv',
     contentAllowed: castContentAllowed(), targets });
+  /* DLNA nao pede conta (rede local), mas infantil e
+     fonte valem igual; canal ao vivo entra pela fonte
+     HLS atual, se a TV aceitar. */
+  const dlna = F.dlnaDecision({
+    profile: activeProfileSafe(),
+    contentAllowed: castContentAllowed(),
+    mediaKind: ctx.it ? 'cine' : 'tv',
+    hasSource: !!dlnaCurrentSource(ctx) });
   const posSec = Math.max(0, $('#video').currentTime || 0);
   const rows = decision.ok ? targets.map((d, i) =>
     '<button class="choice" data-cast="' + i + '">'
     + icon('cast') + '<span>' + esc(d.deviceName)
     + '<small>' + (d.isPlaying ? 'Tocando agora · ' : '')
-    + 'Online neste perfil</small></span></button>').join('')
+    + 'Online neste perfil · com o Lil Hub</small>'
+    + '</span></button>').join('')
     : '';
   openModal('<div class="set-scope">'
     + '<div class="set-eyebrow">Lil Hub</div>'
     + '<h1 class="set-modal-title">Transmitir pra TV</h1>'
     + '<p class="sub set-modal-sub">'
-    + esc(decision.ok
+    + esc((decision.ok
       ? decision.message + ' Posição atual: '
         + fmtT(posSec) + '.'
-      : decision.message)
+      : decision.message))
     + '</p>'
-    + (rows ? '<div class="choice-list">' + rows + '</div>' : '')
+    + (rows ? '<div class="choice-list">' + rows + '</div>'
+      : '')
+    + '<p class="sub set-modal-sub" style="margin-top:14px">'
+    + '<b>TV sem o app (DLNA)</b><br>'
+    + esc(dlna.ok ? dlna.message : dlna.message)
+    + '</p>'
+    + (dlnaActive ? dlnaControlsHtml()
+      : '<div class="choice-list" id="dlna-list">'
+        + (dlna.ok
+          ? '<div class="choice">' + icon('cast')
+            + '<span>Procurando TVs na rede…'
+            + '<small>Mesma rede Wi-Fi/cabo deste PC</small>'
+            + '</span></div>'
+          : '')
+        + '</div>')
+    + '<p class="sub set-modal-sub">Chromecast e AirPlay '
+    + 'ainda não são suportados nesta versão. No DLNA, '
+    + 'algumas TVs recusam MKV/HEVC/HLS e a legenda '
+    + 'externa não vai junto.</p>'
     + '<button class="link js-close-modal">Fechar</button>'
     + '</div>');
   document.querySelectorAll('#modal [data-cast]')
@@ -12058,6 +12806,41 @@ async function openCastModal() {
         if (target) castToTv(target, ctx, profileId, gen);
       };
     });
+  wireDlnaControls();
+  if (!dlna.ok || dlnaActive || !window.lilhub
+      || !window.lilhub.dlnaDiscover) return;
+  const found = await window.lilhub.dlnaDiscover()
+    .catch(() => null);
+  /* Modal trocou/fechou ou perfil/titulo mudou: lista
+     velha nao entra. */
+  if (seq !== castModalSeq || playCtx !== ctx
+      || cnProfileId() !== profileId
+      || gen !== window.Account.generation()) return;
+  const list = document.getElementById('dlna-list');
+  if (!list) return;
+  const renderers = found && found.ok
+    && Array.isArray(found.renderers) ? found.renderers : [];
+  if (!renderers.length) {
+    list.innerHTML = '<div class="choice">' + icon('cast')
+      + '<span>Nenhuma TV DLNA encontrada'
+      + '<small>Ligue a TV na mesma rede e ative '
+      + 'DLNA/UPnP nela, se tiver essa opção.</small>'
+      + '</span></div>';
+    return;
+  }
+  list.innerHTML = renderers.map((r, i) =>
+    '<button class="choice" data-dlna-cast="' + i + '">'
+    + icon('cast') + '<span>' + esc(r.name)
+    + '<small>' + esc([r.manufacturer, r.model]
+        .filter(Boolean).join(' · ')
+      || 'TV na rede local')
+    + ' · sem o app</small></span></button>').join('');
+  list.querySelectorAll('[data-dlna-cast]').forEach(b => {
+    b.onclick = () => {
+      const renderer = renderers[Number(b.dataset.dlnaCast)];
+      if (renderer) castToDlna(renderer, ctx, profileId, gen);
+    };
+  });
 }
 /* Fallback do Cast: posicao no Continuar assistindo +
    sincronizacao, pra retomar na TV no mesmo perfil. */
@@ -12304,6 +13087,11 @@ function cnOnProfileSwitch(prev, next) {
   const wasFollower = !!cnSessionFor(prev)
     && !wasActiveMe && !wasPlaying;
   cnGateSeq++;
+  if (dlnaActive) {
+    dlnaActive = null;
+    if (window.lilhub && window.lilhub.dlnaControl)
+      window.lilhub.dlnaControl('stop').catch(() => {});
+  }
   if (cnPendingPlay
       && !$('#modal').classList.contains('hidden'))
     closeModal();
@@ -13298,7 +14086,9 @@ function updateMusicUi() {
   const playing = cnEffectivePlaying();
   if (coverAnimSig !== [coverStyle(),
       CA.levelOf(coverStyle(), coverAnimCtx()),
-      playing].join('|')) applyCoverAnim();
+      playing, coverIntensity(), playerPreset()]
+      .join('|')) applyCoverAnim();
+  syncScrollPad();
   setPlayIcon($('#mb-play'), playing);
   setPlayIcon($('#np-play'), playing);
   setPlayIcon($('#side-play'), playing);
@@ -15887,6 +16677,12 @@ function npSetPalette(colors) {
   np.style.setProperty('--np-tint', m
     ? CA.tint([Number(m[1]), Number(m[2]), Number(m[3])])
     : CA.FALLBACK[0]);
+  const base = colors[3] || colors[0];
+  np.style.setProperty('--np-base', base);
+  const bm = /rgb\((\d+),(\d+),(\d+)\)/.exec(base || '');
+  const lum = bm ? (0.2126 * bm[1] + 0.7152 * bm[2]
+    + 0.0722 * bm[3]) / 255 : 0;
+  np.classList.toggle('np-light', lum > 0.52);
 }
 function applyNpPalette(song) {
   const gen = ++npPaletteGen;
@@ -15926,6 +16722,27 @@ function applyNpPalette(song) {
           + dark(b) + ')';
       });
       const out = colors.map((c, i) => c || fallback[i]);
+      /* Base derivada da metade de baixo da capa: clara
+         continua clara (texto preto), escura continua
+         escura (texto branco), igual a referencia. */
+      let br = 0, bg = 0, bb = 0, bn = 0;
+      for (let y = 13; y < 24; y++) for (let x = 0; x < 24; x++) {
+        const i = (y * 24 + x) * 4;
+        br += data[i]; bg += data[i + 1]; bb += data[i + 2]; bn++;
+      }
+      let base = [br / bn, bg / bn, bb / bn];
+      const lumOf = c => (0.2126 * c[0] + 0.7152 * c[1]
+        + 0.0722 * c[2]) / 255;
+      if (lumOf(base) > 0.5) {
+        while (lumOf(base) > 0.78) base = base.map(v => v * 0.94);
+        while (lumOf(base) < 0.64)
+          base = base.map(v => v + (255 - v) * 0.06);
+      } else {
+        while (lumOf(base) > 0.17) base = base.map(v => v * 0.93);
+        while (lumOf(base) < 0.07)
+          base = base.map(v => v + (255 - v) * 0.05);
+      }
+      out.push('rgb(' + base.map(v => Math.round(v)).join(',') + ')');
       npPaletteCache[song.id] = out;
       /* Resposta velha (troca rapida de faixa) nao tinge
          nem anima por cima da capa atual. */
@@ -15961,14 +16778,10 @@ function drawNowPlaying() {
     clipMode, clipPref, hasClipNow, clipQH, isLiked(s),
     onlyClips, !!dl, karaoke, remoteLabel, queueDrawerOpen,
     sleepEndOfTrack ? 'end' : sleepAtMs ? 'on' : 'off',
-    lyricVersion, lyricState].join('|');
+    lyricVersion, lyricState, playerPreset()].join('|');
   if (sig === npDrawnSig && $('#np-ui')) {
     applyCoverAnim();
     setPlayIcon($('#np-play'), cnEffectivePlaying());
-    const nextLine = $('#np-nextline');
-    if (nextLine && next)
-      nextLine.innerHTML = 'A seguir: <b>' + esc(next.title)
-        + '</b> · ' + esc(next.artist);
     const shuffleBtn = $('#np-shuffle');
     if (shuffleBtn)
       shuffleBtn.classList.toggle('on', !!shuffleOn);
@@ -15984,6 +16797,7 @@ function drawNowPlaying() {
     return;
   }
   npDrawnSig = sig;
+  np.dataset.preset = playerPreset();
   /* Crossfade da troca de faixa: guarda a capa anterior e a
      geometria dela antes de redesenhar; depois do render ela
      vira fantasma sobre a nova e some no tempo do estilo.
@@ -16000,6 +16814,10 @@ function drawNowPlaying() {
   const posSec = cnIsFollower()
     ? cnFollowerPosMs() / 1000 : a.currentTime || 0;
   const durSec = a.duration || s.duration || s.dur || 0;
+  np.style.setProperty('--np-art',
+    songImage(s, 1200)
+      ? 'url("' + songImage(s, 1200).replace(/"/g, '') + '")'
+      : 'none');
   np.innerHTML =
     '<div id="np-bg"></div><div id="np-shade"></div>'
     + (clipQH ? '<div id="np-clip-q">' + clipQH + 'p</div>' : '')
@@ -16015,8 +16833,11 @@ function drawNowPlaying() {
         + '">Videoclipe</button></div>' : '')
     + '</div><div id="np-main"><div id="np-left">'
     + (clipMode ? '' : '<img id="np-cover" decoding="async" src="'
-        + esc(songImage(s, 1200)) + '"' + songCoverAttr(s, 1200)
+        + esc(songImage(s, 1600)) + '"' + songCoverAttr(s, 1600)
         + ' alt="">')
+    + '<div class="np-arch np-chips" aria-hidden="true">'
+    + '<span>' + esc(s.album || 'Single') + '</span><span>'
+    + esc(s.artist) + '</span></div>'
     + '<div id="np-info"><div id="np-title">' + esc(s.title)
     + '</div><div class="np-meta-row"><div id="np-artist">'
     + esc(s.artist)
@@ -16030,8 +16851,8 @@ function drawNowPlaying() {
       ? '<div class="np-remote">' + icon('devices')
         + esc(remoteLabel) + '</div>' : '')
     + '</div>'
-    + (next ? '<div id="np-nextline">A seguir: <b>'
-      + esc(next.title) + '</b> · ' + esc(next.artist) + '</div>' : '')
+    /* Fila nunca embutida no player: so no botao Fila
+       das ferramentas, que abre a gaveta sob demanda. */
     /* Secundarias agrupadas e discretas, todas ligadas
        abaixo (local e seguidor). */
     + '<div id="np-tools">'
@@ -16096,7 +16917,7 @@ function drawNowPlaying() {
   applyCoverAnim();
   const coverP = coverAnimNow(cnEffectivePlaying());
   const newCover = $('#np-cover');
-  if (newCover && !songImage(s, 1200))
+  if (newCover && !songImage(s, 1600))
     newCover.classList.add('cover-fallback');
   if (prevRect && prevSrc && newCover
       && coverP.crossfadeMs > 0
@@ -16923,6 +17744,79 @@ function applySettingsTab(el, tab) {
       sec.dataset.setTab !== tab);
   });
 }
+let pzPreviewMode = PZ.PREVIEW_APP;
+function pzPreviewHtml(mode) {
+  const th = themeNow();
+  const m = PZ.previewMode(mode || pzPreviewMode);
+  const tok = PZ.skinTokens(th.skin, th.kids);
+  const accent = th.kids ? '#ffb020'
+    : ACCENT_COLORS_PC[th.accent] || ACCENT_COLORS_PC[0];
+  const style = '--pz-bg:' + tok[0] + ';--pz-surface:'
+    + tok[1] + ';--pz-card:' + tok[2] + ';--pz-txt:'
+    + tok[3] + ';--pz-mut:' + tok[4]
+    + ';--pz-accent:' + accent;
+  const tabs = '<div class="pz-preview-tabs" role="tablist" '
+    + 'aria-label="Prévia">'
+    + [PZ.PREVIEW_APP, PZ.PREVIEW_PLAYER].map(x =>
+      '<button class="pz-preview-tab'
+      + (x === m ? ' on' : '') + '" role="tab" '
+      + 'aria-selected="' + (x === m)
+      + '" data-pz-preview-mode="' + x + '">'
+      + (x === PZ.PREVIEW_APP ? 'App' : 'Player')
+      + '</button>').join('') + '</div>';
+  if (m === PZ.PREVIEW_APP) {
+    const cards = [['Filme', 'film'], ['Série', 'tv'],
+      ['Música', 'note']].map((c, i) =>
+      '<div class="pz-app-card' + (i === 0 ? ' focus' : '')
+      + '"><div class="pz-app-poster" style="height:'
+      + PZ.previewCardHeight(th.density) + 'px">'
+      + icon(c[1]) + '</div><b>' + c[0] + '</b></div>')
+      .join('');
+    return '<div id="pz-preview" class="pz-preview '
+      + 'pz-mode-app" style="' + style + '">' + tabs
+      + '<div class="pz-app"><div class="pz-app-top">'
+      + '<b>Lil Hub</b><span class="pz-app-chip">Início'
+      + '</span></div><h5>Para você</h5>'
+      + '<div class="pz-app-cards" style="gap:'
+      + PZ.previewCardGap(th.density) + 'px">' + cards
+      + '</div><div class="pz-app-nav">'
+      + ['home', 'film', 'note', 'gear'].map((ic, i) =>
+        '<span class="' + (i === 0 ? 'on' : '') + '">'
+        + icon(ic) + '</span>').join('')
+      + '</div></div></div>';
+  }
+  const song = currentSong();
+  const art = song && PZ.isPublicHttps(songImage(song, 640))
+    ? '<img class="pz-art cover-' + coverStyle()
+      + '" src="' + esc(songImage(song, 640)) + '" alt="">'
+    : '<div class="pz-art cover-fallback">' + icon('note')
+      + '</div>';
+  const dock = playerPreset() === 'classico'
+    ? '<div class="pz-dock">' + PZ.PREVIEW_ICONS.map(
+        (ic, i) => '<span class="pz-ico" title="'
+        + esc(PZ.PREVIEW_ICON_LABELS[i]) + '">'
+        + icon(ic) + '</span>').join('') + '</div>' : '';
+  return '<div id="pz-preview" class="pz-preview '
+    + 'pz-mode-player pz-' + playerPreset()
+    + '" style="' + style + '">' + tabs
+    + '<div class="pz-stage" style="height:'
+    + PZ.previewArtHeight(playerPreset()) + 'px">'
+    + art + '<div class="pz-veil"></div>'
+    + (playerPreset() === 'vinil'
+      ? '<div class="pz-arch pz-grooves"></div>' : '')
+    + '</div><div class="pz-meta"><b>'
+    + esc(song ? song.title : 'Sua música aqui')
+    + '</b><span>' + esc(song ? song.artist : 'Artista')
+    + '</span><div class="pz-bar"><i></i></div>'
+    + '<div class="pz-controls"><span class="pz-ico" '
+    + 'title="Anterior">' + icon('prev') + '</span>'
+    + '<span class="pz-play" title="'
+    + (cnEffectivePlaying() ? 'Pausar' : 'Tocar') + '">'
+    + icon(cnEffectivePlaying() ? 'pause' : 'play')
+    + '</span><span class="pz-ico" title="Próxima">'
+    + icon('next') + '</span></div>' + dock
+    + '</div></div>';
+}
 function renderSettings(el) {
   const activeProf = activeProfileSafe();
   if (activeProf && activeProf.kids && pinRecord(activeProf.id)
@@ -16956,6 +17850,26 @@ function renderSettings(el) {
       + esc(o[0]) + '" aria-pressed="'
       + (String(o[0]) === String(current)) + '">'
       + esc(o[1]) + '</button>').join('') + '</div>';
+  const pzRow = (family, label, value, swatch) =>
+    '<button class="pz-row" data-pz-open="' + family
+    + '" aria-haspopup="dialog">' + (swatch || '')
+    + '<span>' + esc(label)
+    + '</span><b>' + esc(value) + '</b>'
+    + icon('chevronRight') + '</button>';
+  const pzSkinSwatch = () => {
+    const tok = PZ.skinTokens(themePc.skin, themePc.kids);
+    const accent = themePc.kids ? '#ffb020'
+      : ACCENT_COLORS_PC[themePc.accent];
+    return '<i class="pz-row-swatch pz-row-skin" '
+      + 'style="background:linear-gradient(135deg,'
+      + tok[0] + ',' + tok[2] + ')" aria-hidden="true">'
+      + '<em style="background:' + accent + '"></em></i>';
+  };
+  const pzAccentSwatch = () =>
+    '<i class="pz-row-swatch pz-row-accent" '
+    + 'style="background:' + (themePc.kids ? '#ffb020'
+      : ACCENT_COLORS_PC[themePc.accent])
+    + '" aria-hidden="true"></i>';
   const dlSongs = downloadIndex('music').length;
   const dlMovies = downloadIndex('movie').length;
   const setHead = (ic, title, sub) =>
@@ -17085,36 +17999,49 @@ function renderSettings(el) {
     + '<div class="set-line"><div class="grow"><b>Sleep timer</b>'
     + '<p>' + esc(sleepLabel()) + '.</p></div>'
     + '<button class="btn" id="set-sleep">Abrir</button></div></section>'
-    + '<section class="set-row" data-set-tab="neste-pc">'
-    + setHead('sliders', 'Aparência e temas',
-      'Neste perfil, neste PC')
-    + setDetails('<p>Tema, cor, densidade e tamanho do '
-      + 'texto ficam guardados só neste perfil e neste PC. '
-      + 'Outro perfil não muda. '
-      + (themePc.kids
-        ? 'Com o perfil infantil ativo, o tema infantil '
-          + 'manda por cima; a escolha abaixo fica guardada.'
-        : 'No perfil infantil, o tema infantil manda por '
-          + 'cima sem apagar esta escolha.')
-      + '</p>')
-    + '<div class="theme-group"><b>Tema</b>'
-    + themeChoices('skin',
-        SKIN_NAMES_PC.map((n, i) => [i, n]), themePc.skin)
+    + '<section class="set-row set-wide pz-central" '
+    + 'data-set-tab="neste-pc">'
+    + '<div class="pz-head"><h3>Personalização</h3>'
+    + '<div class="pz-scope" role="group" '
+    + 'aria-label="Escopo">'
+    + '<button class="chip theme-choice on" '
+    + 'data-pz-scope="perfil" aria-pressed="true">Perfil '
+    + esc(activeProf ? activeProf.name : 'atual')
+    + '</button><button class="chip theme-choice" '
+    + 'data-pz-scope="conta" aria-pressed="false" '
+    + 'title="Voltar ao tema da conta">Conta</button>'
+    + '</div></div>'
+    + (themePc.kids
+      ? '<p class="pz-kids">Tema infantil em uso</p>' : '')
+    + pzPreviewHtml(pzPreviewMode)
+    + '<div class="pz-block"><h4>'
+    + esc(PZ.EDITORIAL_BLOCKS[0]) + '</h4><p>'
+    + esc(PZ.EDITORIAL_SUPPORT[0]) + '</p>'
+    + pzRow('skin', 'Tema', SKIN_NAMES_PC[themePc.skin],
+        pzSkinSwatch())
+    + pzRow('accent', 'Cor de destaque',
+        ACCENT_NAMES_PC[themePc.accent], pzAccentSwatch())
     + '</div>'
-    + '<div class="theme-group"><b>Cor de destaque</b>'
-    + themeChoices('accent',
-        ACCENT_NAMES_PC.map((n, i) => [i, n]),
-        themePc.accent)
+    + '<div class="pz-block"><h4>'
+    + esc(PZ.EDITORIAL_BLOCKS[1]) + '</h4><p>'
+    + esc(PZ.EDITORIAL_SUPPORT[1]) + '</p>'
+    + pzRow('preset', 'Player',
+        PZ.PRESET_LABELS[playerPreset()])
+    + pzRow('canvas', 'Capa animada',
+        PZ.CANVAS_CHIPS[(PZ.CANVAS_MODES.find(m =>
+          PZ.coverStyleForMode(m, false) === coverStyle())
+        || 'parallax')])
+    + pzRow('intensity', 'Movimento',
+        PZ.intensityLabel(coverIntensity()))
     + '</div>'
-    + '<div class="theme-group"><b>Densidade</b>'
-    + themeChoices('density',
-        [['comfortable', 'Confortável'],
-         ['compact', 'Compacta']], themePc.density)
-    + '</div>'
-    + '<div class="theme-group"><b>Texto</b>'
-    + themeChoices('text',
-        [['normal', 'Normal'], ['large', 'Grande']],
-        themePc.text)
+    + '<div class="pz-block"><h4>'
+    + esc(PZ.EDITORIAL_BLOCKS[2]) + '</h4><p>'
+    + esc(PZ.EDITORIAL_SUPPORT[2]) + '</p>'
+    + pzRow('density', 'Densidade',
+        themePc.density === 'compact' ? 'Compacta'
+          : 'Confortável')
+    + pzRow('text', 'Texto',
+        themePc.text === 'large' ? 'Grande' : 'Normal')
     + '</div></section>'
     + '<section class="set-row" data-set-tab="conta">'
     + setHead('devices', 'Controle pelo celular',
@@ -17407,6 +18334,11 @@ function renderSettings(el) {
       const value = kind === 'skin' || kind === 'accent'
         ? Number(raw) : raw;
       saveThemePc({ [kind]: value });
+      if (b.classList.contains('pz-swatch')) {
+        rerenderPreservingScroll(el,
+          () => renderSettings(el));
+        return;
+      }
       el.querySelectorAll(
         '[data-theme-kind="' + kind + '"]').forEach(x => {
         const on = x === b;
@@ -17437,6 +18369,197 @@ function renderSettings(el) {
         x.classList.toggle('on', on);
         x.setAttribute('aria-pressed', String(on));
       });
+    };
+  });
+  const bindPzPreviewTabs = root => {
+    root.querySelectorAll('[data-pz-preview-mode]')
+      .forEach(b => {
+        b.onclick = () => {
+          pzPreviewMode = PZ.previewMode(
+            b.dataset.pzPreviewMode);
+          const sheet = b.closest('.pz-sheet');
+          if (sheet) {
+            const holder = sheet.querySelector(
+              '.pz-sheet-preview-wrap');
+            if (holder) holder.innerHTML =
+              pzPreviewHtml(pzPreviewMode);
+            bindPzPreviewTabs(sheet);
+            const tab = sheet.querySelector(
+              '[data-pz-preview-mode="'
+              + pzPreviewMode + '"]');
+            if (tab) tab.focus({ preventScroll: true });
+          } else {
+            rerenderPreservingScroll(el,
+              () => renderSettings(el));
+            const tab = el.querySelector(
+              '[data-pz-preview-mode="'
+              + pzPreviewMode + '"]');
+            if (tab) tab.focus({ preventScroll: true });
+          }
+        };
+      });
+  };
+  bindPzPreviewTabs(el);
+  /* Central editorial: tudo muda no lugar, previa
+     acompanha na hora e Ajustes nao redesenha (scroll
+     e foco ficam onde estavam). */
+  const pzSync = () => {
+    const pv = el.querySelector('#pz-preview');
+    if (pv) pv.outerHTML = pzPreviewHtml(pzPreviewMode);
+    bindPzPreviewTabs(el);
+    el.querySelectorAll('[data-player-preset]')
+      .forEach(x => {
+        const on = x.dataset.playerPreset === playerPreset();
+        x.classList.toggle('on', on);
+        x.setAttribute('aria-pressed', String(on));
+      });
+    el.querySelectorAll('[data-pz-canvas]').forEach(x => {
+      const on = PZ.coverStyleForMode(
+        x.dataset.pzCanvas, false) === coverStyle();
+      x.classList.toggle('on', on);
+      x.setAttribute('aria-pressed', String(on));
+    });
+    const art = el.querySelector('.pz-art');
+    if (art) {
+      CA.STYLES.forEach(st => art.classList.toggle(
+        'cover-' + st, st === coverStyle()
+          && st !== 'estatico'));
+    }
+  };
+  /* Seletor sob demanda: sheet com previa, radio/grade/
+     swatches, Voltar reverte e Confirmar aplica. A linha
+     compacta e o unico caminho (sem lista longa). */
+  const pzFamilies = () => {
+    const th = themeNow();
+    const canvasMode = PZ.CANVAS_MODES.find(m =>
+      PZ.coverStyleForMode(m, false) === coverStyle())
+      || 'parallax';
+    return {
+      skin: { label: 'Tema', kind: 'swatch',
+        options: SKIN_NAMES_PC.map((n, i) => ({ v: i,
+          label: n, color: ['#1B1926', '#000', '#1c1e24',
+            '#1c1230'][i] })),
+        get: () => th.skin,
+        set: v => saveThemePc({ skin: Number(v) }) },
+      accent: { label: 'Cor de destaque', kind: 'swatch',
+        options: ACCENT_NAMES_PC.map((n, i) => ({ v: i,
+          label: n, color: ACCENT_COLORS_PC[i] })),
+        get: () => th.accent,
+        set: v => saveThemePc({ accent: Number(v) }) },
+      preset: { label: 'Player', kind: 'grid',
+        options: PZ.PRESETS.map(pr => ({ v: pr,
+          label: PZ.PRESET_LABELS[pr],
+          desc: PZ.PRESET_DESCRIPTIONS[pr] })),
+        get: () => playerPreset(),
+        set: v => setPlayerPreset(v) },
+      canvas: { label: 'Capa animada', kind: 'radio',
+        options: PZ.CANVAS_MODES.map(m => ({ v: m,
+          label: PZ.CANVAS_CHIPS[m],
+          desc: PZ.CANVAS_DESCRIPTIONS[m] })),
+        get: () => canvasMode,
+        set: v => setCoverStyle(
+          PZ.coverStyleForMode(v, false)) },
+      intensity: { label: 'Movimento', kind: 'radio',
+        options: [0, 1, 2].map(v => ({ v,
+          label: PZ.intensityLabel(v) })),
+        get: () => coverIntensity(),
+        set: v => setCoverIntensity(Number(v)) },
+      density: { label: 'Densidade', kind: 'radio',
+        options: [{ v: 'comfortable',
+            label: 'Confortável' },
+          { v: 'compact', label: 'Compacta' }],
+        get: () => th.density,
+        set: v => saveThemePc({ density: v }) },
+      text: { label: 'Texto', kind: 'radio',
+        options: [{ v: 'normal', label: 'Normal' },
+          { v: 'large', label: 'Grande' }],
+        get: () => th.text,
+        set: v => saveThemePc({ text: v }) } };
+  };
+  const openPzSelector = family => {
+    const fam = pzFamilies()[family];
+    if (!fam) return;
+    pzPreviewMode = PZ.previewModeForFamily(family);
+    const original = fam.get();
+    let tentative = original;
+    openModal('<div class="pz-sheet" role="dialog" '
+      + 'aria-label="' + esc(fam.label) + '">'
+      + '<h2>' + esc(fam.label) + '</h2>'
+      + '<div class="pz-sheet-preview-wrap">'
+      + pzPreviewHtml(pzPreviewMode) + '</div>'
+      + '<p class="pz-sheet-value" id="pz-sheet-val"></p>'
+      + '<div class="pz-sheet-options pz-kind-' + fam.kind
+      + '" role="radiogroup" aria-label="'
+      + esc(fam.label) + '">'
+      + fam.options.map(o =>
+          '<button class="pz-option" role="radio" '
+          + 'aria-checked="false" data-pz-value="'
+          + esc(o.v) + '">'
+          + (o.color ? '<i class="pz-swatch-dot" '
+              + 'style="background:' + o.color + '"></i>'
+              : '<i class="pz-radio-dot"></i>')
+          + '<span><b>' + esc(o.label) + '</b>'
+          + (o.desc ? '<small>' + esc(o.desc)
+              + '</small>' : '')
+          + '</span></button>').join('')
+      + '</div><div class="pz-sheet-actions">'
+      + '<button class="btn" id="pz-back">Voltar</button>'
+      + '<button class="btn green" id="pz-confirm">'
+      + 'Confirmar</button></div></div>', true);
+    const syncSheet = () => {
+      document.querySelectorAll('.pz-option')
+        .forEach(x => {
+          const on = String(x.dataset.pzValue)
+            === String(tentative);
+          x.classList.toggle('on', on);
+          x.setAttribute('aria-checked', String(on));
+        });
+      const cur = fam.options.find(o =>
+        String(o.v) === String(tentative));
+      const val = $('#pz-sheet-val');
+      if (val) val.textContent = cur ? cur.label : '';
+      const holder = document.querySelector(
+        '.pz-sheet-preview-wrap');
+      if (holder) holder.innerHTML =
+        pzPreviewHtml(pzPreviewMode);
+      bindPzPreviewTabs(document);
+      pzSync();
+    };
+    document.querySelectorAll('.pz-option').forEach(b => {
+      b.onclick = () => {
+        const opt = fam.options.find(o =>
+          String(o.v) === b.dataset.pzValue);
+        tentative = opt ? opt.v : b.dataset.pzValue;
+        fam.set(tentative);
+        syncSheet();
+      };
+    });
+    const finish = keep => {
+      if (!keep) fam.set(original);
+      closeModal();
+      rerenderPreservingScroll(el,
+        () => renderSettings(el));
+      const row = el.querySelector(
+        '[data-pz-open="' + family + '"]');
+      if (row) row.focus({ preventScroll: true });
+    };
+    $('#pz-back').onclick = () => finish(false);
+    $('#pz-confirm').onclick = () => finish(true);
+    syncSheet();
+    const sel = document.querySelector('.pz-option.on');
+    if (sel) sel.focus({ preventScroll: true });
+  };
+  el.querySelectorAll('[data-pz-open]').forEach(b => {
+    b.onclick = () => openPzSelector(b.dataset.pzOpen);
+  });
+  el.querySelectorAll('[data-pz-scope]').forEach(b => {
+    b.onclick = () => {
+      if (b.dataset.pzScope === 'conta') {
+        saveThemePc({ skin: P.get('set_skin', 0),
+          accent: P.get('set_accent', 0) });
+        rerenderPreservingScroll(el,
+          () => renderSettings(el));
+      }
     };
   });
   const clipQBtn = $('#set-clip-q');
@@ -18072,10 +19195,38 @@ function bindEvents() {
     if (document.fullscreenElement) document.exitFullscreen();
     else if (p.requestFullscreen) p.requestFullscreen();
   };
-  $('#player').onmousemove = pokePlayerUi;
-  v.onplay = () => { drawPlayerControls(); pokePlayerUi(); };
+  $('#player').onmousemove = () => {
+    if (!saverNoteActivity()) pokePlayerUi();
+  };
+  /* Descanso na tela: clique/tecla acordam e morrem aqui,
+     sem pausar/tocar nem fechar o player. */
+  $('#player').addEventListener('click', e => {
+    if (saverShown) {
+      e.preventDefault(); e.stopPropagation();
+      saverNoteActivity();
+    }
+  }, true);
+  document.addEventListener('keydown', e => {
+    if (saverShown) {
+      e.preventDefault(); e.stopPropagation();
+      saverNoteActivity();
+    } else if (!$('#player').classList.contains('hidden')) {
+      saverNoteActivity();
+    }
+  }, true);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) { saverHide(); saverPausedAt = 0; }
+  });
+  v.addEventListener('enterpictureinpicture', () => {
+    saverHide(); saverPausedAt = 0;
+  });
+  v.onplay = () => {
+    saverHide(); saverPausedAt = 0;
+    drawPlayerControls(); pokePlayerUi();
+  };
   v.onpause = () => {
     showBuffering(false);
+    saverPausedAt = Date.now();
     drawPlayerControls(); pokePlayerUi();
   };
   let lastVideoSec = -1;
