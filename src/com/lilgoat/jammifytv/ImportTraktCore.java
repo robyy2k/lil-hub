@@ -309,6 +309,12 @@ final class ImportTraktCore {
     static String traktTokenKey(String profileId) {
         return "trakt_token_" + safeProfile(profileId);
     }
+    static String traktRefreshKey(String profileId) {
+        return "trakt_refresh_" + safeProfile(profileId);
+    }
+    static String traktExpiresKey(String profileId) {
+        return "trakt_expires_" + safeProfile(profileId);
+    }
     static String traktUseKey(String profileId) {
         return "trakt_use_" + safeProfile(profileId);
     }
@@ -328,7 +334,8 @@ final class ImportTraktCore {
     static boolean isTraktSecretKey(String key) {
         return key != null
             && (key.startsWith("trakt_client_id_")
-                || key.startsWith("trakt_token_"))
+                || key.startsWith("trakt_token_")
+                || key.startsWith("trakt_refresh_"))
             && key.length() <= 90;
     }
     static boolean isTraktCacheKey(String key) {
@@ -378,14 +385,15 @@ final class ImportTraktCore {
                 + "local continua como sempre.";
         if (TRAKT_DISCONNECTED.equals(state))
             return "Trakt ligado, mas sem conexão neste "
-                + "perfil. Cole seu client ID e seu token em "
-                + "Ajustes > Contas e fontes. Enquanto isso, "
-                + "vale a biblioteca local.";
+                + "perfil. Toque em Entrar com Trakt em "
+                + "Ajustes e digite o código (ou escaneie o "
+                + "QR). Enquanto isso, vale a biblioteca "
+                + "local.";
         if (TRAKT_EXPIRED.equals(state))
-            return "O token do Trakt expirou ou foi recusado. "
-                + "Gere um token novo e cole em Ajustes > "
-                + "Contas e fontes. A biblioteca local segue "
-                + "disponível.";
+            return "A conexão com o Trakt expirou ou foi "
+                + "recusada. Toque em Entrar com Trakt em "
+                + "Ajustes pra conectar de novo. A biblioteca "
+                + "local segue disponível.";
         if (TRAKT_OFFLINE.equals(state))
             return "Sem conexão com o Trakt agora. Mostrando "
                 + "o que já estava guardado neste aparelho e "

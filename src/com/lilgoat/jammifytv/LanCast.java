@@ -584,8 +584,14 @@ final class LanCast {
     static final class Proxy {
         private ServerSocket server;
         private Thread thread;
-        private final ExecutorService pool =
-            Executors.newCachedThreadPool();
+        // Pool por sessao: stop() encerra de verdade
+        // (shutdownNow + fecha sockets em voo); start()
+        // recria. Pool final nunca desligado vazava thread
+        // e continuava servindo apos troca de conta/perfil.
+        private ExecutorService pool;
+        private final java.util.Set<Socket> clients =
+            Collections.synchronizedSet(
+                new java.util.HashSet<Socket>());
         private final SecureRandom random = new SecureRandom();
         private final byte[] key = new byte[32];
         private String token = "";
@@ -593,6 +599,7 @@ final class LanCast {
         private String allowedIp = "";
         private volatile long expiresAt = 0;
         private volatile boolean on = false;
+        private volatile int generation = 0;
 
         synchronized String start(Media m, String rendererHost)
                 throws Exception {
@@ -607,17 +614,38 @@ final class LanCast {
                 + 6L * 60 * 60 * 1000;
             server = new ServerSocket(0);
             on = true;
+            generation++;
+            final int gen = generation;
+            pool = Executors.newCachedThreadPool(
+                new java.util.concurrent.ThreadFactory() {
+                    public Thread newThread(Runnable r) {
+                        Thread t = new Thread(r,
+                            "lilhub-lancast-client");
+                        t.setDaemon(true);
+                        return t;
+                    }
+                });
+            final ExecutorService sessionPool = pool;
             final ServerSocket srv = server;
             thread = new Thread(new Runnable() {
                 public void run() {
-                    while (on && !srv.isClosed()) {
+                    while (on && gen == generation
+                            && !srv.isClosed()) {
                         try {
                             final Socket s = srv.accept();
-                            pool.execute(new Runnable() {
-                                public void run() { handle(s); }
+                            clients.add(s);
+                            sessionPool.execute(new Runnable() {
+                                public void run() {
+                                    try { handle(s, gen); }
+                                    finally {
+                                        clients.remove(s);
+                                        try { s.close(); }
+                                        catch (Exception ignored) {}
+                                    }
+                                }
                             });
                         } catch (Exception e) {
-                            if (!on) break;
+                            if (!on || gen != generation) break;
                         }
                     }
                 }
@@ -638,13 +666,36 @@ final class LanCast {
 
         private void stopLocked() {
             on = false;
+            generation++;
             expiresAt = 0;
             token = "";
             media = null;
+            allowedIp = "";
+            java.util.Arrays.fill(key, (byte) 0);
             if (server != null) {
                 try { server.close(); } catch (Exception ignored) {}
                 server = null;
             }
+            // Corta quem ja esta servindo: socket fechado
+            // derruba a copia em voo na hora.
+            synchronized (clients) {
+                for (Socket s : new ArrayList<>(clients)) {
+                    try { s.close(); } catch (Exception ignored) {}
+                }
+                clients.clear();
+            }
+            if (pool != null) {
+                pool.shutdownNow();
+                pool = null;
+            }
+            if (thread != null) {
+                thread.interrupt();
+                thread = null;
+            }
+        }
+
+        private boolean live(int gen) {
+            return on && gen == generation && active();
         }
 
         boolean active() {
@@ -687,7 +738,7 @@ final class LanCast {
             } catch (Exception e) { return ""; }
         }
 
-        private void handle(Socket s) {
+        private void handle(Socket s, int gen) {
             try {
                 s.setSoTimeout(30000);
                 String remote = s.getInetAddress() == null ? ""
@@ -710,7 +761,7 @@ final class LanCast {
                 }
                 OutputStream out =
                     new BufferedOutputStream(s.getOutputStream());
-                if (!active() || media == null
+                if (!live(gen) || media == null
                         || (!allowedIp.isEmpty()
                             && !allowedIp.equals(remote))) {
                     reply(out, 403, "text/plain", null, method);
@@ -734,12 +785,16 @@ final class LanCast {
                     reply(out, 404, "text/plain", null, method);
                     s.close(); return;
                 }
+                if (!live(gen)) {
+                    reply(out, 403, "text/plain", null, method);
+                    s.close(); return;
+                }
                 if (upstream.startsWith("file:"))
-                    serveFile(out, upstream, req, method);
+                    serveFile(out, upstream, req, method, gen);
                 else
                     serveHttp(out, upstream, req, method,
                         s.getLocalAddress().getHostAddress(),
-                        s.getLocalPort());
+                        s.getLocalPort(), gen);
                 out.flush();
                 s.close();
             } catch (Exception ignored) {
@@ -747,8 +802,27 @@ final class LanCast {
             }
         }
 
+        // Copia que para na troca de conta/perfil/destroy:
+        // geracao mudou ou proxy desligou, corta no meio.
+        private void copy(InputStream in, OutputStream out,
+                long limit, int gen) throws Exception {
+            byte[] buf = new byte[65536];
+            long left = limit;
+            int n;
+            while (live(gen) && (n = in.read(buf, 0,
+                    left < 0 ? buf.length
+                        : (int) Math.min(buf.length, left))) > 0) {
+                out.write(buf, 0, n);
+                if (left > 0) {
+                    left -= n;
+                    if (left <= 0) break;
+                }
+            }
+            out.flush();
+        }
+
         private void serveFile(OutputStream out, String url,
-                Map<String, String> req, String method)
+                Map<String, String> req, String method, int gen)
                 throws Exception {
             File f = new File(new URL(url).getPath());
             if (!f.isFile()) {
@@ -757,25 +831,41 @@ final class LanCast {
             }
             long len = f.length();
             long[] range = parseRange(req.get("range"), len);
+            if (range[2] == 2) { // insatisfazivel
+                Map<String, String> h = new LinkedHashMap<>();
+                h.put("Content-Range", "bytes */" + len);
+                h.put("Content-Length", "0");
+                writeHead(out, 416, "text/plain", h);
+                return;
+            }
             long start = range[0], end = range[1];
+            long count = len == 0 ? 0 : end - start + 1;
             Map<String, String> h = new LinkedHashMap<>();
             h.put("Accept-Ranges", "bytes");
-            h.put("Content-Length",
-                String.valueOf(end - start + 1));
+            h.put("Content-Length", String.valueOf(count));
             if (range[2] == 1) h.put("Content-Range",
                 "bytes " + start + "-" + end + "/" + len);
             writeHead(out, range[2] == 1 ? 206 : 200,
                 mimeOf(url, media.kind), h);
-            if ("HEAD".equals(method)) return;
+            if ("HEAD".equals(method) || count == 0) return;
             FileInputStream fis = new FileInputStream(f);
-            fis.skip(start);
-            copy(fis, out, end - start + 1);
+            long skipped = 0;
+            while (skipped < start) {
+                long n = fis.skip(start - skipped);
+                if (n <= 0) {
+                    if (fis.read() < 0) break;
+                    n = 1;
+                }
+                skipped += n;
+            }
+            copy(fis, out, count, gen);
             fis.close();
         }
 
         private void serveHttp(OutputStream out, String upstream,
                 Map<String, String> req, String method,
-                String localIp, int localPort) throws Exception {
+                String localIp, int localPort, int gen)
+                throws Exception {
             HttpURLConnection c = (HttpURLConnection)
                 new URL(upstream).openConnection();
             c.setConnectTimeout(8000);
@@ -803,22 +893,52 @@ final class LanCast {
                     catch (Exception ignored) {}
                 }
             String range = req.get("range");
-            boolean hls = mimeOf(upstream, media.kind)
+            // HLS sem extensao (proxy /play/<id>): so o
+            // content-type/corpo dizem. Range nao vai pra
+            // upstream sem extensao progressiva conhecida,
+            // senao a playlist volta parcial (206) e a
+            // reescrita quebra; progressivo conhecido mantem
+            // Range (inclusive suffix, que o upstream entende).
+            boolean hlsByUrl = mimeOf(upstream, media.kind)
                 .contains("mpegurl");
-            if (range != null && !hls)
+            if (range != null && knownProgressive(upstream))
                 c.setRequestProperty("Range", range);
             int code = c.getResponseCode();
             String type = c.getContentType();
             if (type == null || type.isEmpty())
                 type = mimeOf(upstream, media.kind);
+            boolean hls = hlsByUrl || isHlsContentType(type);
             InputStream in = code >= 400 ? c.getErrorStream()
                 : c.getInputStream();
             if (in == null) {
                 reply(out, 502, "text/plain", null, method);
                 return;
             }
+            if (!live(gen)) {
+                in.close();
+                reply(out, 403, "text/plain", null, method);
+                return;
+            }
+            // Sniff do corpo: playlist com content-type
+            // generico (octet-stream/text/plain) tambem
+            // reescreve, senao a TV recebe segmento relativo
+            // apontando pra fonte assinada.
+            java.io.PushbackInputStream pin =
+                new java.io.PushbackInputStream(in, 8192);
+            if (!hls && code < 400
+                    && !"HEAD".equals(method)
+                    && !knownProgressive(upstream)) {
+                byte[] head = new byte[8192];
+                int got = pin.read(head);
+                if (got > 0) {
+                    pin.unread(head, 0, got);
+                    String first = new String(head, 0,
+                        Math.min(got, 64), UTF8).trim();
+                    if (first.startsWith("#EXTM3U")) hls = true;
+                }
+            }
             if (hls && code < 400 && !"HEAD".equals(method)) {
-                String playlist = readAll(in);
+                String playlist = readAll(pin);
                 String base = c.getURL().toExternalForm();
                 String rewritten = rewriteHls(playlist, base,
                     "http://" + localIp + ":" + localPort,
@@ -838,15 +958,45 @@ final class LanCast {
                 return;
             }
             Map<String, String> h = new LinkedHashMap<>();
-            copyHeader(c, h, "Content-Length");
+            // HEAD de HLS: tipo normalizado, sem prometer o
+            // Content-Length da playlist nao reescrita.
+            if (!(hls && "HEAD".equals(method)))
+                copyHeader(c, h, "Content-Length");
             copyHeader(c, h, "Content-Range");
             copyHeader(c, h, "Accept-Ranges");
             if (!h.containsKey("Accept-Ranges"))
                 h.put("Accept-Ranges", "bytes");
-            writeHead(out, code, type, h);
-            if (!"HEAD".equals(method)) copy(in, out, -1);
-            in.close();
+            writeHead(out, code,
+                hls ? "application/vnd.apple.mpegurl" : type, h);
+            if (!"HEAD".equals(method)) copy(pin, out, -1, gen);
+            pin.close();
         }
+    }
+
+    /** Content-Type de playlist HLS (sem extensao na URL). */
+    static boolean isHlsContentType(String type) {
+        if (type == null) return false;
+        String t = type.toLowerCase(Locale.ROOT);
+        return t.contains("mpegurl")
+            || t.contains("application/x-mpegurl")
+            || t.contains("audio/x-mpegurl");
+    }
+
+    /** Extensao progressiva conhecida: Range pode ir direto. */
+    static boolean knownProgressive(String url) {
+        String p = url == null ? ""
+            : url.toLowerCase(Locale.ROOT);
+        int q = p.indexOf('?');
+        if (q >= 0) p = p.substring(0, q);
+        int f = p.indexOf('#');
+        if (f >= 0) p = p.substring(0, f);
+        for (String ext : new String[]{".mp4", ".m4v", ".mkv",
+                ".webm", ".mov", ".avi", ".ts", ".m2ts",
+                ".mp3", ".m4a", ".aac", ".ogg", ".opus",
+                ".flac", ".wav", ".jpg", ".jpeg", ".png",
+                ".webp"})
+            if (p.endsWith(ext)) return true;
+        return false;
     }
 
     interface ChildMapper { String map(String absoluteUrl); }
@@ -859,12 +1009,15 @@ final class LanCast {
             String t = line.trim();
             if (t.isEmpty()) { out.append(line).append("\n"); continue; }
             if (t.startsWith("#")) {
-                Matcher m = Pattern.compile("URI=\"([^\"]+)\"")
+                Matcher m = Pattern.compile(
+                    "URI=(?:\"([^\"]+)\"|'([^']+)')")
                     .matcher(line);
                 StringBuffer sb = new StringBuffer();
                 while (m.find()) {
-                    String abs = resolveUrl(baseUrl, m.group(1));
-                    String rep = abs.isEmpty() ? m.group(1)
+                    String uri = m.group(1) != null
+                        ? m.group(1) : m.group(2);
+                    String abs = resolveUrl(baseUrl, uri);
+                    String rep = abs.isEmpty() ? uri
                         : proxyBase + mapper.map(abs);
                     m.appendReplacement(sb, Matcher.quoteReplacement(
                         "URI=\"" + rep + "\""));
@@ -898,21 +1051,44 @@ final class LanCast {
         if (v != null && !v.isEmpty()) h.put(name, v);
     }
 
-    private static long[] parseRange(String range, long len) {
-        long start = 0, end = Math.max(0, len - 1), partial = 0;
-        if (range != null && range.startsWith("bytes=")) {
-            try {
-                String[] p = range.substring(6).split("-", 2);
-                if (!p[0].trim().isEmpty())
-                    start = Long.parseLong(p[0].trim());
-                if (p.length > 1 && !p[1].trim().isEmpty())
-                    end = Long.parseLong(p[1].trim());
-                partial = 1;
-            } catch (Exception ignored) {}
+    /**
+     * Range de arquivo local -> {start, end, estado}:
+     * estado 0 = inteiro, 1 = parcial (206), 2 =
+     * insatisfazivel (416). Suffix "bytes=-N" e os ULTIMOS
+     * N bytes (antes servia os primeiros). Multi-range e
+     * formato invalido sao ignorados (200 inteiro, como
+     * manda o HTTP); inicio alem do fim e 416.
+     */
+    static long[] parseRange(String range, long len) {
+        long last = Math.max(0, len - 1);
+        if (range == null || len <= 0
+                || !range.trim().toLowerCase(Locale.ROOT)
+                    .startsWith("bytes="))
+            return new long[]{0, last, 0};
+        String spec = range.trim().substring(6).trim();
+        if (spec.contains(",")) // multi-range: ignora
+            return new long[]{0, last, 0};
+        int dash = spec.indexOf('-');
+        if (dash < 0) return new long[]{0, last, 0};
+        String a = spec.substring(0, dash).trim();
+        String b = spec.substring(dash + 1).trim();
+        try {
+            if (a.isEmpty()) { // suffix
+                if (b.isEmpty()) return new long[]{0, last, 0};
+                long n = Long.parseLong(b);
+                if (n <= 0) return new long[]{0, last, 2};
+                return new long[]{Math.max(0, len - n), last, 1};
+            }
+            long start = Long.parseLong(a);
+            if (start < 0) return new long[]{0, last, 0};
+            if (start >= len) return new long[]{0, last, 2};
+            long end = b.isEmpty() ? last
+                : Math.min(Long.parseLong(b), last);
+            if (end < start) return new long[]{0, last, 2};
+            return new long[]{start, end, 1};
+        } catch (Exception e) {
+            return new long[]{0, last, 0};
         }
-        start = Math.max(0, Math.min(start, Math.max(0, len - 1)));
-        end = Math.max(start, Math.min(end, Math.max(0, len - 1)));
-        return new long[]{start, end, partial};
     }
 
     private static String readHead(InputStream in)

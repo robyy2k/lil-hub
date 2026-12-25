@@ -180,6 +180,7 @@ class HubFeatures {
     }
     void destroy() {
         accountGeneration++;
+        stopCastState();
         e2e.cancelApproval(false);
         serverOn = false;
         try { if (server != null) server.close(); } catch (Exception ignored) {}
@@ -212,6 +213,89 @@ class HubFeatures {
         return AccountScope.stillCurrent(gen, accountGeneration,
             uid, currentUid());
     }
+    // ---------- guard infantil de acoes sensiveis ----------
+    // Backup (exportar/importar), conta (entrar/trocar/sair/
+    // convidado) e fontes sensiveis nao sao acao de crianca:
+    // no perfil infantil passam pelo PIN (kidsExitGuard) na
+    // ENTRADA da funcao, valha o chamador que for (Ajustes,
+    // banner, UpdateChecker, intent). PIN certo abre janela
+    // curta pra fluxo nao pedir de novo a cada tela (login
+    // que erra a senha, importar depois do seletor).
+    volatile long kidsSensitiveUntil = 0;
+    void guardSensitive(final Runnable action) {
+        if (!a.kidsActive()
+                || System.currentTimeMillis()
+                    < kidsSensitiveUntil) {
+            action.run();
+            return;
+        }
+        a.kidsExitGuard(new Runnable() { public void run() {
+            kidsSensitiveUntil =
+                System.currentTimeMillis() + 2 * 60 * 1000L;
+            action.run();
+        }});
+    }
+    // Cast pendente/DLNA nao atravessa troca de conta,
+    // perfil ou destroy: comando Connect aguardando ack,
+    // item pendente, proxy local e a TV externa param.
+    // O Stop na TV e melhor-esforco em thread propria
+    // (destroy nao espera rede).
+    void stopCastState() {
+        castCommandId = ""; castTargetName = "";
+        castProfile = ""; castSentAt = 0;
+        castPendingItem = null;
+        castPendingSeason = 1; castPendingEpisode = 1;
+        castPendingPos = 0; castPendingPlaying = true;
+        final LanCast.Device dev = lanDevice;
+        lanDevice = null; lanMedia = null;
+        lanPlaying = false;
+        try { lanProxy.stop(); } catch (Exception ignored) {}
+        if (dev != null) {
+            Thread t = new Thread(new Runnable() {
+                public void run() {
+                    try { LanCast.stop(dev); }
+                    catch (Exception ignored) {}
+                }
+            }, "lilhub-lancast-stop");
+            t.setDaemon(true);
+            t.start();
+        }
+    }
+    // Cache de canais de TV em disco (cacheDir/tvchannels)
+    // carrega URL/headers de addon da identidade: limpa na
+    // troca de conta/perfil, nao so o cache em memoria.
+    void clearTvDiskCache() {
+        try {
+            File dir = new File(a.getCacheDir(), "tvchannels");
+            File[] fs = dir.listFiles();
+            if (fs != null) for (File f : fs) f.delete();
+        } catch (Exception ignored) {}
+    }
+    // Headers que podem ir pro cache de TV em disco: so os
+    // nao sensiveis (Referer/Origin/UA/Accept). Cookie,
+    // Authorization e X-* de sessao ficam so em memoria --
+    // quem grava o cache (tvCacheSave) filtra por aqui e
+    // quem le descarta sensivel de cache antigo.
+    static Map<String, String> tvCacheHeaders(
+            Map<String, String> headers) {
+        if (headers == null || headers.isEmpty()) return null;
+        Map<String, String> out = null;
+        for (Map.Entry<String, String> e : headers.entrySet()) {
+            if (e.getKey() == null || e.getValue() == null)
+                continue;
+            String k = e.getKey().trim()
+                .toLowerCase(Locale.ROOT);
+            if (!k.equals("referer") && !k.equals("referrer")
+                    && !k.equals("origin")
+                    && !k.equals("user-agent")
+                    && !k.equals("accept")
+                    && !k.equals("accept-language"))
+                continue;
+            if (out == null) out = new HashMap<>();
+            out.put(e.getKey(), e.getValue());
+        }
+        return out;
+    }
     // Contrato com a frente da interface: chamar quando a
     // troca de conta foi confirmada. Para listeners/timers/
     // polls/heartbeat da identidade anterior, pausa o audio
@@ -227,6 +311,9 @@ class HubFeatures {
         cancelQrLogin();
         // Aprovacao de chave da conta anterior nao atravessa.
         e2e.cancelApproval(true);
+        kidsSensitiveUntil = 0;
+        stopCastState();
+        clearTvDiskCache();
         stopConnectState();
         lastKnownLists.clear();
         epgProgrammes = null; epgChannelNames = null; epgIndex = null;
@@ -284,9 +371,12 @@ class HubFeatures {
         msVolume.reset(); msVolumeTargetDevice = "";
         msVolumeSendScheduled = false;
     }
-    void vaultSave(String owner) {
+    // Fail-closed: devolve false se nao gravou de verdade
+    // (excecao ou commit recusado). Sem clear() antes: se a
+    // gravacao falhar, o cofre anterior continua inteiro.
+    boolean vaultSave(String owner) {
         String name = AccountScope.vaultName(owner);
-        if (name.isEmpty()) return;
+        if (name.isEmpty()) return false;
         try {
             JSONObject data = new JSONObject();
             for (Map.Entry<String, ?> e
@@ -318,12 +408,20 @@ class HubFeatures {
                 } else continue;
                 data.put(k, item);
             }
-            a.getSharedPreferences(name, Context.MODE_PRIVATE)
-                .edit().clear()
-                .putString("data", data.toString())
+            String raw = data.toString();
+            SharedPreferences vault =
+                a.getSharedPreferences(name, Context.MODE_PRIVATE);
+            boolean ok = vault.edit()
+                .putString("data", raw)
                 .putLong("saved_at", System.currentTimeMillis())
                 .commit();
-        } catch (Exception ignored) {}
+            // Confere a leitura: commit "ok" sem o dado no
+            // arquivo nao conta como guardado.
+            return ok && raw.equals(
+                vault.getString("data", ""));
+        } catch (Exception e) {
+            return false;
+        }
     }
     void vaultClear(String owner) {
         String name = AccountScope.vaultName(owner);
@@ -336,58 +434,108 @@ class HubFeatures {
     // Esvazia as preferencias ativas (fica so o que e do
     // aparelho, Tempo A inclusive) e restaura o cofre do novo
     // dono, se houver. Sem cofre = identidade zerada.
-    void applyVault(String owner) {
+    // Fail-closed sem vazar identidade: o cofre e lido e
+    // validado ANTES de tocar nas prefs; cofre ilegivel ou
+    // commit recusado NAO mantem o dado anterior ativo sob
+    // a nova identidade (sync subiria dado alheio na conta
+    // nova) -- limpa a identidade e devolve false.
+    boolean applyVault(String owner) {
+        // 1) Parse/valida o cofre sem tocar em nada.
+        JSONObject data = null;
+        String name = AccountScope.vaultName(owner);
+        if (!name.isEmpty()) {
+            try {
+                String raw = a.getSharedPreferences(name,
+                    Context.MODE_PRIVATE).getString("data", "");
+                if (!raw.isEmpty()) {
+                    if (raw.length() > 16 * 1024 * 1024)
+                        throw new Exception("cofre grande demais");
+                    data = new JSONObject(raw);
+                }
+            } catch (Exception e) {
+                data = null; // ilegivel: entra zerado, nao vaza
+            }
+        }
         applyingRemote = true;
         try {
             SharedPreferences.Editor ed = a.prefs.edit();
             for (String k
                     : new ArrayList<>(a.prefs.getAll().keySet()))
                 if (!AccountScope.isDeviceKeepKey(k)) ed.remove(k);
-            String name = AccountScope.vaultName(owner);
-            if (!name.isEmpty()) {
-                String raw = a.getSharedPreferences(name,
-                    Context.MODE_PRIVATE).getString("data", "");
-                if (!raw.isEmpty()) {
-                    JSONObject data = new JSONObject(raw);
-                    Iterator<String> keys = data.keys();
-                    while (keys.hasNext()) {
-                        String k = keys.next();
-                        if (!AccountScope.isIdentityKey(k))
-                            continue;
-                        JSONObject item = data.optJSONObject(k);
-                        if (item == null) continue;
-                        String t = item.optString("t");
-                        if ("s".equals(t))
-                            ed.putString(k, item.optString("v"));
-                        else if ("b".equals(t))
-                            ed.putBoolean(k, item.optBoolean("v"));
-                        else if ("i".equals(t))
-                            ed.putInt(k, item.optInt("v"));
-                        else if ("l".equals(t))
-                            ed.putLong(k, item.optLong("v"));
-                        else if ("f".equals(t))
-                            ed.putFloat(k,
-                                (float) item.optDouble("v"));
-                        else if ("set".equals(t)) {
-                            JSONArray arr = item.optJSONArray("v");
-                            Set<String> set = new HashSet<>();
-                            if (arr != null)
-                                for (int i = 0; i < arr.length(); i++)
-                                    set.add(arr.optString(i));
-                            ed.putStringSet(k, set);
+            if (data != null) {
+                Iterator<String> keys = data.keys();
+                while (keys.hasNext()) {
+                    String k = keys.next();
+                    if (!AccountScope.isIdentityKey(k))
+                        continue;
+                    JSONObject item = data.optJSONObject(k);
+                    if (item == null) continue;
+                    String t = item.optString("t");
+                    Object v = item.opt("v");
+                    // Tipo confere com o declarado: cofre
+                    // adulterado nao injeta tipo errado.
+                    if ("s".equals(t) && v instanceof String)
+                        ed.putString(k, (String) v);
+                    else if ("b".equals(t)
+                            && v instanceof Boolean)
+                        ed.putBoolean(k,
+                            ((Boolean) v).booleanValue());
+                    else if ("i".equals(t)
+                            && v instanceof Number)
+                        ed.putInt(k, ((Number) v).intValue());
+                    else if ("l".equals(t)
+                            && v instanceof Number)
+                        ed.putLong(k, ((Number) v).longValue());
+                    else if ("f".equals(t)
+                            && v instanceof Number)
+                        ed.putFloat(k,
+                            ((Number) v).floatValue());
+                    else if ("set".equals(t)
+                            && v instanceof JSONArray) {
+                        JSONArray arr = (JSONArray) v;
+                        Set<String> set = new HashSet<>();
+                        for (int i = 0; i < arr.length(); i++) {
+                            Object x = arr.opt(i);
+                            if (x instanceof String)
+                                set.add((String) x);
                         }
+                        ed.putStringSet(k, set);
                     }
                 }
             }
             ed.putString("acct_owner", owner);
             ed.putBoolean("guest_active",
                 AccountScope.isGuestOwner(owner));
-            ed.commit();
+            boolean ok = ed.commit();
+            if (!ok) {
+                // Commit recusado: segunda tentativa so de
+                // limpeza, pra identidade anterior nao ficar
+                // ativa sob o novo dono de jeito nenhum.
+                SharedPreferences.Editor wipe = a.prefs.edit();
+                for (String k : new ArrayList<>(
+                        a.prefs.getAll().keySet()))
+                    if (!AccountScope.isDeviceKeepKey(k))
+                        wipe.remove(k);
+                wipe.putString("acct_owner", owner);
+                wipe.putBoolean("guest_active",
+                    AccountScope.isGuestOwner(owner));
+                ok = wipe.commit();
+                if (!ok) return false;
+                // Limpou mas nao restaurou: falso honesto.
+                keyAtCache = null;
+                a.taste = new Taste(a.prefs);
+                return false;
+            }
             keyAtCache = null;
             a.taste = new Taste(a.prefs);
-        } catch (Exception ignored) {
-        } finally { applyingRemote = false; }
-        snapshotLists();
+            return owner.equals(
+                a.prefs.getString("acct_owner", ""));
+        } catch (Exception e) {
+            return false;
+        } finally {
+            applyingRemote = false;
+            snapshotLists();
+        }
     }
     boolean hasIdentityData() {
         for (String k : a.prefs.getAll().keySet())
@@ -396,13 +544,16 @@ class HubFeatures {
     }
     // Troca o dono dos dados ativos. mergeGuestData so vale
     // convidado -> conta (primeiro login leva os dados dele).
-    void transitionToOwner(String newOwner,
+    // Fail-closed: se guardar o cofre antigo falhar, a troca
+    // continua e limpa a tela ativa mesmo assim (dado da
+    // identidade anterior nunca fica ativo/sincronizavel sob
+    // a nova); o retorno false avisa quem chamou.
+    boolean transitionToOwner(String newOwner,
             boolean mergeGuestData) {
         String old = currentOwner();
         if (old.equals(newOwner)) {
-            a.prefs.edit().putString("acct_owner", newOwner)
-                .apply();
-            return;
+            return a.prefs.edit()
+                .putString("acct_owner", newOwner).commit();
         }
         boolean guestMerge = mergeGuestData
             && AccountScope.isGuestOwner(old)
@@ -411,22 +562,25 @@ class HubFeatures {
             // Dados e audio continuam; so o Connect/sync da
             // identidade anterior param (convidado nem tinha).
             accountGeneration++;
+            stopCastState();
             stopConnectState();
             syncPendingAt = 0; syncDeferredBg = false;
             synchronized (this) { fbSyncPending = null; }
             vaultClear(old);
-            a.prefs.edit().putString("acct_owner", newOwner)
-                .putBoolean("guest_active", false).apply();
-            return;
+            return a.prefs.edit()
+                .putString("acct_owner", newOwner)
+                .putBoolean("guest_active", false).commit();
         }
         onAccountSwitching();
-        if (!old.isEmpty()) vaultSave(old);
+        boolean saved = true;
+        if (!old.isEmpty()) saved = vaultSave(old);
         else if (hasIdentityData())
             // Dono desconhecido com dado local (sessao apagada
             // por versao antiga): quarentena, nao entrega pra
             // proxima identidade nem apaga.
-            vaultSave("orphan:local");
-        applyVault(newOwner);
+            saved = vaultSave("orphan:local");
+        boolean applied = applyVault(newOwner);
+        return saved && applied;
     }
     // Abertura: dono registrado x sessao atual precisam bater.
     // Divergencia e resto de versao sem isolamento: guarda o
@@ -1431,6 +1585,9 @@ class HubFeatures {
         if (release != null) connectPush(release, null, false);
     }
     void resetConnectForProfile() {
+        stopCastState();
+        clearTvDiskCache();
+        kidsSensitiveUntil = 0;
         msPolledOnce = false;
         msLeader = ""; msMyCommandId = "";
         msMySessionUpdatedAt = 0; msFollowerLabel = "";
@@ -2097,7 +2254,7 @@ class HubFeatures {
                 : "");
         m.artUrl = AndroidBlocksCore.signedUrlLike(
             nz(a.cineItem.image)) ? "" : nz(a.cineItem.image);
-        m.posMs = Math.max(0, a.cineEffectivePos());
+        m.posMs = Math.max(0, a.cineSavePos());
         m.durationMs = a.player != null
             && a.player.getDuration() > 0
             ? a.player.getDuration() : src.durMs;
@@ -2265,18 +2422,37 @@ class HubFeatures {
 
     void lanCastSend(final LanCast.Device device,
             final LanCast.Media media) {
+        final long gen = accountGeneration;
+        final String profile = connectProfileId();
+        if (media == null || !media.kidsOk) return;
         a.toast("Enviando para " + device.label() + "...");
         a.net.execute(new Runnable() { public void run() {
             try {
+                // Trocaram conta/perfil com o envio pendente:
+                // nao comeca a transmitir o do anterior.
+                if (gen != accountGeneration
+                        || !profile.equals(connectProfileId()))
+                    return;
                 String proxyUrl = lanProxy.start(media,
                     device.host);
                 LanCast.play(device, media, proxyUrl);
+                if (gen != accountGeneration
+                        || !profile.equals(connectProfileId())) {
+                    // Trocou no meio: para proxy e TV, nao
+                    // adota a transmissao na identidade nova.
+                    lanProxy.stop();
+                    try { LanCast.stop(device); }
+                    catch (Exception ignored) {}
+                    return;
+                }
                 lanDevice = device;
                 lanMedia = media;
                 lanPlaying = media.playing;
                 int v = LanCast.getVolume(device);
                 if (v >= 0) lanVolume = v;
                 a.ui.post(new Runnable() { public void run() {
+                    if (gen != accountGeneration
+                            || lanDevice != device) return;
                     try {
                         if (a.player != null) a.player.pause();
                     } catch (Exception ignored) {}
@@ -2285,8 +2461,12 @@ class HubFeatures {
                     lanCastControls();
                 }});
             } catch (final Exception e) {
-                lanProxy.stop();
+                if (gen == accountGeneration
+                        && (lanDevice == null
+                            || lanDevice == device))
+                    lanProxy.stop();
                 a.ui.post(new Runnable() { public void run() {
+                    if (gen != accountGeneration) return;
                     a.toast("A TV não aceitou agora. Se ela "
                         + "perguntou, aceite a conexão e tente "
                         + "de novo. Formato ou rede também "
@@ -2335,7 +2515,10 @@ class HubFeatures {
     void lanCastCommand(final String cmd) {
         final LanCast.Device d = lanDevice;
         if (d == null) return;
+        final long gen = accountGeneration;
         a.net.execute(new Runnable() { public void run() {
+            if (gen != accountGeneration || lanDevice != d)
+                return;
             try {
                 if ("pause".equals(cmd)) {
                     LanCast.pause(d); lanPlaying = false;
@@ -2351,11 +2534,16 @@ class HubFeatures {
                     lanPlaying = false;
                 }
                 a.ui.post(new Runnable() { public void run() {
-                    if (!"stop".equals(cmd)) lanCastControls();
-                    else a.toast("Transmissão encerrada.");
+                    if (gen != accountGeneration) return;
+                    if (!"stop".equals(cmd)
+                            && lanDevice == d) lanCastControls();
+                    else if ("stop".equals(cmd))
+                        a.toast("Transmissão encerrada.");
                 }});
             } catch (Exception e) {
                 a.ui.post(new Runnable() { public void run() {
+                    if (gen != accountGeneration
+                            || lanDevice != d) return;
                     a.toast("A TV não respondeu ao comando.");
                 }});
             }
@@ -2365,15 +2553,24 @@ class HubFeatures {
     void lanCastSeekBy(final long deltaMs) {
         final LanCast.Device d = lanDevice;
         if (d == null) return;
+        final long gen = accountGeneration;
         a.net.execute(new Runnable() { public void run() {
+            if (gen != accountGeneration || lanDevice != d)
+                return;
             try {
                 long pos = LanCast.positionMs(d);
+                if (gen != accountGeneration
+                        || lanDevice != d) return;
                 LanCast.seek(d, Math.max(0, pos + deltaMs));
                 a.ui.post(new Runnable() { public void run() {
-                    lanCastControls();
+                    if (gen == accountGeneration
+                            && lanDevice == d)
+                        lanCastControls();
                 }});
             } catch (Exception e) {
                 a.ui.post(new Runnable() { public void run() {
+                    if (gen != accountGeneration
+                            || lanDevice != d) return;
                     a.toast("Esta TV não aceitou buscar "
                         + "nessa mídia.");
                 }});
@@ -2469,7 +2666,7 @@ class HubFeatures {
                 castPendingSeason = Math.max(1, a.cineSeason);
                 castPendingEpisode = Math.max(1, a.cineEpisode);
                 castPendingPos = Math.max(0,
-                    a.cineEffectivePos());
+                    a.cineSavePos());
                 castPendingPlaying = a.player != null
                     && a.player.getPlayWhenReady();
             }
@@ -3966,7 +4163,10 @@ class HubFeatures {
             "yt_client_secret", "frost_manifest", "fastcine_manifest",
             "extra_manifests", "addons_v2", "addons_deleted",
             "resolver_url", "jelly_url",
-            "plex_url", "vod_m3u_url", "tv_custom_m3u"};
+            "plex_url", "vod_m3u_url", "tv_custom_m3u",
+            // WOL/EPG: MAC do PC e URL que pode carregar
+            // token na query sao segredo igual link pessoal.
+            "wol_mac", "wol_relay_url", "epg_url"};
         for (String k : ks) SECRET_KEYS.add(k);
     }
     boolean deviceKey(String k) {
@@ -4069,6 +4269,8 @@ class HubFeatures {
                 && k.length() <= 90) return "l";
         if (k.startsWith("queue_shuffle_")
                 && k.length() <= 90) return "b";
+        if (TvPlayerCore.isSurfacePresetKey(k)
+                && k.length() <= 90) return "s";
         if (k.startsWith("taste_") && k.length() > 6
                 && k.length() <= 80) return "s";
         if (k.startsWith("cine_finished_") && k.length() <= 80)
@@ -4225,6 +4427,13 @@ class HubFeatures {
     }
     void onLocalDataChanged(String key) {
         if (applyingRemote || key == null) return;
+        // PIN infantil acertado em qualquer fluxo (ex.: linha
+        // de Ajustes que ja pediu) abre a mesma janela curta:
+        // guardSensitive nao pede PIN dobrado em seguida.
+        if (key.startsWith("kids_pin_try_")
+                && "0|0".equals(a.prefs.getString(key, "")))
+            kidsSensitiveUntil =
+                System.currentTimeMillis() + 2 * 60 * 1000L;
         if (key.equals("lilhub_key_at")) return;
         boolean isList = key.equals("playlists")
             || key.startsWith("liked_")
@@ -5451,16 +5660,23 @@ class HubFeatures {
                 for (int i = 0; i < arr.length(); i++) {
                     JSONObject o = arr.optJSONObject(i);
                     if (o == null) continue;
-                    String k = o.optString("profile") + "|" + o.optString("id")
-                        + "|" + o.optString("title")
-                        + "|" + o.optInt("season") + "|" + o.optInt("episode");
+                    // Chave por perfil+obra+episodio, SEM titulo:
+                    // titulo PT muda entre aparelhos e a mesma
+                    // obra virava duas entradas (a velha podia
+                    // voltar o filme pro comeco). imdb/id casam
+                    // tmdb x tt; titulo so sem id nenhum.
+                    String k = CineResumeCore.mergeKey(
+                        o.optString("profile"), o.optString("id"),
+                        o.optString("imdbId"), o.optString("type"),
+                        PtMeta.norm(o.optString("origTitle",
+                            o.optString("title"))),
+                        o.optInt("season"), o.optInt("episode"));
                     JSONObject old = byKey.get(k);
                     // Mais recente vence (nao a maior posicao): se a
                     // pessoa voltou atras no outro aparelho, vale isso.
-                    if (old == null
-                            || o.optLong("updatedAt") > old.optLong("updatedAt")
-                            || (o.optLong("updatedAt") == old.optLong("updatedAt")
-                                && o.optLong("pos") > old.optLong("pos")))
+                    if (old == null || CineResumeCore.newerWins(
+                            o.optLong("updatedAt"), o.optLong("pos"),
+                            old.optLong("updatedAt"), old.optLong("pos")))
                         byKey.put(k, o);
                 }
             }
@@ -5788,6 +6004,13 @@ class HubFeatures {
         return id;
     }
     void enterAsGuest() {
+        // Entrar como convidado troca a identidade e sai do
+        // perfil infantil: PIN antes (cancelar fica no login).
+        guardSensitive(new Runnable() { public void run() {
+            enterAsGuestNow();
+        }});
+    }
+    void enterAsGuestNow() {
         String id = ensureGuestId();
         // Convidado isolado: nao herda dado nem sessao da conta
         // anterior (ela fica no cofre/nuvem dela) e nao sobe
@@ -6088,6 +6311,21 @@ class HubFeatures {
         return v;
     }
     void showLoginModal(final boolean register) {
+        // Trocar/criar conta no perfil infantil pede PIN.
+        // No portao (sem sessao) nao: e a unica entrada e
+        // cancelar prenderia a familia fora do app.
+        if (!(loginGateActive && loginRequired())
+                && a.kidsActive()
+                && System.currentTimeMillis()
+                    >= kidsSensitiveUntil) {
+            guardSensitive(new Runnable() {
+                public void run() { showLoginModalNow(register); }
+            });
+            return;
+        }
+        showLoginModalNow(register);
+    }
+    void showLoginModalNow(final boolean register) {
         // Tela nova de login: resposta atrasada da tentativa
         // anterior (e-mail/Google) nao entra por cima.
         loginAttempt++;
@@ -6660,6 +6898,13 @@ class HubFeatures {
     }
     // Celular: escaneou o QR da TV -> janelinha de aprovacao.
     void showQrApproveModal(final Uri uri) {
+        // Aprovar login da conta em outro aparelho e acao
+        // de conta: PIN no perfil infantil.
+        guardSensitive(new Runnable() { public void run() {
+            showQrApproveModalNow(uri);
+        }});
+    }
+    void showQrApproveModalNow(final Uri uri) {
         final String ip = nz(uri.getQueryParameter("ip"));
         final String session = nz(uri.getQueryParameter("s"));
         final String key = nz(uri.getQueryParameter("k"));
@@ -8287,7 +8532,14 @@ class HubFeatures {
     // aparelho. Se nao conseguir guardar (sem internet), nao
     // desloga nem apaga nada. Ao logar de novo, volta tudo.
     // Quem usa sem conta nao e afetado: nada e apagado sem login.
-    void firebaseLogout(final boolean announce, final Runnable after) {
+    void firebaseLogout(final boolean announce,
+            final Runnable after) {
+        guardSensitive(new Runnable() { public void run() {
+            firebaseLogoutNow(announce, after);
+        }});
+    }
+    void firebaseLogoutNow(final boolean announce,
+            final Runnable after) {
         if (!firebaseLogged() && guestActive()) { exitGuest(); return; }
         if (!firebaseLogged()) {
             clearAccountFromDevice();
@@ -9583,9 +9835,27 @@ class HubFeatures {
         it.image = o.optString("image");
         it.url = Uri.fromFile(f).toString();
         it.sub = "Download offline";
+        // Download tambem continua onde parou: titulo do
+        // arquivo carrega T:E da serie; posicao salva casa
+        // pelo titulo (id vazio) no mesmo perfil/convidado.
+        java.util.regex.Matcher em = java.util.regex.Pattern
+            .compile(" T(\\d+):E(\\d+)$").matcher(it.title);
+        if (em.find()) {
+            it.kind2 = "series";
+            a.cineSeason = Integer.parseInt(em.group(1));
+            a.cineEpisode = Integer.parseInt(em.group(2));
+            it.title = it.title.substring(0, em.start());
+        } else {
+            it.kind2 = "movie"; a.cineSeason = 1; a.cineEpisode = 1;
+        }
+        long saved = a.cineSavedPos(it, a.cineSeason, a.cineEpisode);
+        a.cineExplicitRestart = saved <= 0;
+        a.cineDurOverride = 0;
+        a.cineArmPendingSeek(saved);
+        a.cineSessionActive = true; a.cineStarted = false;
         a.setNowKind("cine"); a.nowItem = it;
         a.cineItem = it;
-        a.playStreamItem(it, "cine");
+        a.playStreamItem(it, "cine", saved);
         a.showJamPlayer();
     }
     String fmtSize(long bytes) {
@@ -9612,6 +9882,11 @@ class HubFeatures {
         pendingExportPassword = null;
     }
     void exportBackup() {
+        guardSensitive(new Runnable() { public void run() {
+            exportBackupGuarded();
+        }});
+    }
+    void exportBackupGuarded() {
         int addons = jsonArrayLen("addons_v2");
         String msg = "O backup guarda perfis, curtidas, "
             + "playlists, continuar assistindo e ajustes, num "
@@ -9871,6 +10146,11 @@ class HubFeatures {
         if (!a.PHONE) passEt.requestFocus();
     }
     void importBackup() {
+        guardSensitive(new Runnable() { public void run() {
+            importBackupGuarded();
+        }});
+    }
+    void importBackupGuarded() {
         try {
             Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
             i.addCategory(Intent.CATEGORY_OPENABLE);
@@ -9942,6 +10222,12 @@ class HubFeatures {
         return sb.toString();
     }
     void applyImportedBackup(final JSONObject data,
+            final boolean withSecrets) {
+        guardSensitive(new Runnable() { public void run() {
+            applyImportedBackupNow(data, withSecrets);
+        }});
+    }
+    void applyImportedBackupNow(final JSONObject data,
             final boolean withSecrets) {
         // Zero itens uteis nunca substitui nada neste aparelho.
         boolean effectiveSecrets = withSecrets
@@ -10754,10 +11040,22 @@ class HubFeatures {
             new View.OnClickListener() { public void onClick(View v) { showEpg(); } }));
         a.addSettingsRow(page, action("set_epg_refresh", "Atualizar grade agora",
             "Atualizar", "Baixa a grade de novo da fonte configurada abaixo.",
-            new View.OnClickListener() { public void onClick(View v) { refreshEpg(true); } }));
-        a.addSettingsRow(page, a.settingsRow("Fonte da grade (URL XMLTV)", "epg_url",
-            false, "URL da grade XMLTV (.xml ou .xml.gz); vazio usa a brasileira padrão",
-            "Padrão: grade brasileira pública. Troque se quiser outra fonte."));
+            new View.OnClickListener() { public void onClick(View v) {
+                guardSensitive(new Runnable() {
+                    public void run() { refreshEpg(true); }});
+            } }));
+        if (a.kidsActive()) {
+            // Fonte sensivel: URL (pode ter token) nao aparece
+            // nem edita no perfil infantil.
+            a.addSettingsRow(page, a.settingsInfo(
+                "Fonte da grade (URL XMLTV)",
+                "Configurada pelo responsável fora do perfil "
+                    + "infantil."));
+        } else {
+            a.addSettingsRow(page, a.settingsRow("Fonte da grade (URL XMLTV)", "epg_url",
+                false, "URL da grade XMLTV (.xml ou .xml.gz); vazio usa a brasileira padrão",
+                "Padrão: grade brasileira pública. Troque se quiser outra fonte."));
+        }
         int reminders = 0;
         try { reminders = new JSONArray(
             a.prefs.getString("epg_reminders", "[]")).length(); }
@@ -10798,7 +11096,13 @@ class HubFeatures {
         a.settingsHeader(page, "Sua conta", null);
         boolean fbLogged = firebaseLogged();
         if (fbLogged) {
-            page.addView(a.tv("Você está conectado como "
+            // Perfil infantil nao ve o e-mail da conta nem
+            // mexe em sincronizacao: so o responsavel, com PIN
+            // nas acoes e fora do infantil nos interruptores.
+            page.addView(a.tv(a.kidsActive()
+                ? "Conta conectada. As configurações da conta "
+                    + "são do responsável."
+                : "Você está conectado como "
                 + a.prefs.getString("fb_email", "") + ". Seus addons, "
                 + "configurações, músicas curtidas, playlists, filmes salvos "
                 + "e o ponto onde você parou ficam guardados na conta e "
@@ -10807,14 +11111,23 @@ class HubFeatures {
             a.addSettingsRow(page, action("set_fb_sync", "Atualizar agora",
                 "Atualizar", "Deixa tudo igual nos seus aparelhos.",
                 new View.OnClickListener() { public void onClick(View v) {
-                    firebaseSyncNow(true);
+                    guardSensitive(new Runnable() {
+                        public void run() {
+                            firebaseSyncNow(true); }});
                 }}));
-            a.addSettingsRow(page, a.toggleRow("set_fb_auto",
-                "Atualizar sozinho ao abrir", "fb_sync_auto",
-                "Toda vez que abrir o app, suas coisas ficam em dia.", true));
-            a.addSettingsRow(page, a.toggleRow("set_music_live",
-                "Música sincronizada entre aparelhos", "sync_music_live",
-                "Mesma música e mesmo minuto no celular, projetor e PC, em tempo real.", true));
+            if (a.kidsActive()) {
+                a.addSettingsRow(page, a.settingsInfo(
+                    "Sincronização",
+                    "Configurada pelo responsável fora do "
+                        + "perfil infantil."));
+            } else {
+                a.addSettingsRow(page, a.toggleRow("set_fb_auto",
+                    "Atualizar sozinho ao abrir", "fb_sync_auto",
+                    "Toda vez que abrir o app, suas coisas ficam em dia.", true));
+                a.addSettingsRow(page, a.toggleRow("set_music_live",
+                    "Música sincronizada entre aparelhos", "sync_music_live",
+                    "Mesma música e mesmo minuto no celular, projetor e PC, em tempo real.", true));
+            }
             e2e.addSettingsRows(page);
             if (deletingAccount)
                 a.addSettingsRow(page, a.settingsInfo(
@@ -10840,14 +11153,13 @@ class HubFeatures {
                 "Sair", "Guarda tudo na conta e tira deste aparelho. "
                     + "Ao entrar de novo, volta tudo.",
                 new View.OnClickListener() { public void onClick(View v) {
-                    a.kidsExitGuard(new Runnable() {
+                    // Guard infantil fica na entrada do
+                    // firebaseLogout (sem PIN dobrado aqui).
+                    firebaseLogout(true, new Runnable() {
                         public void run() {
-                            firebaseLogout(true, new Runnable() {
-                                public void run() {
-                                    a.settingsFocusTag =
-                                        "set_fb_login";
-                                    a.showSettings();
-                                }});
+                            a.settingsFocusTag =
+                                "set_fb_login";
+                            a.showSettings();
                         }});
                 }}));
             return;
@@ -10901,11 +11213,18 @@ class HubFeatures {
         a.addSettingsRow(page, action("set_backup_export", "Exportar backup",
             "Exportar", "Arquivo cifrado com senha que você escolhe: perfis, curtidas, playlists e continuar. Addons e tokens só se você escolher na hora. Senha esquecida, backup perdido.",
             new View.OnClickListener() { public void onClick(View v) { exportBackup(); } }));
-        a.addSettingsRow(page, a.toggleRow("set_backup_secrets",
-            "Permitir addons e tokens no backup", "backup_include_secrets",
-            "Sem isto, addons, links pessoais e tokens não entram nem saem no backup. Com isto, vão cifrados dentro do arquivo: "
-            + "quem tiver o arquivo e a senha usa suas contas. Na conta do Lil Hub esses tokens "
-            + "também sincronizam entre seus aparelhos.", false));
+        if (a.kidsActive()) {
+            a.addSettingsRow(page, a.settingsInfo(
+                "Permitir addons e tokens no backup",
+                "Configurado pelo responsável fora do perfil "
+                    + "infantil."));
+        } else {
+            a.addSettingsRow(page, a.toggleRow("set_backup_secrets",
+                "Permitir addons e tokens no backup", "backup_include_secrets",
+                "Sem isto, addons, links pessoais e tokens não entram nem saem no backup. Com isto, vão cifrados dentro do arquivo: "
+                + "quem tiver o arquivo e a senha usa suas contas. Na conta do Lil Hub esses tokens "
+                + "também sincronizam entre seus aparelhos.", false));
+        }
         a.addSettingsRow(page, action("set_backup_import", "Importar backup",
             "Importar", "Aceita backup cifrado (pede a senha) e backup antigo. Substitui os dados pelos do arquivo (conta/pareamento ficam).",
             new View.OnClickListener() { public void onClick(View v) { importBackup(); } }));
