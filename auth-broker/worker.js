@@ -244,25 +244,54 @@ async function desktopExchange(req, env, ip) {
 // Sem TRAKT_CLIENT_ID/BROKER_KEY: 503 not_configured e o
 // app avisa que o login Trakt ainda nao foi ativado.
 function traktClientId(env) {
-  return String(env.TRAKT_CLIENT_ID || '').trim();
+  // Secret colado pelo painel as vezes vem com aspas/quebra;
+  // client_id do Trakt nao tem nenhum dos dois.
+  return String(env.TRAKT_CLIENT_ID || '').trim()
+    .replace(/^['"]|['"]$/g, '').trim();
 }
-async function traktJson(path, fields) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 10000);
-  try {
-    const r = await fetch('https://auth.trakt.tv' + path, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(fields),
-      signal: ctrl.signal,
-    });
-    let body = {};
-    try { body = await r.json(); } catch (e) {}
-    return { status: r.status, body,
-      retryAfter: Number(r.headers.get('retry-after')) || 0 };
-  } catch (e) {
-    return { status: 0, body: {}, retryAfter: 0 };
-  } finally { clearTimeout(timer); }
+async function traktJson(env, path, fields) {
+  // Headers exigidos pela API do Trakt (trakt-api-key =
+  // client_id do app) + Accept/User-Agent: sem eles o
+  // auth.trakt.tv recusa o device flow. Nenhum valor vai
+  // pra log/resposta.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 10000);
+    try {
+      const r = await fetch('https://auth.trakt.tv' + path, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Accept': 'application/json',
+          'trakt-api-version': '2',
+          'trakt-api-key': traktClientId(env),
+          'User-Agent': 'LilHub/1.0',
+        },
+        body: JSON.stringify(fields),
+        signal: ctrl.signal,
+      });
+      let body = {};
+      try { body = await r.json(); } catch (e) {}
+      const out = { status: r.status, body,
+        retryAfter: Number(r.headers.get('retry-after')) || 0 };
+      // 5xx/rede: uma segunda tentativa curta; 4xx e resposta
+      // definitiva do Trakt (pending/denied/invalid) e volta ja.
+      if (r.status < 500 || attempt === 1) return out;
+    } catch (e) {
+      if (attempt === 1)
+        return { status: 0, body: {}, retryAfter: 0 };
+    } finally { clearTimeout(timer); }
+  }
+  return { status: 0, body: {}, retryAfter: 0 };
+}
+function traktUpstreamError(r) {
+  // Diagnostico seguro pro app/log: so status + codigo de
+  // erro do Trakt (enum curto), nunca corpo/credencial.
+  const code = typeof r.body.error === 'string'
+      && /^[a-z0-9_]{1,40}$/.test(r.body.error)
+    ? r.body.error : 'upstream';
+  return { error: 'trakt', traktStatus: r.status || 0,
+    traktError: code };
 }
 function traktTokenReply(env, body) {
   const access = typeof body.access_token === 'string'
@@ -299,15 +328,15 @@ async function traktStart(req, env, ip) {
     return json({ error: 'rate_limited' }, 429, head);
   if ((await readJson(req)) === null)
     return json({ error: 'bad_request' }, 400, head);
-  const r = await traktJson('/oauth/device/code',
+  const r = await traktJson(env, '/oauth/device/code',
     { client_id: traktClientId(env) });
   const deviceCode = typeof r.body.device_code === 'string'
     ? r.body.device_code : '';
   const userCode = typeof r.body.user_code === 'string'
     ? r.body.user_code : '';
-  if (r.status !== 200 || !deviceCode || !userCode
+  if (r.status < 200 || r.status >= 300 || !deviceCode || !userCode
       || deviceCode.length > 512 || userCode.length > 32)
-    return json({ error: 'trakt' }, 502, head);
+    return json(traktUpstreamError(r), 502, head);
   // Broker comprometido nao manda a pessoa pra pagina
   // falsa: so /activate em trakt.tv/auth.trakt.tv (https).
   let verify = 'https://auth.trakt.tv/activate';
@@ -351,8 +380,8 @@ async function traktPoll(req, env, ip) {
     client_id: traktClientId(env) };
   if (env.TRAKT_CLIENT_SECRET)
     fields.client_secret = env.TRAKT_CLIENT_SECRET;
-  const r = await traktJson('/oauth/device/token', fields);
-  if (r.status === 200) {
+  const r = await traktJson(env, '/oauth/device/token', fields);
+  if (r.status >= 200 && r.status < 300) {
     const ok = traktTokenReply(env, r.body);
     return ok ? json(ok, 200, head)
       : json({ status: 'error' }, 200, head);
@@ -393,14 +422,14 @@ async function traktRefresh(req, env, ip) {
   };
   if (env.TRAKT_CLIENT_SECRET)
     fields.client_secret = env.TRAKT_CLIENT_SECRET;
-  const r = await traktJson('/oauth/token', fields);
-  if (r.status === 200) {
+  const r = await traktJson(env, '/oauth/token', fields);
+  if (r.status >= 200 && r.status < 300) {
     const ok = traktTokenReply(env, r.body);
     if (ok) return json(ok, 200, head);
   }
   if (r.status === 400 || r.status === 401)
     return json({ status: 'expired' }, 200, head);
-  return json({ error: 'trakt' }, 502, head);
+  return json(traktUpstreamError(r), 502, head);
 }
 
 // --- rate limit por IP (memoria do isolate, janela fixa de 1 min) ---
@@ -498,6 +527,16 @@ export default {
   async fetch(req, env) {
     const url = new URL(req.url);
     const ip = req.headers.get('cf-connecting-ip') || 'unknown';
+    // Health sem valor nenhum: so diz se cada login esta
+    // configurado (secret presente), pra conferir deploy.
+    if (req.method === 'GET'
+        && (url.pathname === '/' || url.pathname === '/health'))
+      return json({ ok: true, service: 'lil-hub-login',
+        google: !!(env.GOOGLE_CLIENT_ID
+          && env.GOOGLE_CLIENT_SECRET && env.BROKER_KEY),
+        trakt: !!(traktClientId(env) && env.BROKER_KEY) });
+    if (url.pathname.length > 1)
+      url.pathname = url.pathname.replace(/\/+$/, '');
     if (url.pathname === '/desktop/exchange') {
       if (req.method === 'OPTIONS') {
         const cors = desktopCors(req);
