@@ -1462,7 +1462,8 @@ assert.deepStrictEqual(restored.map(s => s.id),
     assert.deepStrictEqual(F.subStyle(null), F.SUB_DEFAULT);
     assert.deepStrictEqual(F.subStyle(
       { size: 999, color: 'red', bg: -5, line: 10 }),
-      { size: 170, color: '#ffffff', bg: 0, line: 55 },
+      { size: 170, color: '#ffffff', bg: 0, line: 55,
+        offset: 0 },
       'legenda fora da faixa cai no seguro');
     /* fontes clicaveis so no detalhe de filme: serie nao
        lista, espanhol nunca vira dublagem, URL nao aparece */
@@ -4914,7 +4915,7 @@ assert.deepStrictEqual(restored.map(s => s.id),
   assert.ok(F.shortUpdateSummary(
     ['x'.repeat(300)])[0].length <= 64);
   const PN = require('./patch-notes');
-  assert.strictEqual(PN.PATCH_NOTES.version, '2.0.56');
+  assert.strictEqual(PN.PATCH_NOTES.version, '2.0.57');
   assert.ok(PN.PATCH_NOTES.items.length >= 3
     && PN.PATCH_NOTES.items.every(it =>
       it.icon && it.title && it.text));
@@ -4930,7 +4931,7 @@ assert.deepStrictEqual(restored.map(s => s.id),
   assert.ok(idxPN.includes('patch-notes.js')
     && pkgPN.includes('"patch-notes.js"'),
     'patch-notes entra no pacote PC');
-  assert.ok(JSON.parse(pkgPN).version === '2.0.56',
+  assert.ok(JSON.parse(pkgPN).version === '2.0.57',
     'versao PC casa com patch notes');
   ['openCustomPicker', 'startCustomGroup',
    'customGroupSources', 'customFailMessage',
@@ -4971,9 +4972,99 @@ assert.deepStrictEqual(restored.map(s => s.id),
   assert.strictEqual(tvProgs.length, 1);
   assert.strictEqual(tvProgs[0].title, 'Jornal');
   ['BUILTIN_TV_ADDONS', 'fetchAllAddonTvChannels',
-   'addonTvPrograms', 'NexoTV', 'ZinTV BR']
-    .forEach(needle => assert.ok(appPN.includes(needle),
+   'addonTvPrograms', 'NexoTV', 'groupTvChannels',
+   'tvDestaque', 'fetchExternalSubs', 'parseSubtitles']
+    .forEach(needle => assert.ok(appPN.includes(needle)
+      || typeof F[needle] === 'function',
       'TV addon liga: ' + needle));
+  assert.ok(!appPN.includes('streambr.onrender.com'),
+    'ZinTV suspenso fora do app');
+
+  /* TV ao vivo 25/12: dedupe por canal, fallback, saude,
+     destaque variado e legenda externa */
+  assert.strictEqual(F.tvChannelKey('Globo HD'), 'globo');
+  assert.strictEqual(F.tvChannelKey('TV Globo Brasilia'), 'globo');
+  assert.strictEqual(F.tvChannelKey('Record TV'), 'record');
+  assert.strictEqual(F.tvChannelKey('CNN Brasil'), 'cnn brasil');
+  assert.strictEqual(F.tvChannelKey('TV Brasil'), 'tv brasil');
+  assert.notStrictEqual(F.tvChannelKey('SporTV'),
+    F.tvChannelKey('SporTV 2'));
+  const groupedTv = F.groupTvChannels([
+    { name: 'Globo', source: 'Brasil', group: 'Geral',
+      url: 'http://morto.example/globo.m3u8' },
+    { name: 'Globo HD', source: 'Samsung TV Plus Brasil',
+      group: 'Samsung TV Plus Brasil', logo: 'g.png',
+      url: 'https://samsung.example/globo.m3u8' },
+    { name: 'SBT', source: 'Brasil', group: 'Geral',
+      url: 'https://x.example/sbt.m3u8' },
+    { name: 'Morto', source: 'Brasil', group: 'Geral',
+      url: 'https://x.example/morto.m3u8' },
+  ], { deadUrls: new Set(['http://morto.example/globo.m3u8',
+      'https://x.example/morto.m3u8']),
+    favKeys: new Set() });
+  assert.strictEqual(groupedTv.length, 2,
+    'um card por canal, morto sem reserva sai');
+  const globoTv = groupedTv.find(c =>
+    F.tvChannelKey(c.name) === 'globo');
+  assert.ok(globoTv.url.startsWith('https://samsung'),
+    'representante e a fonte confiavel viva');
+  assert.ok(!globoTv.alts, 'morto confirmado nao e reserva');
+  const groupedAlt = F.groupTvChannels([
+    { name: 'Band', source: 'Brasil', group: 'Geral',
+      url: 'http://a.example/band.m3u8' },
+    { name: 'Band TV', source: 'LG Channels Brasil',
+      group: 'LG Channels Brasil',
+      url: 'https://b.example/band.m3u8' },
+  ], { deadUrls: new Set(), favKeys: new Set() });
+  assert.strictEqual(groupedAlt.length, 1);
+  assert.strictEqual(groupedAlt[0].alts.length, 1,
+    'reserva guardada pra testar ao apertar');
+  assert.ok(groupedAlt[0].source.includes('2 fontes'));
+  assert.strictEqual(F.tvConfirmedDead('http-404', 'empty'),
+    true);
+  assert.strictEqual(F.tvConfirmedDead('http-403', 'timeout'),
+    false, '403/timeout nao prova canal morto no Brasil');
+  const destaqueTv = F.tvDestaque([
+    { name: 'Globo', group: 'Geral' },
+    { name: 'SBT', group: 'Geral' },
+    { name: 'GloboNews', group: 'Notícias' },
+    { name: 'SporTV', group: 'Esportes' },
+    { name: 'Megapix', group: 'Filmes' },
+    { name: 'Cartoon Network', group: 'Infantil' },
+    { name: 'MTV', group: 'Música' },
+    { name: 'GNT', group: 'Variedades' },
+    { name: 'Record', group: 'Geral' },
+  ], 9, new Set(['globo']));
+  assert.ok(!destaqueTv.some(c => c.name === 'Globo'),
+    'favorito nao repete no destaque');
+  assert.ok(new Set(destaqueTv.slice(0, 7)
+    .map(c => c.group)).size >= 5,
+    'destaque mistura categorias, nao so emissora');
+  assert.strictEqual(new Set(destaqueTv
+    .map(c => F.tvChannelKey(c.name))).size,
+    destaqueTv.length, 'destaque sem card repetido');
+  const srtCues = F.parseSubtitles(
+    '1\r\n00:00:01,5 --> 00:00:03,50\r\n'
+    + '<i>Olá</i> mundo\r\n\r\n'
+    + '2\r\n00:00:04,000 --> 00:00:05,000\r\nSegunda\r\n');
+  assert.strictEqual(srtCues.length, 2);
+  assert.strictEqual(srtCues[0].start, 1500,
+    'fracao de segundo escala pra ms');
+  assert.strictEqual(srtCues[0].end, 3500);
+  const vttCues = F.parseSubtitles(
+    'WEBVTT\n\nNOTE x\nfoo\n\ncue1\n'
+    + '00:01.500 --> 00:03.000 align:center\nVTT\n');
+  assert.strictEqual(vttCues.length, 1, 'VTT sem hora casa');
+  const assCues = F.parseSubtitles(
+    '[Events]\nDialogue: 0,0:00:01.50,0:00:03.00,'
+    + 'Default,,0,0,0,,{\\pos(1,2)}ASS\\Nlinha2\n');
+  assert.strictEqual(assCues.length, 1, 'ASS casa');
+  assert.ok(assCues[0].text.includes('ASS')
+    && !assCues[0].text.includes('pos'));
+  assert.ok(F.subtitleCueAt(srtCues, 2000).includes('Olá'));
+  assert.strictEqual(F.subtitleLangGroup('pt-BR'), 'pob');
+  assert.strictEqual(F.subStyle({ offset: 1234 }).offset, 1000,
+    'sincronia em passos de 0,5s com clamp');
 
   console.log('test-pc: tudo certo');
 })().catch(e => { console.error(e); process.exit(1); });
