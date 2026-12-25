@@ -223,6 +223,40 @@ public class OrbBackdrop extends View {
         paint.setAlpha(255);
     }
 
+    /** Cor do derretimento: media do pe da capa (ultimos
+     *  14%) misturada a base da paleta. Cache por bitmap. */
+    private Bitmap meltBmp;
+    private int meltCached;
+    private int meltColor(Bitmap bmp, int sceneBase) {
+        if (bmp == null || bmp.isRecycled()) return sceneBase;
+        long r = 0, g = 0, b = 0, n = 0;
+        if (bmp != meltBmp) {
+        int bw = bmp.getWidth(), bh = bmp.getHeight();
+        int y0 = Math.max(0, (int) (bh * 0.86f));
+        int stepX = Math.max(1, bw / 48), stepY = Math.max(1, (bh - y0) / 12);
+        for (int y = y0; y < bh; y += stepY)
+            for (int x = 0; x < bw; x += stepX) {
+                int px = bmp.getPixel(x, y);
+                if (Color.alpha(px) < 24) continue;
+                r += Color.red(px); g += Color.green(px);
+                b += Color.blue(px); n++;
+            }
+        meltBmp = bmp;
+        meltCached = n == 0 ? sceneBase
+            : Color.rgb((int) (r / n), (int) (g / n), (int) (b / n));
+        }
+        // Escurece/clareia rumo a base pra leitura do texto
+        // sem perder o tom da capa.
+        int m = mix(meltCached, sceneBase, 0.38f);
+        boolean light = luminance(sceneBase) > 0.5f;
+        for (int i = 0; i < 20; i++) {
+            float lum = luminance(m);
+            if (light ? lum >= 0.58f : lum <= 0.20f) break;
+            m = mix(m, light ? Color.WHITE : Color.BLACK, 0.08f);
+        }
+        return m;
+    }
+
     private void drawScene(Canvas c, Bitmap sceneArt, Bitmap sceneBlur,
                            int sceneBase, float alphaMul) {
         int w = getWidth(), h = getHeight();
@@ -319,105 +353,80 @@ public class OrbBackdrop extends View {
 
         if (drawArt && sceneArt != null && !artHidden
                 && bleedArt && !discArt) {
-            // CLASSICO/LEGADO EXATO (print 25/12): capa
-            // sangrada no topo, largura inteira da tela,
-            // center-crop original, sem respiro lateral,
-            // sem canto arredondado, sem borda e sem
-            // sombra. Em paisagem ocupa a metade esquerda
-            // inteira (a pagina de controles vive a direita).
-            // A arte NAO termina onde o titulo comeca: ela
-            // segue atras de titulo/artista/letra e some
-            // por mascara alfa longa (referencias 25/12).
-            // Retangulo cortado em 50% + veu curto deixava
-            // a linha dura do print do Bad and Boujee.
-            float artR = landscape ? w * 0.64f : w;
-            float artB = landscape ? h : h * 0.64f;
-            int save = c.saveLayer(0, 0, artR, artB, null);
-            c.clipRect(0, 0, artR, artB);
-            float cx = artR / 2f, cy = artB / 2f;
-            c.translate(cx + artPanX * artR,
-                    cy + artPanY * artB);
+            // CLASSICO sem recorte: a capa HQ cobre a tela
+            // INTEIRA (sem retangulo de 64% nem mascara que
+            // revelava faixa/cinza/selo fantasma atras do
+            // titulo, print 25/12 15:12). O derretimento e
+            // um veu longo da cor derivada da propria capa,
+            // comecando alto e fechando so no pe da tela:
+            // nao existe borda onde a arte "termina".
+            int save = c.save();
+            float cx = w / 2f, cy = h / 2f;
+            c.translate(cx + artPanX * w, cy + artPanY * h);
             c.rotate(artRot);
             float tiltScale = (float) Math.cos(
                     Math.toRadians(artTilt));
-            c.scale(artZoom * Math.max(0.85f, tiltScale),
-                    artZoom);
+            // Zoom minimo cobre pan/rotacao sem revelar borda.
+            float coverZoom = Math.max(1.04f, artZoom);
+            c.scale(coverZoom * Math.max(0.92f, tiltScale),
+                    coverZoom);
             c.translate(-cx, -cy);
-            drawCover(c, sceneArt, 0, 0, artR, artB, a255);
+            drawCover(c, sceneArt, 0, 0, w, h, a255);
             if (artShine > -1f && artShine < 1f) {
-                float bx = (artShine + 1f) / 2f * artR;
-                float bw = artR * 0.42f;
+                float bx = (artShine + 1f) / 2f * w;
+                float bw = w * 0.42f;
                 paint.setShader(new LinearGradient(
-                        bx - bw, 0, bx + bw, artB,
+                        bx - bw, 0, bx + bw, h,
                         new int[]{alpha(Color.WHITE, 0),
                             alpha(Color.WHITE,
-                                Math.round(a255 * 0.20f)),
+                                Math.round(a255 * 0.16f)),
                             alpha(Color.WHITE, 0)},
                         new float[]{0f, 0.5f, 1f},
                         Shader.TileMode.CLAMP));
-                c.drawRect(0, 0, artR, artB, paint);
+                c.drawRect(0, 0, w, h, paint);
                 paint.setShader(null);
             }
-            // Mascara de derretimento: alfa cheio no topo,
-            // caindo devagar ate zero no pe da arte, ja
-            // atras do titulo. Sem borda, sem linha, sem
-            // faixa: a capa vira o fundo.
-            maskPaint.setAlpha(a255);
-            if (landscape) {
-                maskPaint.setShader(new LinearGradient(
-                        0, 0, artR, 0,
-                        new int[]{Color.WHITE, Color.WHITE,
-                            alpha(Color.WHITE, 205),
-                            alpha(Color.WHITE, 110),
-                            alpha(Color.WHITE, 38),
-                            alpha(Color.WHITE, 0)},
-                        new float[]{0f, 0.52f, 0.68f, 0.82f,
-                            0.94f, 1f},
-                        Shader.TileMode.CLAMP));
-            } else {
-                maskPaint.setShader(new LinearGradient(
-                        0, 0, 0, artB,
-                        new int[]{Color.WHITE, Color.WHITE,
-                            alpha(Color.WHITE, 218),
-                            alpha(Color.WHITE, 132),
-                            alpha(Color.WHITE, 52),
-                            alpha(Color.WHITE, 0)},
-                        new float[]{0f, 0.54f, 0.68f, 0.82f,
-                            0.94f, 1f},
-                        Shader.TileMode.CLAMP));
-            }
-            c.drawRect(0, 0, artR, artB, maskPaint);
-            maskPaint.setShader(null);
-            maskPaint.setAlpha(255);
             c.restoreToCount(save);
-            // Veu da cor base por cima do rabo do fade:
-            // garante leitura de titulo/coracao/letra sem
-            // recriar emenda (comeca transparente bem
-            // acima do titulo e fecha depois dele).
+            // Cor do derretimento amostrada do pe da capa
+            // misturada a base: a tela inteira fica tingida
+            // pela capa, nunca cinza generico.
+            int melt = meltColor(sceneArt, sceneBase);
             paint.setAlpha(a255);
             if (landscape) {
                 paint.setShader(new LinearGradient(
-                        w * 0.34f, 0, w * 0.68f, 0,
-                        new int[]{alpha(sceneBase, 0),
-                            alpha(sceneBase, 72),
-                            alpha(sceneBase, 190),
-                            alpha(sceneBase, 255)},
-                        new float[]{0f, 0.45f, 0.78f, 1f},
+                        0, 0, w, 0,
+                        new int[]{alpha(melt, 18),
+                            alpha(melt, 52),
+                            alpha(melt, 128),
+                            alpha(melt, 205),
+                            alpha(melt, 244),
+                            alpha(melt, 255)},
+                        new float[]{0f, 0.30f, 0.52f, 0.72f,
+                            0.90f, 1f},
                         Shader.TileMode.CLAMP));
-                c.drawRect(w * 0.34f, 0, w * 0.68f, h, paint);
+                c.drawRect(0, 0, w, h, paint);
+                paint.setShader(new LinearGradient(
+                        0, h * 0.45f, 0, h,
+                        new int[]{alpha(melt, 0),
+                            alpha(melt, 92),
+                            alpha(melt, 190)},
+                        new float[]{0f, 0.62f, 1f},
+                        Shader.TileMode.CLAMP));
+                c.drawRect(0, h * 0.45f, w, h * 0.55f, paint);
             } else {
                 paint.setShader(new LinearGradient(
-                        0, h * 0.34f, 0, h * 0.68f,
-                        new int[]{alpha(sceneBase, 0),
-                            alpha(sceneBase, 58),
-                            alpha(sceneBase, 150),
-                            alpha(sceneBase, 228),
-                            alpha(sceneBase, 255)},
-                        new float[]{0f, 0.38f, 0.62f, 0.84f,
-                            1f},
+                        0, 0, 0, h,
+                        new int[]{alpha(melt, 0),
+                            alpha(melt, 16),
+                            alpha(melt, 58),
+                            alpha(melt, 126),
+                            alpha(melt, 196),
+                            alpha(melt, 238),
+                            alpha(melt, 255)},
+                        new float[]{0f, 0.30f, 0.46f, 0.60f,
+                            0.74f, 0.88f, 1f},
                         Shader.TileMode.CLAMP));
-                c.drawRect(0, h * 0.34f, w, h * 0.68f,
-                        paint);
+                c.drawRect(0, 0, w, h, paint);
             }
             paint.setShader(null);
             paint.setAlpha(255);

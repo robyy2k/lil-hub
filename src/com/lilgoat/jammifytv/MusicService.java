@@ -39,8 +39,14 @@ import java.net.URL;
  *  o sistema tem espaco). Barra de progresso vem do PlaybackState
  *  (posicao + duracao nos metadados), igual Spotify/YT Music.
  *
- *  O player continua na MainActivity; os botoes chamam o callback
- *  registrado por ela. */
+ *  Causa raiz da musica parando em segundo plano: o player
+ *  vivia so na Activity e o onDestroy liberava tudo; este
+ *  servico era so a notificacao. Agora o player e RETIDO
+ *  aqui (contexto do app, sem Activity): Activity nova
+ *  reusa o mesmo player/faixa, e sem Activity viva os
+ *  botoes basicos agem direto nele. Fila/resolucao seguem
+ *  na MainActivity (proxima/anterior relancam e ela
+ *  executa o comando pendente ao abrir). */
 public class MusicService extends Service {
     public interface Controls {
         void onToggle();
@@ -53,6 +59,15 @@ public class MusicService extends Service {
         void onSeek(long posMs);
     }
     public static Controls controls;
+    /** Player retido pelo servico: sobrevive a Activity
+     *  (recriacao/morte em segundo plano) enquanto a musica
+     *  quer tocar. Sair de verdade/parar libera. */
+    public static volatile
+        androidx.media3.exoplayer.ExoPlayer retainedPlayer;
+    public static volatile String retainedSongId = "";
+    /** Comando que precisa da fila (next/prev/shuffle/
+     *  repeat/like) pedido sem Activity viva. */
+    public static volatile String pendingAction = "";
     /** A MainActivity consulta pra saber se o servico esta vivo:
      *  morto com musica tocando, ela religa o foreground. */
     public static volatile boolean running = false;
@@ -60,6 +75,7 @@ public class MusicService extends Service {
     MediaSession session;
     String curTitle = "Lil Hub", curArtist = "", curAlbum = "", curImage = "";
     boolean curPlaying = true, curBuffering = false;
+    boolean hasSong = false, stoppedByUser = false;
     boolean curShuffle = false, curLiked = false;
     int curRepeat = 0;
     long curPos = 0, curDur = 0;
@@ -96,6 +112,11 @@ public class MusicService extends Service {
             SystemClock.elapsedRealtime(), curDur, curPlaying,
             curBuffering);
     }
+    @Override public void onLowMemory() {
+        super.onLowMemory();
+        onTrimMemory(android.content.ComponentCallbacks2
+            .TRIM_MEMORY_RUNNING_CRITICAL);
+    }
     // Pressao de memoria vista pelo servico (trim): capa da
     // notificacao encolhe antes de o sistema matar o processo
     // no celular fraco. So a arte encolhe; musica e sessao nao.
@@ -106,10 +127,15 @@ public class MusicService extends Service {
         try {
             memPressure = AndroidBlocksCore.pressureFromTrim(level);
             int px = AndroidBlocksCore.notificationArtPx(memPressure);
-            if (art != null && art.getWidth() > px) {
-                Bitmap small = Bitmap.createScaledBitmap(art, px,
-                    Math.max(1, art.getHeight() * px
-                        / art.getWidth()), true);
+            if (art != null && (art.getWidth() > px
+                    || art.getHeight() > px)) {
+                double k = (double) px
+                    / Math.max(art.getWidth(), art.getHeight());
+                Bitmap small = Bitmap.createScaledBitmap(art,
+                    Math.max(1, (int) Math.round(
+                        art.getWidth() * k)),
+                    Math.max(1, (int) Math.round(
+                        art.getHeight() * k)), true);
                 if (small != art) {
                     Bitmap old = art;
                     art = small;
@@ -185,7 +211,11 @@ public class MusicService extends Service {
                 curPos = Math.max(0, pos);
                 curPosAt = SystemClock.elapsedRealtime();
                 if (controls != null) controls.onSeek(curPos);
-                else {
+                else if (retainedPlayer != null) {
+                    try { retainedPlayer.seekTo(curPos); }
+                    catch (Throwable ignored) {}
+                    persistState();
+                } else {
                     // Sem Activity viva: guarda o ponto e
                     // relanca retomando dele, em vez de mover
                     // so a sessao e dessincronizar do audio.
@@ -213,15 +243,41 @@ public class MusicService extends Service {
       try {
         if (controls == null) {
             if ("stop".equals(action)) {
+                stoppedByUser = true; hasSong = false;
                 curPlaying = false; updateLocks();
                 handler.removeCallbacks(heartbeat);
+                pendingAction = "";
+                try {
+                    if (retainedPlayer != null)
+                        retainedPlayer.pause();
+                } catch (Throwable ignored) {}
                 getSharedPreferences("lilhub", MODE_PRIVATE).edit()
                     .putBoolean("sync_music_was_playing", false).apply();
                 stopForeground(true); stopSelf();
+            } else if (retainedPlayer != null
+                    && ("toggle".equals(action)
+                        || "play".equals(action)
+                        || "pause".equals(action))) {
+                // Sem Activity: play/pause direto no player
+                // retido (foco de audio do Media3 vale igual).
+                boolean want = "play".equals(action)
+                    || ("toggle".equals(action) && !curPlaying);
+                curPlaying = want;
+                curBuffering = false;
+                curPosAt = SystemClock.elapsedRealtime();
+                if (want) retainedPlayer.play();
+                else retainedPlayer.pause();
+                getSharedPreferences("lilhub", MODE_PRIVATE)
+                    .edit().putBoolean(
+                        "sync_music_was_playing", want)
+                    .apply();
+                persistState(); publish();
             } else {
-                // Processo morto pelo sistema: botao da notificacao
-                // relanca o app retomando a musica, em vez de ser
-                // um botao morto.
+                // Next/prev/shuffle/repeat/like precisam da
+                // fila: guarda o comando e relanca retomando;
+                // a MainActivity executa ao abrir. Processo
+                // morto idem (retomada da mesma faixa/minuto).
+                pendingAction = action;
                 launchAppToResume();
             }
             return;
@@ -233,6 +289,8 @@ public class MusicService extends Service {
         else if (action.equals("repeat")) controls.onRepeat();
         else if (action.equals("like")) controls.onLike();
         else if (action.equals("stop")) {
+            stoppedByUser = true; hasSong = false;
+            pendingAction = "";
             curPlaying = false; updateLocks();
             handler.removeCallbacks(heartbeat);
             controls.onStop();
@@ -274,7 +332,9 @@ public class MusicService extends Service {
         try { return onStartCommandInner(intent, flags, startId); }
         catch (Throwable ignored) {
             try { publish(); } catch (Throwable ignored2) {}
-            return curPlaying ? START_STICKY : START_NOT_STICKY;
+            return YtmPlaylistCore.sticky(curPlaying,
+                stoppedByUser)
+                ? START_STICKY : START_NOT_STICKY;
         }
     }
     int onStartCommandInner(Intent intent, int flags, int startId) {
@@ -299,6 +359,7 @@ public class MusicService extends Service {
                 curPos = Math.max(0, sp.getLong("sync_svc_pos", 0));
                 curDur = Math.max(0, sp.getLong("sync_svc_dur", 0));
                 curPlaying = true; curBuffering = true;
+                hasSong = true; stoppedByUser = false;
                 String img = sp.getString("sync_svc_image", "");
                 if (img != null && !img.isEmpty() && !img.equals(curImage)) {
                     curImage = img; loadArt(img);
@@ -308,7 +369,9 @@ public class MusicService extends Service {
                 return START_STICKY;
             }
             publish();
-            return curPlaying ? START_STICKY : START_NOT_STICKY;
+            return YtmPlaylistCore.sticky(curPlaying,
+                stoppedByUser)
+                ? START_STICKY : START_NOT_STICKY;
         }
         String action = intent.getStringExtra("action");
         if (action != null && !action.isEmpty()) {
@@ -318,10 +381,15 @@ public class MusicService extends Service {
             // Acao de botao: a MainActivity manda um novo intent com o
             // estado atualizado em seguida; publica o atual por ora.
             publish();
-            return curPlaying ? START_STICKY : START_NOT_STICKY;
+            return YtmPlaylistCore.sticky(curPlaying,
+                stoppedByUser)
+                ? START_STICKY : START_NOT_STICKY;
         }
         String t = intent.getStringExtra("title");
-        if (t != null && !t.isEmpty()) curTitle = t;
+        if (t != null && !t.isEmpty()) {
+            curTitle = t; hasSong = true;
+            stoppedByUser = false;
+        }
         String a = intent.getStringExtra("artist");
         curArtist = a == null ? "" : a;
         String al = intent.getStringExtra("album");
@@ -345,21 +413,32 @@ public class MusicService extends Service {
         publish();
         // Tocando (inclui buffering/resolvendo): se o sistema
         // matar o servico, ele volta. Pausado: nao ressuscita.
-        return curPlaying ? START_STICKY : START_NOT_STICKY;
+        return YtmPlaylistCore.sticky(curPlaying,
+                stoppedByUser)
+                ? START_STICKY : START_NOT_STICKY;
     }
 
     @Override public void onTaskRemoved(Intent rootIntent) {
-        // Arrastar o app dos recentes nao para a musica: reafirma
-        // o foreground na hora (alguns OEMs tentam matar o
-        // processo logo depois do swipe).
-        if (curPlaying) publish();
+        // Arrastar o app dos recentes nao para a musica
+        // (stopWithTask=false no manifesto): reafirma
+        // foreground/locks/posicao na hora, alguns OEMs
+        // tentam matar o processo logo depois do swipe.
+        // Pausado/parado nao ressuscita.
+        if (YtmPlaylistCore.reassertOnTaskRemoved(
+                curPlaying, stoppedByUser)) {
+            persistState();
+            updateLocks();
+            publish();
+        }
         super.onTaskRemoved(rootIntent);
     }
 
     /** Baixa a capa fora da thread principal e republica tingindo o
      *  cartao com a cor dominante dela. */
-    void loadArt(final String url) {
-        if (url == null || url.isEmpty()) return;
+    void loadArt(final String urlIn) {
+        final String url =
+            YtmPlaylistCore.castSafeImage(urlIn);
+        if (url.isEmpty()) return;
         final int gen = ++artGen;
         new Thread(new Runnable() { public void run() {
             // Capa compacta com backoff: falha de rede nao vira
@@ -368,17 +447,22 @@ public class MusicService extends Service {
             for (int attempt = 0;
                     AndroidBlocksCore.shouldRetry(attempt, 3);
                     attempt++) {
-                if (gen != artGen || !url.equals(curImage)) return;
+                if (gen != artGen || !url.equals(YtmPlaylistCore.castSafeImage(curImage))) return;
                 Bitmap bmp = fetchArt(url);
                 if (bmp != null) {
-                    if (gen != artGen || !url.equals(curImage))
+                    if (gen != artGen || !url.equals(YtmPlaylistCore.castSafeImage(curImage)))
                         return;
+                    Bitmap oldArt = art;
                     art = bmp; artUrl = url;
+                    if (oldArt != null && oldArt != bmp) {
+                        try { oldArt.recycle(); }
+                        catch (Exception ignored) {}
+                    }
                     artColor = dominantColor(bmp);
                     handler.post(new Runnable() {
                         public void run() {
                             if (gen == artGen
-                                    && url.equals(curImage))
+                                    && url.equals(YtmPlaylistCore.castSafeImage(curImage)))
                                 publish();
                         }});
                     return;
@@ -400,7 +484,7 @@ public class MusicService extends Service {
             int maxBytes =
                 AndroidBlocksCore.notificationArtMaxBytes(memPressure);
             c = (HttpURLConnection)
-                new URL(NetGuard.secure(url.replace("http://", "https://"))).openConnection();
+                new URL(NetGuard.secure(url)).openConnection();
             c.setConnectTimeout(6000); c.setReadTimeout(9000);
             c.setRequestProperty("User-Agent", "Mozilla/5.0 LilHub/1.0");
             in = c.getInputStream();
@@ -414,16 +498,27 @@ public class MusicService extends Service {
             BitmapFactory.Options o = new BitmapFactory.Options();
             o.inJustDecodeBounds = true;
             BitmapFactory.decodeByteArray(data, 0, data.length, o);
+            if (o.outWidth <= 0 || o.outHeight <= 0) return null;
+            // Amostra pela MAIOR dimensao com teto: capa alta/
+            // estreita passava inteira olhando so a largura, e
+            // a escala final esticava a altura sem limite.
             int sample = 1;
-            while (o.outWidth / (sample * 2) >= px && sample < 16)
+            while (Math.max(o.outWidth, o.outHeight)
+                    / (sample * 2) >= px && sample < 128)
                 sample *= 2;
             o.inJustDecodeBounds = false; o.inSampleSize = sample;
             Bitmap bmp = BitmapFactory.decodeByteArray(
                 data, 0, data.length, o);
-            if (bmp != null && bmp.getWidth() > px) {
-                Bitmap small = Bitmap.createScaledBitmap(bmp, px,
-                    Math.max(1, bmp.getHeight() * px
-                        / bmp.getWidth()), true);
+            if (bmp != null && (bmp.getWidth() > px
+                    || bmp.getHeight() > px)) {
+                double k = (double) px
+                    / Math.max(bmp.getWidth(), bmp.getHeight());
+                int nw = Math.max(1, (int) Math.round(
+                    bmp.getWidth() * k));
+                int nh = Math.max(1, (int) Math.round(
+                    bmp.getHeight() * k));
+                Bitmap small = Bitmap.createScaledBitmap(
+                    bmp, nw, nh, true);
                 if (small != bmp) { bmp.recycle(); bmp = small; }
             }
             return bmp;
@@ -545,7 +640,8 @@ public class MusicService extends Service {
             .setSubText(curAlbum.isEmpty() ? null : curAlbum)
             .setSmallIcon(resId("ic_notif_small"))
             .setContentIntent(openPi)
-            .setOngoing(curPlaying)
+            .setOngoing(YtmPlaylistCore.ongoing(hasSong,
+                stoppedByUser))
             .setVisibility(Notification.VISIBILITY_PUBLIC)
             .setColor(artColor)
             .setColorized(true)
@@ -593,9 +689,16 @@ public class MusicService extends Service {
 
     @Override public void onDestroy() {
         running = false;
+        artGen++;
         handler.removeCallbacks(heartbeat);
         curPlaying = false;
+        curBuffering = false;
         updateLocks();
+        try { stopForeground(true); } catch (Exception ignored) {}
+        if (art != null) {
+            try { art.recycle(); } catch (Exception ignored) {}
+        }
+        art = null; artUrl = ""; curImage = "";
         if (session != null) { session.setActive(false); session.release(); }
         super.onDestroy();
     }

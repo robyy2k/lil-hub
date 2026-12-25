@@ -37,7 +37,7 @@ final class PersonalizationCore {
         "Duas colunas: arte, controles e letra"};
 
     static String presetKey(String profilePart) {
-        return "set_player_preset_" + part(profilePart);
+        return TvPlayerCore.surfaceKey("phone", profilePart);
     }
     static String intensityKey(String profilePart) {
         return "set_cover_intensity_" + part(profilePart);
@@ -150,7 +150,11 @@ final class PersonalizationCore {
         if (SPLIT.equals(p))
             return new float[]{1f, 0.7f, 0f, 0.4f};
         if (CLASSICO.equals(p))
-            return new float[]{0f, 0.55f, 0f, 0.25f};
+            // Flex no topo empurra titulo/controles pra
+            // baixo sobre o derretimento; pouco flex depois
+            // dos controles fecha o buraco ate o dock
+            // (print 25/12 15:12).
+            return new float[]{0.45f, 0.18f, 0f, 0.08f};
         if (EDITORIAL.equals(p) || VINIL.equals(p))
             return new float[]{1.4f, 0.7f, 0f, 0.4f};
         return new float[]{1.5f, 1f, 0f, 1f}; // amoled
@@ -511,7 +515,8 @@ final class PersonalizationCore {
     /** Familia aberta no sheet escolhe a previa certa. */
     static String previewModeForFamily(String family) {
         String f = norm(family);
-        if ("preset".equals(f) || "canvas".equals(f)
+        if ("preset".equals(f) || "tvpreset".equals(f)
+                || "pcpreset".equals(f) || "canvas".equals(f)
                 || "intensity".equals(f))
             return PREVIEW_PLAYER;
         return PREVIEW_APP;

@@ -4,13 +4,13 @@ package com.lilgoat.jammifytv;
  * Logica pura do Watch Next (evolucao do Continuar assistindo),
  * sem Android. Regra, valendo igual no celular e no HY320:
  *
- * - Filme em andamento (mais de 1 min, antes do fim): retoma
+ * - Filme em andamento (mais de 10s, antes do fim): retoma
  *   de onde parou. Filme concluido (95%+): sai do Continuar e
  *   marca concluido, como ja era.
  * - Episodio em andamento: retoma o mesmo episodio no minuto
  *   salvo.
  * - Episodio concluido/avancado (90%+ assistido, ou faltando
- *   ate 2 min com mais de 1 min assistido): o card vira
+ *   ate 2 min com mais de 10s assistido): o card vira
  *   "Proximo episodio" e o play abre o episodio seguinte do
  *   catalogo, do inicio. Perto do fim ja sugere o proximo em
  *   vez de retomar nos creditos.
@@ -31,7 +31,7 @@ final class WatchNextCore {
     static final int NEXT = 2;       // sugere proximo episodio
     static final int FINISHED = 3;   // concluiu: sai + marca
 
-    static final long MIN_RESUME_MS = 60000;
+    static final long MIN_RESUME_MS = CineResumeCore.MIN_RESUME_MS;
     static final double EPISODE_DONE_FRAC = 0.90;
     static final long EPISODE_DONE_LEFT_MS = 120000;
     static final double MOVIE_DONE_FRAC = 0.95;

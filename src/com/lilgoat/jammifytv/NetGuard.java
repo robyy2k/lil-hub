@@ -243,17 +243,49 @@ final class NetGuard {
      */
     static Map<String, String> sanitizeAddonHeaders(
             Map<String, String> in) {
+        return sanitizeHeaders(in, false);
+    }
+
+    /**
+     * Headers de stream de TV (proxyHeaders do addon): alem do
+     * conjunto acima, Cookie/Authorization que o PROPRIO addon
+     * mandou pra stream dele entram -- sem eles o CDN de varios
+     * canais responde 403 e nenhum canal abre. Nao e credencial
+     * da pessoa (o app nunca monta esses valores) e o destino e
+     * a URL que o addon indicou; redirect https->http continua
+     * barrado com header sensivel (setSource) e na Segura so
+     * https publico toca. Filme/musica seguem no conjunto
+     * restrito de sanitizeAddonHeaders.
+     */
+    static Map<String, String> sanitizeStreamHeaders(
+            Map<String, String> in) {
+        return sanitizeHeaders(in, true);
+    }
+
+    private static Map<String, String> sanitizeHeaders(
+            Map<String, String> in, boolean stream) {
         if (in == null || in.isEmpty()) return null;
         Map<String, String> out = null;
         for (Map.Entry<String, String> e : in.entrySet()) {
-            if (out != null && out.size() >= 8) break;
+            if (out != null && out.size() >= 10) break;
             String k = e.getKey() == null ? "" : e.getKey().trim();
             String v = e.getValue() == null ? "" : e.getValue().trim();
             String lk = k.toLowerCase(Locale.ROOT);
             boolean ok = lk.equals("referer") || lk.equals("referrer")
                 || lk.equals("origin") || lk.equals("user-agent")
-                || lk.equals("accept") || lk.equals("accept-language");
-            if (!ok || v.isEmpty() || v.length() > 1024) continue;
+                || lk.equals("accept") || lk.equals("accept-language")
+                || (stream && (lk.equals("cookie")
+                    || lk.equals("authorization")
+                    // X-* proprio do CDN do canal (token de
+                    // sessao etc.), menos os que forjam origem.
+                    || (lk.matches("x-[a-z0-9]+(-[a-z0-9]+)*")
+                        && !lk.startsWith("x-forwarded")
+                        && !lk.equals("x-real-ip")
+                        && !lk.equals("x-original-url")
+                        && !lk.equals("x-rewrite-url")
+                        && !lk.equals("x-host"))));
+            if (!ok || v.isEmpty()
+                    || v.length() > (stream ? 4096 : 1024)) continue;
             boolean bad = false;
             for (int i = 0; i < v.length(); i++) {
                 char c = v.charAt(i);

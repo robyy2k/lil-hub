@@ -30,21 +30,30 @@ final class SubtitleCore {
         Cue(long s, long e, String t) { start = s; end = e; text = t; }
     }
 
-    /** Tempo SRT/VTT/ASS -> ms, ou -1. Fracao escala pra ms. */
+    /** Tempo SRT/VTT/ASS -> ms, ou -1. Fracao escala pra ms.
+     *  Invalido rejeita (nao "corrige"): com hora, minuto e
+     *  segundo sao 00-59 e minuto tem 2 digitos (1:99:00 e
+     *  1:2:03 fora); sem hora (VTT MM:SS), minuto pode passar
+     *  de 59 mas tem teto; hora absurda/overflow fora. */
     static long parseTime(String raw) {
         if (raw == null) return -1;
         String s = raw.trim();
         // ASS usa H:MM:SS.cc (centesimos); SRT/VTT ,mmm ou .mmm
         java.util.regex.Matcher m = java.util.regex.Pattern
-            .compile("(?:(\\d+):)?(\\d{1,3}):(\\d{2})(?:[,.](\\d{1,3}))?")
+            .compile("(?:(\\d{1,4}):)?(\\d{1,3}):(\\d{2})"
+                + "(?:[,.](\\d{1,3}))?")
             .matcher(s);
         if (!m.matches()) return -1;
         try {
-            long h = m.group(1) == null ? 0
-                : Long.parseLong(m.group(1));
+            boolean hasHour = m.group(1) != null;
+            long h = hasHour ? Long.parseLong(m.group(1)) : 0;
             long min = Long.parseLong(m.group(2));
             long sec = Long.parseLong(m.group(3));
-            if (min > 599 || sec > 59) return -1;
+            if (sec > 59) return -1;
+            if (hasHour && (min > 59
+                    || m.group(2).length() != 2)) return -1;
+            if (!hasHour && min > 599) return -1;
+            if (h > 999) return -1;
             String frac = m.group(4) == null ? "0" : m.group(4);
             long ms = Long.parseLong((frac + "000").substring(0, 3));
             return ((h * 60 + min) * 60 + sec) * 1000 + ms;
@@ -77,12 +86,52 @@ final class SubtitleCore {
 
     private static void addCue(List<Cue> out, long start,
             long end, String text) {
-        if (out.size() >= MAX_CUES || start < 0) return;
+        // Tempo invalido (inicio ou fim) rejeita a cue: fim
+        // ilegivel nao vira "+2s" inventado.
+        if (out.size() >= MAX_CUES || start < 0 || end < 0)
+            return;
         String clean = cleanText(text);
         if (clean.isEmpty()) return;
         if (end <= start) end = start + 2000;
         if (end - start > 30000) end = start + 30000;
         out.add(new Cue(start, end, clean));
+    }
+
+    /**
+     * Header ASS real -> {colStart, colEnd, colText, nCols},
+     * ou null. Exige secao [Events] (linha propria) com
+     * Format: declarando Start, End e Text (Text por ultimo,
+     * como no padrao). Sem isso nao e ASS, mesmo que o texto
+     * contenha "Dialogue:".
+     */
+    private static int[] assEventColumns(String[] lines) {
+        boolean inEvents = false;
+        for (String line : lines) {
+            String t = line.trim();
+            if (t.startsWith("[") && t.endsWith("]")) {
+                inEvents = t.equalsIgnoreCase("[Events]");
+                continue;
+            }
+            if (!inEvents || !t.toLowerCase(Locale.ROOT)
+                    .startsWith("format:"))
+                continue;
+            String[] cols = t.substring(7).split(",", -1);
+            int start = -1, end = -1, textCol = -1;
+            for (int i = 0; i < cols.length; i++) {
+                String c = cols[i].trim()
+                    .toLowerCase(Locale.ROOT);
+                if (c.equals("start")) start = i;
+                else if (c.equals("end")) end = i;
+                else if (c.equals("text")) textCol = i;
+            }
+            if (start >= 0 && end >= 0
+                    && textCol == cols.length - 1
+                    && cols.length >= 3)
+                return new int[]{start, end, textCol,
+                    cols.length};
+            return null; // Format: da secao nao serve
+        }
+        return null;
     }
 
     /** SRT/WebVTT/ASS -> cues ordenadas, sem duplicar seguidas. */
@@ -92,20 +141,32 @@ final class SubtitleCore {
         String text = raw.replace("\r\n", "\n").replace('\r', '\n');
         if (text.startsWith("\uFEFF")) text = text.substring(1);
         String[] lines = text.split("\n", -1);
-        boolean ass = text.contains("[Events]")
-            || text.toLowerCase(Locale.ROOT).contains("dialogue:");
-        if (ass) {
+        // ASS so com header real: secao [Events] como linha
+        // propria + linha Format: declarando Start/End/Text.
+        // SRT/VTT que apenas cita "dialogue:" ou "[Events]"
+        // no texto nao e sequestrado pelo parser ASS.
+        int[] assCols = assEventColumns(lines);
+        if (assCols != null) {
+            boolean inEvents = false;
             for (String line : lines) {
                 if (out.size() >= MAX_CUES) break;
                 String t = line.trim();
-                if (!t.toLowerCase(Locale.ROOT)
+                if (t.startsWith("[") && t.endsWith("]")) {
+                    inEvents = t.equalsIgnoreCase("[Events]");
+                    continue;
+                }
+                if (!inEvents || !t.toLowerCase(Locale.ROOT)
                         .startsWith("dialogue:"))
                     continue;
-                // Dialogue: Layer,Start,End,Style,Name,ML,MR,MV,Effect,Text
-                String[] parts = t.substring(9).split(",", 10);
-                if (parts.length < 10) continue;
-                addCue(out, parseTime(parts[1]),
-                    parseTime(parts[2]), parts[9]);
+                // Colunas na ordem do Format: (padrao ASS:
+                // Layer,Start,End,Style,Name,ML,MR,MV,Effect,Text;
+                // Text e a ultima e pode conter virgulas).
+                int n = assCols[3];
+                String[] parts = t.substring(9).split(",", n);
+                if (parts.length < n) continue;
+                addCue(out, parseTime(parts[assCols[0]]),
+                    parseTime(parts[assCols[1]]),
+                    parts[assCols[2]]);
             }
         } else {
             long start = -1, end = -1;
