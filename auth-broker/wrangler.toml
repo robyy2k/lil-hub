@@ -6,6 +6,9 @@ compatibility_date = "2025-01-01"
 [vars]
 GOOGLE_DESKTOP_CLIENT_ID = "11257144583-hcrhrrv1sno02n8un6hs94tddjbc1r7l.apps.googleusercontent.com"
 
+# Trakt: TRAKT_CLIENT_ID (e TRAKT_CLIENT_SECRET, se o app tiver)
+# tambem sao secrets do Worker; o app "Lil Hub" no Trakt e criado
+# UMA vez pelo dono, a pessoa so digita o codigo/QR.
 # Segredos NUNCA aqui: use `wrangler secret put` (GOOGLE_CLIENT_ID,
 # GOOGLE_CLIENT_SECRET, GOOGLE_DESKTOP_CLIENT_SECRET, BROKER_KEY
 # com 32+ caracteres) ou o painel da Cloudflare. Para
@@ -48,4 +51,20 @@ namespace_id = "61003"
 
   [ratelimits.simple]
   limit = 10
+  period = 60
+
+[[ratelimits]]
+name = "TRAKT_START_LIMITER"
+namespace_id = "61004"
+
+  [ratelimits.simple]
+  limit = 10
+  period = 60
+
+[[ratelimits]]
+name = "TRAKT_POLL_LIMITER"
+namespace_id = "61005"
+
+  [ratelimits.simple]
+  limit = 90
   period = 60

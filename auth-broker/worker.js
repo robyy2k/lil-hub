@@ -9,6 +9,18 @@
 //   wrangler secret put GOOGLE_CLIENT_SECRET   (o NOVO, rotacionado)
 //   wrangler secret put BROKER_KEY             (32+ caracteres aleatorios;
 //                                               menos que isso = 503)
+//   wrangler secret put TRAKT_CLIENT_ID        (app "Lil Hub"
+//                                               criado UMA vez
+//                                               pelo dono em
+//                                               trakt.tv; a
+//                                               pessoa nunca
+//                                               cria app)
+//   wrangler secret put TRAKT_CLIENT_SECRET    (so se o app
+//                                               tiver segredo;
+//                                               app novo do
+//                                               Trakt e cliente
+//                                               publico, sem
+//                                               segredo)
 //   wrangler secret put GOOGLE_DESKTOP_CLIENT_SECRET
 //     (segredo do cliente Desktop "Lil Hub PC", capturado do
 //      console direto pro prompt do wrangler; so o endpoint
@@ -219,6 +231,178 @@ async function desktopExchange(req, env, ip) {
   return json({ idToken }, 200, head);
 }
 
+
+// --- Trakt: login por codigo/QR (device flow) ---
+// Igual ao Nuvio/Stremio: a pessoa so digita o codigo em
+// auth.trakt.tv/activate (ou escaneia o QR). O app do Trakt
+// e UM so, do Lil Hub: client_id (e o segredo, se o app
+// tiver) vivem aqui como secret do Worker, nunca no
+// APK/PC. O device_code tambem nao vai pro aparelho: vai
+// selado (AES-GCM/BROKER_KEY) no campo "session", igual ao
+// login Google. Tokens voltam so pro aparelho que pediu e
+// ficam no perfil da pessoa; nada disso vai pra log.
+// Sem TRAKT_CLIENT_ID/BROKER_KEY: 503 not_configured e o
+// app avisa que o login Trakt ainda nao foi ativado.
+function traktClientId(env) {
+  return String(env.TRAKT_CLIENT_ID || '').trim();
+}
+async function traktJson(path, fields) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 10000);
+  try {
+    const r = await fetch('https://auth.trakt.tv' + path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(fields),
+      signal: ctrl.signal,
+    });
+    let body = {};
+    try { body = await r.json(); } catch (e) {}
+    return { status: r.status, body,
+      retryAfter: Number(r.headers.get('retry-after')) || 0 };
+  } catch (e) {
+    return { status: 0, body: {}, retryAfter: 0 };
+  } finally { clearTimeout(timer); }
+}
+function traktTokenReply(env, body) {
+  const access = typeof body.access_token === 'string'
+    ? body.access_token : '';
+  const refresh = typeof body.refresh_token === 'string'
+    ? body.refresh_token : '';
+  if (!access || access.length > 512 || /\s/.test(access)
+      || (refresh && (refresh.length > 512
+        || /\s/.test(refresh))))
+    return null;
+  const created = Number(body.created_at) || 0;
+  const expiresIn = Number(body.expires_in) || 0;
+  return {
+    status: 'ok',
+    clientId: traktClientId(env),
+    accessToken: access,
+    refreshToken: refresh,
+    // access_token do Trakt vale ~7 dias; o app renova
+    // pelo /trakt/refresh antes de vencer.
+    expiresAt: created > 0 && expiresIn > 0
+      ? (created + expiresIn) * 1000
+      : Date.now() + 7 * 86400000,
+  };
+}
+async function traktStart(req, env, ip) {
+  const cors = desktopCors(req);
+  if (!cors.ok) return json({ error: 'origin' }, 403);
+  const head = cors.headers;
+  if (!traktClientId(env) || !env.BROKER_KEY
+      || String(env.BROKER_KEY).length < 32)
+    return json({ error: 'not_configured' }, 503, head);
+  if (await overLimit(env, 'TRAKT_START_LIMITER',
+      'trakt-start', ip, 10))
+    return json({ error: 'rate_limited' }, 429, head);
+  if ((await readJson(req)) === null)
+    return json({ error: 'bad_request' }, 400, head);
+  const r = await traktJson('/oauth/device/code',
+    { client_id: traktClientId(env) });
+  const deviceCode = typeof r.body.device_code === 'string'
+    ? r.body.device_code : '';
+  const userCode = typeof r.body.user_code === 'string'
+    ? r.body.user_code : '';
+  if (r.status !== 200 || !deviceCode || !userCode
+      || deviceCode.length > 512 || userCode.length > 32)
+    return json({ error: 'trakt' }, 502, head);
+  // Broker comprometido nao manda a pessoa pra pagina
+  // falsa: so /activate em trakt.tv/auth.trakt.tv (https).
+  let verify = 'https://auth.trakt.tv/activate';
+  try {
+    const u = new URL(String(r.body.verification_url || ''));
+    if (u.protocol === 'https:'
+        && (u.hostname === 'auth.trakt.tv'
+          || u.hostname === 'trakt.tv')
+        && u.pathname.replace(/\/$/, '') === '/activate'
+        && !u.username && !u.password)
+      verify = u.toString();
+  } catch (e) {}
+  const expiresIn = Math.min(1800, Math.max(60,
+    Number(r.body.expires_in) || 600));
+  return json({
+    session: await seal(env, deviceCode, expiresIn),
+    userCode,
+    url: verify,
+    interval: Math.min(60, Math.max(5,
+      Number(r.body.interval) || 5)),
+    expiresIn,
+  }, 200, head);
+}
+async function traktPoll(req, env, ip) {
+  const cors = desktopCors(req);
+  if (!cors.ok) return json({ error: 'origin' }, 403);
+  const head = cors.headers;
+  if (!traktClientId(env) || !env.BROKER_KEY
+      || String(env.BROKER_KEY).length < 32)
+    return json({ error: 'not_configured' }, 503, head);
+  if (await overLimit(env, 'TRAKT_POLL_LIMITER',
+      'trakt-poll', ip, 90))
+    return json({ status: 'slow_down' }, 429, head);
+  const input = await readJson(req);
+  if (input === null)
+    return json({ status: 'error' }, 400, head);
+  let deviceCode = '';
+  try { deviceCode = await open(env, input.session); }
+  catch (e) { return json({ status: 'error' }, 200, head); }
+  const fields = { code: deviceCode,
+    client_id: traktClientId(env) };
+  if (env.TRAKT_CLIENT_SECRET)
+    fields.client_secret = env.TRAKT_CLIENT_SECRET;
+  const r = await traktJson('/oauth/device/token', fields);
+  if (r.status === 200) {
+    const ok = traktTokenReply(env, r.body);
+    return ok ? json(ok, 200, head)
+      : json({ status: 'error' }, 200, head);
+  }
+  if (r.status === 400
+      && r.body.error === 'authorization_pending')
+    return json({ status: 'pending' }, 200, head);
+  if (r.status === 429)
+    return json({ status: 'slow_down',
+      retryAfter: Math.min(120, Math.max(5, r.retryAfter)) },
+      200, head);
+  if (r.status === 418)
+    return json({ status: 'denied' }, 200, head);
+  if (r.status === 404 || r.status === 409 || r.status === 410)
+    return json({ status: 'expired' }, 200, head);
+  return json({ status: 'error' }, 200, head);
+}
+async function traktRefresh(req, env, ip) {
+  const cors = desktopCors(req);
+  if (!cors.ok) return json({ error: 'origin' }, 403);
+  const head = cors.headers;
+  if (!traktClientId(env))
+    return json({ error: 'not_configured' }, 503, head);
+  if (await overLimit(env, 'TRAKT_START_LIMITER',
+      'trakt-refresh', ip, 30))
+    return json({ error: 'rate_limited' }, 429, head);
+  const input = await readJson(req);
+  const refresh = input
+    && typeof input.refreshToken === 'string'
+    ? input.refreshToken : '';
+  if (!refresh || refresh.length > 512 || /\s/.test(refresh))
+    return json({ error: 'bad_request' }, 400, head);
+  const fields = {
+    refresh_token: refresh,
+    client_id: traktClientId(env),
+    redirect_uri: 'urn:ietf:wg:oauth:2.0:oob',
+    grant_type: 'refresh_token',
+  };
+  if (env.TRAKT_CLIENT_SECRET)
+    fields.client_secret = env.TRAKT_CLIENT_SECRET;
+  const r = await traktJson('/oauth/token', fields);
+  if (r.status === 200) {
+    const ok = traktTokenReply(env, r.body);
+    if (ok) return json(ok, 200, head);
+  }
+  if (r.status === 400 || r.status === 401)
+    return json({ status: 'expired' }, 200, head);
+  return json({ error: 'trakt' }, 502, head);
+}
+
 // --- rate limit por IP (memoria do isolate, janela fixa de 1 min) ---
 const buckets = new Map();
 function rateLimited(bucket, ip, maxPerMinute) {
@@ -270,6 +454,46 @@ async function readJson(req) {
   } catch (e) { return null; }
 }
 
+// --- POST /debug/report (opt-in no app) ---
+// Re-sanitiza no servidor: so campos allowlist, sem IP,
+// conta, token, URL ou mensagem livre. Exige binding KV
+// DEBUG_KV (criar + deploy sao etapa aprovada separada);
+// sem KV responde 503 e o app mantem a fila local.
+function debugClean(v, max) {
+  return String(v || '').replace(/[\r\n\t]+/g, ' ')
+    .replace(/\b[a-z][a-z0-9+.-]{1,15}:\/\/[^\s"'<>]+/gi, '[oculto]')
+    .replace(/\b[\w.+-]+@[\w-]+(\.[\w-]+)+\b/g, '[oculto]')
+    .replace(/\bbearer\s+[^\s,;"']+/gi, 'Bearer [oculto]')
+    .replace(/\b(token|senha|password|secret|api[_-]?key|authorization|cookie|uid)\s*[:=]\s*[^\s,;"']+/gi, '$1=[oculto]')
+    .replace(/\b\d{1,3}(\.\d{1,3}){3}(:\d+)?\b/g, '[oculto]')
+    .slice(0, max);
+}
+async function debugReport(req, env, ip) {
+  if (!env.DEBUG_KV || typeof env.DEBUG_KV.put !== 'function')
+    return json({ error: 'not_configured' }, 503);
+  if (await overLimit(env, 'DEBUG_LIMITER', 'debug', ip, 30))
+    return json({ error: 'rate_limited' }, 429);
+  const input = await readJson(req);
+  const kinds = ['crash','filme','musica','tv','rede','atualizacao','outro'];
+  if (!input || input.schema !== 1 || !kinds.includes(input.kind)
+      || !/^[A-Za-z0-9_.\-]{1,80}$/.test(String(input.code || ''))
+      || !/^[0-9a-f]{64}$/.test(String(input.hash || ''))
+      || !/^[A-Za-z0-9_.\-]{1,80}$/.test(String(input.appVersion || ''))
+      || !/^[a-z0-9\-]{1,30}$/.test(String(input.platform || '')))
+    return json({ error: 'bad_request' }, 400);
+  const event = { schema: 1, kind: input.kind, code: input.code,
+    fingerprint: debugClean(input.fingerprint, 2400),
+    hash: input.hash, appVersion: input.appVersion,
+    platform: input.platform,
+    at: Math.min(Date.now(), Math.max(0, Number(input.at) || 0)),
+    count: Math.max(1, Math.min(999, Number(input.count) || 1)),
+    receivedAt: Date.now() };
+  const key = 'debug:' + event.hash + ':' + event.receivedAt;
+  await env.DEBUG_KV.put(key, JSON.stringify(event),
+    { expirationTtl: 30 * 86400 });
+  return json({ ok: true }, 202);
+}
+
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
@@ -290,7 +514,27 @@ export default {
         return json({ error: 'method' }, 405);
       return desktopExchange(req, env, ip);
     }
+    if (req.method === 'OPTIONS'
+        && url.pathname.startsWith('/trakt/')) {
+      const cors = desktopCors(req);
+      if (!cors.ok) return json({ error: 'origin' }, 403);
+      return new Response(null, { status: 204, headers: {
+        ...cors.headers,
+        'Access-Control-Allow-Methods': 'POST',
+        'Access-Control-Allow-Headers': 'Content-Type',
+        'Access-Control-Max-Age': '600',
+        'Cache-Control': 'no-store',
+      } });
+    }
     if (req.method !== 'POST') return json({ error: 'method' }, 405);
+    if (url.pathname === '/debug/report')
+      return debugReport(req, env, ip);
+    if (url.pathname === '/trakt/start')
+      return traktStart(req, env, ip);
+    if (url.pathname === '/trakt/poll')
+      return traktPoll(req, env, ip);
+    if (url.pathname === '/trakt/refresh')
+      return traktRefresh(req, env, ip);
     if (!env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET
         || !env.BROKER_KEY || String(env.BROKER_KEY).length < 32)
       return json({ error: 'not_configured' }, 503);

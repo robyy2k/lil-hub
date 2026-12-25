@@ -151,3 +151,23 @@ validade embutida) — quem já está logado não é afetado.
   capturando o valor direto para o prompt.
 - `BROKER_KEY`: trocar invalida só logins em andamento; gere outra
   com 32+ caracteres aleatórios e `wrangler secret put BROKER_KEY`.
+
+
+## Trakt (login por código/QR)
+
+Endpoints `POST /trakt/start`, `POST /trakt/poll` e
+`POST /trakt/refresh`: device flow do Trakt igual ao dos
+apps de TV. A pessoa nunca cria app: o app "Lil Hub" é
+criado uma vez pelo dono em trakt.tv/oauth/applications e
+as credenciais ficam só aqui:
+
+    wrangler secret put TRAKT_CLIENT_ID
+    wrangler secret put TRAKT_CLIENT_SECRET   # só se o app tiver segredo
+
+Sem `TRAKT_CLIENT_ID` (ou sem `BROKER_KEY`), os endpoints
+respondem `503 not_configured` e o app avisa que o login
+Trakt ainda não foi ativado. O `device_code` vai selado no
+campo `session` (nunca pro aparelho), o QR/código aponta
+só pra `auth.trakt.tv/activate`, e os tokens voltam só pro
+aparelho que pediu. Deploy continua sendo etapa aprovada
+separada (`wrangler deploy`).
