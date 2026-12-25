@@ -29,7 +29,6 @@ final class TvVistoria {
         {"A&E Latin America", "Variedades", "http://138.121.15.230:9002/A&E/index.m3u8", "https://upload.wikimedia.org/wikipedia/commons/thumb/d/df/A%26E_Network_logo.svg/960px-A%26E_Network_logo.svg.png", "", ""},
         {"AMC Series Latin America", "Séries", "http://45.171.64.30:6060/play/a005/index.m3u8", "https://amc-series.s3.amazonaws.com/menu/hbfen1Gom0_k1cyqi7rw4-amc-series-train-w.png", "", ""},
         {"AXN Latin America", "Filmes", "http://138.121.15.230:9002/AXN/index.m3u8", "https://upload.wikimedia.org/wikipedia/commons/thumb/5/52/AXN_logo_%282015%29.svg/960px-AXN_logo_%282015%29.svg.png", "", ""},
-        {"AXN Latin America South", "Filmes", "http://45.184.109.10/live/69393EAE6ADBC65A68F942022362A202/10.m3u8", "https://upload.wikimedia.org/wikipedia/commons/thumb/5/52/AXN_logo_%282015%29.svg/960px-AXN_logo_%282015%29.svg.png", "", ""},
         {"Animal Planet Latin America HD", "Documentários", "https://cdnbarinas.tvzamora.com/animal_planet/index.m3u8", "https://upload.wikimedia.org/wikipedia/commons/thumb/2/20/2018_Animal_Planet_logo.svg/960px-2018_Animal_Planet_logo.svg.png", "", ""},
         {"CNN International Latin America", "Notícias", "http://168.228.44.241:9997/play/a073/index.m3u8", "https://thumb.wikimedia.org/wikipedia/commons/thumb/b/b8/CNN-International-Logo.svg/960px-CNN-International-Logo.svg.png", "", ""},
         {"Cartoon Network Latin America South Pacific", "Animação", "https://cdnbarinas.tvzamora.com/cartoon_network/index.m3u8", "https://upload.wikimedia.org/wikipedia/commons/thumb/8/80/Cartoon_Network_2010_logo.svg/960px-Cartoon_Network_2010_logo.svg.png", "", "Mozilla/5.0 (Linux; Android 16; Pixel 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Mobile Safari/537.36"},
@@ -109,7 +108,17 @@ final class TvVistoria {
         "https://streaming-live.rtp.pt/liverepeater/smil:rtpmem.smil/playlist.m3u8",
         "https://stmv1.srvif.com/tvvitoriamz/tvvitoriamz/playlist.m3u8",
         "https://f593663c.wurl.com/master/f36d25e7e52f1ba8d7e56eb859c636563214f541/TEctYnJfVGltZXNCcmFzaWxsaWNlbmNpYWRvZXhjbHVzaXZvQ05CQ19ITFM/playlist.m3u8",
-        "https://jmp2.uk/plu-63dac28760bc8f0008a7654b.m3u8"
+        "https://jmp2.uk/plu-63dac28760bc8f0008a7654b.m3u8",
+        // Varredura 25/12/2026: 404/manifesto vazio nas DUAS
+        // passadas (689 URLs unicas; timeout/403 ficaram, trava
+        // de regiao nao prova canal morto no Brasil).
+        "https://cpbr.appflux.com.br:2000/hls/1001noites/1001noites.m3u8",
+        "http://187.102.210.46/universo/index.m3u8",
+        "https://5b7f3c45ab7c2.streamlock.net/arapuan/ngrp:arapuan_all/playlist.m3u8",
+        "http://wz4.dnip.com.br/fratevitv/fratevitv.sdp/playlist.m3u8",
+        "http://50.7.120.34:8080/AXN_BLACK/index.m3u8",
+        "http://45.184.109.10/live/69393EAE6ADBC65A68F942022362A202/69.m3u8",
+        "http://45.184.109.10/live/69393EAE6ADBC65A68F942022362A202/10.m3u8"
     };
 
     static boolean isDead(String url) {
