@@ -231,6 +231,25 @@
       return hasAnimatedMedia ? 'loop' : 'suave';
     return 'parallax';
   }
+  /* Mapeamento da ESCOLHA (seletor), sem perda: Loop
+     guardado continua Loop mesmo sem midia animada na
+     hora (o fallback suave e so de exibicao, acima).
+     Efeito fora dos 5 modos (suave, flutuar, brilho...)
+     nao tem modo exato: devolve null pra tela mostrar o
+     efeito real e o Voltar restaurar o snapshot exato,
+     nunca um modo aproximado por cima dele. */
+  function coverStyleForCanvasMode(mode) {
+    const m = norm(mode);
+    if (m === 'canvas') return 'loop';
+    if (m === 'atmosfera') return 'aurora';
+    return CANVAS_MODES.includes(m) ? m : 'parallax';
+  }
+  function canvasModeForCoverStyle(style) {
+    const s = norm(style);
+    if (s === 'canvas') return 'loop';
+    if (s === 'atmosfera') return 'aurora';
+    return CANVAS_MODES.includes(s) ? s : null;
+  }
   function isPublicHttps(url) {
     const u = String(url || '').trim().toLowerCase();
     if (!u.startsWith('https://') || u.length <= 12)
@@ -297,7 +316,7 @@
       ? PREVIEW_PLAYER : PREVIEW_APP;
   }
   function previewModeForFamily(family) {
-    return ['preset', 'canvas', 'intensity']
+    return ['preset', 'tvpreset', 'phonepreset', 'canvas', 'intensity']
       .includes(norm(family)) ? PREVIEW_PLAYER : PREVIEW_APP;
   }
   function previewStageHeight(mode) {
@@ -353,7 +372,8 @@
     PRESET_DESCRIPTIONS, CANVAS_MODES, CANVAS_CHIPS,
     EDITORIAL_BLOCKS, EDITORIAL_SUPPORT, PREVIEW_ICONS,
     PREVIEW_ICON_LABELS, presetOf, specOf,
-    coverStyleForMode, isPublicHttps, loopMayPlay,
+    coverStyleForMode, coverStyleForCanvasMode,
+    canvasModeForCoverStyle, isPublicHttps, loopMayPlay,
     intensityOf, intensityLabel, intensityFactor,
     densityOf, scrollBottomPad, maxScroll, clampScroll,
     restoredScrollY, deferRebuild, restoreFocus,

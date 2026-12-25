@@ -8,14 +8,14 @@
    Sem DOM, sem rede e sem segredo. */
 (function (root) {
   const PATCH_NOTES = {
-    version: '2.0.57',
+    version: '2.0.61',
     title: 'O que mudou no Lil Hub',
     subtitle: 'Novidades desta atualização',
     items: [
-      { icon: 'tv', title: 'Um canal, várias fontes', text: 'Canal repetido de fontes diferentes aparece uma vez só. Ao apertar, o app testa as fontes dele sozinho até uma tocar, igual filme e série.' },
-      { icon: 'star', title: 'Destaque variado', text: 'O destaque da TV mistura emissoras, notícias, esportes, filmes, infantil, música e variedades, sem repetir card.' },
-      { icon: 'check', title: 'Canais fora do ar', text: 'Varredura nova tirou fonte morta confirmada e o ZinTV BR, suspenso pelo dono. Canal só some se todas as fontes caírem.' },
-      { icon: 'subs', title: 'Legenda externa no PC', text: 'Filme e desenho legendados agora buscam legenda em português sozinhos, com sincronia ajustável no painel de legendas.' },
+      { icon: 'download', title: 'Download inteligente', text: 'Suas músicas mais ouvidas baixam sozinhas em silêncio e tocam direto do PC, sem esperar o servidor. Dá pra desligar em Ajustes, Música.' },
+      { icon: 'note', title: 'Playlists para você', text: 'A home de Música ganhou playlists do YouTube Music escolhidas pelo seu gosto, e a busca agora mostra playlists junto de músicas e álbuns.' },
+      { icon: 'check', title: 'Salvar playlist', text: 'Abra uma playlist e toque em Salvar: ela fica na aba Playlists, pronta pra tocar de novo.' },
+      { icon: 'film', title: 'Continuar de onde parou', text: 'Sair do filme ou episódio e voltar retoma no minuto certo, sem apagar seu progresso se a fonte falhar.' },
     ],
   };
   const api = { PATCH_NOTES };

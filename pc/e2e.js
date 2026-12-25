@@ -79,10 +79,15 @@
    nuvem. Etapa 3B: documento de embrulhos
    users/{uid}/security/e2e_keys (so o dono, pela regra que
    ainda precisa ser publicada no console; este codigo nao
-   publica regra nenhuma; mesmo schema do Android 3B):
-     {version:1, keyId, updatedAt:<ms>,
-      password:{...embrulho, updatedAt} (opcional),
-      recovery:{...embrulho, updatedAt} (opcional)}
+   publica regra nenhuma; schema canonico igual ao Android
+   e as regras):
+     {format:'lilhub-e2e-keys', version:1, keyId,
+      updatedAt:<ms>, passwordWrap:'<JSON do embrulho>'
+      (opcional), recoveryWrap:'<JSON do embrulho>'
+      (opcional)}
+   Leitura aceita tambem o schema antigo deste PC
+   ({version,keyId,updatedAt,password:{...embrulho,
+   updatedAt},recovery:{...}}); escrita so canonica.
    Pelo menos um embrulho, nenhum campo extra, cada
    embrulho validado (formato/tipo/kdf/iteracoes/sal/IV/
    tamanho/keyId igual ao do documento) antes de importar
@@ -109,6 +114,7 @@ const RECOVERY_BYTES = 16;
 const APPROVAL_TTL_MS = 5 * 60 * 1000;
 const MAX_ENVELOPE_CHARS = 80 * 400000;
 const KEYS_VERSION = 1;
+const KEYS_FORMAT = 'lilhub-e2e-keys';
 const MAX_WRAP_CHARS = 512;
 /* Faixa estreita do embrulho na nuvem (igual Android e
    regras): piso contra embrulho fraco, teto contra
@@ -394,88 +400,143 @@ function unwrapDek(wrap, uid, kind, secret) {
 }
 
 /* ---------- documento de embrulhos (security/e2e_keys) ----------
-   Mesmo schema do Android 3B e das regras locais:
-     {version:1, keyId, updatedAt,
-      password?: {format,version,kind,kdf,iterations,salt,
-                  iv,keyId,data,updatedAt},
-      recovery?: idem}
-   Pelo menos um metodo, nenhum campo extra, keyId dos
-   embrulhos igual ao do documento, faixa estreita de
-   iteracoes e tamanhos exatos na nuvem. Normalizado:
-   passwordWrap/recoveryWrap (mapa validado ou null). */
-const KEYS_DOC_KEYS = ['version', 'keyId', 'updatedAt',
+   Schema canonico unico (Android + regras + PC):
+     {format:'lilhub-e2e-keys', version:1, keyId, updatedAt,
+      passwordWrap?: '<JSON do embrulho>',
+      recoveryWrap?: '<JSON do embrulho>'}
+   Embrulho e string JSON de 9 campos (sem updatedAt dentro).
+   Leitura compativel com o schema antigo do PC
+   ({version,keyId,updatedAt,password:{...embrulho,
+   updatedAt},recovery:{...}}): converte pro normalizado.
+   Escrita (buildKeysDoc/keysDocToFields) so canonica.
+   Normalizado interno: passwordWrap/recoveryWrap sao o
+   objeto do embrulho + updatedAt do metodo (carimbo de
+   merge; no canonico vale o updatedAt do documento). */
+const KEYS_DOC_KEYS = ['format', 'version', 'keyId',
+  'updatedAt', 'passwordWrap', 'recoveryWrap'];
+const KEYS_LEGACY_KEYS = ['version', 'keyId', 'updatedAt',
   'password', 'recovery'];
+/* JSON canonico do embrulho: mesma ordem do Android
+   (E2eCore.WrapInfo.toJson), sem updatedAt. */
+function canonicalWrapJson(wrap) {
+  return JSON.stringify({
+    format: wrap.format, version: wrap.version,
+    kind: wrap.kind, kdf: wrap.kdf,
+    iterations: wrap.iterations, salt: wrap.salt,
+    iv: wrap.iv, keyId: wrap.keyId, data: wrap.data });
+}
+function canonicalKeysJson(normalized) {
+  const doc = { format: KEYS_FORMAT, version: KEYS_VERSION,
+    keyId: normalized.keyId,
+    updatedAt: normalized.updatedAt };
+  if (normalized.passwordWrap)
+    doc.passwordWrap =
+      canonicalWrapJson(normalized.passwordWrap);
+  if (normalized.recoveryWrap)
+    doc.recoveryWrap =
+      canonicalWrapJson(normalized.recoveryWrap);
+  return JSON.stringify(doc);
+}
+/* Embrulho canonico (string JSON, 9 campos) validado na
+   faixa da nuvem; devolve objeto + updatedAt do documento. */
+function parseCanonicalWrap(raw, kind, keyId, docAt, fail) {
+  if (typeof raw !== 'string'
+      || raw.length > MAX_WRAP_CHARS) fail();
+  let wrap;
+  try { wrap = JSON.parse(raw); } catch (e) { fail(); }
+  if (!wrap || typeof wrap !== 'object'
+      || Array.isArray(wrap)) fail();
+  const keys = Object.keys(wrap);
+  if (keys.length !== WRAP_KEYS.length
+      || !WRAP_KEYS.every(k => keys.includes(k))) fail();
+  try {
+    validateWrap(Object.assign({}, wrap,
+      { updatedAt: docAt }), kind, keyId, true);
+  } catch (e) { fail(); }
+  return Object.assign({}, wrap, { updatedAt: docAt });
+}
 function parseKeysDoc(doc) {
   const fail = () => { throw e2eError('e2e-keys-invalid'); };
   if (!doc || typeof doc !== 'object' || Array.isArray(doc))
     fail();
-  const keys = Object.keys(doc);
-  if (!keys.every(k => KEYS_DOC_KEYS.includes(k))
+  const keys = Object.keys(doc)
+    .filter(k => doc[k] !== undefined);
+  const canonical = keys.includes('format')
+    || keys.includes('passwordWrap')
+    || keys.includes('recoveryWrap');
+  const legacy = keys.includes('password')
+    || keys.includes('recovery');
+  if (canonical && legacy) fail(); // misto nao entra
+  const allowed = canonical ? KEYS_DOC_KEYS : KEYS_LEGACY_KEYS;
+  if (!keys.every(k => allowed.includes(k))
       || !['version', 'keyId', 'updatedAt']
         .every(k => keys.includes(k))) fail();
+  if (canonical && doc.format !== KEYS_FORMAT) fail();
   if (doc.version !== KEYS_VERSION
       || typeof doc.keyId !== 'string'
       || !/^[0-9a-f]{16}$/.test(doc.keyId)
       || !Number.isInteger(doc.updatedAt)
       || doc.updatedAt <= 0
       || doc.updatedAt >= 4102444800000) fail();
-  const passwordWrap = doc.password == null ? null
-    : validateWrap(doc.password, 'password', doc.keyId,
-        true);
-  const recoveryWrap = doc.recovery == null ? null
-    : validateWrap(doc.recovery, 'recovery', doc.keyId,
-        true);
+  let passwordWrap = null, recoveryWrap = null;
+  if (canonical) {
+    if (doc.passwordWrap != null)
+      passwordWrap = parseCanonicalWrap(doc.passwordWrap,
+        'password', doc.keyId, doc.updatedAt, fail);
+    if (doc.recoveryWrap != null)
+      recoveryWrap = parseCanonicalWrap(doc.recoveryWrap,
+        'recovery', doc.keyId, doc.updatedAt, fail);
+  } else {
+    passwordWrap = doc.password == null ? null
+      : validateWrap(doc.password, 'password', doc.keyId,
+          true);
+    recoveryWrap = doc.recovery == null ? null
+      : validateWrap(doc.recovery, 'recovery', doc.keyId,
+          true);
+  }
   if (!passwordWrap && !recoveryWrap) fail();
-  return { version: KEYS_VERSION, keyId: doc.keyId,
-    updatedAt: doc.updatedAt, passwordWrap, recoveryWrap };
+  return { format: KEYS_FORMAT, version: KEYS_VERSION,
+    keyId: doc.keyId, updatedAt: doc.updatedAt,
+    passwordWrap, recoveryWrap };
 }
 function buildKeysDoc(normalized) {
-  /* Revalida montando o documento e parseando de volta: o
-     que sobe e exatamente o que a leitura aceita. */
+  /* Revalida montando o canonico e parseando de volta: o
+     que sobe e exatamente o que a leitura aceita. Aceita
+     normalizado interno, canonico ou legado na entrada. */
   if (!normalized || typeof normalized !== 'object')
     throw e2eError('e2e-keys-invalid');
-  const doc = { version: KEYS_VERSION,
-    keyId: normalized.keyId,
-    updatedAt: normalized.updatedAt };
-  if (normalized.passwordWrap)
-    doc.password = normalized.passwordWrap;
-  if (normalized.recoveryWrap)
-    doc.recovery = normalized.recoveryWrap;
+  const norm = (normalized.passwordWrap
+      && typeof normalized.passwordWrap === 'object')
+      || (normalized.recoveryWrap
+        && typeof normalized.recoveryWrap === 'object')
+    ? normalized : parseKeysDoc(normalized);
+  const doc = JSON.parse(canonicalKeysJson(norm));
   parseKeysDoc(doc);
   return doc;
 }
 function keysDocHash(normalized) {
-  const doc = buildKeysDoc(normalized);
+  /* Hash do JSON canonico: igual ao KeysDoc.hash() do
+     Android. Hash antigo (schema legado) nao casa uma vez
+     e o estado vira pendente, sem apagar nada. */
+  const norm = parseKeysDoc(buildKeysDoc(normalized));
   return crypto.createHash('sha256')
-    .update(JSON.stringify(doc), 'utf8').digest('hex');
+    .update(canonicalKeysJson(norm), 'utf8').digest('hex');
 }
 /* Campos tipados do Firestore REST, schema fechado: tipo
-   errado ou campo extra recusa sem tocar em nada. */
-function wrapToFields(wrap) {
-  return { mapValue: { fields: {
-    format: { stringValue: wrap.format },
-    version: { integerValue: String(wrap.version) },
-    kind: { stringValue: wrap.kind },
-    kdf: { stringValue: wrap.kdf },
-    iterations: { integerValue: String(wrap.iterations) },
-    salt: { stringValue: wrap.salt },
-    iv: { stringValue: wrap.iv },
-    keyId: { stringValue: wrap.keyId },
-    data: { stringValue: wrap.data },
-    updatedAt: { integerValue: String(wrap.updatedAt) },
-  } } };
-}
+   errado ou campo extra recusa sem tocar em nada. Escrita
+   so canonica; leitura aceita o legado (mapa por metodo). */
 function keysDocToFields(doc) {
-  const plain = buildKeysDoc(parseKeysDoc(doc));
+  const plain = buildKeysDoc(doc);
   const fields = {
+    format: { stringValue: plain.format },
     version: { integerValue: String(plain.version) },
     keyId: { stringValue: plain.keyId },
     updatedAt: { integerValue: String(plain.updatedAt) },
   };
-  if (plain.password)
-    fields.password = wrapToFields(plain.password);
-  if (plain.recovery)
-    fields.recovery = wrapToFields(plain.recovery);
+  if (plain.passwordWrap)
+    fields.passwordWrap = { stringValue: plain.passwordWrap };
+  if (plain.recoveryWrap)
+    fields.recoveryWrap = { stringValue: plain.recoveryWrap };
   return fields;
 }
 function typedStr(fields, k, fail) {
@@ -525,15 +586,32 @@ function keysDocFromFields(fields) {
   const fail = () => { throw e2eError('e2e-keys-invalid'); };
   if (!fields || typeof fields !== 'object'
       || Array.isArray(fields)) fail();
-  if (!Object.keys(fields)
-      .every(k => KEYS_DOC_KEYS.includes(k))) fail();
+  const keys = Object.keys(fields);
+  const canonical = keys.includes('format')
+    || keys.includes('passwordWrap')
+    || keys.includes('recoveryWrap');
+  const legacy = keys.includes('password')
+    || keys.includes('recovery');
+  if (canonical && legacy) fail();
+  const allowed = canonical ? KEYS_DOC_KEYS : KEYS_LEGACY_KEYS;
+  if (!keys.every(k => allowed.includes(k))) fail();
   const doc = { version: typedInt(fields, 'version', fail),
     keyId: typedStr(fields, 'keyId', fail),
     updatedAt: typedInt(fields, 'updatedAt', fail) };
-  if (fields.password !== undefined)
-    doc.password = wrapFromFields(fields.password, fail);
-  if (fields.recovery !== undefined)
-    doc.recovery = wrapFromFields(fields.recovery, fail);
+  if (canonical) {
+    doc.format = typedStr(fields, 'format', fail);
+    if (fields.passwordWrap !== undefined)
+      doc.passwordWrap =
+        typedStr(fields, 'passwordWrap', fail);
+    if (fields.recoveryWrap !== undefined)
+      doc.recoveryWrap =
+        typedStr(fields, 'recoveryWrap', fail);
+  } else {
+    if (fields.password !== undefined)
+      doc.password = wrapFromFields(fields.password, fail);
+    if (fields.recovery !== undefined)
+      doc.recovery = wrapFromFields(fields.recovery, fail);
+  }
   return parseKeysDoc(doc);
 }
 
@@ -1162,7 +1240,7 @@ function createKeyStore(opts) {
 }
 
 module.exports = { WRITE_V3, FORMAT, WRAP_FORMAT, VERSION,
-  KEYS_VERSION, MAX_WRAP_CHARS,
+  KEYS_VERSION, KEYS_FORMAT, MAX_WRAP_CHARS,
   RULES_PUBLISHED_CONFIRMED,
   PBKDF2_ITERATIONS, APPROVAL_TTL_MS, ERRORS, e2eError,
   keyIdOf, encryptEnvelope, sealEnvelopeForCloud,

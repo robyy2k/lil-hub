@@ -340,6 +340,9 @@ async function startDownload(job) {
     scope: typeof job.scope === 'string'
       ? job.scope.slice(0, 200) : '',
     fromPause: !!job.fromPause,
+    /* Download inteligente: silencioso de verdade, sem
+       pill e sem notificacao do sistema. */
+    silent: !!job.silent,
     candIndex: Math.max(0, Math.floor(Number(job.candIndex)
       || 0)),
     urls: job.urls.slice(0, 12)
@@ -372,6 +375,8 @@ async function startDownload(job) {
     for (let ci = job.candIndex || 0; ci < urls.length; ci++) {
       const cand = urls[ci];
       try {
+        /* Progresso vai sempre (indice/linha em Downloads);
+           silencioso suprime pill, done e notificacao. */
         send('download-progress',
           { id: job.id, title: job.title, pct: 0 });
         const size = await downloadOne(cand.url, dest, minBytes,
@@ -382,8 +387,9 @@ async function startDownload(job) {
             maxBytes: job.kind === 'music'
               ? 200 * 1024 * 1024
               : 16 * 1024 * 1024 * 1024 });
-        send('download-done', { id: job.id, title: job.title, ok: true });
-        if (Notification.isSupported())
+        if (!job.silent) send('download-done',
+          { id: job.id, title: job.title, ok: true });
+        if (!job.silent && Notification.isSupported())
           new Notification({ title: 'Baixado',
             body: job.title }).show();
         return { ok: true, file, size,
@@ -398,7 +404,7 @@ async function startDownload(job) {
     }
     if (live.paused && !live.cancelled) {
       pausedDownloads.set(key, job);
-      send('download-done',
+      if (!job.silent) send('download-done',
         { id: job.id, title: job.title, ok: false,
           paused: true });
       return { ok: false, paused: true };
@@ -407,8 +413,9 @@ async function startDownload(job) {
       fs.rmSync(dest + '.part', { force: true });
       return { ok: false, cancelled: true };
     }
-    send('download-done', { id: job.id, title: job.title, ok: false });
-    if (Notification.isSupported())
+    if (!job.silent) send('download-done',
+      { id: job.id, title: job.title, ok: false });
+    if (!job.silent && Notification.isSupported())
       new Notification({ title: 'Download não concluído',
         body: job.title }).show();
     return { ok: false, error: String(lastErr && lastErr.message || '') };
@@ -1181,24 +1188,47 @@ async function dlnaProxyFetch(session, targetUrl, req, res) {
   try {
     pathname = new URL(upstream.url || targetUrl).pathname;
   } catch (e) {}
-  const isHls = /mpegurl/i.test(type)
+  const declaredHls = /mpegurl/i.test(type)
     || /\.m3u8$/i.test(pathname)
     || /\/m3u8\//i.test(pathname);
+  /* Playlist sem extensao e sem content-type: fareja se
+     o corpo e pequeno/texto; segmento de video nao entra
+     nesse caminho (tipo video/* ou tamanho grande). */
+  const declaredLen = Number(
+    upstream.headers.get('content-length')) || 0;
+  const sniffHls = !declaredHls
+    && !/^(?:video|audio|image)\//i.test(type)
+    && declaredLen > 0 && declaredLen <= 4 * 1024 * 1024;
   const dlnaHeaders = {
     'transferMode.dlna.org': 'Streaming',
     'contentFeatures.dlna.org': 'DLNA.ORG_OP=01;'
       + 'DLNA.ORG_CI=0;DLNA.ORG_FLAGS='
       + '01700000000000000000000000000000',
     'Cache-Control': 'no-store' };
-  if (isHls && upstream.ok) {
+  if ((declaredHls || sniffHls) && upstream.ok) {
     const buf = Buffer.from(await upstream.arrayBuffer());
     if (buf.length > 4 * 1024 * 1024) {
       res.writeHead(502, dlnaHeaders);
       res.end('playlist grande demais');
       return;
     }
+    const text = buf.toString('utf8');
+    if (!/^\ufeff?\s*#EXTM3U/.test(text)) {
+      if (declaredHls) {
+        res.writeHead(502, dlnaHeaders);
+        res.end('nao e playlist HLS');
+        return;
+      }
+      const out = Object.assign({}, dlnaHeaders, {
+        'Content-Type': type || session.mime || 'video/mp4',
+        'Content-Length': buf.length,
+        'Accept-Ranges': 'bytes' });
+      res.writeHead(upstream.status, out);
+      res.end(req.method === 'HEAD' ? undefined : buf);
+      return;
+    }
     const body = LilFeatures.dlnaRewriteHls(
-      buf.toString('utf8'), upstream.url || targetUrl,
+      text, upstream.url || targetUrl,
       abs => dlnaChildUrl(session, abs));
     res.writeHead(200, Object.assign({}, dlnaHeaders, {
       'Content-Type': 'application/vnd.apple.mpegurl',
@@ -1683,6 +1713,8 @@ function registerIpc() {
     ytm.searchSongs(ytmArg(q), ytmCount(n)));
   handle('ytm-albums', (q, n) =>
     ytm.searchAlbums(ytmArg(q), ytmCount(n)));
+  handle('ytm-playlists', (q, n) =>
+    ytm.searchPlaylists(ytmArg(q), ytmCount(n)));
   handle('ytm-suggest', q => ytm.suggestions(ytmArg(q, 200)));
   handle('ytm-radio', (id, artist) =>
     ytm.radio(ytmArg(id, 200), ytmArg(artist)));
@@ -2072,8 +2104,61 @@ const mpris = new MprisService(cmd => {
   send('mpris-command', cmd);
 });
 
-/* Proxy de midia da musica/clipe: mesma origem pro WebAudio
-   (equalizador/crossfade) e Range funcionando. */
+/* Proxy de midia (musica/clipe e video/TV): mesma origem
+   pro WebAudio/hls.js, Range funcionando e os headers que
+   a fonte pediu (Referer/Origin/UA/X-* limpos em
+   features.js) aplicados aqui, porque a pagina nao
+   consegue manda-los. Playlist HLS e reescrita: variante,
+   segmento, chave e legenda (URI=) voltam pelo mesmo
+   proxy com os mesmos headers, resolvidos contra a URL
+   final (pos-redirect). Playlist ao vivo nunca cacheia.
+   k=probe fareja o tipo (HLS sem extensao/DASH/arquivo)
+   lendo so o comeco; k=hls exige playlist de verdade e
+   barra DRM SAMPLE-AES/FairPlay com 451 honesto.
+   Servidor que ignora Range (200 com o arquivo inteiro)
+   fazia o Chromium voltar pro comeco no seek e na
+   retomada do Continuar: aqui o corpo e fatiado no plano
+   de LilFeatures.rangeSlicePlan e a resposta vira 206. */
+function sliceMediaStream(body, plan) {
+  const reader = body.getReader();
+  let skip = plan.start;
+  let left = plan.end >= plan.start
+    ? plan.end - plan.start + 1 : Infinity;
+  return new ReadableStream({
+    async pull(controller) {
+      try {
+        while (left > 0) {
+          const { done, value } = await reader.read();
+          if (done) { controller.close(); return; }
+          let chunk = value;
+          if (skip > 0) {
+            if (chunk.byteLength <= skip) {
+              skip -= chunk.byteLength;
+              continue;
+            }
+            chunk = chunk.subarray(skip);
+            skip = 0;
+          }
+          if (chunk.byteLength > left)
+            chunk = chunk.subarray(0, left);
+          left -= chunk.byteLength;
+          controller.enqueue(chunk);
+          if (left <= 0) {
+            try { await reader.cancel(); } catch (e) {}
+            controller.close();
+          }
+          return;
+        }
+        controller.close();
+      } catch (e) {
+        try { controller.error(e); } catch (err) {}
+      }
+    },
+    cancel() {
+      return reader.cancel().catch(() => {});
+    },
+  });
+}
 function registerMediaProxy() {
   protocol.handle('lhmedia', async req => {
     try {
@@ -2084,9 +2169,15 @@ function registerMediaProxy() {
       if (!target) return new Response('bad', { status: 400 });
       const ua = String(u.searchParams.get('ua') || '')
         .replace(/[\r\n]/g, '').slice(0, 300);
-      const headers = { 'User-Agent': ua || UA };
+      const sensitive = u.searchParams.get('s') === '1';
+      const asked = LilFeatures.parseMediaProxyHeaders(
+        u.searchParams.get('h') || '', sensitive);
+      const kindHint = u.searchParams.get('k') || '';
+      const headers = { 'User-Agent': ua || UA,
+        Accept: '*/*', ...(asked || {}) };
       const range = req.headers.get('range');
-      if (range) headers.Range = range;
+      if (range && kindHint !== 'probe')
+        headers.Range = String(range).slice(0, 120);
       /* Abort do cliente (troca de faixa/fonte) propaga pra
          rede; timeout de 20s so ate a resposta comecar. */
       const ctl = new AbortController();
@@ -2102,15 +2193,134 @@ function registerMediaProxy() {
         r = await netFetch(target.href, { headers, redirect: 'follow',
           signal: ctl.signal });
       } finally { clearTimeout(to); }
+      const finalUrl = r.url || target.href;
+      const type = String(r.headers.get('content-type') || '');
       const out = new Headers();
-      ['content-type', 'content-length', 'content-range',
-       'accept-ranges'].forEach(h => {
+      out.set('Access-Control-Allow-Origin', '*');
+      out.set('X-Lil-Upstream-Status', String(r.status));
+      if (!r.ok) {
+        try { await r.body?.cancel(); } catch (e) {}
+        out.set('Cache-Control', 'no-store');
+        return new Response('upstream', { status: r.status,
+          headers: out });
+      }
+      /* Farejo: so o comeco, sem baixar o arquivo/canal. */
+      if (kindHint === 'probe') {
+        let head = '';
+        try {
+          const reader = r.body && r.body.getReader();
+          if (reader) {
+            const dec = new TextDecoder();
+            while (head.length < 8192) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              head += dec.decode(value, { stream: true });
+            }
+            try { await reader.cancel(); } catch (e) {}
+          }
+        } catch (e) {}
+        const kind = LilFeatures.playlistKindFromContent(
+          type, head);
+        out.set('Content-Type', type || 'application/octet-stream');
+        out.set('X-Lil-Kind', kind);
+        if (kind === 'hls' && LilFeatures.hlsDrmKind(head))
+          out.set('X-Lil-Drm', 'drm');
+        if (kind === 'dash' && LilFeatures.dashDrmKind(head))
+          out.set('X-Lil-Drm', 'drm');
+        out.set('Cache-Control', 'no-store');
+        return new Response('', { status: 200, headers: out });
+      }
+      let pathname = '';
+      try { pathname = new URL(finalUrl).pathname; }
+      catch (e) {}
+      const looksHls = kindHint === 'hls'
+        || /mpegurl/i.test(type)
+        || /\.m3u8?$/i.test(pathname)
+        || /\/m3u8\//i.test(pathname);
+      if (looksHls) {
+        const buf = Buffer.from(await r.arrayBuffer());
+        if (buf.length > 4 * 1024 * 1024) {
+          out.set('Cache-Control', 'no-store');
+          return new Response('playlist grande demais',
+            { status: 502, headers: out });
+        }
+        const text = buf.toString('utf8');
+        if (!/^\ufeff?\s*#EXTM3U/.test(text)) {
+          /* Pediram HLS e veio outra coisa (erro em HTML,
+             arquivo, DASH): nao finge playlist. Com dica
+             k=hls vira erro pra fonte cair pra proxima;
+             sem dica, devolve os bytes como vieram. */
+          if (kindHint === 'hls') {
+            const kind = LilFeatures
+              .playlistKindFromContent(type, text.slice(0, 8192));
+            out.set('X-Lil-Kind', kind);
+            out.set('Cache-Control', 'no-store');
+            return new Response('nao e playlist HLS',
+              { status: 502, headers: out });
+          }
+          if (type) out.set('Content-Type', type);
+          out.set('Content-Length', String(buf.length));
+          out.set('Cache-Control', 'private, max-age=3600');
+          return new Response(buf, { status: r.status,
+            headers: out });
+        }
+        if (LilFeatures.hlsDrmKind(text)) {
+          out.set('X-Lil-Drm', 'drm');
+          out.set('Cache-Control', 'no-store');
+          return new Response('protegido por DRM',
+            { status: 451, headers: out });
+        }
+        const body = LilFeatures.rewriteHlsPlaylist(
+          text, finalUrl, (abs, role) =>
+            LilFeatures.mediaProxyUrl(abs, asked,
+              role === 'playlist'
+                || LilFeatures.streamKind(abs) === 'hls'
+                ? 'hls' : '', sensitive));
+        out.set('Content-Type',
+          'application/vnd.apple.mpegurl');
+        out.set('Content-Length',
+          String(Buffer.byteLength(body)));
+        /* Ao vivo muda toda hora: cache de 1h aqui
+           congelava o canal no mesmo trecho. */
+        out.set('Cache-Control', 'no-store');
+        return new Response(body, { status: 200,
+          headers: out });
+      }
+      const typeOut = r.headers.get('content-type');
+      if (typeOut) out.set('content-type', typeOut);
+      /* Range pedido e ignorado pelo servidor (200 inteiro):
+         fatia aqui e responde 206, senao seek/retomada de
+         arquivo voltam pro comeco no Chromium. */
+      const plan = range && kindHint !== 'probe' && r.body
+        ? LilFeatures.rangeSlicePlan(range, r.status,
+            r.headers.get('content-length'))
+        : null;
+      if (plan && plan.action === 'unsatisfiable') {
+        try { await r.body.cancel(); } catch (e) {}
+        out.set('Content-Range', 'bytes */' + plan.total);
+        out.set('Cache-Control', 'no-store');
+        return new Response('range fora do arquivo',
+          { status: 416, headers: out });
+      }
+      if (plan && plan.action === 'slice') {
+        out.set('Accept-Ranges', 'bytes');
+        out.set('Content-Range', 'bytes ' + plan.start
+          + '-' + plan.end + '/' + (plan.total || '*'));
+        if (plan.length > 0)
+          out.set('Content-Length', String(plan.length));
+        out.set('Cache-Control', 'private, max-age=3600');
+        return new Response(sliceMediaStream(r.body, plan),
+          { status: 206, headers: out });
+      }
+      ['content-length', 'content-range'].forEach(h => {
         const v = r.headers.get(h);
         if (v) out.set(h, v);
       });
-      if (!out.has('cache-control'))
-        out.set('Cache-Control', 'private, max-age=3600');
-      out.set('Access-Control-Allow-Origin', '*');
+      /* Da pra honrar Range sempre (fatiando quando o
+         servidor ignora), entao anunciar bytes e verdade. */
+      out.set('Accept-Ranges',
+        r.headers.get('accept-ranges') || 'bytes');
+      out.set('Cache-Control', 'private, max-age=3600');
       return new Response(r.body, { status: r.status, headers: out });
     } catch (e) {
       return new Response('erro', { status: 502 });

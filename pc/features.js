@@ -346,24 +346,44 @@
   }
   /* Headers que um addon pode pedir pra fonte
      (behaviorHints.proxyHeaders do protocolo Stremio):
-     so Referer/Origin/User-Agent, sem quebra de linha,
-     tamanho com teto e URL http(s) sem credencial. O
-     resto (Cookie/Authorization etc.) nunca entra: addon
-     nao injeta credencial no download nem no player. */
-  function cleanStreamHeaders(raw) {
+     Referer/Origin/User-Agent/Accept/Accept-Language e
+     X-* inofensivo (algum CDN de TV exige X-... proprio),
+     sem quebra de linha/controle, teto de tamanho e de
+     quantidade, Referer/Origin http(s) sem credencial. O
+     resto (Cookie/Authorization/Host/X-Forwarded-* etc.)
+     nunca entra: addon nao injeta credencial nem forja
+     origem no download nem no player. Quem aplica e o
+     proxy lhmedia do processo principal (a pagina nao
+     consegue mandar Referer/Origin/UA sozinha). */
+  const STREAM_HEADER_DENY = /^(?:host|connection|content-length|transfer-encoding|range|if-range|x-forwarded(?:-.*)?|x-real-ip|x-original-url|x-rewrite-url|x-host|x-forwarded-host)$/i;
+  function cleanStreamHeaders(raw, allowSensitive) {
     const src = raw && typeof raw === 'object' ? raw : {};
     const req = src.request && typeof src.request === 'object'
       ? src.request : src;
     const out = {};
     Object.keys(req).forEach(k => {
-      const name = { referer: 'Referer', referrer: 'Referer',
-        origin: 'Origin',
-        'user-agent': 'User-Agent' }[String(k).toLowerCase()];
+      if (Object.keys(out).length >= 8) return;
+      const lk = String(k).trim().toLowerCase();
+      if (!lk || STREAM_HEADER_DENY.test(lk)) return;
+      let name = { referer: 'Referer', referrer: 'Referer',
+        origin: 'Origin', 'user-agent': 'User-Agent',
+        accept: 'Accept',
+        'accept-language': 'Accept-Language',
+        ...(allowSensitive ? { cookie: 'Cookie',
+          authorization: 'Authorization' } : {}) }[lk];
+      if (!name && /^x-[a-z0-9]+(?:-[a-z0-9]+)*$/.test(lk))
+        name = lk.split('-').map(p =>
+          p.charAt(0).toUpperCase() + p.slice(1)).join('-');
       if (!name || out[name]) return;
-      const v = String(req[k] || '')
-        .replace(/[\r\n]+/g, ' ').trim().slice(0, 512);
+      const rawV = Array.isArray(req[k])
+        ? req[k].map(x => String(x || '').trim())
+            .filter(Boolean).join('; ')
+        : String(req[k] || '');
+      const v = rawV
+        .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+        .trim().slice(0, allowSensitive ? 4096 : 512);
       if (!v) return;
-      if (name !== 'User-Agent') {
+      if (name === 'Referer' || name === 'Origin') {
         try {
           const u = new URL(v);
           if ((u.protocol !== 'http:' && u.protocol !== 'https:')
@@ -373,6 +393,145 @@
       out[name] = v;
     });
     return Object.keys(out).length ? out : null;
+  }
+  /* Headers de uma stream Stremio, de onde o addon os
+     tiver posto: behaviorHints.proxyHeaders (protocolo),
+     headers/requestHeaders (variantes de addon de TV) e
+     behaviorHints.headers. Primeiro que limpar vence por
+     nome; o resto completa. */
+  function streamHeadersOf(st, allowSensitive) {
+    if (!st || typeof st !== 'object') return null;
+    const bh = st.behaviorHints || {};
+    const out = {};
+    [bh.proxyHeaders, st.headers, st.requestHeaders,
+      bh.headers].forEach(raw => {
+      const clean = cleanStreamHeaders(raw, allowSensitive);
+      if (!clean) return;
+      Object.keys(clean).forEach(k => {
+        if (!out[k] && Object.keys(out).length < 8)
+          out[k] = clean[k];
+      });
+    });
+    return Object.keys(out).length ? out : null;
+  }
+  /* URL de stream do addon: absoluta http(s), relativa ao
+     addon ("/stream/x" ou "stream/x", com a configuracao
+     pessoal no caminho da base) ou protocol-relative
+     ("//cdn/..."). Credencial embutida e esquema estranho
+     (magnet/data/file/javascript) ficam fora. */
+  function resolveStreamUrl(raw, base) {
+    const s = String(raw || '').trim();
+    if (!s || /^(?:magnet|data|file|javascript|blob):/i
+        .test(s)) return '';
+    try {
+      let b = cleanAddonBase(base || '');
+      /* Base de addon e diretorio (configuracao no
+         caminho); base de lista M3U e arquivo. */
+      if (b && !/\/$/.test(b)
+          && !/\.(?:m3u8?|json|txt)$/i.test(
+            new URL(b).pathname)) b += '/';
+      const u = b ? new URL(s, b) : new URL(s);
+      if ((u.protocol !== 'http:' && u.protocol !== 'https:')
+          || u.username || u.password) return '';
+      return u.href;
+    } catch (e) { return ''; }
+  }
+  /* Tipo tocavel da fonte pelo endereco/rotulo. HLS sem
+     extensao (proxy de addon de TV) cai em 'unknown' e o
+     player fareja pelo proxy antes de desistir; DASH e
+     detectado pra pular com aviso honesto (PC nao tem
+     player DASH nem CDM de DRM). */
+  function streamKind(url, label, filename) {
+    const text = (String(label || '') + ' '
+      + String(filename || '')).toLowerCase();
+    let path = '', query = '';
+    try {
+      const u = new URL(String(url || ''));
+      path = u.pathname.toLowerCase();
+      query = u.search.toLowerCase();
+    } catch (e) {
+      path = String(url || '').toLowerCase();
+    }
+    if (/\.m3u8?(?:$|[/?#])/.test(path) || /\/m3u8\//.test(path)
+        || /[?&](?:format|type|output|ext)=(?:m3u8?|hls)\b/
+          .test(query)
+        || /\.m3u8?\b/.test(text) || /\bhls\b/.test(text))
+      return 'hls';
+    if (/\.mpd(?:$|[/?#])/.test(path) || /\/dash\//.test(path)
+        || /[?&](?:format|type|output|ext)=(?:mpd|dash)\b/
+          .test(query)
+        || /\.mpd\b/.test(text) || /\bdash\b/.test(text))
+      return 'dash';
+    if (/\.(?:mp4|mkv|webm|mov|m4v|ts|avi|mp3|m4a|aac|ogg|opus|flac|wav)(?:$|[/?#])/
+        .test(path)
+        || /\.(?:mp4|mkv|webm|mov|m4v)\b/.test(text))
+      return 'file';
+    return 'unknown';
+  }
+  /* Farejo pelo conteudo (proxy): playlist HLS, manifesto
+     DASH ou arquivo, pelo content-type e/ou primeiros
+     bytes. Sem prova, 'unknown'. */
+  function playlistKindFromContent(contentType, head) {
+    const ct = String(contentType || '').toLowerCase();
+    const text = String(head || '').replace(/^\ufeff/, '')
+      .trimStart();
+    if (ct.includes('mpegurl') || text.startsWith('#EXTM3U'))
+      return 'hls';
+    if (ct.includes('dash+xml')
+        || /^<\?xml[\s\S]{0,512}?<MPD[\s>]/.test(text)
+        || text.startsWith('<MPD'))
+      return 'dash';
+    if (/^(?:video|audio)\//.test(ct)) return 'file';
+    return 'unknown';
+  }
+  /* DRM que o PC nao toca: HLS SAMPLE-AES/FairPlay (AES-128
+     comum o hls.js abre com a chave) e DASH com
+     ContentProtection Widevine/PlayReady/FairPlay/pssh. */
+  function hlsDrmKind(text) {
+    const s = String(text || '');
+    const keys = s.match(/#EXT-X-(?:SESSION-)?KEY:[^\n]*/gi)
+      || [];
+    for (const line of keys) {
+      if (/METHOD=(?:SAMPLE-AES(?:-CTR)?|FAIRPLAY)/i.test(line)
+          || /KEYFORMAT="urn:uuid:[^"]*(?:edef8ba9|9a04f079|94ce86fb)/i
+            .test(line)
+          || /com\.apple\.streamingkeydelivery/i.test(line))
+        return 'drm';
+    }
+    return '';
+  }
+  function dashDrmKind(text) {
+    const s = String(text || '');
+    if (!/<ContentProtection[\s>]/i.test(s)) return '';
+    return /(?:edef8ba9|9a04f079|94ce86fb|widevine|playready|fairplay|cenc:pssh|<pssh)/i
+      .test(s) ? 'drm' : '';
+  }
+  /* URL do proxy de midia do main (lhmedia): aplica os
+     headers pedidos e, em playlist, reescreve os filhos
+     pra passarem pelo mesmo proxy. kind: 'hls'|'probe'|
+     '' (arquivo/segmento). Header nunca vai pra tela/log:
+     sanitizeText mascara lhmedia:// inteiro. */
+  function mediaProxyUrl(url, headers, kind, allowSensitive) {
+    const clean = cleanStreamHeaders(headers, allowSensitive);
+    let out = 'lhmedia://s/?u='
+      + encodeURIComponent(String(url || ''));
+    if (clean)
+      out += '&h=' + encodeURIComponent(JSON.stringify(clean));
+    if (kind === 'hls' || kind === 'probe')
+      out += '&k=' + kind;
+    if (allowSensitive && clean
+        && (clean.Cookie || clean.Authorization))
+      out += '&s=1';
+    return out;
+  }
+  /* Le o parametro h de volta (main): JSON com teto,
+     limpo de novo aqui (renderer nao e fonte confiavel). */
+  function parseMediaProxyHeaders(raw, allowSensitive) {
+    const s = String(raw || '');
+    if (!s || s.length > 8192) return null;
+    try {
+      return cleanStreamHeaders(JSON.parse(s), allowSensitive);
+    } catch (e) { return null; }
   }
   /* Linha #EXTINF de lista M3U: o nome vem depois da
      primeira virgula FORA de aspas (a antiga usava a
@@ -965,6 +1124,113 @@
     return { action: 'failover', reason: 'tolerance-expired' };
   }
 
+  /* ---------- retomada de filme/serie (Continuar) ----------
+     Um limiar so pra salvar e pra retomar: progresso acima
+     de RESUME_MIN_SEC cria card e volta na posicao; abaixo
+     disso so vale posicao exata pedida (seek/Cast/troca de
+     fonte), nunca um resto velho. Antes salvava so acima
+     de 60s e retomava acima de 30s: sair aos 45s perdia a
+     posicao, e a retomada que falhava e tocava do comeco
+     sobrescrevia o progresso guardado ao passar de 60s. */
+  const RESUME_MIN_SEC = 30;
+  function resumeTargetSec(resume, exact) {
+    const r = Number(resume) || 0;
+    return r > RESUME_MIN_SEC || (exact && r > 0) ? r : 0;
+  }
+  /* Retomada pendente numa fonte que acabou de abrir:
+     'seek' = elemento esta longe atras do alvo (startPosition
+     do HLS ignorado, HLS nativo/arquivo sem seek aplicado),
+     manda buscar; 'done' = ja esta no alvo ou alem dele;
+     'wait' = duracao ainda desconhecida; 'giveup' = fonte
+     curta demais pra posicao (outro corte/trailer) ou alvo
+     colado no fim (creditos), nao busca. */
+  function pendingResumeDecision(opts) {
+    const o = opts || {};
+    const target = Number(o.target) || 0;
+    const cur = Number(o.currentTime) || 0;
+    const dur = Number(o.duration);
+    if (!(target > 0))
+      return { action: 'done', reason: 'no-target' };
+    if (cur >= target - 10)
+      return { action: 'done', reason: 'landed' };
+    if (dur === Infinity)
+      return { action: 'seek', reason: 'open-duration' };
+    if (!Number.isFinite(dur) || dur <= 0)
+      return { action: 'wait', reason: 'no-duration' };
+    if (dur <= target + 60)
+      return { action: 'giveup', reason: 'short-source' };
+    return { action: 'seek', reason: 'behind-target' };
+  }
+  /* Salvar progresso nao pode destruir a posicao guardada:
+     com retomada/seek pendente e o elemento ainda longe
+     atras do alvo (fonte recomecou do zero), nao salva --
+     o card continua apontando pra onde a pessoa estava.
+     Pendencia vencida (a pessoa ficou assistindo do comeco
+     mesmo) libera o salvamento normal. Duracao infinita/
+     desconhecida nunca salva (virava dur=null no JSON). */
+  function progressSaveAllowed(opts) {
+    const o = opts || {};
+    const cur = Number(o.currentTime);
+    const dur = Number(o.duration);
+    if (!Number.isFinite(cur) || cur < 5) return false;
+    if (!Number.isFinite(dur) || dur <= 0) return false;
+    const pending = Number(o.pendingTarget) || 0;
+    if (pending > 0 && !o.pendingExpired
+        && cur < pending - 30) return false;
+    return true;
+  }
+  /* Posicao que uma troca de fonte (manual, failover, retry
+     pelo proxy, grupo personalizado) tem que preservar:
+     alvo pendente ainda nao alcancado manda mais que o
+     relogio do elemento; senao vale onde esta tocando,
+     exato mesmo abaixo do limiar; sem nada tocando, fica a
+     retomada que ja estava guardada. */
+  function capturedResume(opts) {
+    const o = opts || {};
+    const cur = Number(o.currentTime) || 0;
+    const pending = Number(o.pendingTarget) || 0;
+    if (pending > 0 && cur < pending - 30)
+      return { resume: pending, exact: true };
+    if (cur > 0) return { resume: cur, exact: true };
+    return { resume: Number(o.resume) || 0,
+      exact: !!o.exact };
+  }
+  /* Proxy de midia: servidor que ignora Range responde 200
+     com o arquivo inteiro e o Chromium volta pro comeco no
+     seek/retomada. Com o plano daqui o main fatia o corpo e
+     responde 206 de verdade. So range simples; multiplo ou
+     ilegivel devolve null (passa como veio). total=0 quando
+     o tamanho e desconhecido (so da pra pular/truncar). */
+  function rangeSlicePlan(rangeHeader, status, contentLength) {
+    if (Number(status) !== 200) return null;
+    const m = /^bytes=(\d*)-(\d*)$/
+      .exec(String(rangeHeader || '').trim());
+    if (!m || (m[1] === '' && m[2] === '')) return null;
+    const total = Number(contentLength) > 0
+      ? Math.floor(Number(contentLength)) : 0;
+    let start, end;
+    if (m[1] === '') {
+      const suffix = Number(m[2]);
+      if (!total || !(suffix > 0)) return null;
+      start = Math.max(0, total - suffix);
+      end = total - 1;
+    } else {
+      start = Number(m[1]);
+      /* Aberto sem tamanho conhecido nao tem ultimo byte
+         pra declarar no Content-Range: nao fatia. */
+      if (m[2] === '' && !total) return null;
+      end = m[2] === '' ? total - 1 : Number(m[2]);
+      if (total) {
+        if (start >= total)
+          return { action: 'unsatisfiable', total };
+        end = Math.min(end, total - 1);
+      }
+      if (end >= 0 && end < start) return null;
+    }
+    return { action: 'slice', start, end, total,
+      length: end >= start ? end - start + 1 : 0 };
+  }
+
   /* ---------- Bloco 2: home personalizavel ---------- */
   /* Layout guardado por perfil neste PC (pc_home_layout_<id>,
      dentro do namespace da conta/convidado): ordem das
@@ -1198,13 +1464,115 @@
         ? p.music.slice(0, 30) : []),
       albums: kids ? [] : (Array.isArray(p.albums)
         ? p.albums.slice(0, 12) : []),
+      playlists: kids ? []
+        : dedupeYtmPlaylists(p.playlists, [], 12),
       tv,
       musicBlockedKids: kids,
     };
   }
+  /* ---------- playlists do YouTube Music ----------
+     Logica pura: validar/limpar item (imagem castSafe, sem
+     URL assinada atravessando pra salvar/sincronizar),
+     dedupe por browseId+titulo, guarda infantil e as
+     sementes/cache da fileira "Playlists para voce". */
+  const PLAYLIST_FOR_YOU_TTL_MS = 6 * 60 * 60 * 1000;
+  function cleanYtmPlaylist(item) {
+    if (!item || typeof item !== 'object') return null;
+    const browseId = String(item.browseId || '').trim();
+    if (!/^VL[A-Za-z0-9_-]{8,}$/.test(browseId)
+        || /^VL(WL|LM|RD)/.test(browseId)) return null;
+    const title = String(item.title || '')
+      .replace(/\s+/g, ' ').trim().slice(0, 160);
+    if (!title) return null;
+    return { title,
+      subtitle: String(item.subtitle || 'Playlist')
+        .replace(/\s+/g, ' ').trim().slice(0, 200),
+      image: castSafeImage(item.image || ''),
+      browseId, params: '', videoId: '', kind: 'playlist',
+      type: 'Playlist',
+      artist: String(item.artist || '').trim().slice(0, 120),
+      artistId: '', year: '',
+      count: String(item.count || '').trim().slice(0, 60) };
+  }
+  function dedupeYtmPlaylists(list, exclude, limit) {
+    const seen = new Set(), titles = new Set(), out = [];
+    (Array.isArray(exclude) ? exclude : []).forEach(x => {
+      const id = typeof x === 'string' ? x
+        : x && x.browseId;
+      if (id) seen.add(String(id));
+    });
+    (Array.isArray(list) ? list : []).forEach(raw => {
+      if (out.length >= (limit || 24)) return;
+      const item = cleanYtmPlaylist(raw);
+      if (!item) return;
+      const tk = normWord(item.title).replace(/\s+/g, ' ');
+      if (seen.has(item.browseId) || titles.has(tk)) return;
+      seen.add(item.browseId); titles.add(tk); out.push(item);
+    });
+    return out;
+  }
+  /* Infantil: playlist so entra com sinal infantil/familia
+     no titulo/subtitulo e sem termo adulto/explicito; a
+     abertura ainda filtra faixa a faixa (kidsMusicAllowed).
+     Sem sinal, fora -- igual musica sem classificacao. */
+  function kidsPlaylistAllowed(item, profile) {
+    if (!profile || !profile.kids) return true;
+    const clean = cleanYtmPlaylist(item);
+    if (!clean) return false;
+    const hay = ' ' + normWord(clean.title + ' '
+      + clean.subtitle + ' ' + clean.artist) + ' ';
+    if (/(explicit|explicito|adulto|18\+|funk|trap|drill|phonk|sertanejo|pagode|rock|metal)/.test(hay))
+      return false;
+    return /(infant|crianc|kids|familia|family|desenho|animacao|galinha|mundo bita|patati)/.test(hay);
+  }
+  /* Sementes da fileira: artistas/termos do gosto do perfil
+     girando pelo dia (seed), comeco frio cai no Brasil em
+     alta e infantil so busca infantil. Maximo 3 buscas. */
+  function playlistForYouQueries(input) {
+    const o = input || {};
+    const cleanList = list => {
+      const seen = new Set(), out = [];
+      (Array.isArray(list) ? list : []).forEach(x => {
+        const v = String(x || '').replace(/\s+/g, ' ').trim();
+        const k = normWord(v);
+        if (v && k && !seen.has(k)) { seen.add(k); out.push(v); }
+      });
+      return out;
+    };
+    if (o.kids) return ['musicas infantis playlist',
+      'desenhos infantis playlist',
+      'familia musicas infantis playlist'];
+    const artists = cleanList(o.artists).slice(0, 5);
+    const terms = cleanList(o.terms).slice(0, 4);
+    if (!artists.length && !terms.length)
+      return ['hits brasil playlist',
+        'top brasil playlist', 'musicas em alta playlist'];
+    const seed = Math.abs(Math.floor(Number(o.seed) || 0));
+    const rotate = list => list.length
+      ? list.slice(seed % list.length)
+          .concat(list.slice(0, seed % list.length)) : [];
+    const queries = [];
+    rotate(artists).slice(0, 2)
+      .forEach(a => queries.push(a + ' playlist'));
+    rotate(terms).slice(0, 1)
+      .forEach(t => queries.push(t + ' playlist'));
+    if (queries.length < 3)
+      queries.push('hits brasil playlist');
+    return queries.slice(0, 3);
+  }
+  function playlistCacheFresh(entry, nowMs, ttlMs) {
+    if (!entry || !Array.isArray(entry.items)
+        || !entry.items.length) return false;
+    const at = Number(entry.at) || 0;
+    const now = Number(nowMs) || Date.now();
+    return at > 0 && now >= at
+      && now - at < (Number(ttlMs)
+        || PLAYLIST_FOR_YOU_TTL_MS);
+  }
   function universalHasAny(groups) {
     const g = groups || {};
-    return ['movie', 'series', 'music', 'albums', 'tv']
+    return ['movie', 'series', 'music', 'albums',
+      'playlists', 'tv']
       .some(k => Array.isArray(g[k]) && g[k].length);
   }
 
@@ -1692,8 +2060,12 @@
   /* ---------- downloads por perfil ---------- */
   /* Entrada nova carimba profile; legada sem dono so vale
      no primeiro perfil (igual Continuar/Historico).
-     Infantil: musica fora sempre e filme/serie so pelo
-     filtro kids, mesmo que outro perfil tenha baixado. */
+     Infantil: filme/serie so pelo filtro kids e musica
+     so a do PROPRIO perfil infantil com sinal positivo
+     seguro (kidsMusicAllowed sobre os metadados guardados
+     na entrada: generos/explicita/kidsSafe/classificacao).
+     Musica de outro perfil, legada sem dono ou sem sinal
+     seguro nunca entra no infantil. */
   function downloadVisible(entry, kind, profile,
       firstProfileId) {
     if (!entry || typeof entry !== 'object' || !entry.id)
@@ -1706,7 +2078,16 @@
         && profileId !== String(firstProfileId || ''))
       return false;
     if (profile && profile.kids) {
-      if (kind === 'music') return false;
+      if (kind === 'music') {
+        if (!owner || owner !== profileId) return false;
+        return kidsMusicAllowed({
+          genres: entry.genres || entry.genre || '',
+          explicit: entry.explicit === true,
+          isExplicit: entry.isExplicit === true,
+          kidsSafe: entry.kidsSafe === true,
+          ageRating: entry.ageRating || '',
+        }, profile);
+      }
       const item = entry.item || {};
       return kidsAllowed({
         genres: item.genres || String(item.extra || '')
@@ -1753,16 +2134,224 @@
     return 'restart';
   }
 
+  /* ---------- download inteligente + audio primeiro ----
+     Logica pura (sem DOM/rede/URL): o app.js liga ranking,
+     fila silenciosa e pre-carga do clipe. Ranking por
+     perfil = contagem de plays + recencia com decaimento;
+     teto proprio despeja so entrada inteligente (manual
+     nunca), da menos ouvida/menos recente pra cima. */
+  const SMART_DL_MAX_COUNT = 50;
+  const SMART_DL_CAP_BYTES = 512 * 1024 * 1024;
+  const SMART_DL_RANK_MAX = 200;
+  function smartScore(stat, nowMs) {
+    const st = stat && typeof stat === 'object' ? stat : {};
+    const count = Math.max(0, num(st.c));
+    const at = num(st.at);
+    const now = num(nowMs) || Date.now();
+    const ageDays = at > 0
+      ? Math.max(0, (now - at) / 86400000) : 365;
+    return Math.log1p(count) * 6
+      + 14 * Math.exp(-ageDays / 14);
+  }
+  /* stat: {c, at, song, failAt, fails, optOut}. Devolve
+     lista ordenada [{id, score, stat}] sem mutar a entrada. */
+  function smartRank(stats, nowMs) {
+    const src = stats && typeof stats === 'object'
+      ? stats : {};
+    return Object.keys(src)
+      .filter(id => id && src[id]
+        && typeof src[id] === 'object')
+      .map(id => ({ id: String(id),
+        score: smartScore(src[id], nowMs),
+        stat: src[id] }))
+      .sort((a, b) => b.score - a.score
+        || num(b.stat.at) - num(a.stat.at)
+        || (a.id < b.id ? -1 : 1));
+  }
+  /* Falha nao vira loop: cooldown cresce com as falhas
+     seguidas (6h, 12h, 24h... teto 7 dias). Download
+     manual do usuario sempre ignora o cooldown. */
+  function smartCooldownMs(fails) {
+    const n = Math.max(1, Math.floor(num(fails)) || 1);
+    return Math.min(7 * 86400000,
+      6 * 3600000 * Math.pow(2, n - 1));
+  }
+  function smartInCooldown(stat, nowMs) {
+    const st = stat && typeof stat === 'object' ? stat : {};
+    const failAt = num(st.failAt);
+    if (!failAt) return false;
+    return (num(nowMs) || Date.now()) - failAt
+      < smartCooldownMs(st.fails);
+  }
+  /* Proxima faixa da fila silenciosa: pausada inteligente
+     (sem pausa do usuario) retoma primeiro; depois o topo
+     do ranking sem entrada do perfil, sem opt-out (apagou
+     na mao), fora do cooldown e permitida no infantil.
+     Entrada manual em qualquer estado bloqueia: o download
+     inteligente nunca sobrescreve escolha manual. */
+  function smartPick(ranked, entries, opts) {
+    const o = opts || {};
+    const profileId = String(o.profileId || '');
+    const now = num(o.now) || Date.now();
+    const top = (Array.isArray(ranked) ? ranked : [])
+      .slice(0, Math.max(1,
+        num(o.maxCount) || SMART_DL_MAX_COUNT));
+    const mine = (Array.isArray(entries) ? entries : [])
+      .filter(e => e && e.id
+        && String(e.profile || '') === profileId);
+    const byId = new Map(mine.map(e => [String(e.id), e]));
+    const statOf = id => {
+      const hit = top.find(r => r.id === id);
+      return hit ? hit.stat : null;
+    };
+    const allowed = song => !o.profile
+      || !o.profile.kids
+      || kidsMusicAllowed(song || {}, o.profile);
+    const paused = mine.find(e => e.smart === true
+      && e.state === 'paused' && !e.userPaused
+      && !(statOf(String(e.id)) || {}).optOut
+      && allowed(e));
+    if (paused)
+      return { id: String(paused.id), resume: true,
+        song: paused };
+    for (const r of top) {
+      const st = r.stat || {};
+      if (st.optOut || smartInCooldown(st, now)) continue;
+      if (!st.song || !st.song.id) continue;
+      if (!allowed(st.song)) continue;
+      const entry = byId.get(r.id);
+      if (entry) {
+        /* Inteligente que falhou e saiu do cooldown pode
+           tentar de novo; qualquer outro estado (manual,
+           baixando, pausada pelo usuario, pronta) nao. */
+        if (!(entry.smart === true
+            && entry.state === 'failed')) continue;
+      }
+      return { id: r.id, resume: false, song: st.song };
+    }
+    return null;
+  }
+  /* Despejo do teto proprio: so inteligente pronta do
+     perfil, menos ouvida/menos recente primeiro, ate
+     caber em contagem/bytes e sair quem caiu do topo do
+     ranking. Manual, baixando, pausada, de outro perfil
+     e a protegida (tocando/recem-baixada) nunca saem. */
+  function smartEvictPlan(entries, ranked, opts) {
+    const o = opts || {};
+    const profileId = String(o.profileId || '');
+    const capCount = Math.max(1,
+      num(o.maxCount) || SMART_DL_MAX_COUNT);
+    const capBytes = Math.max(0,
+      num(o.capBytes) || SMART_DL_CAP_BYTES);
+    const protect = new Set((o.protectIds || [])
+      .map(String));
+    const topIds = new Set((Array.isArray(ranked)
+      ? ranked : []).slice(0, capCount)
+      .map(r => String(r.id)));
+    const scoreOf = new Map((Array.isArray(ranked)
+      ? ranked : []).map(r => [String(r.id), num(r.score)]));
+    const smart = (Array.isArray(entries) ? entries : [])
+      .filter(e => e && e.id && e.smart === true
+        && e.state === 'done'
+        && String(e.profile || '') === profileId);
+    let count = smart.length;
+    let bytes = smart.reduce((sum, e) =>
+      sum + Math.max(0, num(e.size)), 0);
+    const candidates = smart
+      .filter(e => !protect.has(String(e.id)))
+      .sort((a, b) =>
+        (scoreOf.has(String(a.id))
+          ? scoreOf.get(String(a.id)) : -1)
+        - (scoreOf.has(String(b.id))
+          ? scoreOf.get(String(b.id)) : -1)
+        || num(a.smartAt || a.at) - num(b.smartAt || b.at)
+        || (String(a.id) < String(b.id) ? -1 : 1));
+    const evict = [];
+    for (const e of candidates) {
+      const over = count > capCount || bytes > capBytes;
+      const outOfTop = topIds.size > 0
+        && !topIds.has(String(e.id));
+      if (!over && !outOfTop) continue;
+      evict.push(e);
+      count--;
+      bytes -= Math.max(0, num(e.size));
+    }
+    return { evict, count, bytes,
+      capCount, capBytes };
+  }
+  /* Portao da fila silenciosa: qualquer motivo fecha e o
+     app reagenda (nunca avisa). Economia = saveData ou
+     bateria baixa detectavel; stream/video carregando =
+     o usuario esta esperando midia, download espera. */
+  function smartGate(ctx) {
+    const c = ctx || {};
+    const reason = !c.enabled ? 'off'
+      : c.anon ? 'anon'
+      : c.hidden ? 'hidden'
+      : c.offline ? 'offline'
+      : c.weak ? 'weak'
+      : c.slowNet ? 'slow-net'
+      : c.saveData ? 'save-data'
+      : c.batteryLow ? 'battery'
+      : c.streamLoading ? 'stream-loading'
+      : c.videoLoading ? 'video-loading'
+      : c.manualBusy ? 'manual-busy'
+      : c.precacheBusy ? 'precache-busy'
+      : '';
+    return { ok: !reason, reason };
+  }
+  /* Audio estavel = tocando com buffer confortavel (ou
+     local, ou pausado ja carregado sem intencao de tocar):
+     so entao detectar/pre-aquecer o videoclipe. */
+  function audioStable(ctx) {
+    const c = ctx || {};
+    if (c.pausedLoaded) return true;
+    if (!c.playing) return false;
+    if (num(c.readyState) < 3) return false;
+    return !!c.local || num(c.readyState) >= 4
+      || num(c.bufferedAhead) >= 4;
+  }
+  /* Pre-carga do clipe: janela oculta, player minimizado,
+     seguidor e sem rede bloqueiam sempre; internet fraca,
+     economia e pressao de memoria bloqueiam a pre-carga
+     automatica (clipe pedido explicitamente passa, com a
+     qualidade ja limitada pelo modo internet fraca). */
+  function clipPreloadGate(ctx) {
+    const c = ctx || {};
+    const hard = c.hidden ? 'hidden'
+      : c.minimized ? 'minimized'
+      : c.follower ? 'follower'
+      : c.offline ? 'offline' : '';
+    if (hard) return { ok: false, reason: hard };
+    if (!c.explicit) {
+      const soft = c.weak ? 'weak'
+        : c.saveData ? 'save-data'
+        : c.memoryLow ? 'memory' : '';
+      if (soft) return { ok: false, reason: soft };
+    }
+    return { ok: true, reason: '' };
+  }
+
 
   /* ---------- TV ao vivo de addons Stremio ----------
      Catalogo tv/channel de qualquer addon instalado (inclusive
      filme/serie com TV, ex.: FrostStream). Extras do protocolo:
      skip/search/genre/date. Puro e testavel; rede fica no app. */
-  const addonTvType = type => type === 'tv' || type === 'channel';
+  const addonTvType = type => ['tv', 'channel', 'channels',
+    'live', 'livetv', 'tvchannels', 'television'].includes(
+    String(type || '').trim().toLowerCase()
+      .replace(/[\s_-]+/g, ''));
+  /* Id no caminho: ':' literal (addon casa a rota assim;
+     %3A quebrava), id ja codificado nao dobra. */
+  function addonEncId(value) {
+    let id = String(value == null ? '' : value).trim();
+    try { id = decodeURIComponent(id); } catch (e) {}
+    return id.split(':').map(encodeURIComponent).join(':');
+  }
   function addonTvCatalogUrl(base, type, id, extras) {
     const clean = cleanAddonBase(base);
-    let out = clean + '/catalog/' + encodeURIComponent(type || '')
-      + '/' + encodeURIComponent(id || '');
+    let out = clean + '/catalog/' + addonEncId(type || '')
+      + '/' + addonEncId(id || '');
     const pairs = Object.entries(extras || {})
       .filter(([k, v]) => k && v != null && String(v) !== '');
     if (pairs.length) out += '/' + pairs.map(([k, v]) =>
@@ -1772,33 +2361,147 @@
   }
   function addonTvExtraDefs(catalog) {
     const defs = new Map();
-    ((catalog && catalog.extra) || []).forEach(raw => {
+    const optVal = o => {
+      if (o && typeof o === 'object')
+        return String(o.value || o.id || o.name || '');
+      return String(o == null ? '' : o);
+    };
+    const add = raw => {
       const name = typeof raw === 'string' ? raw
         : raw && raw.name;
       if (!name) return;
+      const prev = defs.get(String(name));
+      const options = raw && Array.isArray(raw.options)
+        ? raw.options.map(optVal).filter(Boolean) : [];
       defs.set(String(name), {
         name: String(name),
-        required: !!(raw && raw.isRequired),
-        options: raw && Array.isArray(raw.options)
-          ? raw.options.map(String).filter(Boolean) : [],
+        required: !!((raw && raw.isRequired)
+          || (prev && prev.required)),
+        options: options.length ? options
+          : (prev ? prev.options : []),
       });
-    });
+    };
+    ((catalog && catalog.extra) || []).forEach(add);
+    ((catalog && catalog.extraSupported) || []).forEach(add);
+    const genres = catalog && Array.isArray(catalog.genres)
+      ? catalog.genres.map(optVal).filter(Boolean) : [];
+    if (genres.length) {
+      const prev = defs.get('genre');
+      defs.set('genre', { name: 'genre',
+        required: !!(prev && prev.required),
+        options: prev && prev.options.length
+          ? prev.options : genres });
+    }
     return defs;
+  }
+  /* Metas do catalogo em qualquer formato conhecido. */
+  function addonTvMetas(data) {
+    const pick = o => o && (o.metasDetailed || o.metas
+      || o.channels || o.items || o.results);
+    const metas = pick(data) || pick(data && data.data);
+    return Array.isArray(metas) ? metas : [];
+  }
+  /* Streams da resposta em qualquer formato conhecido:
+     {streams}, {stream}, {data:{...}}, lista crua ou
+     objeto com url/externalUrl. */
+  function addonStreamsOf(data) {
+    if (Array.isArray(data)) return data;
+    if (!data || typeof data !== 'object') return [];
+    if (Array.isArray(data.streams)) return data.streams;
+    if (data.stream && typeof data.stream === 'object')
+      return [data.stream];
+    if (data.data) return addonStreamsOf(data.data);
+    if (data.url || data.externalUrl) return [data];
+    return [];
   }
   function addonTvNextSkip(skip, pageSize, added, supportsSkip,
       maxItems) {
-    if (!supportsSkip || !(pageSize > 0) || !(added > 0)) return -1;
+    if (!supportsSkip || !(pageSize > 0)) return -1;
     const next = Math.max(0, Number(skip) || 0) + pageSize;
     return next >= Math.max(1, Number(maxItems) || 1) ? -1 : next;
+  }
+  /* Ordem de tentativa pra stream/meta de canal: o tipo
+     do catalogo primeiro, depois tv/channel (addon nem
+     sempre declara o mesmo tipo no catalogo e no stream;
+     ex.: catalogo channel, stream tv). Sem repetir. */
+  function addonStreamAttempts(type, id, extraTypes) {
+    const out = [], seen = new Set();
+    [type].concat(Array.isArray(extraTypes) ? extraTypes : [])
+      .concat(['tv', 'channel']).forEach(t => {
+      const tt = String(t || '').trim();
+      if (!tt || seen.has(tt)) return;
+      seen.add(tt);
+      out.push({ type: tt, id: String(id || '') });
+    });
+    return out;
+  }
+  /* Streams embutidas no meta (ou na previa do catalogo):
+     meta.streams e meta.videos[].streams/url, mais os ids
+     de videos que nao sao grade de programacao (sem
+     horario) pra tentar /stream com eles. Video com
+     start/end e EPG, nao fonte: nao vira tentativa. */
+  function addonMetaStreams(payload) {
+    const meta = payload && typeof payload === 'object'
+      ? (payload.meta && typeof payload.meta === 'object'
+        ? payload.meta : payload) : {};
+    const streams = [], videoIds = [];
+    const pushStream = st => {
+      if (st && typeof st === 'object'
+          && (st.url || st.externalUrl)) streams.push(st);
+    };
+    (Array.isArray(meta.streams) ? meta.streams : [])
+      .forEach(pushStream);
+    (Array.isArray(meta.videos) ? meta.videos : [])
+      .forEach(v => {
+        if (!v || typeof v !== 'object') return;
+        (Array.isArray(v.streams) ? v.streams : [])
+          .forEach(pushStream);
+        if (v.stream && typeof v.stream === 'object')
+          pushStream(v.stream);
+        if (v.url || v.externalUrl) pushStream(v);
+        const timed = v.startTime || v.endTime || v.start
+          || v.end || v.startsAt || v.endsAt;
+        if (!timed && v.id && videoIds.length < 3
+            && !videoIds.includes(String(v.id)))
+          videoIds.push(String(v.id));
+      });
+    return { streams, videoIds };
   }
   function addonTvStreamRank(url, label) {
     const u = String(url || '').toLowerCase();
     const x = String(label || '').toLowerCase();
     if (!/^https?:\/\//.test(u)) return 99;
-    let rank = u.includes('.m3u8') ? 0 : u.includes('.mpd') ? 2 : 4;
+    /* HLS primeiro; sem extensao logo depois (proxy de
+       addon costuma esconder o .m3u8 e o player fareja);
+       arquivo em seguida; DASH por ultimo (PC nao toca,
+       so entra se nao houver outra fonte). */
+    const kind = streamKind(u, x);
+    let rank = kind === 'hls' ? 0 : kind === 'unknown' ? 2
+      : kind === 'file' ? 4 : 10;
     if (/4k|2160|1080|fhd/.test(x)) rank -= 1;
     if (/backup|reserva/.test(x)) rank += 2;
     return rank;
+  }
+  /* Aviso final honesto quando nenhuma fonte tocou: DASH
+     e DRM nao sao "tenta de novo", sao limite do PC. */
+  function sourceFailMessage(sources) {
+    const list = Array.isArray(sources) ? sources : [];
+    const reasons = list.map(s => (s && s.failReason) || '');
+    if (list.length && reasons.every(r => r === 'drm'))
+      return 'Este canal é protegido por DRM e o PC não '
+        + 'consegue abrir esse tipo de proteção. '
+        + 'Tenta outro canal ou outra fonte.';
+    if (list.length
+        && reasons.every(r => r === 'dash' || r === 'drm'))
+      return 'Este canal só veio em formato DASH/protegido, '
+        + 'que o PC ainda não toca. Tenta outro canal '
+        + 'ou outra fonte.';
+    if (reasons.includes('drm') || reasons.includes('dash'))
+      return 'Nenhuma fonte tocou aqui (alguma era '
+        + 'DASH/protegida, que o PC não abre). '
+        + 'Tenta outra na lista acima.';
+    return 'Nenhuma fonte tocou aqui. Tenta outra na lista '
+      + 'acima (fonte HEVC/MKV pode não tocar no PC).';
   }
   function addonTvPrograms(meta, nowMs) {
     if (!meta || typeof meta !== 'object') return [];
@@ -3231,9 +3934,14 @@
     const accessToken = tokenRaw.length >= 8
       && tokenRaw.length <= 512 && !/\s/.test(tokenRaw)
       ? tokenRaw : '';
+    const refreshRaw = String(r.refreshToken || '').trim();
+    const refreshToken = refreshRaw.length >= 8
+      && refreshRaw.length <= 512 && !/\s/.test(refreshRaw)
+      ? refreshRaw : '';
     return {
       enabled: r.enabled === true,
-      clientId, accessToken,
+      clientId, accessToken, refreshToken,
+      expiresAt: num(r.expiresAt),
       profileId: cleanShareText(r.profileId || profileId
         || '', 80),
       username: cleanShareText(r.username || '', 60),
@@ -3952,23 +4660,41 @@
   /* Playlist HLS reescrita pro proxy: segmentos e URI=
      (chave/mapa/audio) viram URLs do proxy via mapUrl;
      a URL real (assinada) fica so neste PC. data: e
-     linhas # sem URI passam intactas. */
+     linhas # sem URI passam intactas. mapUrl recebe o
+     papel do filho ('playlist' variante/audio/iframe,
+     'key' chave/mapa, 'segment' o resto) pra variante
+     sem extensao tambem ser tratada como playlist. */
   function dlnaRewriteHls(text, baseUrl, mapUrl) {
-    const map = raw => {
+    const map = (raw, role) => {
       const abs = dlnaResolveUrl(raw, baseUrl);
       if (!abs) return raw;
-      const mapped = mapUrl(abs);
+      const mapped = mapUrl(abs, role);
       return mapped || raw;
     };
+    let nextRole = 'segment';
     return String(text || '').split(/\r?\n/).map(line => {
       const trimmed = line.trim();
       if (!trimmed) return line;
-      if (trimmed.startsWith('#'))
+      if (trimmed.startsWith('#')) {
+        const tag = trimmed.toUpperCase();
+        if (tag.startsWith('#EXT-X-STREAM-INF'))
+          nextRole = 'playlist';
+        else if (tag.startsWith('#EXTINF'))
+          nextRole = 'segment';
+        const role = /^#EXT-X-(?:MEDIA|I-FRAME-STREAM-INF)/
+          .test(tag) ? 'playlist'
+          : /^#EXT-X-(?:KEY|SESSION-KEY|MAP)/.test(tag)
+            ? 'key' : 'segment';
         return line.replace(/URI="([^"]*)"/gi,
-          (_m, uri) => 'URI="' + map(uri) + '"')
+          (_m, uri) => 'URI="' + map(uri, role) + '"')
           .replace(/URI='([^']*)'/gi,
-            (_m, uri) => "URI='" + map(uri) + "'");
-      return map(trimmed);
+            (_m, uri) => "URI='" + map(uri, role) + "'")
+          .replace(/URI=([^"',\s]+)/gi,
+            (_m, uri) => 'URI=' + map(uri, role));
+      }
+      const role = nextRole;
+      nextRole = 'segment';
+      return map(trimmed, role);
     }).join('\n');
   }
   const dlnaNormalizeIp = ip => String(ip || '').trim()
@@ -4298,6 +5024,10 @@
     customGroupSources, customFailMessage,
     shouldShowPatchNotes, shortUpdateSummary,
     sourceLang, cleanAddonBase, cleanStreamHeaders,
+    streamHeadersOf, resolveStreamUrl, streamKind,
+    playlistKindFromContent, hlsDrmKind, dashDrmKind,
+    mediaProxyUrl, parseMediaProxyHeaders,
+    rewriteHlsPlaylist: dlnaRewriteHls, sourceFailMessage,
     parseExtinf, commonsSources,
     archiveCandidates, archiveSource, ARCHIVE_UA,
     ARCHIVE_CLASSICS_QUERY, ARCHIVE_CARTOONS_QUERY,
@@ -4306,6 +5036,8 @@
     packUrlError, subtitleState, subtitleBytesOk, SUB_MAX_BYTES,
     seekErrorDecision, seekStallDecision,
     SEEK_TOLERANCE_MS, SEEK_MAX_RECOVERIES,
+    RESUME_MIN_SEC, resumeTargetSec, pendingResumeDecision,
+    progressSaveAllowed, capturedResume, rangeSlicePlan,
     nextEpisode, FINISH_RATIO, NEAR_RATIO, NEAR_LEFT_MS,
     parseAgeRating, kidsAllowed, kidsFilter, kidsMaxAge,
     validPin, pinAttempt, PIN_MAX_FAILS, PIN_LOCK_MS,
@@ -4315,6 +5047,9 @@
     toggleHomeHidden, toggleHomePinned, mergeHomeLayout,
     HISTORY_KINDS, unifiedHistory, recordTvHistory,
     groupUniversalResults, universalHasAny,
+    PLAYLIST_FOR_YOU_TTL_MS, cleanYtmPlaylist,
+    dedupeYtmPlaylists, kidsPlaylistAllowed,
+    playlistForYouQueries, playlistCacheFresh,
     weakNetProfile, sourceHeight, weakSourceOrder,
     weakAudioOrder, hlsCapLevel,
     profileChrome, SEARCH_PLACEHOLDERS, searchPlaceholder,
@@ -4326,8 +5061,15 @@
     collectionDelete, collectionAddItem,
     collectionRemoveItem, downloadVisible,
     downloadsSummary, downloadResumePlan,
-    addonTvType, addonTvCatalogUrl, addonTvExtraDefs,
+    SMART_DL_MAX_COUNT, SMART_DL_CAP_BYTES,
+    SMART_DL_RANK_MAX, smartScore, smartRank,
+    smartCooldownMs, smartInCooldown, smartPick,
+    smartEvictPlan, smartGate, audioStable,
+    clipPreloadGate,
+    addonTvType, addonEncId, addonTvCatalogUrl,
+    addonTvExtraDefs, addonTvMetas, addonStreamsOf,
     addonTvNextSkip, addonTvStreamRank, addonTvPrograms,
+    addonStreamAttempts, addonMetaStreams,
     tvChannelKey, tvSourceRank, tvHealthRank, tvConfirmedDead,
     groupTvChannels, tvBucketOf, tvDestaque,
     parseSubtitles, subtitleCueAt, subtitleLangGroup,

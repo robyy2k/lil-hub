@@ -44,6 +44,8 @@ contextBridge.exposeInMainWorld('lilhub', {
     ipcRenderer.invoke('music-now-put', now, queue, uid),
   ytmSearch: (q, n) => ipcRenderer.invoke('ytm-search', q, n),
   ytmAlbums: (q, n) => ipcRenderer.invoke('ytm-albums', q, n),
+  ytmPlaylists: (q, n) =>
+    ipcRenderer.invoke('ytm-playlists', q, n),
   ytmSuggest: q => ipcRenderer.invoke('ytm-suggest', q),
   ytmRadio: (id, artist) => ipcRenderer.invoke('ytm-radio', id, artist),
   ytmArtist: id => ipcRenderer.invoke('ytm-artist', id),

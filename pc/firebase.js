@@ -937,7 +937,11 @@ class Firebase {
     const r = await this.fsPatchMask('users/'
       + encodeURIComponent(id.uid) + '/security/e2e_keys',
       fields,
-      ['version', 'keyId', 'updatedAt',
+      /* Mascara canonica + campos legados: a primeira
+         escrita canonica apaga password/recovery antigos
+         do documento (updateMask sem campo = delete). */
+      ['format', 'version', 'keyId', 'updatedAt',
+        'passwordWrap', 'recoveryWrap',
         'password', 'recovery'],
       token);
     if (!this.identityCurrent(id))
