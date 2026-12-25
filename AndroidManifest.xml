@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.lilgoat.jammifytv"
-    android:versionCode="190"
-    android:versionName="2.37.78">
+    android:versionCode="194"
+    android:versionName="2.37.82">
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
@@ -108,6 +108,7 @@
         <service
             android:name="com.lilgoat.jammifytv.MusicService"
             android:exported="false"
+            android:stopWithTask="false"
             android:foregroundServiceType="mediaPlayback" />
         <!-- Compartilha so a pasta de atualizacoes com o
              instalador do sistema (URI content, sem expor

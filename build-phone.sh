@@ -48,6 +48,10 @@ fetch_lib media3-database     $GM/androidx/media3/media3-database/1.4.1/media3-d
 fetch_lib media3-decoder      $GM/androidx/media3/media3-decoder/1.4.1/media3-decoder-1.4.1.aar aar aae6857b2268f2454da0bdb1668305b24025b673f7e1aa0e8b255961000c7bf0
 fetch_lib media3-exoplayer    $GM/androidx/media3/media3-exoplayer/1.4.1/media3-exoplayer-1.4.1.aar aar ba531728d111e8ee5e47ba3104cd07d37b1346d84268b116d9fef01fdb12182e
 fetch_lib media3-exoplayer-hls $GM/androidx/media3/media3-exoplayer-hls/1.4.1/media3-exoplayer-hls-1.4.1.aar aar 301415ace83f30e2e620f4b3ab5f55522e751b65923818f81e45ec9a50d64877
+# DASH (.mpd) de canal de addon: sem esta lib o .mpd caia no
+# progressivo e nunca tocava. AAR oficial 1.4.1 conferido pelo
+# .sha256 publicado no Google Maven; pin e do classes.jar.
+fetch_lib media3-exoplayer-dash $GM/androidx/media3/media3-exoplayer-dash/1.4.1/media3-exoplayer-dash-1.4.1.aar aar c0175c18ba8fb0a3aa13d506264402b1fa75f037f413de155249a88e1f5757e5
 fetch_lib media3-extractor    $GM/androidx/media3/media3-extractor/1.4.1/media3-extractor-1.4.1.aar aar 5ee57381fd755fcc9c9d1e576c79490983f97390fd54a1d2f3cbb0fe3bf876bc
 fetch_lib core                $GM/androidx/core/core/1.8.0/core-1.8.0.aar aar 104b4e98655c03dfc1a80fef663953a6fbe778c67c9a52a4bdda324537ab048d
 fetch_lib exifinterface       $GM/androidx/exifinterface/exifinterface/1.3.6/exifinterface-1.3.6.aar aar 074b42b244b390d5f18dc5f75e5d154ee67fb0c5f9626ea06b805b2acf6e1da7
