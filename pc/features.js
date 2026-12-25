@@ -224,7 +224,7 @@
      faixa caem no padrao (pref antiga/adulterada nao
      quebra o player). */
   const SUB_DEFAULT = { size: 100, color: '#ffffff',
-    bg: 55, line: 92 };
+    bg: 55, line: 92, offset: 0 };
   const SUB_COLORS = ['#ffffff', '#ffe45e', '#7ee7ff'];
   function subStyle(raw) {
     const o = raw && typeof raw === 'object' ? raw : {};
@@ -240,6 +240,8 @@
         ? String(o.color).toLowerCase() : SUB_DEFAULT.color,
       bg: clamp(o.bg, 0, 90, SUB_DEFAULT.bg),
       line: clamp(o.line, 55, 96, SUB_DEFAULT.line),
+      offset: Math.round(clamp(o.offset, -10000, 10000, 0)
+        / 500) * 500,
     };
   }
 
@@ -1803,6 +1805,340 @@
     const raw = meta.videos || meta.programs || meta.programmes
       || meta.epg || meta.timeline || meta.timelines || [];
     return cleanPrograms(Array.isArray(raw) ? raw : [], nowMs);
+  }
+
+  /* ---------- TV ao vivo: um canal, varias fontes ----------
+     Mesmo canal de fontes diferentes aparece uma vez; as
+     copias viram reservas testadas em ordem ao apertar.
+     Destaque mistura emissoras, noticias, esportes, filmes,
+     infantil, musica e variedades sem repetir card. */
+  const TV_ALIAS = { 'tv globo brasilia': 'globo',
+    'globo hd': 'globo', 'rede globo': 'globo',
+    'record tv': 'record', 'tv record': 'record',
+    'rede record': 'record', 'sbt tv': 'sbt',
+    'rede sbt': 'sbt', 'band tv': 'band',
+    'rede bandeirantes': 'band', 'tv bandeirantes': 'band',
+    'rede tv': 'redetv', 'tv cultura': 'cultura',
+    'cnn brazil': 'cnn brasil', 'band news': 'bandnews',
+    'band sports': 'bandsports', 'sport tv': 'sportv' };
+  function tvChannelKey(title) {
+    let x = normWord(title || '')
+      .replace(/\[[^\]]*\]/g, ' ')
+      .replace(/\((br|brasil|brazil|\d{3,4}p|hd|fhd|uhd|4k|sd)\)/g, ' ')
+      .replace(/\(substituto[^)]*\)/g, ' ')
+      .replace(/[^a-z0-9]+/g, ' ').trim()
+      .replace(/^\d{3,5} /, '');
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const suf of [' hd', ' fhd', ' uhd', ' 4k', ' sd',
+          ' ao vivo', ' live', ' brasil', ' brazil', ' br']) {
+        if (x.endsWith(suf) && x.length > suf.length + 2) {
+          if ((suf === ' brasil' || suf === ' brazil')
+              && ['tv brasil', 'cnn brasil', 'cnn brazil']
+                .includes(x)) continue;
+          x = x.slice(0, -suf.length).trim();
+          changed = true;
+        }
+      }
+    }
+    return TV_ALIAS[x] || x;
+  }
+  function tvSourceRank(chan, dead) {
+    const s = normWord((chan && chan.source) || '');
+    let rank = s.startsWith('samsung') ? 0
+      : s.startsWith('lg channels') ? 10
+      : s.startsWith('pluto') ? 20
+      : s.startsWith('minha lista') ? 30
+      : (chan && chan.addonBase) ? 40
+      : s.startsWith('mais canais') ? 50
+      : s.includes('iptv org') || s === 'brasil'
+        || s === 'portugues' || s === 'portugal' ? 60 : 70;
+    const u = String((chan && chan.url) || '').toLowerCase();
+    if (u.startsWith('http://')) rank += 5;
+    if (!u.includes('.m3u8') && u.startsWith('http')) rank += 2;
+    if (dead) rank += 1000;
+    return rank;
+  }
+  function tvHealthRank(result) {
+    if (result === 'ok' || result === 'ok-direct') return 0;
+    if (['http-404', 'http-410', 'empty', 'not-hls']
+        .includes(result)) return 3;
+    if (result === 'http-403' || result === 'http-400') return 2;
+    return 1;
+  }
+  const tvConfirmedDead = (a, b) =>
+    tvHealthRank(a) === 3 && tvHealthRank(b) === 3;
+  /* Agrupa copias; opts: deadUrls (Set), favKeys (Set de
+     channelKey). Canal so sai se todas as fontes mortas e
+     nao for favorito. Representante completa logo/EPG/grupo
+     com o que outra copia tiver. */
+  function groupTvChannels(chans, opts) {
+    const o = opts || {};
+    const deadUrls = o.deadUrls || new Set();
+    const favKeys = o.favKeys || new Set();
+    const groups = new Map(), seenUrls = new Set();
+    (chans || []).forEach(it => {
+      if (!it || !it.name || !it.url) return;
+      [it].concat(it.alts || []).forEach(c => {
+        if (!c || !c.url || seenUrls.has(c.url)) return;
+        seenUrls.add(c.url);
+        const key = tvChannelKey(c.name) || normWord(c.name);
+        if (!groups.has(key)) groups.set(key, []);
+        const copy = Object.assign({}, c);
+        delete copy.alts;
+        copy.source = String(copy.source || '')
+          .replace(/ · \d+ fontes/g, '')
+          .replace(' · offline?', '');
+        groups.get(key).push(copy);
+      });
+    });
+    const out = [];
+    groups.forEach((g, key) => {
+      const fav = favKeys.has(key);
+      g.sort((a, b) => tvSourceRank(a, deadUrls.has(a.url))
+        - tvSourceRank(b, deadUrls.has(b.url)));
+      const hasAlive = g.some(c => !deadUrls.has(c.url));
+      let usable = g.filter(c =>
+        !(deadUrls.has(c.url) && (g.length > 1 && hasAlive)));
+      if (!usable.length) usable = [g[0]];
+      const allDead = usable.every(c => deadUrls.has(c.url));
+      if (allDead && !fav && o.hideDead !== false) return;
+      const rep = Object.assign({}, usable[0]);
+      usable.forEach(c => {
+        if (!rep.logo && c.logo) rep.logo = c.logo;
+        if (!rep.tvgId && c.tvgId) rep.tvgId = c.tvgId;
+        if ((!rep.programs || !rep.programs.length)
+            && c.programs && c.programs.length)
+          rep.programs = c.programs;
+        if (!rep.ageRating && c.ageRating)
+          rep.ageRating = c.ageRating;
+        if ((!rep.group || rep.group === rep.source)
+            && c.group && c.group !== c.source)
+          rep.group = c.group;
+      });
+      if (usable.length > 1) {
+        rep.alts = usable.slice(1);
+        rep.source = rep.source + ' · ' + usable.length
+          + ' fontes';
+      } else delete rep.alts;
+      if (allDead) rep.source += ' · offline?';
+      out.push(rep);
+    });
+    return out;
+  }
+  const TV_DESTAQUE_BUCKETS = [
+    ['emissoras', 'globo', 'sbt', 'record', 'band', 'redetv',
+      'cultura', 'tv brasil', 'gazeta'],
+    ['noticias', 'globonews', 'cnn brasil', 'bandnews',
+      'jovem pan news', 'record news', 'jovem pan', 'cnn'],
+    ['esportes', 'sportv', 'espn', 'bandsports', 'cazetv',
+      'premiere', 'sportv 2', 'espn 2', 'fox sports'],
+    ['filmes', 'telecine premium', 'megapix', 'tnt', 'space',
+      'studio universal', 'sony movies', 'warner channel',
+      'axn', 'telecine fun', 'cinemax', 'hbo'],
+    ['infantil', 'cartoon network', 'discovery kids',
+      'disney channel', 'nickelodeon', 'gloob',
+      'tv ra tim bum', 'boomerang', 'disney jr'],
+    ['musica', 'mtv', 'music box brazil', 'mix tv', 'vh1',
+      'bis', 'mtv live'],
+    ['variedades', 'gnt', 'multishow', 'discovery channel',
+      'history', 'national geographic', 'animal planet',
+      'hgtv', 'food network', 'discovery'],
+  ];
+  function tvBucketOf(chan) {
+    const g = normWord((chan && chan.group) || '');
+    if (/infantil|kids|animac|familia/.test(g)) return 'infantil';
+    if (/esport|sport/.test(g)) return 'esportes';
+    if (/notic|news/.test(g)) return 'noticias';
+    if (/music/.test(g)) return 'musica';
+    if (/filme|movie|serie/.test(g)) return 'filmes';
+    const key = tvChannelKey(chan && chan.name);
+    for (const bucket of TV_DESTAQUE_BUCKETS)
+      for (let i = 1; i < bucket.length; i++)
+        if (key === bucket[i] || key.startsWith(bucket[i] + ' '))
+          return bucket[0];
+    if (/geral|general/.test(g)) return 'emissoras';
+    return 'variedades';
+  }
+  function tvDestaque(chans, cap, excludeKeys) {
+    const excluded = excludeKeys || new Set();
+    const byBucket = new Map(
+      TV_DESTAQUE_BUCKETS.map(b => [b[0], []]));
+    const seen = new Set();
+    (chans || []).forEach((c, i) => {
+      const key = tvChannelKey(c && c.name);
+      if (!key || excluded.has(key) || seen.has(key)) return;
+      seen.add(key);
+      byBucket.get(tvBucketOf(c)).push({ c, i, key });
+    });
+    byBucket.forEach((list, bucket) => {
+      const prefs = TV_DESTAQUE_BUCKETS
+        .find(b => b[0] === bucket).slice(1);
+      const rank = key => {
+        const exact = prefs.indexOf(key);
+        if (exact >= 0) return exact;
+        const at = prefs.findIndex(p =>
+          key.startsWith(p + ' '));
+        return at < 0 ? 100 : 50 + at;
+      };
+      list.sort((a, b) => rank(a.key) - rank(b.key)
+        || a.i - b.i);
+    });
+    const out = [];
+    let progressed = true;
+    while (out.length < cap && progressed) {
+      progressed = false;
+      for (const list of byBucket.values()) {
+        if (out.length >= cap) break;
+        if (list.length) {
+          out.push(list.shift().c);
+          progressed = true;
+        }
+      }
+    }
+    return out;
+  }
+
+  /* ---------- legenda externa (SRT/VTT/ASS) ----------
+     Parser linear com teto: fracao escala pra ms, VTT sem
+     hora e com configuracao casa, NOTE/STYLE fora, tags
+     fora. Antes o PC nem buscava legenda externa. */
+  const SUB_MAX_CUES = 20000;
+  function subtitleTime(raw) {
+    const m = String(raw || '').trim()
+      .match(/^(?:(\d+):)?(\d{1,3}):(\d{2})(?:[,.](\d{1,3}))?$/);
+    if (!m) return -1;
+    const h = Number(m[1] || 0), min = Number(m[2]),
+      sec = Number(m[3]);
+    if (min > 599 || sec > 59) return -1;
+    const ms = Number(((m[4] || '0') + '000').slice(0, 3));
+    return ((h * 60 + min) * 60 + sec) * 1000 + ms;
+  }
+  function subtitleCleanText(raw) {
+    const x = String(raw || '')
+      .replace(/\\N/g, '\n').replace(/\\n/g, '\n')
+      .replace(/\\h/g, ' ')
+      .replace(/\{[^}]*\}/g, '')
+      .replace(/<[^>]+>/g, '')
+      .replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&')
+      .replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"').replace(/&#39;/g, "'");
+    return x.split('\n').map(l => l.trim().replace(/\s+/g, ' '))
+      .filter(Boolean).slice(0, 4).join('\n').slice(0, 500);
+  }
+  function parseSubtitles(raw) {
+    const out = [];
+    if (!raw) return out;
+    const text = String(raw).replace(/\r\n/g, '\n')
+      .replace(/\r/g, '\n').replace(/^\uFEFF/, '');
+    const add = (start, end, body) => {
+      if (out.length >= SUB_MAX_CUES || start < 0) return;
+      const clean = subtitleCleanText(body);
+      if (!clean) return;
+      if (end <= start) end = start + 2000;
+      if (end - start > 30000) end = start + 30000;
+      out.push({ start, end, text: clean });
+    };
+    if (/\[Events\]/i.test(text) || /dialogue:/i.test(text)) {
+      text.split('\n').forEach(line => {
+        const t = line.trim();
+        if (!/^dialogue:/i.test(t)) return;
+        const parts = t.slice(9).split(',');
+        if (parts.length < 10) return;
+        add(subtitleTime(parts[1]), subtitleTime(parts[2]),
+          parts.slice(9).join(','));
+      });
+    } else {
+      let start = -1, end = -1, body = [], skipping = false;
+      const flush = () => {
+        if (start >= 0) add(start, end, body.join('\n'));
+        start = -1; end = -1; body = []; skipping = false;
+      };
+      text.split('\n').concat(['']).forEach(line => {
+        const t = line.trim();
+        const arrow = t.indexOf('-->');
+        if (arrow > 0) {
+          flush();
+          const sides = t.split('-->');
+          start = subtitleTime(sides[0]);
+          end = subtitleTime(
+            (sides[1] || '').trim().split(/\s+/)[0]);
+          if (start < 0) { start = -1; end = -1; }
+          return;
+        }
+        if (!t) { flush(); return; }
+        if (start < 0) {
+          if (/^(WEBVTT|NOTE\b|STYLE|REGION)/i.test(t))
+            skipping = true;
+          return;
+        }
+        if (!skipping) body.push(line);
+      });
+    }
+    out.sort((a, b) => a.start - b.start);
+    return out.filter((c, i) => i === 0
+      || c.start !== out[i - 1].start
+      || c.text !== out[i - 1].text);
+  }
+  function subtitleCueAt(cues, posMs) {
+    if (!cues || !cues.length || posMs < 0) return '';
+    let lo = 0, hi = cues.length - 1, idx = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (cues[mid].start <= posMs) { idx = mid; lo = mid + 1; }
+      else hi = mid - 1;
+    }
+    if (idx < 0) return '';
+    const lines = [];
+    for (let i = Math.max(0, idx - 3); i <= idx; i++) {
+      const c = cues[i];
+      if (posMs >= c.start && posMs <= c.end
+          && !lines.includes(c.text)) lines.push(c.text);
+    }
+    return lines.join('\n');
+  }
+  function subtitleLangGroup(lang) {
+    const x = String(lang || '').trim().toLowerCase();
+    if (['pob', 'pt-br', 'pb', 'por-br'].includes(x)) return 'pob';
+    if (['por', 'pt', 'pt-pt'].includes(x)) return 'por';
+    if (['eng', 'en'].includes(x)) return 'eng';
+    return '';
+  }
+  /* Bytes -> texto com BOM/charset declarado; TextDecoder
+     existe no Electron e no Node dos testes. */
+  function decodeSubtitleBytes(bytes, declared) {
+    if (!bytes || !bytes.length) return '';
+    const b = bytes instanceof Uint8Array
+      ? bytes : new Uint8Array(bytes);
+    const dec = label => {
+      try { return new TextDecoder(label).decode(b); }
+      catch (e) { return null; }
+    };
+    if (b.length >= 3 && b[0] === 0xEF && b[1] === 0xBB
+        && b[2] === 0xBF)
+      return dec('utf-8').replace(/^\uFEFF/, '');
+    if (b.length >= 2 && b[0] === 0xFF && b[1] === 0xFE)
+      return dec('utf-16le') || '';
+    if (b.length >= 2 && b[0] === 0xFE && b[1] === 0xFF)
+      return dec('utf-16be') || '';
+    const want = String(declared || '').toUpperCase();
+    let label = 'utf-8';
+    if (/1252|8859|LATIN|ANSI/.test(want)) label = 'windows-1252';
+    else if (/1250/.test(want)) label = 'windows-1250';
+    else if (/1251/.test(want)) label = 'windows-1251';
+    else if (/UTF-16/.test(want)) label = 'utf-16le';
+    const s = dec(label) || '';
+    if (label === 'utf-8' && s.length) {
+      const bad = (s.match(/\uFFFD/g) || []).length / s.length;
+      if (bad > 0.01) {
+        const alt = dec('windows-1252') || '';
+        const altBad = alt.length
+          ? (alt.match(/\uFFFD/g) || []).length / alt.length : 1;
+        if (altBad < bad) return alt;
+      }
+    }
+    return s;
   }
 
   /* ---------- Bloco 4: EPG da TV ao vivo ----------
@@ -3992,6 +4328,10 @@
     downloadsSummary, downloadResumePlan,
     addonTvType, addonTvCatalogUrl, addonTvExtraDefs,
     addonTvNextSkip, addonTvStreamRank, addonTvPrograms,
+    tvChannelKey, tvSourceRank, tvHealthRank, tvConfirmedDead,
+    groupTvChannels, tvBucketOf, tvDestaque,
+    parseSubtitles, subtitleCueAt, subtitleLangGroup,
+    decodeSubtitleBytes, subtitleTime,
     epgChannelAllowed, parseEpgTime, normalizeProgram,
     cleanPrograms, programsFromChannel, parseXmltv,
     epgProgramAllowed, epgClock, epgForChannel,
