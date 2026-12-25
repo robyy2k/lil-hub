@@ -291,16 +291,23 @@
         .test(audioLabel)
       || /\bdual\b[^.]{0,24}\b(portugues|pt br|ptbr)\b/
         .test(audioLabel);
-    const ptMark = /\b(portugues|pt br|ptbr)\b/.test(audioLabel);
+    const ptFlag = String(text || '').includes('\u{1F1F5}\u{1F1F9}');
+    const brFlag = String(text || '').includes('\u{1F1E7}\u{1F1F7}');
+    const ptMark = ptFlag || brFlag
+      || /\b(portugues|pt br|ptbr|pt pt|portugal|por|pt)\b/.test(audioLabel);
     const spanish = esDub || (esMark && !ptAudio);
+    const confirmed = brFlag
+      || /\b(pt br|ptbr|brasileiro|brasileira|pob)\b/.test(audioLabel);
     const dubbed = !spanish && (ptAudio
       || (/\bdublado\b/.test(label) && !esMark)
       || (ptMark && !esMark)
       || !!dubbedOnly);
+    const dubProbable = dubbed && !confirmed && !dubbedOnly;
     const subbed = /\b(legendado|legenda|legendas|subtitled|subs)\b/
         .test(label)
       || (!dubbed && !spanish);
-    return { spanish, dubbed, subbed };
+    return { spanish, dubbed, subbed, dubProbable,
+      dubConfirmed: dubbed && !dubProbable };
   }
   function spanishOnlySource(s) {
     if (s && s.spanish) return true;
@@ -786,7 +793,8 @@
           || 'Fonte',
         quality: sourceQuality((s.label || '') + ' '
           + (s.origin || '')),
-        lang: s.dubbed ? 'Dublado PT-BR'
+        lang: s.dubbed ? (s.dubProbable
+          ? 'Português (provável)' : 'Dublado PT-BR')
           : (s.legal ? 'Áudio original · acervo livre'
             : (s.origin === 'Archive.org'
               ? 'Áudio original · Archive.org'
@@ -831,7 +839,7 @@
   function groupCustomSources(sources) {
     const list = Array.isArray(sources) ? sources : [];
     const sections = [
-      { lang: 'dubbed', label: 'Dublado PT-BR', total: 0,
+      { lang: 'dubbed', label: 'Dublado / português', total: 0,
         qualities: [] },
       { lang: 'subbed', label: 'Legendado', total: 0,
         qualities: [] },
@@ -1743,6 +1751,59 @@
     return 'restart';
   }
 
+
+  /* ---------- TV ao vivo de addons Stremio ----------
+     Catalogo tv/channel de qualquer addon instalado (inclusive
+     filme/serie com TV, ex.: FrostStream). Extras do protocolo:
+     skip/search/genre/date. Puro e testavel; rede fica no app. */
+  const addonTvType = type => type === 'tv' || type === 'channel';
+  function addonTvCatalogUrl(base, type, id, extras) {
+    const clean = cleanAddonBase(base);
+    let out = clean + '/catalog/' + encodeURIComponent(type || '')
+      + '/' + encodeURIComponent(id || '');
+    const pairs = Object.entries(extras || {})
+      .filter(([k, v]) => k && v != null && String(v) !== '');
+    if (pairs.length) out += '/' + pairs.map(([k, v]) =>
+      encodeURIComponent(k) + '=' + encodeURIComponent(String(v)))
+      .join('&');
+    return out + '.json';
+  }
+  function addonTvExtraDefs(catalog) {
+    const defs = new Map();
+    ((catalog && catalog.extra) || []).forEach(raw => {
+      const name = typeof raw === 'string' ? raw
+        : raw && raw.name;
+      if (!name) return;
+      defs.set(String(name), {
+        name: String(name),
+        required: !!(raw && raw.isRequired),
+        options: raw && Array.isArray(raw.options)
+          ? raw.options.map(String).filter(Boolean) : [],
+      });
+    });
+    return defs;
+  }
+  function addonTvNextSkip(skip, pageSize, added, supportsSkip,
+      maxItems) {
+    if (!supportsSkip || !(pageSize > 0) || !(added > 0)) return -1;
+    const next = Math.max(0, Number(skip) || 0) + pageSize;
+    return next >= Math.max(1, Number(maxItems) || 1) ? -1 : next;
+  }
+  function addonTvStreamRank(url, label) {
+    const u = String(url || '').toLowerCase();
+    const x = String(label || '').toLowerCase();
+    if (!/^https?:\/\//.test(u)) return 99;
+    let rank = u.includes('.m3u8') ? 0 : u.includes('.mpd') ? 2 : 4;
+    if (/4k|2160|1080|fhd/.test(x)) rank -= 1;
+    if (/backup|reserva/.test(x)) rank += 2;
+    return rank;
+  }
+  function addonTvPrograms(meta, nowMs) {
+    if (!meta || typeof meta !== 'object') return [];
+    const raw = meta.videos || meta.programs || meta.programmes
+      || meta.epg || meta.timeline || meta.timelines || [];
+    return cleanPrograms(Array.isArray(raw) ? raw : [], nowMs);
+  }
 
   /* ---------- Bloco 4: EPG da TV ao vivo ----------
      Programacao so quando a fonte entrega: timeline da
@@ -3339,6 +3400,336 @@
       return 'timeout';
     return 'waiting';
   }
+  /* ---------- DLNA/UPnP: TV sem o app (rede local) ----------
+     Helpers puros do cast DLNA do PC: descoberta SSDP,
+     descricao do renderer, SOAP AVTransport/
+     RenderingControl, DIDL-Lite e reescrita de playlist
+     HLS pro proxy local efemero (main.js). A URL assinada
+     e os headers da fonte NUNCA vao pra TV: ela recebe
+     so a URL do proxy neste PC, restrita ao IP dela.
+     Limites honestos: Chromecast e AirPlay NAO sao
+     implementados (protocolos fechados, sem SDK aqui);
+     DLNA depende do formato que a TV aceita (MKV/HEVC/
+     HLS podem ser recusados), legenda externa nao vai
+     junto e seek/volume variam por modelo. Infantil:
+     mesma regra do Cast Connect -- conteudo fora da
+     restricao nao sai daqui (dlnaDecision); PIN de saida
+     do perfil continua valendo onde ja valia. */
+  const DLNA_AVTRANSPORT =
+    'urn:schemas-upnp-org:service:AVTransport:1';
+  const DLNA_RENDERING =
+    'urn:schemas-upnp-org:service:RenderingControl:1';
+  const DLNA_RENDERER_TYPE =
+    'urn:schemas-upnp-org:device:MediaRenderer:1';
+  function xmlEscape(v) {
+    return String(v == null ? '' : v)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+      .replace(/'/g, '&apos;');
+  }
+  function xmlUnescape(v) {
+    return String(v == null ? '' : v)
+      .replace(/&#x([0-9a-fA-F]+);/g, (_m, h) =>
+        String.fromCodePoint(parseInt(h, 16) || 0))
+      .replace(/&#(\d+);/g, (_m, d) =>
+        String.fromCodePoint(parseInt(d, 10) || 0))
+      .replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"').replace(/&apos;/g, "'")
+      .replace(/&amp;/g, '&');
+  }
+  /* Texto de uma tag XML com ou sem prefixo de namespace
+     (descricao/SOAP de TV varia muito de fabricante). */
+  function dlnaTag(xml, tag) {
+    const m = new RegExp('<(?:[A-Za-z0-9_-]+:)?' + tag
+      + '(?:\\s[^>]*)?>([\\s\\S]*?)</(?:[A-Za-z0-9_-]+:)?'
+      + tag + '>', 'i').exec(String(xml || ''));
+    return m ? xmlUnescape(m[1]).trim() : '';
+  }
+  /* Resposta SSDP (M-SEARCH): cabecalhos case-insensitive;
+     sem LOCATION nao ha descricao pra buscar. */
+  function dlnaParseSsdp(text) {
+    const head = {};
+    String(text || '').split(/\r?\n/).forEach(line => {
+      const i = line.indexOf(':');
+      if (i > 0) head[line.slice(0, i).trim().toLowerCase()]
+        = line.slice(i + 1).trim();
+    });
+    if (!head.location) return null;
+    return { location: head.location,
+      st: head.st || head.nt || '', usn: head.usn || '',
+      server: head.server || '' };
+  }
+  function dlnaIsRendererHint(hint) {
+    const s = String((hint && hint.st) || '') + ' '
+      + String((hint && hint.usn) || '');
+    return /MediaRenderer|AVTransport/i.test(s);
+  }
+  function dlnaResolveUrl(raw, base) {
+    if (!String(raw || '').trim()) return '';
+    try {
+      const u = new URL(String(raw || ''), base || undefined);
+      if ((u.protocol !== 'http:' && u.protocol !== 'https:')
+          || u.username || u.password) return '';
+      return u.href;
+    } catch (e) { return ''; }
+  }
+  /* Descricao UPnP -> renderer utilizavel. Sem servico
+     AVTransport com controlURL nao da pra transmitir:
+     devolve null (TV que so anuncia MediaServer, por
+     exemplo, nao entra na lista). URLBase manda nas
+     URLs relativas quando presente. */
+  function dlnaParseDescription(xml, location) {
+    const text = String(xml || '');
+    if (!text || text.length > 512 * 1024) return null;
+    const base = dlnaResolveUrl(dlnaTag(text, 'URLBase'),
+      location) || dlnaResolveUrl(location) || '';
+    if (!base) return null;
+    const services = [];
+    const re = new RegExp('<(?:[A-Za-z0-9_-]+:)?service'
+      + '(?:\\s[^>]*)?>([\\s\\S]*?)'
+      + '</(?:[A-Za-z0-9_-]+:)?service>', 'gi');
+    let m;
+    while ((m = re.exec(text)) && services.length < 32) {
+      const block = m[1];
+      const type = dlnaTag(block, 'serviceType');
+      const controlUrl = dlnaResolveUrl(
+        dlnaTag(block, 'controlURL'), base);
+      if (type && controlUrl) services.push({
+        serviceType: type.slice(0, 160), controlUrl,
+        eventUrl: dlnaResolveUrl(
+          dlnaTag(block, 'eventSubURL'), base) });
+    }
+    const av = services.find(s =>
+      /:AVTransport:\d+$/i.test(s.serviceType)) || null;
+    if (!av) return null;
+    const rc = services.find(s =>
+      /:RenderingControl:\d+$/i.test(s.serviceType)) || null;
+    return {
+      friendlyName: sanitizeText(
+        dlnaTag(text, 'friendlyName'), 60) || 'TV',
+      manufacturer: sanitizeText(
+        dlnaTag(text, 'manufacturer'), 60),
+      modelName: sanitizeText(dlnaTag(text, 'modelName'), 60),
+      udn: dlnaTag(text, 'UDN').slice(0, 120),
+      deviceType: dlnaTag(text, 'deviceType').slice(0, 160),
+      avTransport: av, renderingControl: rc,
+    };
+  }
+  /* Corpo SOAP 1.1; args = [[nome, valor], ...] na ordem
+     do servico (InstanceID primeiro nas acoes AV). */
+  function dlnaSoapBody(serviceType, action, args) {
+    const inner = (Array.isArray(args) ? args : [])
+      .map(pair => '<' + pair[0] + '>'
+        + xmlEscape(pair[1]) + '</' + pair[0] + '>')
+      .join('');
+    return '<?xml version="1.0" encoding="utf-8"?>'
+      + '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/'
+      + 'soap/envelope/" s:encodingStyle="http://schemas.'
+      + 'xmlsoap.org/soap/encoding/"><s:Body>'
+      + '<u:' + action + ' xmlns:u="'
+      + xmlEscape(serviceType) + '">' + inner
+      + '</u:' + action + '></s:Body></s:Envelope>';
+  }
+  function dlnaSoapFault(xml) {
+    const text = String(xml || '');
+    if (!/<(?:[A-Za-z0-9_-]+:)?Fault[\s>]/i.test(text))
+      return null;
+    return { code: dlnaTag(text, 'errorCode').slice(0, 20),
+      description: sanitizeText(
+        dlnaTag(text, 'errorDescription')
+        || dlnaTag(text, 'faultstring'), 160) };
+  }
+  const dlnaSoapValue = (xml, tag) => dlnaTag(xml, tag);
+  function dlnaTime(sec) {
+    const t = Math.max(0, Math.floor(num(sec)));
+    const h = Math.floor(t / 3600);
+    const m = Math.floor((t % 3600) / 60);
+    const s = t % 60;
+    return h + ':' + String(m).padStart(2, '0') + ':'
+      + String(s).padStart(2, '0');
+  }
+  function dlnaParseTime(raw) {
+    const m = /^(\d+):(\d{1,2}):(\d{1,2})(?:\.\d+)?$/
+      .exec(String(raw || '').trim())
+      || /^(\d{1,2}):(\d{1,2})(?:\.\d+)?$/
+        .exec(String(raw || '').trim());
+    if (!m) return 0;
+    return m.length === 4
+      ? Number(m[1]) * 3600 + Number(m[2]) * 60
+        + Number(m[3])
+      : Number(m[1]) * 60 + Number(m[2]);
+  }
+  function dlnaMimeFor(url, contentType) {
+    const ct = String(contentType || '').split(';')[0]
+      .trim().toLowerCase();
+    if (/^(video|audio)\/[a-z0-9.+-]+$/.test(ct)
+        && ct !== 'video/x-matroska') return ct;
+    if (ct === 'application/vnd.apple.mpegurl'
+        || ct === 'application/x-mpegurl') return ct;
+    let path = '';
+    try { path = new URL(String(url || '')).pathname; }
+    catch (e) { path = String(url || ''); }
+    const ext = (path.match(/\.([a-z0-9]{2,5})$/i) || [])
+      [1];
+    const map = { mp4: 'video/mp4', m4v: 'video/mp4',
+      mkv: 'video/x-matroska', webm: 'video/webm',
+      avi: 'video/x-msvideo', mov: 'video/quicktime',
+      ts: 'video/mp2t', m2ts: 'video/mp2t',
+      mpg: 'video/mpeg', mpeg: 'video/mpeg',
+      m3u8: 'application/vnd.apple.mpegurl',
+      mp3: 'audio/mpeg', m4a: 'audio/mp4',
+      aac: 'audio/aac', flac: 'audio/flac',
+      ogg: 'audio/ogg', wav: 'audio/wav' };
+    if (ext && map[ext.toLowerCase()])
+      return map[ext.toLowerCase()];
+    if (/\/m3u8\//i.test(path))
+      return 'application/vnd.apple.mpegurl';
+    return ct === 'video/x-matroska' ? ct : 'video/mp4';
+  }
+  /* DIDL-Lite do SetAVTransportURI: so titulo, URL do
+     proxy local, mime/duracao e poster publico limpo
+     (castSafeImage; assinado/local nunca atravessa). */
+  function dlnaDidl(opts) {
+    const o = opts || {};
+    const mime = dlnaMimeFor(o.url, o.mime);
+    const poster = castSafeImage(o.poster || '');
+    const dur = num(o.durationSec) > 0
+      ? ' duration="' + dlnaTime(o.durationSec) + '"' : '';
+    const flags = 'DLNA.ORG_OP=01;DLNA.ORG_CI=0;'
+      + 'DLNA.ORG_FLAGS=01700000000000000000000000000000';
+    return '<DIDL-Lite xmlns="urn:schemas-upnp-org:'
+      + 'metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.'
+      + 'org/dc/elements/1.1/" xmlns:upnp="urn:schemas-'
+      + 'upnp-org:metadata-1-0/upnp/">'
+      + '<item id="0" parentID="-1" restricted="1">'
+      + '<dc:title>' + xmlEscape(
+        String(o.title || 'Lil Hub').slice(0, 200))
+      + '</dc:title>'
+      + '<upnp:class>object.item.videoItem.movie'
+      + '</upnp:class>'
+      + (poster ? '<upnp:albumArtURI>' + xmlEscape(poster)
+        + '</upnp:albumArtURI>' : '')
+      + '<res protocolInfo="http-get:*:' + mime + ':'
+      + flags + '"' + dur + '>' + xmlEscape(o.url || '')
+      + '</res></item></DIDL-Lite>';
+  }
+  /* Playlist HLS reescrita pro proxy: segmentos e URI=
+     (chave/mapa/audio) viram URLs do proxy via mapUrl;
+     a URL real (assinada) fica so neste PC. data: e
+     linhas # sem URI passam intactas. */
+  function dlnaRewriteHls(text, baseUrl, mapUrl) {
+    const map = raw => {
+      const abs = dlnaResolveUrl(raw, baseUrl);
+      if (!abs) return raw;
+      const mapped = mapUrl(abs);
+      return mapped || raw;
+    };
+    return String(text || '').split(/\r?\n/).map(line => {
+      const trimmed = line.trim();
+      if (!trimmed) return line;
+      if (trimmed.startsWith('#'))
+        return line.replace(/URI="([^"]*)"/gi,
+          (_m, uri) => 'URI="' + map(uri) + '"')
+          .replace(/URI='([^']*)'/gi,
+            (_m, uri) => "URI='" + map(uri) + "'");
+      return map(trimmed);
+    }).join('\n');
+  }
+  const dlnaNormalizeIp = ip => String(ip || '').trim()
+    .toLowerCase().replace(/^\[|\]$/g, '')
+    .replace(/^::ffff:/, '');
+  /* Proxy so responde pro IP do renderer escolhido. */
+  function dlnaIpAllowed(remoteIp, allowedIp) {
+    const a = dlnaNormalizeIp(remoteIp);
+    const b = dlnaNormalizeIp(allowedIp);
+    return !!a && !!b && a === b;
+  }
+  /* Quem pode mandar pra TV DLNA: sem conta (rede local,
+     convidado incluido), mas infantil so com conteudo
+     permitido e so com fonte http(s) tocando -- download
+     offline/local nao sai deste PC por aqui. */
+  function dlnaDecision(opts) {
+    const o = opts || {};
+    if (o.profile && o.profile.kids
+        && o.contentAllowed !== true)
+      return { ok: false, action: 'none', reason: 'kids',
+        message: 'Este título não entra no perfil '
+          + 'infantil, então também não vai pra TV.' };
+    if (o.mediaKind !== 'cine' && o.mediaKind !== 'tv')
+      return { ok: false, action: 'none',
+        reason: 'unsupported',
+        message: 'Isso não transmite pra TV sem o app.' };
+    if (!o.hasSource)
+      return { ok: false, action: 'none',
+        reason: 'no-source',
+        message: 'A fonte atual não dá pra mandar pra TV '
+          + 'sem o app (download offline fica neste PC).' };
+    return { ok: true, action: 'cast-dlna',
+      reason: 'dlna',
+      message: 'TV na mesma rede, sem precisar do Lil Hub '
+        + 'nela. O PC precisa ficar ligado tocando o '
+        + 'proxy local.' };
+  }
+  /* Espelhar tela x Enviar pra TV (escolha do icone cast):
+     "Enviar" e o que o Lil Hub faz (Connect/DLNA, so o
+     filme vai). "Espelhar" quem faz e o sistema do PC
+     (Miracast/AirPlay/Chromecast sao protocolos fechados
+     sem SDK aqui): o app so explica o caminho honesto,
+     sem fingir que espelha por conta propria. */
+  function castMirrorGuide(platform) {
+    const p = String(platform || '').toLowerCase();
+    const honest = 'O Lil Hub não espelha a tela por '
+      + 'conta própria: quem espelha é o sistema do PC. '
+      + 'Se a TV não aparecer na lista do sistema, ela '
+      + 'pode não ter esse recurso ou estar em outra rede '
+      + 'Wi-Fi. Nesse caso, use Enviar para TV.';
+    if (p === 'win32' || p === 'windows')
+      return { platform: 'win32',
+        title: 'Espelhar pelo Windows (Win+K)',
+        steps: [
+          'Aperte as teclas Win + K juntas no teclado.',
+          'Escolha sua TV na lista que o Windows mostrar '
+            + 'e aguarde conectar.',
+          'A TV vira um monitor: tudo que aparece neste '
+            + 'PC aparece nela, e o filme continua '
+            + 'tocando aqui. Pra parar, Win + K de novo '
+            + 'e Desconectar.',
+        ],
+        note: 'Isso usa o Miracast do Windows. '
+          + 'Chromecast não aparece no Win+K e AirPlay '
+          + 'não existe no Windows: pra Chromecast, o '
+          + 'caminho é o botão Transmitir do Chrome, fora '
+          + 'do Lil Hub. ' + honest };
+    if (p === 'darwin' || p === 'macos')
+      return { platform: 'darwin',
+        title: 'Espelhar pelo Mac (AirPlay)',
+        steps: [
+          'Abra a Central de Controle do macOS.',
+          'Toque em Espelhamento de Tela e escolha sua '
+            + 'TV na lista.',
+          'A TV mostra tudo que aparece neste Mac. Pra '
+            + 'parar, volte na Central de Controle e '
+            + 'desconecte.',
+        ],
+        note: 'Isso usa o AirPlay da Apple e só funciona '
+          + 'em TV com AirPlay. ' + honest };
+    return { platform: 'linux',
+      title: 'Espelhar pelo Linux',
+      steps: [
+        'O Linux não tem um botão único de espelhar que '
+          + 'funcione em toda TV.',
+        'TV com Miracast: se o app GNOME Network '
+          + 'Displays estiver instalado, abra ele e '
+          + 'escolha sua TV.',
+        'Chromecast: abra o Chrome, menu de três pontos '
+          + '> Transmitir, e escolha o Chromecast '
+          + '(espelha a aba ou a tela, fora do Lil Hub).',
+        'A TV mostra tudo que aparece neste PC, e o '
+          + 'filme continua tocando aqui.',
+      ],
+      note: 'AirPlay não tem suporte oficial no Linux. '
+        + honest };
+  }
   /* Aviso curto de privacidade (Ajustes/Conta): o que fica
      neste PC, o que sincroniza e o limite honesto da
      escrita cifrada desligada. Sem e-mail/UID/token. */
@@ -3503,13 +3894,65 @@
     return coverPick(best.url || best.src, targetPx);
   }
 
+  /* ---------- descanso de tela (estilo Netflix) ----------
+     Espelho do ScreensaverCore.java: pausado por mais de
+     1 min sem interacao mostra o cartao da obra sobre o
+     quadro escurecido; qualquer tecla/mouse/clique acorda
+     sem executar a acao. Nunca em PiP, aba oculta, modal
+     ou painel aberto. */
+  const SAVER_IDLE_MS = 60000;
+  function saverEligible(o) {
+    o = o || {};
+    return !!(o.playerOpen && o.paused && o.started
+      && !o.ended && !o.blocked);
+  }
+  /* 'show' | 'hide' | 'none' */
+  function saverDecide(now, pausedSince, eligible, shown) {
+    if (!eligible) return shown ? 'hide' : 'none';
+    if (shown || !pausedSince) return 'none';
+    return now - pausedSince >= SAVER_IDLE_MS
+      ? 'show' : 'none';
+  }
+  function saverEpisodeLine(series, season, episode, epName) {
+    if (!series || !(season > 0) || !(episode > 0)) return '';
+    const name = String(epName || '').trim();
+    return name
+      ? 'T' + season + ':E' + episode + '  ·  ' + name
+      : 'Temporada ' + season + '  ·  Episódio ' + episode;
+  }
+  function saverRemainingLabel(posSec, durSec) {
+    if (!(durSec > 0)) return '';
+    const left = Math.max(0, durSec - Math.max(0, posSec));
+    if (left < 60) return 'Falta menos de 1 min';
+    const min = Math.round(left / 60);
+    if (min < 60) return 'Faltam ' + min + ' min';
+    const h = Math.floor(min / 60), m = min % 60;
+    return 'Faltam ' + h + 'h'
+      + (m ? ' ' + (m < 10 ? '0' : '') + m + 'min' : '');
+  }
+  function saverProgressFrac(posSec, durSec) {
+    if (!(durSec > 0)) return 0;
+    return Math.max(0, Math.min(1,
+      Math.max(0, posSec) / durSec));
+  }
+
   const api = { sanitizeText, diagText, watchNext,
+    SAVER_IDLE_MS, saverEligible, saverDecide,
+    saverEpisodeLine, saverRemainingLabel,
+    saverProgressFrac,
     profileInitials, linuxDesktopEntry, linuxInstallCommand,
     PRECACHE_CAP_BYTES, PRECACHE_FILE_MAX_BYTES,
     precachePlan, precacheEvict,
     CAST_TV_PLATFORMS, CAST_TIMEOUT_MS, castTargets,
     castDecision, castKindOk, castPayloadClean, castSafeImage,
-    castState, coverBase, coverCandidates, coverPick,
+    castState, DLNA_AVTRANSPORT, DLNA_RENDERING,
+    DLNA_RENDERER_TYPE, xmlEscape, xmlUnescape, dlnaTag,
+    dlnaParseSsdp, dlnaIsRendererHint, dlnaResolveUrl,
+    dlnaParseDescription, dlnaSoapBody, dlnaSoapFault,
+    dlnaSoapValue, dlnaTime, dlnaParseTime, dlnaMimeFor,
+    dlnaDidl, dlnaRewriteHls, dlnaNormalizeIp,
+    dlnaIpAllowed, dlnaDecision, castMirrorGuide,
+    coverBase, coverCandidates, coverPick,
     coverFromThumbs,
     privacyNoticeLines, deletionConfirmationOk,
     deletionReauthKind,
@@ -3547,6 +3990,8 @@
     collectionDelete, collectionAddItem,
     collectionRemoveItem, downloadVisible,
     downloadsSummary, downloadResumePlan,
+    addonTvType, addonTvCatalogUrl, addonTvExtraDefs,
+    addonTvNextSkip, addonTvStreamRank, addonTvPrograms,
     epgChannelAllowed, parseEpgTime, normalizeProgram,
     cleanPrograms, programsFromChannel, parseXmltv,
     epgProgramAllowed, epgClock, epgForChannel,

@@ -14,9 +14,11 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const crypto = require('crypto');
+const dgram = require('dgram');
+const http = require('http');
 const { execFile } = require('child_process');
-const { parseHttpUrl, GITHUB_HOSTS, cmpVer, isNewerPc } =
-  require('./security');
+const { parseHttpUrl, isPrivateHost, GITHUB_HOSTS,
+  cmpVer, isNewerPc } = require('./security');
 const { Firebase } = require('./firebase');
 const { createSessionStore } = require('./session-store');
 const { createKeyStore, WRITE_V3: E2E_WRITE_V3 } =
@@ -908,6 +910,536 @@ async function fetchPublicText(url, maxBytes, timeoutMs) {
   return r.text;
 }
 
+/* ---------- DLNA/UPnP: transmitir pra TV sem o app ----
+   Descoberta SSDP na rede local, descricao do renderer,
+   SOAP AVTransport/RenderingControl e proxy HTTP local
+   efemero: a TV recebe so http://<este-PC>:<porta>/
+   t/<token>/media, nunca a URL assinada nem os headers
+   da fonte (ficam aqui). Proxy so responde pro IP do
+   renderer escolhido, com token aleatorio por sessao;
+   parar/trocar/fechar o app encerra servidor e token.
+   Playlist HLS e reescrita pra ca (segmentos/chaves
+   viram /r/<id> opaco); arquivo progressivo passa com
+   Range. Limites: Chromecast/AirPlay nao implementados;
+   formato que a TV nao aceita (MKV/HEVC/HLS em alguns
+   modelos) falha na TV; legenda externa nao vai junto;
+   fonte offline/privada nao sai deste PC. */
+const dlnaRenderers = new Map();
+let dlnaSession = null;
+let dlnaDiscovering = null;
+const DLNA_SESSION_MS = 4 * 60 * 60 * 1000;
+const DLNA_RENDERER_FRESH_MS = 15 * 60 * 1000;
+
+/* URL de descricao/controle: so http na rede local
+   (IP privado literal ou .local), sem credencial. */
+function dlnaLanUrl(raw) {
+  const u = parseHttpUrl(raw, { allowPrivate: true });
+  if (!u || u.protocol !== 'http:') return null;
+  if (!isPrivateHost(u.hostname)
+      && !u.hostname.endsWith('.local')) return null;
+  return u;
+}
+/* GET/POST curto pra TV, redirect revalidado a cada
+   salto (descricao nao aponta pra fora da rede local),
+   corpo com teto. Erro nao carrega URL. */
+async function dlnaLanFetch(raw, opts) {
+  const o = opts || {};
+  let url = dlnaLanUrl(raw);
+  if (!url) throw new Error('endereco da TV invalido');
+  for (let hop = 0; hop < 4; hop++) {
+    const ctl = new AbortController();
+    const to = setTimeout(() => ctl.abort(),
+      o.timeoutMs || 6000);
+    try {
+      const r = await fetch(url.href, {
+        method: o.method || 'GET', headers: o.headers || {},
+        body: o.body, redirect: 'manual',
+        signal: ctl.signal });
+      if (r.status >= 300 && r.status < 400
+          && r.headers.get('location')) {
+        const next = dlnaLanUrl(new URL(
+          r.headers.get('location'), url.href).href);
+        if (!next) throw new Error('redirect fora da rede');
+        url = next;
+        continue;
+      }
+      const buf = Buffer.from(await r.arrayBuffer());
+      if (buf.length > 512 * 1024)
+        throw new Error('resposta da TV grande demais');
+      return { status: r.status,
+        text: buf.toString('utf8') };
+    } finally { clearTimeout(to); }
+  }
+  throw new Error('redirect demais na TV');
+}
+function dlnaRendererRow(r) {
+  return { id: r.id, name: r.friendlyName,
+    model: r.modelName || '', manufacturer:
+      r.manufacturer || '', ip: r.ip,
+    hasVolume: !!r.renderingControl, kind: 'dlna' };
+}
+async function dlnaDiscoverOnce() {
+  const found = new Map(); // location -> IP de quem respondeu
+  await new Promise(resolve => {
+    let sock = null;
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      try { if (sock) sock.close(); } catch (e) {}
+      resolve();
+    };
+    try {
+      sock = dgram.createSocket(
+        { type: 'udp4', reuseAddr: true });
+    } catch (e) { finish(); return; }
+    sock.on('error', finish);
+    sock.on('message', (msg, rinfo) => {
+      const hint = LilFeatures.dlnaParseSsdp(
+        msg.toString('utf8'));
+      if (!hint || !LilFeatures.dlnaIsRendererHint(hint))
+        return;
+      const loc = dlnaLanUrl(hint.location);
+      if (loc && found.size < 24)
+        found.set(loc.href, rinfo.address);
+    });
+    sock.bind(0, () => {
+      try { sock.setMulticastTTL(2); } catch (e) {}
+      try { sock.setMulticastLoopback(true); } catch (e) {}
+      const ifaces = Object.values(os.networkInterfaces())
+        .flat().filter(i => i && i.family === 'IPv4'
+          && !i.internal);
+      const sendAll = () => {
+        [LilFeatures.DLNA_RENDERER_TYPE,
+         LilFeatures.DLNA_AVTRANSPORT].forEach(st => {
+          const req = Buffer.from([
+            'M-SEARCH * HTTP/1.1',
+            'HOST: 239.255.255.250:1900',
+            'MAN: "ssdp:discover"', 'MX: 2', 'ST: ' + st,
+            '', ''].join('\r\n'));
+          const send = () => {
+            try {
+              sock.send(req, 1900, '239.255.255.250');
+            } catch (e) {}
+          };
+          send(); // rota padrao tambem
+          ifaces.forEach(i => {
+            try {
+              sock.setMulticastInterface(i.address);
+            } catch (e) {}
+            send();
+          });
+        });
+      };
+      sendAll();
+      setTimeout(sendAll, 700);
+    });
+    setTimeout(finish, 2800);
+  });
+  for (const [location, remoteIp] of found) {
+    try {
+      const desc = await dlnaLanFetch(location,
+        { timeoutMs: 4000 });
+      if (desc.status >= 400) continue;
+      const parsed = LilFeatures.dlnaParseDescription(
+        desc.text, location);
+      if (!parsed) continue;
+      const locHost = new URL(location).hostname;
+      /* Controle tem que morar no mesmo host da descricao:
+         descricao maliciosa nao manda SOAP pra outro
+         aparelho da rede. */
+      const sameHost = svc => svc
+        && dlnaLanUrl(svc.controlUrl)
+        && new URL(svc.controlUrl).hostname === locHost
+        ? svc : null;
+      const av = sameHost(parsed.avTransport);
+      if (!av) continue;
+      const ip = LilFeatures.dlnaNormalizeIp(
+        isPrivateHost(locHost) && /\d+\.\d+\.\d+\.\d+$/
+          .test(locHost) ? locHost : remoteIp);
+      if (!ip) continue;
+      const id = crypto.createHash('sha256')
+        .update(parsed.udn || location).digest('hex')
+        .slice(0, 24);
+      dlnaRenderers.set(id, Object.assign({}, parsed, {
+        id, ip, location, avTransport: av,
+        renderingControl: sameHost(parsed.renderingControl),
+        lastSeen: Date.now() }));
+    } catch (e) { /* TV que nao responde sai da lista */ }
+  }
+  const now = Date.now();
+  for (const [id, r] of dlnaRenderers) {
+    if (now - r.lastSeen > DLNA_RENDERER_FRESH_MS
+        && (!dlnaSession || dlnaSession.rendererId !== id))
+      dlnaRenderers.delete(id);
+  }
+  return [...dlnaRenderers.values()]
+    .sort((a, b) => a.friendlyName
+      .localeCompare(b.friendlyName, 'pt-BR'))
+    .map(dlnaRendererRow);
+}
+function dlnaDiscover() {
+  if (!dlnaDiscovering)
+    dlnaDiscovering = dlnaDiscoverOnce()
+      .catch(() => [...dlnaRenderers.values()]
+        .map(dlnaRendererRow))
+      .finally(() => { dlnaDiscovering = null; });
+  return dlnaDiscovering;
+}
+async function dlnaSoap(renderer, service, action, args) {
+  if (!service || !service.controlUrl)
+    throw new Error('A TV não oferece esse controle.');
+  const res = await dlnaLanFetch(service.controlUrl, {
+    method: 'POST', timeoutMs: 8000,
+    headers: { 'Content-Type': 'text/xml; charset="utf-8"',
+      SOAPACTION: '"' + service.serviceType + '#'
+        + action + '"' },
+    body: LilFeatures.dlnaSoapBody(
+      service.serviceType, action, args) });
+  const fault = LilFeatures.dlnaSoapFault(res.text);
+  if (fault || res.status >= 400)
+    throw new Error('A TV recusou o comando'
+      + (fault && fault.description
+        ? ': ' + fault.description : '.'));
+  return res.text;
+}
+
+/* IP deste PC na mesma rede da TV (mesmo /24 primeiro):
+   e esse endereco que vai na URL do proxy pra TV. */
+function dlnaLocalHostFor(rendererIp) {
+  const ifaces = Object.values(os.networkInterfaces())
+    .flat().filter(i => i && i.family === 'IPv4'
+      && !i.internal);
+  const prefix = String(rendererIp || '')
+    .split('.').slice(0, 3).join('.') + '.';
+  const pick = ifaces.find(i => i.address.startsWith(prefix))
+    || ifaces.find(i => isPrivateHost(i.address))
+    || ifaces[0];
+  return pick ? pick.address : '127.0.0.1';
+}
+function dlnaCloseProxy(session) {
+  if (!session) return;
+  if (session.timer) clearTimeout(session.timer);
+  session.timer = 0;
+  if (session.server) {
+    try { session.server.close(); } catch (e) {}
+    session.server = null;
+  }
+  session.children.clear();
+  session.childByUrl.clear();
+}
+async function dlnaStopSession(sendStop) {
+  const session = dlnaSession;
+  dlnaSession = null;
+  if (!session) return;
+  if (sendStop) {
+    const r = dlnaRenderers.get(session.rendererId);
+    if (r) await dlnaSoap(r, r.avTransport, 'Stop',
+      [['InstanceID', 0]]).catch(() => {});
+  }
+  dlnaCloseProxy(session);
+}
+function dlnaShutdown() {
+  const session = dlnaSession;
+  dlnaSession = null;
+  dlnaCloseProxy(session);
+}
+/* Recurso filho de HLS (segmento/chave): id opaco, URL
+   real so neste mapa. Teto estourado devolve id morto,
+   nunca a URL original pra TV. */
+function dlnaChildUrl(session, absUrl) {
+  let id = session.childByUrl.get(absUrl);
+  if (!id) {
+    if (session.children.size >= 4000) id = 'gone';
+    else {
+      id = crypto.randomBytes(12).toString('hex');
+      session.children.set(id, absUrl);
+      session.childByUrl.set(absUrl, id);
+    }
+  }
+  return 'http://' + session.host + ':' + session.port
+    + '/t/' + session.token + '/r/' + id;
+}
+async function dlnaProxyFetch(session, targetUrl, req, res) {
+  const headers = { 'User-Agent': UA, Accept: '*/*',
+    ...(session.headers || {}) };
+  const range = req.headers.range;
+  if (range) headers.Range = String(range).slice(0, 120);
+  const ctl = new AbortController();
+  res.on('close', () => ctl.abort());
+  /* Teto ate a resposta comecar; streaming depois disso
+     so cai se a TV fechar (res close acima). */
+  const to = setTimeout(() => ctl.abort(), 20000);
+  let upstream;
+  try {
+    upstream = await fetch(targetUrl, {
+      headers, redirect: 'follow', signal: ctl.signal });
+  } finally { clearTimeout(to); }
+  const type = String(
+    upstream.headers.get('content-type') || '');
+  let pathname = '';
+  try {
+    pathname = new URL(upstream.url || targetUrl).pathname;
+  } catch (e) {}
+  const isHls = /mpegurl/i.test(type)
+    || /\.m3u8$/i.test(pathname)
+    || /\/m3u8\//i.test(pathname);
+  const dlnaHeaders = {
+    'transferMode.dlna.org': 'Streaming',
+    'contentFeatures.dlna.org': 'DLNA.ORG_OP=01;'
+      + 'DLNA.ORG_CI=0;DLNA.ORG_FLAGS='
+      + '01700000000000000000000000000000',
+    'Cache-Control': 'no-store' };
+  if (isHls && upstream.ok) {
+    const buf = Buffer.from(await upstream.arrayBuffer());
+    if (buf.length > 4 * 1024 * 1024) {
+      res.writeHead(502, dlnaHeaders);
+      res.end('playlist grande demais');
+      return;
+    }
+    const body = LilFeatures.dlnaRewriteHls(
+      buf.toString('utf8'), upstream.url || targetUrl,
+      abs => dlnaChildUrl(session, abs));
+    res.writeHead(200, Object.assign({}, dlnaHeaders, {
+      'Content-Type': 'application/vnd.apple.mpegurl',
+      'Content-Length': Buffer.byteLength(body) }));
+    res.end(req.method === 'HEAD' ? undefined : body);
+    return;
+  }
+  const out = Object.assign({}, dlnaHeaders, {
+    'Content-Type': type || session.mime
+      || 'video/mp4',
+    'Accept-Ranges': 'bytes' });
+  ['content-length', 'content-range'].forEach(h => {
+    const v = upstream.headers.get(h);
+    if (v) out[h] = v;
+  });
+  res.writeHead(upstream.status, out);
+  if (req.method === 'HEAD' || !upstream.body) {
+    try { await upstream.body?.cancel(); } catch (e) {}
+    res.end();
+    return;
+  }
+  const { Readable } = require('stream');
+  const stream = Readable.fromWeb(upstream.body);
+  stream.on('error', () => {
+    try { res.destroy(); } catch (e) {}
+  });
+  stream.pipe(res);
+}
+function dlnaStartProxy(session) {
+  return new Promise((resolve, reject) => {
+    const server = http.createServer((req, res) => {
+      /* So o renderer escolhido, so GET/HEAD, so com o
+         token desta sessao. Outro aparelho da rede nao
+         baixa nada daqui. */
+      if (!LilFeatures.dlnaIpAllowed(
+          req.socket.remoteAddress, session.ip)) {
+        res.writeHead(403); res.end(); return;
+      }
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        res.writeHead(405); res.end(); return;
+      }
+      let parts = [];
+      try {
+        parts = new URL(req.url, 'http://proxy.local')
+          .pathname.split('/');
+      } catch (e) {}
+      const tokenOk = parts[1] === 't' && parts[2]
+        && parts[2].length === session.token.length
+        && crypto.timingSafeEqual(
+          Buffer.from(parts[2]), Buffer.from(session.token));
+      if (!tokenOk) { res.writeHead(404); res.end(); return; }
+      let target = '';
+      if (parts[3] && parts[3].startsWith('media'))
+        target = session.sourceUrl;
+      else if (parts[3] === 'r' && parts[4])
+        target = session.children.get(parts[4]) || '';
+      if (!target) { res.writeHead(404); res.end(); return; }
+      dlnaProxyFetch(session, target, req, res)
+        .catch(() => {
+          if (!res.headersSent) res.writeHead(502);
+          try { res.end(); } catch (e) {}
+        });
+    });
+    server.once('error', reject);
+    server.listen(0, '0.0.0.0', () => {
+      session.server = server;
+      session.port = server.address().port;
+      resolve();
+    });
+  });
+}
+async function dlnaCastStart(input) {
+  const o = input || {};
+  let renderer = dlnaRenderers.get(String(o.rendererId || ''));
+  if (!renderer
+      || Date.now() - renderer.lastSeen
+        > DLNA_RENDERER_FRESH_MS) {
+    await dlnaDiscover();
+    renderer = dlnaRenderers.get(String(o.rendererId || ''));
+  }
+  if (!renderer)
+    return { ok: false, error: 'TV não encontrada na rede '
+      + 'agora. Confira se ela está ligada, na mesma rede '
+      + 'e com o DLNA/UPnP ativo.' };
+  /* Fonte publica http(s) sem credencial: download
+     offline, arquivo local e endereco privado ficam
+     neste PC (sem SSRF pelo proxy). */
+  const source = parseHttpUrl(String(o.url || ''));
+  if (!source)
+    return { ok: false, error: 'A fonte atual não dá pra '
+      + 'mandar pra TV sem o app.' };
+  await dlnaStopSession(true);
+  const mime = LilFeatures.dlnaMimeFor(source.href);
+  const ext = { 'application/vnd.apple.mpegurl': '.m3u8',
+    'video/x-matroska': '.mkv', 'video/mp4': '.mp4',
+    'video/webm': '.webm', 'video/mp2t': '.ts',
+    'video/mpeg': '.mpg', 'video/quicktime': '.mov',
+    'video/x-msvideo': '.avi', 'audio/mpeg': '.mp3' }[mime]
+    || '.mp4';
+  const session = {
+    rendererId: renderer.id, ip: renderer.ip,
+    sourceUrl: source.href, mime,
+    headers: LilFeatures.cleanStreamHeaders(o.headers),
+    token: crypto.randomBytes(24).toString('hex'),
+    children: new Map(), childByUrl: new Map(),
+    server: null, port: 0, timer: 0,
+    host: dlnaLocalHostFor(renderer.ip),
+    createdAt: Date.now() };
+  dlnaSession = session;
+  session.timer = setTimeout(() => {
+    if (dlnaSession === session) dlnaStopSession(true);
+  }, DLNA_SESSION_MS);
+  if (session.timer.unref) session.timer.unref();
+  try {
+    await dlnaStartProxy(session);
+    const mediaUrl = 'http://' + session.host + ':'
+      + session.port + '/t/' + session.token
+      + '/media' + ext;
+    const didl = LilFeatures.dlnaDidl({
+      title: String(o.title || 'Lil Hub').slice(0, 200),
+      url: mediaUrl, mime,
+      durationSec: Number(o.durationSec) || 0,
+      poster: String(o.poster || '').slice(0, 600) });
+    await dlnaSoap(renderer, renderer.avTransport,
+      'SetAVTransportURI', [['InstanceID', 0],
+        ['CurrentURI', mediaUrl],
+        ['CurrentURIMetaData', didl]]);
+    await dlnaSoap(renderer, renderer.avTransport, 'Play',
+      [['InstanceID', 0], ['Speed', 1]]);
+    let seekOk = null;
+    const posSec = Math.max(0, Number(o.posSec) || 0);
+    if (posSec > 5) {
+      try {
+        await dlnaSoap(renderer, renderer.avTransport,
+          'Seek', [['InstanceID', 0], ['Unit', 'REL_TIME'],
+            ['Target', LilFeatures.dlnaTime(posSec)]]);
+        seekOk = true;
+      } catch (e) { seekOk = false; }
+    }
+    if (o.playing === false)
+      await dlnaSoap(renderer, renderer.avTransport,
+        'Pause', [['InstanceID', 0]]).catch(() => {});
+    const volume = Number(o.volume);
+    if (renderer.renderingControl
+        && Number.isFinite(volume))
+      await dlnaSoap(renderer, renderer.renderingControl,
+        'SetVolume', [['InstanceID', 0],
+          ['Channel', 'Master'],
+          ['DesiredVolume', Math.max(0,
+            Math.min(100, Math.round(volume)))]])
+        .catch(() => {});
+    return { ok: true, renderer: dlnaRendererRow(renderer),
+      seekOk, hasVolume: !!renderer.renderingControl };
+  } catch (e) {
+    if (dlnaSession === session) await dlnaStopSession(false);
+    return { ok: false, error: LilFeatures.sanitizeText(
+      (e && e.message) || 'A TV não aceitou a transmissão.',
+      240) + ' Ela pode não aceitar este formato '
+      + '(MKV/HEVC/HLS em alguns modelos).' };
+  }
+}
+async function dlnaControl(action, value) {
+  const act = String(action || '');
+  if (act === 'stop') {
+    await dlnaStopSession(true);
+    return { ok: true, stopped: true };
+  }
+  const session = dlnaSession;
+  const renderer = session
+    && dlnaRenderers.get(session.rendererId);
+  if (!session || !renderer)
+    return { ok: false, error: 'Nenhuma transmissão pra '
+      + 'TV sem o app está ativa.' };
+  try {
+    if (act === 'play' || act === 'pause') {
+      await dlnaSoap(renderer, renderer.avTransport,
+        act === 'play' ? 'Play' : 'Pause',
+        act === 'play'
+          ? [['InstanceID', 0], ['Speed', 1]]
+          : [['InstanceID', 0]]);
+      return { ok: true, playing: act === 'play' };
+    }
+    if (act === 'seek') {
+      const sec = Math.max(0,
+        Math.min(86400, Number(value) || 0));
+      await dlnaSoap(renderer, renderer.avTransport,
+        'Seek', [['InstanceID', 0], ['Unit', 'REL_TIME'],
+          ['Target', LilFeatures.dlnaTime(sec)]]);
+      return { ok: true, positionSec: sec };
+    }
+    if (act === 'volume' || act === 'mute') {
+      if (!renderer.renderingControl)
+        return { ok: false, error: 'Esta TV não deixa '
+          + 'controlar o volume por aqui.' };
+      if (act === 'volume') {
+        const vol = Math.max(0,
+          Math.min(100, Math.round(Number(value) || 0)));
+        await dlnaSoap(renderer, renderer.renderingControl,
+          'SetVolume', [['InstanceID', 0],
+            ['Channel', 'Master'], ['DesiredVolume', vol]]);
+        return { ok: true, volume: vol };
+      }
+      await dlnaSoap(renderer, renderer.renderingControl,
+        'SetMute', [['InstanceID', 0], ['Channel', 'Master'],
+          ['DesiredMute', value ? 1 : 0]]);
+      return { ok: true, muted: !!value };
+    }
+    if (act === 'status') {
+      const info = await dlnaSoap(renderer,
+        renderer.avTransport, 'GetTransportInfo',
+        [['InstanceID', 0]]).catch(() => '');
+      const pos = await dlnaSoap(renderer,
+        renderer.avTransport, 'GetPositionInfo',
+        [['InstanceID', 0]]).catch(() => '');
+      let volume = null;
+      if (renderer.renderingControl) {
+        const vol = await dlnaSoap(renderer,
+          renderer.renderingControl, 'GetVolume',
+          [['InstanceID', 0], ['Channel', 'Master']])
+          .catch(() => '');
+        const n = Number(LilFeatures.dlnaSoapValue(
+          vol, 'CurrentVolume'));
+        if (Number.isFinite(n)) volume = n;
+      }
+      return { ok: true,
+        renderer: dlnaRendererRow(renderer),
+        state: LilFeatures.dlnaSoapValue(
+          info, 'CurrentTransportState') || '',
+        positionSec: LilFeatures.dlnaParseTime(
+          LilFeatures.dlnaSoapValue(pos, 'RelTime')),
+        durationSec: LilFeatures.dlnaParseTime(
+          LilFeatures.dlnaSoapValue(pos, 'TrackDuration')),
+        volume };
+    }
+    return { ok: false, error: 'Comando não reconhecido.' };
+  } catch (e) {
+    return { ok: false, error: LilFeatures.sanitizeText(
+      (e && e.message) || 'A TV não respondeu.', 240) };
+  }
+}
+
 function registerIpc() {
   /* Todo canal confere o remetente (janela principal no
      index.html local) e o tamanho/tipo dos argumentos. */
@@ -1471,6 +2003,32 @@ async function debugRemoteRefresh(force) {
   /* MPRIS: renderer manda o estado efetivo (local/seguidor);
      comandos do widget voltam pra ele decidir local x remoto.
      Raise/Quit sao do processo principal. */
+  /* DLNA: renderer so manda id da TV descoberta, fonte
+     atual e posicao; URL assinada/headers ficam no main
+     (proxy), controle da TV nunca volta pra tela. */
+  handle('dlna-discover', async () => {
+    try { return { ok: true, renderers: await dlnaDiscover() }; }
+    catch (e) {
+      return { ok: false, renderers: [],
+        error: 'Não consegui procurar TVs na rede.' };
+    }
+  });
+  handle('dlna-cast', async input => {
+    if (!input || typeof input !== 'object'
+        || Array.isArray(input) || jsonSize(input) > 16384
+        || !strArg(String(input.rendererId || ''), 64)
+        || !strArg(String(input.url || ''), 8192))
+      return { ok: false,
+        error: 'Não consegui transmitir agora.' };
+    return dlnaCastStart(input);
+  });
+  handle('dlna-control', async (action, value) => {
+    if (!strArg(String(action || ''), 20))
+      return { ok: false, error: 'Comando não reconhecido.' };
+    return dlnaControl(action,
+      typeof value === 'number' || typeof value === 'boolean'
+        ? value : 0);
+  });
   handle('mpris-state', (state, seeked) => {
     if (state != null
         && (typeof state !== 'object' || Array.isArray(state)
@@ -1655,7 +2213,10 @@ else {
   });
   /* Fechar janela/processo NAO limpa sessao nem cookies:
      so Sair da conta, exclusao ou revogacao apagam. */
-  app.on('before-quit', () => mpris.stop());
+  app.on('before-quit', () => {
+    mpris.stop();
+    dlnaShutdown();
+  });
   app.on('window-all-closed', () => {
     if (process.platform !== 'darwin') app.quit();
   });

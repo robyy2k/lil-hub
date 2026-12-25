@@ -16,12 +16,15 @@
    quebrado. Nenhuma funcao le token, URL, e-mail ou UID. */
 (function (root) {
   const STYLES = ['suave', 'flutuar', 'respirando',
-    'pulso', 'parallax', 'brilho', 'inclinado', 'estatico'];
+    'pulso', 'parallax', 'brilho', 'inclinado', 'aurora',
+    'loop', 'estatico'];
   const LABELS = { suave: 'Suave', flutuar: 'Flutuar',
     respirando: 'Zoom respirando',
     pulso: 'Pulso no ritmo', parallax: 'Parallax leve',
     brilho: 'Brilho varrendo',
-    inclinado: 'Inclinar 3D leve', estatico: 'Desligado' };
+    inclinado: 'Inclinar 3D leve',
+    aurora: 'Aurora / Atmosfera', loop: 'Canvas / Loop',
+    estatico: 'Desligado' };
   const DESCRIPTIONS = {
     suave: 'Desliza e aproxima bem devagar',
     flutuar: 'Sobe e desce de leve, como flutuando',
@@ -30,6 +33,9 @@
     parallax: 'Desloca devagar em diagonal',
     brilho: 'Um brilho passa pela capa',
     inclinado: 'Inclina de leve, efeito 3D discreto',
+    aurora: 'Luz suave acompanhando a cor da capa',
+    loop: 'Arte animada em loop quando a fonte entrega; '
+      + 'sem ela, movimento suave na capa',
     estatico: 'Capa parada, sem movimento' };
   const FALLBACK = ['#111018', '#1B1926', '#8B5CF6'];
   function styleOf(raw) {
@@ -40,7 +46,8 @@
       zoomrespirando: 'respirando',
       pulsonoritmo: 'pulso', parallaxleve: 'parallax',
       brilhovarrendo: 'brilho',
-      inclinar3dleve: 'inclinado' };
+      inclinar3dleve: 'inclinado', atmosfera: 'aurora',
+      canvas: 'loop', 'canvas/loop': 'loop' };
     if (alias[s]) return alias[s];
     return STYLES.includes(s) ? s : 'suave';
   }
@@ -64,7 +71,7 @@
      nivel cheio; Ken Burns (pan/zoom leve) so no suave
      tocando e em nivel cheio. Reduzido mantem crossfade
      curto e spring discreto, sem movimento continuo. */
-  function params(style, level, playing) {
+  function params(style, level, playing, intensity) {
     const st = styleOf(style);
     const lv = ['full', 'reduced', 'off'].includes(level)
       ? level : 'off';
@@ -107,9 +114,24 @@
       brilho: { motionMs: 3800, zoomFrom: 1.01,
         zoomTo: 1.01, shine: true },
       inclinado: { motionMs: 5200, zoomFrom: 1.02,
-        zoomTo: 1.02, tiltY: 7, rotZ: 1.2 }
+        zoomTo: 1.02, tiltY: 7, rotZ: 1.2 },
+      aurora: { motionMs: 7000, zoomFrom: 1.01,
+        zoomTo: 1.03, shine: true },
+      loop: { motionMs: 14000, zoomFrom: 1.02,
+        zoomTo: 1.07, panXPct: 1.4, panYPct: 1,
+        kenBurns: true }
     };
-    return Object.assign(p, table[st] || {});
+    Object.assign(p, table[st] || {});
+    const f = Math.max(0.2, Math.min(2,
+      Number(intensity) || 1));
+    if (f !== 1) {
+      p.zoomFrom = 1 + (p.zoomFrom - 1) * f;
+      p.zoomTo = 1 + (p.zoomTo - 1) * f;
+      p.panXPct *= f; p.panYPct *= f;
+      p.pulseScale = 1 + (p.pulseScale - 1) * f;
+      p.tiltY *= f; p.rotZ *= f;
+    }
+    return p;
   }
   /* Generation da troca de faixa: quem pede guarda o numero;
      so aplica/anima se ele ainda for o atual E a faixa ainda

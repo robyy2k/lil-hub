@@ -96,6 +96,10 @@ contextBridge.exposeInMainWorld('lilhub', {
     (_e, p) => cb(p)),
   onDownloadDone: cb => ipcRenderer.on('download-done',
     (_e, p) => cb(p)),
+  dlnaDiscover: () => ipcRenderer.invoke('dlna-discover'),
+  dlnaCast: input => ipcRenderer.invoke('dlna-cast', input),
+  dlnaControl: (action, value) =>
+    ipcRenderer.invoke('dlna-control', action, value),
   mprisState: (state, seeked) =>
     ipcRenderer.invoke('mpris-state', state, !!seeked),
   onMprisCommand: cb => ipcRenderer.on('mpris-command',
