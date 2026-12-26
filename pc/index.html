@@ -14,6 +14,8 @@
     <div class="logo"><span class="logo-dot"></span>Lil&nbsp;Hub</div>
     <nav>
       <button data-view="cine" class="nav on" data-icon="film">Lil Cine</button>
+      <button data-view="trakt" class="nav" data-icon="layers">Trakt</button>
+      <button data-view="watchlist" class="nav" data-icon="bookmark">Watchlist</button>
       <button data-view="music" class="nav" data-icon="note">Música</button>
       <button data-view="tv" class="nav" data-icon="tv">TV ao vivo</button>
       <button data-view="library" class="nav" data-icon="library">Biblioteca</button>
@@ -64,7 +66,8 @@
   </div>
   <div id="player-saver" class="hidden" aria-hidden="true"></div>
   <div id="player-msg"></div>
-  <div id="player-buffering" class="hidden" role="status"><span class="spin"></span>Carregando…</div>
+  <div id="player-buffering" class="hidden" role="status" aria-label="Carregando"><span class="lil-loader" aria-hidden="true"><span class="lil-bars"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span></span></div>
+  <div id="music-loading" class="hidden" role="status" aria-label="Carregando"><span class="lil-loader" aria-hidden="true"><span class="lil-bars"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span></span></div>
   <button id="skip-intro" class="hidden">Pular abertura</button>
   <div id="next-ep" class="hidden"></div>
   <div id="player-bottom">

@@ -934,7 +934,7 @@
   const SUB_MAX_BYTES = 5 * 1024 * 1024;
   const subtitleState = key => String(key || '').trim()
     ? 'Chave do OpenSubtitles configurada neste aparelho.'
-    : 'Sem chave do OpenSubtitles: legenda PT-BR indisponível. Cole sua chave em Ajustes > Legendas.';
+    : 'Sem chave do OpenSubtitles: legenda PT-BR indisponível. Cole sua chave em Ajustes > Biblioteca e fontes.';
   function subtitleBytesOk(bytes) {
     if (!bytes || !bytes.length || bytes.length > SUB_MAX_BYTES)
       return false;
@@ -1463,7 +1463,7 @@
       music: kids ? [] : (Array.isArray(p.music)
         ? p.music.slice(0, 30) : []),
       albums: kids ? [] : (Array.isArray(p.albums)
-        ? p.albums.slice(0, 12) : []),
+        ? p.albums.slice(0, 24) : []),
       playlists: kids ? []
         : dedupeYtmPlaylists(p.playlists, [], 12),
       tv,
@@ -1476,6 +1476,13 @@
      dedupe por browseId+titulo, guarda infantil e as
      sementes/cache da fileira "Playlists para voce". */
   const PLAYLIST_FOR_YOU_TTL_MS = 6 * 60 * 60 * 1000;
+  /* Home equilibrada: faixas mandam (12/fileira), playlists
+     e colecoes sao uma fileira curta (8) depois das faixas.
+     A aba Playlists continua com a lista maior. */
+  const HOME_PLAYLIST_MAX = 8;
+  const HOME_COLLECTION_MAX = 8;
+  const HOME_SONG_ROW_MAX = 12;
+  const HOME_PLAYLIST_AFTER_SONG_ROWS = 2;
   function cleanYtmPlaylist(item) {
     if (!item || typeof item !== 'object') return null;
     const browseId = String(item.browseId || '').trim();
@@ -1574,6 +1581,116 @@
     return ['movie', 'series', 'music', 'albums',
       'playlists', 'tv']
       .some(k => Array.isArray(g[k]) && g[k].length);
+  }
+
+  /* ---------- busca de album pelo nome ---------- */
+  /* Apostrofo nao separa palavra: Man's/Man’s/Mans sao o
+     mesmo titulo. Sem isso single obscuro "Mans..." ganhava
+     casamento exato e empurrava o album famoso pra fora. */
+  function albumTitleKey(value) {
+    return String(value || '').toLowerCase()
+      .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+      .replace(/['’ʼ`]/g, '')
+      .replace(/&/g, ' and ')
+      .replace(/[^a-z0-9 ]/g, ' ')
+      .replace(/ +/g, ' ').trim();
+  }
+  function albumArtistOf(album) {
+    const a = album || {};
+    if (a.artist) return String(a.artist).trim();
+    const parts = String(a.subtitle || a.sub || '')
+      .split(/[·•]/).map(x => x.trim()).filter(Boolean);
+    const type = /^(album|álbum|single|ep)$/i;
+    return parts.find(x => !type.test(x)
+      && !/^\d{4}$/.test(x)) || '';
+  }
+  function albumTypeOf(album) {
+    const a = album || {};
+    const raw = albumTitleKey(a.type
+      || String(a.subtitle || a.sub || '').split(/[·•]/)[0]);
+    if (raw.includes('single')) return 'single';
+    if (raw === 'ep' || raw.includes(' ep')) return 'ep';
+    return 'album';
+  }
+  /* Relevancia: titulo exato manda; entre homonimos, album
+     antes de single, ordem da fonte (popularidade do YTM),
+     artista/faixas do album presentes nas musicas achadas e
+     ano recente como desempate leve. Homonimo nunca some
+     por dedupe de titulo: so browseId repetido sai. */
+  function albumSearchScore(album, query, index, songs) {
+    const a = album || {};
+    const q = albumTitleKey(query);
+    const title = albumTitleKey(a.title);
+    const artist = albumArtistOf(a);
+    const artistKey = albumTitleKey(artist);
+    let score = 0;
+    if (title && title === q) score += 1000;
+    else if (title && q && title.startsWith(q + ' '))
+      score += 720;
+    else if (title && q && q.startsWith(title + ' '))
+      score += 680;
+    else if (title && q && title.includes(q)) score += 560;
+    else {
+      const words = q.split(' ').filter(w => w.length > 2);
+      const hits = words.filter(w => title.includes(w)).length;
+      score += words.length ? hits / words.length * 240 : 0;
+    }
+    if (artistKey && (title + ' ' + artistKey === q
+        || artistKey + ' ' + title === q)) score += 220;
+    else if (artistKey && artistKey === q) score += 120;
+    if (score >= 560) {
+      const type = albumTypeOf(a);
+      score += type === 'album' ? 90 : type === 'ep' ? 45 : 0;
+    }
+    score += Math.max(0, 140 - (Number(index) || 0) * 7);
+    const year = Number(a.year
+      || (String(a.subtitle || a.sub || '')
+        .match(/\b(19|20)\d{2}\b/) || [])[0]) || 0;
+    if (year >= 2000) score += Math.min(30, year - 2000);
+    let artistSongs = 0, albumSongs = 0, plays = 0;
+    (Array.isArray(songs) ? songs : []).forEach(song => {
+      if (!song) return;
+      if (artistKey
+          && albumTitleKey(song.artist) === artistKey)
+        artistSongs++;
+      if ((a.browseId && song.albumId === a.browseId)
+          || (title && albumTitleKey(song.album) === title
+            && artistKey
+            && albumTitleKey(song.artist) === artistKey))
+        albumSongs++;
+      const raw = String(song.plays || song.viewCount || '')
+        .replace(/[^\d]/g, '');
+      if (artistKey
+          && albumTitleKey(song.artist) === artistKey && raw)
+        plays += Number(raw) || 0;
+    });
+    score += Math.min(90, artistSongs * 18);
+    score += Math.min(120, albumSongs * 40);
+    if (plays > 0) score += Math.min(60, Math.log10(plays + 1) * 10);
+    return score;
+  }
+  function sortAlbumsForSearch(albums, query, songs) {
+    const seen = new Set(), out = [];
+    (Array.isArray(albums) ? albums : []).forEach((a, i) => {
+      if (!a || !(a.browseId || a.id)) return;
+      const id = String(a.browseId || a.id);
+      if (seen.has(id)) return;
+      seen.add(id);
+      out.push({ a, i,
+        score: albumSearchScore(a, query, i, songs) });
+    });
+    return out.sort((x, y) => y.score - x.score || x.i - y.i)
+      .map(x => x.a);
+  }
+  function exactAlbumForSearch(albums, query, songs) {
+    const sorted = sortAlbumsForSearch(albums, query, songs);
+    const top = sorted[0];
+    if (!top) return null;
+    const q = albumTitleKey(query);
+    const title = albumTitleKey(top.title);
+    const artist = albumTitleKey(albumArtistOf(top));
+    return title === q || title + ' ' + artist === q
+      || artist + ' ' + title === q ? top : null;
   }
 
   /* ---------- Bloco 2: internet fraca ---------- */
@@ -2102,6 +2219,7 @@
     const src = byKind || {};
     const out = { total: 0, totalBytes: 0,
       music: { count: 0, bytes: 0 },
+      smart: { count: 0, bytes: 0 },
       movie: { count: 0, bytes: 0 },
       series: { count: 0, bytes: 0 },
       states: {} };
@@ -2115,6 +2233,11 @@
               : out.movie;
           const bytes = Math.max(0, num(entry.size));
           bucket.count++; bucket.bytes += bytes;
+          /* Selo Automático: só música smart visível
+             neste perfil entra na conta dos automáticos. */
+          if (kind === 'music' && entry.smart === true) {
+            out.smart.count++; out.smart.bytes += bytes;
+          }
           out.total++; out.totalBytes += bytes;
           const state = String(entry.state || 'failed');
           out.states[state] = (out.states[state] || 0) + 1;
@@ -2143,6 +2266,126 @@
   const SMART_DL_MAX_COUNT = 50;
   const SMART_DL_CAP_BYTES = 512 * 1024 * 1024;
   const SMART_DL_RANK_MAX = 200;
+  /* Gatilho de repetição: só baixa sozinha a faixa ouvida
+     mais de 4 vezes neste perfil (5ª ouvida em diante).
+     O ranking ordena quem já passou do gatilho; faixa com
+     1-4 plays nunca entra na fila nova (leveza de rede e
+     disco, estilo cache do Spotify). */
+  const SMART_DL_REPEAT_MIN = 5;
+  /* Qualidade eficiente do automático: alvo ~128 kbps
+     (boa sem pesar); 160 só se não houver faixa ideal na
+     mesma fonte confiável, leve (<=70) só como reserva. */
+  const SMART_DL_TARGET_KBPS = 128;
+  /* Reserva de disco: automático nunca encosta no fim do
+     disco; teto encolhe antes de apertar o sistema. */
+  const SMART_DL_DISK_RESERVE_BYTES = 512 * 1024 * 1024;
+  function smartRepeatEligible(stat) {
+    return Math.max(0, num(stat && stat.c))
+      >= SMART_DL_REPEAT_MIN;
+  }
+  /* Contagem anti skip-spam: repetir o início da mesma
+     faixa em menos de 30s não infla o contador (ouvir de
+     verdade, ou loop inteiro, conta). Legado sem
+     countedAt conta na próxima ouvida. */
+  function smartPlayCounted(stat, nowMs) {
+    const st = stat && typeof stat === 'object' ? stat : {};
+    const countedAt = num(st.countedAt);
+    if (!countedAt || !(num(st.c) > 0)) return true;
+    return (num(nowMs) || Date.now()) - countedAt >= 30000;
+  }
+  /* Teto efetivo com pressão de disco: min(teto próprio,
+     o que cabe deixando a reserva livre). Sem dado de
+     disco (freeBytes<=0) vale o teto próprio; manual
+     nunca entra nesta conta nem é despejado. */
+  function smartCapBytes(opts) {
+    const o = opts || {};
+    const cap = Math.max(0,
+      num(o.capBytes) || SMART_DL_CAP_BYTES);
+    const free = num(o.freeBytes);
+    if (!(free > 0)) return cap;
+    const total = num(o.totalBytes);
+    const reserve = Math.max(SMART_DL_DISK_RESERVE_BYTES,
+      Math.min(2 * 1024 * 1024 * 1024,
+        total > 0 ? total * 0.02 : 0));
+    const room = Math.max(0, num(o.smartBytes)) + free
+      - reserve;
+    return Math.max(0, Math.min(cap, room));
+  }
+  function smartDiskTight(opts) {
+    const o = opts || {};
+    const free = num(o.freeBytes);
+    if (!(free > 0)) return false;
+    const total = num(o.totalBytes);
+    const reserve = Math.max(SMART_DL_DISK_RESERVE_BYTES,
+      Math.min(2 * 1024 * 1024 * 1024,
+        total > 0 ? total * 0.02 : 0));
+    return free < reserve;
+  }
+  /* Ordem eficiente das candidatas do automático: fonte
+     confiável primeiro (VISIONOS > proxy > emergência que
+     corta), dentro dela qualidade ideal 96-128, depois
+     mais pesada, depois leve, desconhecida por último.
+     Offline/pré-cache não são fonte de download; repetida
+     (mesma fonte+itag) sai e a lista corta em 4 tentativas
+     pra não gastar rede à toa. */
+  const SMART_ITAG_KBPS = { 139: 48, 249: 50, 250: 70,
+    140: 128, 251: 160, 18: 96, 22: 128 };
+  function smartAudioKbps(cand) {
+    if (!cand) return 0;
+    const kbps = num(cand.bitrateKbps);
+    if (kbps > 0) return Math.round(kbps);
+    const br = num(cand.bitrate);
+    if (br > 1000) return Math.round(br / 1000);
+    if (br > 0) return Math.round(br);
+    const itag = Number(cand.itag
+      || String(cand.label || '').split('/').pop());
+    return SMART_ITAG_KBPS[itag] || 0;
+  }
+  function smartAudioOrder(candidates) {
+    const tier = c => {
+      const src = String((c && c.source) || '')
+        .toUpperCase();
+      const label = String((c && c.label) || '');
+      if (src === 'VISIONOS'
+          || label.startsWith('local/VISIONOS')) return 1;
+      if (src === 'INVIDIOUS'
+          || label.startsWith('invidious')) return 2;
+      if (src === 'IOS' || src === 'ANDROID'
+          || label.startsWith('local/')) return 3;
+      return 4;
+    };
+    const bucket = c => {
+      const q = smartAudioKbps(c);
+      if (q >= 96 && q <= SMART_DL_TARGET_KBPS) return 0;
+      if (q > SMART_DL_TARGET_KBPS) return 1;
+      if (q >= 70) return 2;
+      if (q >= 40) return 3;
+      return 4;
+    };
+    const seen = new Set();
+    return (Array.isArray(candidates) ? candidates : [])
+      .filter(c => c && c.url && !c.precache && !c.direct
+        && c.label !== 'offline'
+        && !String(c.url).startsWith('file:'))
+      .map((c, i) => ({ c, i }))
+      .sort((a, b) => tier(a.c) - tier(b.c)
+        || bucket(a.c) - bucket(b.c)
+        || Math.abs(smartAudioKbps(a.c)
+            - SMART_DL_TARGET_KBPS)
+          - Math.abs(smartAudioKbps(b.c)
+            - SMART_DL_TARGET_KBPS)
+        || a.i - b.i)
+      .map(x => x.c)
+      .filter(c => {
+        const key = tier(c) + '|' + (c.itag
+          || String(c.label || '').split('/').pop()
+          || smartAudioKbps(c));
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      })
+      .slice(0, 4);
+  }
   function smartScore(stat, nowMs) {
     const st = stat && typeof stat === 'object' ? stat : {};
     const count = Math.max(0, num(st.c));
@@ -2193,7 +2436,10 @@
     const o = opts || {};
     const profileId = String(o.profileId || '');
     const now = num(o.now) || Date.now();
+    /* Só quem ouviu 5+ vezes disputa o topo: 50 faixas
+       recentes de 1 play não bloqueiam a repetida. */
     const top = (Array.isArray(ranked) ? ranked : [])
+      .filter(r => r && smartRepeatEligible(r.stat))
       .slice(0, Math.max(1,
         num(o.maxCount) || SMART_DL_MAX_COUNT));
     const mine = (Array.isArray(entries) ? entries : [])
@@ -2207,7 +2453,9 @@
     const allowed = song => !o.profile
       || !o.profile.kids
       || kidsMusicAllowed(song || {}, o.profile);
+    const excludeId = String(o.excludeId || '');
     const paused = mine.find(e => e.smart === true
+      && String(e.id) !== excludeId
       && e.state === 'paused' && !e.userPaused
       && !(statOf(String(e.id)) || {}).optOut
       && allowed(e));
@@ -2215,6 +2463,9 @@
       return { id: String(paused.id), resume: true,
         song: paused };
     for (const r of top) {
+      /* Tocando agora não baixa em paralelo consigo mesma:
+         espera a troca de faixa (pré-cache já cobre). */
+      if (excludeId && r.id === excludeId) continue;
       const st = r.stat || {};
       if (st.optOut || smartInCooldown(st, now)) continue;
       if (!st.song || !st.song.id) continue;
@@ -2241,12 +2492,17 @@
     const profileId = String(o.profileId || '');
     const capCount = Math.max(1,
       num(o.maxCount) || SMART_DL_MAX_COUNT);
-    const capBytes = Math.max(0,
-      num(o.capBytes) || SMART_DL_CAP_BYTES);
+    /* capBytes 0 explícito é pressão de disco: despeja
+       automático até zerar (protegida/manual ficam). */
+    const capBytes = o.capBytes == null
+      ? SMART_DL_CAP_BYTES
+      : Math.max(0, num(o.capBytes));
     const protect = new Set((o.protectIds || [])
       .map(String));
     const topIds = new Set((Array.isArray(ranked)
-      ? ranked : []).slice(0, capCount)
+      ? ranked : [])
+      .filter(r => r && smartRepeatEligible(r.stat))
+      .slice(0, capCount)
       .map(r => String(r.id)));
     const scoreOf = new Map((Array.isArray(ranked)
       ? ranked : []).map(r => [String(r.id), num(r.score)]));
@@ -2292,6 +2548,8 @@
       : c.weak ? 'weak'
       : c.slowNet ? 'slow-net'
       : c.saveData ? 'save-data'
+      : c.metered ? 'metered'
+      : c.lowDisk ? 'low-disk'
       : c.batteryLow ? 'battery'
       : c.streamLoading ? 'stream-loading'
       : c.videoLoading ? 'video-loading'
@@ -3977,9 +4235,15 @@
     playbackMovies: ['GET', '/sync/playback/movies'],
     playbackShows: ['GET', '/sync/playback/shows'],
     lists: ['GET', '/users/me/lists'],
+    recMovies: ['GET', '/recommendations/movies'],
+    recShows: ['GET', '/recommendations/shows'],
+    trendMovies: ['GET', '/movies/trending'],
+    trendShows: ['GET', '/shows/trending'],
     scrobblePause: ['POST', '/scrobble/pause'],
     scrobbleStop: ['POST', '/scrobble/stop'],
     historyAdd: ['POST', '/sync/history'],
+    watchlistRemove: ['POST', '/sync/watchlist/remove'],
+    watchlistAdd: ['POST', '/sync/watchlist'],
   };
   function traktRequestPlan(action, opts) {
     const o = opts || {};
@@ -4080,17 +4344,18 @@
   /* Item ja normalizado relido do cache: so campos
      conhecidos atravessam (token/cookie/URL de fonte
      injetados no cache morrem aqui). */
-  function traktCachedItem(x) {
+  function traktCachedItem(x, kindHint) {
     if (!x || typeof x !== 'object') return null;
-    const fromApi = traktItem(x, x.type === 'series'
-      ? 'series' : 'movie');
+    const fromApi = traktItem(x, kindHint
+      || (x.type === 'series' ? 'series' : 'movie'));
     if (fromApi) return fromApi;
     const ids = traktMediaIds(x);
     if (!ids || !x.title) return null;
     const imdb = ids.imdb || '';
     return {
       id: imdb || ('tmdb:' + ids.tmdb),
-      type: x.type === 'series' ? 'series' : 'movie',
+      type: (kindHint || x.type) === 'series'
+        ? 'series' : 'movie',
       title: cleanShareText(x.title, 180),
       origTitle: cleanShareText(x.origTitle || x.title, 180),
       year: /^(19|20)\d\d$/.test(String(x.year || ''))
@@ -4115,8 +4380,9 @@
   }
   function traktCacheClean(raw, profile) {
     const r = raw && typeof raw === 'object' ? raw : {};
-    const section = list => traktDedupe(
-      (Array.isArray(list) ? list : []).map(traktCachedItem)
+    const section = (list, kind) => traktDedupe(
+      (Array.isArray(list) ? list : [])
+        .map(x => traktCachedItem(x, kind))
         .filter(Boolean))
       .filter(it => it && it.id && it.title)
       .filter(it => !profile || !profile.kids
@@ -4133,6 +4399,10 @@
       watchlist: section(r.watchlist),
       continue: section(r.continue),
       history: section(r.history),
+      recMovies: section(r.recMovies, 'movie'),
+      recShows: section(r.recShows, 'series'),
+      trendMovies: section(r.trendMovies, 'movie'),
+      trendShows: section(r.trendShows, 'series'),
       lists };
   }
   function traktMediaIds(item) {
@@ -4170,11 +4440,144 @@
     }
     return { movie: { ids }, progress: rounded };
   }
+  function traktSyncPayload(item) {
+    const ids = traktMediaIds(item);
+    if (!ids) return null;
+    return item.type === 'series'
+      ? { shows: [{ ids }] } : { movies: [{ ids }] };
+  }
+  /* Item local no formato do cache da Watchlist: o card
+     aparece na hora, antes da resposta do Trakt. So ids
+     mapeaveis (IMDb/TMDB) entram; sem id, nao inventa. */
+  function traktWatchlistItem(item, at) {
+    if (!item || !item.title) return null;
+    const ids = traktMediaIds(item);
+    if (!ids) return null;
+    return traktCachedItem({
+      id: ids.imdb || ('tmdb:' + ids.tmdb),
+      type: item.type === 'series' ? 'series' : 'movie',
+      title: item.title,
+      origTitle: item.origTitle || item.title,
+      year: item.year || '', syn: item.syn || '',
+      genres: item.genres || [], rating: item.rating || 0,
+      ageRating: item.ageRating || '',
+      imdbId: ids.imdb || '', tmdbId: ids.tmdb || 0,
+      traktId: item.traktId || 0,
+      at: num(at) || Date.now(),
+      runtimeMin: item.runtimeMin || 0,
+    });
+  }
+  /* Fila de pendencias: so acoes conhecidas e corpo
+     canonico reconstruido dos ids (nada de URL/token/
+     campo estranho atravessa). Adicionar e remover o
+     mesmo titulo se substituem: vale a ultima vontade. */
+  const TRAKT_PENDING_ACTIONS = [
+    'watchlistAdd', 'watchlistRemove', 'historyAdd',
+    'scrobblePause', 'scrobbleStop'];
+  function traktPendingPayload(action, payload) {
+    const p = payload && typeof payload === 'object'
+      ? payload : null;
+    if (!p) return null;
+    if (action === 'watchlistAdd'
+        || action === 'watchlistRemove'
+        || action === 'historyAdd') {
+      const series = Array.isArray(p.shows);
+      const list = series ? p.shows : p.movies;
+      const first = Array.isArray(list) ? list[0] : null;
+      const ids = first ? traktMediaIds({
+        imdbId: first.ids && first.ids.imdb,
+        tmdbId: first.ids && first.ids.tmdb }) : null;
+      if (!ids) return null;
+      const entry = { ids };
+      const seasons = first && Array.isArray(first.seasons)
+        ? first.seasons : [];
+      const season = seasons[0];
+      const episodes = season
+        && Array.isArray(season.episodes)
+        ? season.episodes : [];
+      const ep = episodes[0];
+      if (series && season && ep
+          && num(season.number) >= 1
+          && num(ep.number) >= 1)
+        entry.seasons = [{ number: Math.round(
+          num(season.number)), episodes: [{ number:
+          Math.round(num(ep.number)) }] }];
+      return series ? { shows: [entry] }
+        : { movies: [entry] };
+    }
+    if (action === 'scrobblePause'
+        || action === 'scrobbleStop') {
+      const series = !!(p.show && typeof p.show === 'object');
+      const media = series ? p.show : p.movie;
+      const ids = media ? traktMediaIds({
+        imdbId: media.ids && media.ids.imdb,
+        tmdbId: media.ids && media.ids.tmdb }) : null;
+      const progress = Math.max(0, Math.min(100,
+        num(p.progress)));
+      if (!ids || !(progress > 0)) return null;
+      const out = series ? { show: { ids } }
+        : { movie: { ids } };
+      if (series && p.episode
+          && num(p.episode.season) >= 1
+          && num(p.episode.number) >= 1)
+        out.episode = { season: Math.round(
+          num(p.episode.season)), number: Math.round(
+          num(p.episode.number)) };
+      out.progress = Math.round(progress * 100) / 100;
+      return out;
+    }
+    return null;
+  }
+  function traktPendingClean(raw) {
+    const out = [];
+    (Array.isArray(raw) ? raw : []).forEach(x => {
+      if (!x || !TRAKT_PENDING_ACTIONS.includes(x.action))
+        return;
+      const payload = traktPendingPayload(
+        x.action, x.payload);
+      if (!payload) return;
+      out.push({ action: x.action, payload,
+        at: num(x.at) || 0 });
+    });
+    return out.slice(-50);
+  }
+  function traktPendingMerge(raw, action, payload, at) {
+    const cleanPayload = traktPendingPayload(action, payload);
+    if (!cleanPayload) return traktPendingClean(raw);
+    const key = JSON.stringify(cleanPayload);
+    const watchlist = action === 'watchlistAdd'
+      || action === 'watchlistRemove';
+    const scrobble = action === 'scrobblePause'
+      || action === 'scrobbleStop';
+    const scrobbleKey = p => {
+      const media = p.show || p.movie || {};
+      return JSON.stringify({ ids: media.ids || {},
+        episode: p.episode || null,
+        series: !!p.show });
+    };
+    const list = traktPendingClean(raw).filter(x => {
+      if (JSON.stringify(x.payload) === key
+          && (x.action === action || watchlist
+            && (x.action === 'watchlistAdd'
+              || x.action === 'watchlistRemove')))
+        return false;
+      if (scrobble
+          && (x.action === 'scrobblePause'
+            || x.action === 'scrobbleStop')
+          && scrobbleKey(x.payload)
+            === scrobbleKey(cleanPayload))
+        return false;
+      return true;
+    });
+    list.push({ action, payload: cleanPayload,
+      at: num(at) || Date.now() });
+    return list.slice(-50);
+  }
   function traktErrorMessage(status) {
     if (status === 401 || status === 403)
       return 'O Trakt recusou a conexão: o token pode ter '
         + 'expirado. Cole um token novo em Ajustes > '
-        + 'Addons e fontes.';
+        + 'Biblioteca e fontes.';
     if (status === 404)
       return 'O Trakt não achou esse conteúdo agora.';
     if (status === 429)
@@ -4254,6 +4657,16 @@
       + '"$HOME/.local/opt/lil-hub/LilHub" '
       + '&& { update-desktop-database '
       + '"$HOME/.local/share/applications" 2>/dev/null || true; }';
+  }
+  /* Resto de download da atualizacao do PC: so o parcial
+     do proprio Lil Hub (LilHub-PC-*.part) e o temporario da
+     entrega final conferida (.lilhub-tmp-*). O arquivo final
+     em Downloads e .part de outro programa nunca entram:
+     e esse parcial orfao em Downloads que fazia a barra do
+     sistema mostrar download eterno apos cancelar/fechar. */
+  function isStaleUpdatePart(name) {
+    return /^lilhub-pc-[^/\\]*\.(part|lilhub-tmp-[^/\\]*)$/i
+      .test(String(name || ''));
   }
   /* Pré-cache silencioso: atual primeiro, depois as
      próximas em ordem, uma de cada vez. Internet fraca
@@ -5003,6 +5416,7 @@
     saverEpisodeLine, saverRemainingLabel,
     saverProgressFrac,
     profileInitials, linuxDesktopEntry, linuxInstallCommand,
+    isStaleUpdatePart,
     PRECACHE_CAP_BYTES, PRECACHE_FILE_MAX_BYTES,
     precachePlan, precacheEvict,
     CAST_TV_PLATFORMS, CAST_TIMEOUT_MS, castTargets,
@@ -5047,9 +5461,14 @@
     toggleHomeHidden, toggleHomePinned, mergeHomeLayout,
     HISTORY_KINDS, unifiedHistory, recordTvHistory,
     groupUniversalResults, universalHasAny,
-    PLAYLIST_FOR_YOU_TTL_MS, cleanYtmPlaylist,
+    PLAYLIST_FOR_YOU_TTL_MS, HOME_PLAYLIST_MAX,
+    HOME_COLLECTION_MAX, HOME_SONG_ROW_MAX,
+    HOME_PLAYLIST_AFTER_SONG_ROWS, cleanYtmPlaylist,
     dedupeYtmPlaylists, kidsPlaylistAllowed,
     playlistForYouQueries, playlistCacheFresh,
+    albumTitleKey, albumArtistOf, albumTypeOf,
+    albumSearchScore, sortAlbumsForSearch,
+    exactAlbumForSearch,
     weakNetProfile, sourceHeight, weakSourceOrder,
     weakAudioOrder, hlsCapLevel,
     profileChrome, SEARCH_PLACEHOLDERS, searchPlaceholder,
@@ -5062,7 +5481,12 @@
     collectionRemoveItem, downloadVisible,
     downloadsSummary, downloadResumePlan,
     SMART_DL_MAX_COUNT, SMART_DL_CAP_BYTES,
-    SMART_DL_RANK_MAX, smartScore, smartRank,
+    SMART_DL_RANK_MAX, SMART_DL_REPEAT_MIN,
+    SMART_DL_TARGET_KBPS, SMART_DL_DISK_RESERVE_BYTES,
+    smartRepeatEligible, smartPlayCounted,
+    smartCapBytes, smartDiskTight,
+    smartAudioKbps, smartAudioOrder,
+    smartScore, smartRank,
     smartCooldownMs, smartInCooldown, smartPick,
     smartEvictPlan, smartGate, audioStable,
     clipPreloadGate,
@@ -5088,8 +5512,10 @@
     parseYoutubePlaylistInput, youtubePlaylistIdOk,
     youtubeImportFailure, importPreviewPlan,
     TRAKT_API_BASE, cleanTraktConfig, traktReady,
-    maskSecret, traktRequestPlan, traktItem, traktDedupe,
+    maskSecret, traktRequestPlan, traktItem, traktDedupe, traktSyncPayload,
     traktCachedItem, traktCacheClean, traktMediaIds,
+    traktWatchlistItem, traktPendingClean,
+    traktPendingMerge,
     traktScrobblePayload, traktErrorMessage,
     traktFallbackNotice };
   if (typeof module !== 'undefined' && module.exports)

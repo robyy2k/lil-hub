@@ -24,10 +24,21 @@
       || k.startsWith('upd_') || k.startsWith('goodsrc_')
       || k.startsWith('addons_defaults_') || k.startsWith('pc_')
       || k.startsWith('skip_cache_')
+      || k.startsWith('trakt_cache_')
       || k === 'tv_dead_urls'
       || k === 'movie_downloads' || k === 'music_downloads'
       || k === 'pluto_client_id' || k === 'sc_client_id'
       || k === 'epg_cache_at' || k === 'sleep_deadline';
+  }
+  /* Trakt por perfil: client/token/refresh sao segredo
+     (fora de backup sem segredos, igual Android); cache da
+     biblioteca e local deste aparelho. A config em si
+     sincroniza na conta (trakt_*_<perfil>), pra conexao
+     feita num aparelho aparecer nos outros. */
+  function isTraktSecretKey(k) {
+    return (k.startsWith('trakt_client_id_')
+      || k.startsWith('trakt_token_')
+      || k.startsWith('trakt_refresh_')) && k.length <= 90;
   }
   const BAD_KEYS = new Set(['__proto__', 'constructor',
     'prototype']);
@@ -64,7 +75,8 @@
     Object.keys(data).slice(0, 2000).forEach(k => {
       if (BAD_KEYS.has(k) || !k || k.length > 256
           || /[\s\u0000-\u001f\u007f]/.test(k)) return;
-      if (dropSecrets && SECRET_KEYS.has(k)) return;
+      if (dropSecrets && (SECRET_KEYS.has(k)
+          || isTraktSecretKey(k))) return;
       const e = data[k];
       if (!e || typeof e !== 'object' || Array.isArray(e)
           || !ENTRY_TYPES.has(e.t)) return;
@@ -559,7 +571,8 @@
     Object.keys(prefs || {}).forEach(k => {
       if (BAD_KEYS.has(k) || deviceKey(k)) return;
       if (account && NEVER_ACCOUNT_KEYS.has(k)) return;
-      if (!includeSecrets && SECRET_KEYS.has(k)) return;
+      if (!includeSecrets && (SECRET_KEYS.has(k)
+          || isTraktSecretKey(k))) return;
       const e = prefs[k];
       if (e && typeof e === 'object' && 't' in e && 'v' in e)
         data[k] = e;

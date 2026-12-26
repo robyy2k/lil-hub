@@ -8,14 +8,13 @@
    Sem DOM, sem rede e sem segredo. */
 (function (root) {
   const PATCH_NOTES = {
-    version: '2.0.61',
+    version: '2.0.80',
     title: 'O que mudou no Lil Hub',
     subtitle: 'Novidades desta atualização',
     items: [
-      { icon: 'download', title: 'Download inteligente', text: 'Suas músicas mais ouvidas baixam sozinhas em silêncio e tocam direto do PC, sem esperar o servidor. Dá pra desligar em Ajustes, Música.' },
-      { icon: 'note', title: 'Playlists para você', text: 'A home de Música ganhou playlists do YouTube Music escolhidas pelo seu gosto, e a busca agora mostra playlists junto de músicas e álbuns.' },
-      { icon: 'check', title: 'Salvar playlist', text: 'Abra uma playlist e toque em Salvar: ela fica na aba Playlists, pronta pra tocar de novo.' },
-      { icon: 'film', title: 'Continuar de onde parou', text: 'Sair do filme ou episódio e voltar retoma no minuto certo, sem apagar seu progresso se a fonte falhar.' },
+      { icon: 'wave', title: 'Carregamento limpo', text: 'Agora aparece só o ícone animado no centro da tela, sem disco nem bolinha girando.' },
+      { icon: 'sync', title: 'Nome dos aparelhos', text: 'Cada TV, celular e PC aparece com o nome e o modelo reais, e você pode dar um apelido pra não confundir quando tiver mais de uma TV conectada.' },
+      { icon: 'mic', title: 'Karaokê no tempo', text: 'A letra acompanha a posição real da música e, se precisar, você adianta ou atrasa em Mais, Letra.' },
     ],
   };
   const api = { PATCH_NOTES };

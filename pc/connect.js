@@ -532,6 +532,8 @@
       profileId: pid,
       activeDeviceId,
       deviceName: str(raw.deviceName || ''),
+      deviceModel: str(raw.deviceModel || ''),
+      deviceNickname: str(raw.deviceNickname || ''),
       platform: str(raw.platform || raw.kind || ''),
       song: normSong(raw.song),
       posMs: Math.max(0, num(raw.posMs)),
@@ -566,6 +568,8 @@
     return {
       deviceId: id,
       deviceName: str(raw.deviceName || ''),
+      deviceModel: str(raw.deviceModel || ''),
+      deviceNickname: str(raw.deviceNickname || ''),
       platform: str(raw.platform || raw.kind || ''),
       profileId: str(raw.profileId || ''),
       lastSeen: num(raw.lastSeen),
@@ -658,7 +662,10 @@
       doc.updatedAt = s.updatedAt;
       doc.devices[s.activeDeviceId] = {
         deviceId: s.activeDeviceId,
-        deviceName: s.deviceName, platform: s.platform,
+        deviceName: s.deviceName,
+        deviceModel: s.deviceModel || '',
+        deviceNickname: s.deviceNickname || '',
+        platform: s.platform,
         profileId, lastSeen: s.updatedAt,
         isPlaying: s.playing && !s.released,
       };
@@ -760,6 +767,8 @@
       profileId: opts.profileId,
       activeDeviceId: opts.deviceId,
       deviceName: opts.deviceName || '',
+      deviceModel: opts.deviceModel || '',
+      deviceNickname: opts.deviceNickname || '',
       platform: opts.platform || '',
       song: opts.song || (session && session.song) || null,
       posMs: opts.posMs != null ? opts.posMs
@@ -789,6 +798,8 @@
         || (session && session.profileId) || '',
       activeDeviceId: target.deviceId,
       deviceName: target.deviceName || '',
+      deviceModel: target.deviceModel || '',
+      deviceNickname: target.deviceNickname || '',
       platform: target.platform || '',
       song: opts.song || (session && session.song) || null,
       posMs: opts.posMs != null ? opts.posMs

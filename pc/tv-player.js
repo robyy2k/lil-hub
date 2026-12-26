@@ -1,37 +1,27 @@
 'use strict';
-/* Players da TV (paridade TvPlayerCore.java): catalogo
-   proprio, separado do celular e do PC, sem marca de
-   outro app. Logica pura para previa e testes. */
+/* Players da TV/projetor (paridade TvPlayerCore.java):
+   so tres — Classico (galeria como era), D Cinema Letra
+   e E Mesa TV. Separado do celular e do PC. Logica pura
+   para previa e testes. */
 (function (root) {
-  const PRESETS = ['palco', 'galeria', 'fluxo', 'cinema',
-    'vinil-sala', 'monolito-sala'];
-  const LABELS = { palco: 'Palco Vivo',
-    galeria: 'Galeria Serena', fluxo: 'Fluxo Neon',
-    cinema: 'Cinema Sonoro', 'vinil-sala': 'Vinil Lounge',
-    'monolito-sala': 'Monólito Sala' };
-  const DESCRIPTIONS = {
-    palco: 'Capa à esquerda, fila viva e controles na base',
-    galeria: 'Carrossel de capas com ambiente da música',
-    fluxo: 'Letra em coluna e energia de pista',
-    cinema: 'Arte larga de cinema e próximas em faixa',
-    'vinil-sala': 'Disco, créditos e respiro de sala de audição',
-    'monolito-sala': 'Preto absoluto, tipo grande e o essencial' };
-  const CHIPS = { palco: 'Palco', galeria: 'Galeria',
-    fluxo: 'Fluxo', cinema: 'Cinema', 'vinil-sala': 'Vinil',
-    'monolito-sala': 'Monólito' };
+  const PRESETS = ['classico', 'cinema-letra', 'mesa-tv'];
+  const LABELS = { 'classico': 'Clássico',
+    'cinema-letra': 'Cinema Letra', 'mesa-tv': 'Mesa TV' };
+  const DESCRIPTIONS = { 'classico': '',
+    'cinema-letra': '', 'mesa-tv': '' };
+  const CHIPS = { 'classico': 'Clássico',
+    'cinema-letra': 'Cinema', 'mesa-tv': 'Mesa' };
   const norm = raw => String(raw || '').trim().toLowerCase()
     .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
     .replace(/\s+/g, '-');
   function presetOf(raw) {
     const s = norm(raw);
-    if (s === 'palco-vivo') return 'palco';
-    if (s === 'galeria-serena') return 'galeria';
-    if (s === 'fluxo-neon') return 'fluxo';
-    if (s === 'cinema-sonoro') return 'cinema';
-    if (s === 'vinil' || s === 'vinil-lounge')
-      return 'vinil-sala';
-    if (s === 'monolito') return 'monolito-sala';
-    return PRESETS.includes(s) ? s : 'galeria';
+    if (PRESETS.includes(s)) return s;
+    if (['cinema', 'cinema-sonoro', 'fluxo',
+      'fluxo-neon'].includes(s)) return 'cinema-letra';
+    if (['galeria', 'galeria-serena'].includes(s))
+      return 'classico';
+    return 'mesa-tv';
   }
   function surfaceKey(surface, profile) {
     const p = profile || 'padrao';
@@ -46,57 +36,41 @@
         || key.startsWith('set_pc_player_preset_'));
   }
   const SPECS = {
-    palco: { layout: 'cover-left|meta+queue-right>transport',
-      artMode: 'square-stage', lyricsMode: 'toggle',
-      queueMode: 'side-list', controlsMode: 'transport-pill',
+    'cinema-letra': {
+      layout: 'lyrics-left|cover-right>transport',
+      artMode: 'contained-right', lyricsMode: 'column',
+      queueMode: 'on-demand', controlsMode: 'transport',
       progressMode: 'straight', backdropMode: 'ambient-veil' },
-    galeria: { layout: 'carousel-center>meta>actions',
+    'mesa-tv': { layout: 'cover-left|meta+lyrics-right>wave',
+      artMode: 'square-stage', lyricsMode: 'column',
+      queueMode: 'up-next-card', controlsMode: 'transport',
+      progressMode: 'wave', backdropMode: 'ambient-veil' },
+    'classico': { layout: 'carousel-center>meta>actions',
       artMode: 'carousel', lyricsMode: 'toggle',
       queueMode: 'on-demand', controlsMode: 'cover',
-      progressMode: 'thin', backdropMode: 'ambient' },
-    fluxo: { layout: 'cover-left|lyrics-right>dock',
-      artMode: 'square-pulse', lyricsMode: 'column',
-      queueMode: 'on-demand', controlsMode: 'dock',
-      progressMode: 'straight', backdropMode: 'neon-veil' },
-    cinema: { layout: 'wide-art>meta+queue-strip>transport',
-      artMode: 'wide-16x9', lyricsMode: 'toggle',
-      queueMode: 'strip', controlsMode: 'transport',
-      progressMode: 'thin', backdropMode: 'cinema-veil' },
-    'vinil-sala': { layout: 'disc-left|credits-right>hairline',
-      artMode: 'disc', lyricsMode: 'toggle',
-      queueMode: 'on-demand', controlsMode: 'minimal',
-      progressMode: 'hairline', backdropMode: 'warm-veil',
-      discArt: true },
-    'monolito-sala': { layout: 'type-left|cover-right>hairline',
-      artMode: 'contained-right', lyricsMode: 'toggle',
-      queueMode: 'side-list', controlsMode: 'minimal',
-      progressMode: 'hairline', backdropMode: 'pure-black',
-      pureBlack: true } };
+      progressMode: 'thin', backdropMode: 'ambient' } };
   function specOf(raw) {
     const preset = presetOf(raw);
     return Object.assign({ preset, pureBlack: false,
       discArt: false }, SPECS[preset]);
   }
+  function lyricsAlways(raw) {
+    return specOf(raw).lyricsMode !== 'toggle';
+  }
   const BOXES = {
-    palco: [[.05,.16,.30,.54],[.39,.16,.34,.20],
-      [.39,.40,.34,.30],[.39,.74,.34,.10],[.05,.90,.90,.05]],
-    galeria: [[.30,.14,.40,.54],[.25,.70,.50,.12],[0,0,0,0],
-      [.42,.84,.16,.08],[.06,.93,.88,.04]],
-    fluxo: [[.06,.18,.27,.48],[.06,.70,.27,.14],
-      [.40,.16,.54,.56],[.40,.76,.54,.10],[.06,.90,.88,.05]],
-    cinema: [[.08,.13,.62,.50],[.08,.66,.42,.14],
-      [.54,.66,.38,.14],[.08,.82,.42,.09],[.08,.93,.84,.04]],
-    'vinil-sala': [[.07,.15,.30,.54],[.43,.20,.48,.30],
-      [.43,.54,.48,.14],[.43,.72,.48,.10],[.07,.90,.86,.04]],
-    'monolito-sala': [[.62,.16,.30,.54],[.06,.18,.50,.30],
-      [.06,.52,.50,.18],[.06,.74,.50,.10],[.06,.90,.88,.03]] };
+    'cinema-letra': [[.64,.10,.31,.56],[.04,.12,.54,.16],
+      [.04,.32,.54,.42],[.04,.84,.54,.10],[.04,.78,.92,.05]],
+    'mesa-tv': [[.04,.12,.25,.46],[.33,.14,.60,.16],
+      [.33,.34,.60,.34],[.28,.84,.44,.10],[.04,.70,.92,.10]],
+    'classico': [[.30,.14,.40,.54],[.25,.70,.50,.12],
+      [0,0,0,0],[.42,.84,.16,.08],[.06,.93,.88,.04]] };
   function layoutBoxes(raw, w, h) {
     return BOXES[presetOf(raw)].map(b =>
       [b[0]*w, b[1]*h, b[2]*w, b[3]*h]);
   }
   const api = { PRESETS, LABELS, DESCRIPTIONS, CHIPS,
     presetOf, surfaceKey, isSurfacePresetKey, specOf,
-    layoutBoxes };
+    lyricsAlways, layoutBoxes };
   if (typeof module !== 'undefined' && module.exports)
     module.exports = api;
   root.LilTvPlayer = api;

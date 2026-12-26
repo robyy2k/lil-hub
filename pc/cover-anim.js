@@ -1,7 +1,7 @@
 'use strict';
 /* Animacoes da capa dos players (PC + paridade Android em
    CoverAnimCore.java): logica pura, sem DOM/rede/segredo.
-   Efeito escolhido em Ajustes > Musica > "Efeito da capa":
+   Efeito escolhido em Ajustes > Personalizacao > "Efeito da capa":
    suave, flutuar, respirando, pulso, parallax, brilho,
    inclinado ou desligado. So movimento da capa contida
    em alta qualidade: sem video canvas e sem selo. Nivel efetivo

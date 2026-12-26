@@ -127,12 +127,24 @@ function parseRadioRow(row, anchorTitle) {
   });
   const lb = row.longBylineText || {};
   const lruns = lb.runs || [];
-  if (lruns.length) {
-    if (!song.artist) song.artist = clean(lruns[0].text);
-    const nav = lruns[0].navigationEndpoint || {};
-    const b = nav.browseEndpoint || {};
-    if (b.browseId) song.artistId = b.browseId;
-  }
+  if (lruns.length && !song.artist)
+    song.artist = clean(lruns[0].text);
+  /* Album clicavel tambem no radio/fila: MPRE pode vir no
+     shortByline ou no longByline, com o nome no mesmo run.
+     Sem isso a faixa chegava sem album e o player chamava
+     de Single. */
+  [...(sb.runs || []), ...lruns].forEach(r => {
+    const b = r.navigationEndpoint
+      && r.navigationEndpoint.browseEndpoint;
+    if (!b || !b.browseId) return;
+    if (b.browseId.startsWith('UC') && !song.artistId)
+      song.artistId = b.browseId;
+    else if (b.browseId.startsWith('MPRE')) {
+      if (!song.albumId) song.albumId = b.browseId;
+      const t = clean(r.text);
+      if (t && !/^\d{4}$/.test(t)) song.album = t;
+    }
+  });
   song.image = thumbOf(row)
     || 'https://i.ytimg.com/vi/' + id + '/hqdefault.jpg';
   return song;
@@ -249,6 +261,29 @@ function parseAlbumSearch(o, n) {
       seen.add(a.browseId); out.push(a);
     }
   }
+  return out;
+}
+
+function searchContinuation(o) {
+  let token = '';
+  const walk = node => {
+    if (token || !node || typeof node !== 'object') return;
+    const next = node.nextContinuationData;
+    if (next && next.continuation) {
+      token = String(next.continuation); return;
+    }
+    Object.values(node).forEach(walk);
+  };
+  walk(o);
+  return token;
+}
+function mergeAlbums(base, extra, n) {
+  const seen = new Set(), out = [];
+  (base || []).concat(extra || []).forEach(a => {
+    if (!a || !a.browseId || seen.has(a.browseId)
+        || out.length >= (n || 20)) return;
+    seen.add(a.browseId); out.push(a);
+  });
   return out;
 }
 
@@ -568,7 +603,8 @@ class Ytm {
     try {
       const r = await this.fetch(
         'https://music.youtube.com/youtubei/v1/' + path
-        + '?prettyPrint=false', {
+        + (path.includes('?') ? '&' : '?')
+        + 'prettyPrint=false', {
           method: 'POST', signal: c.signal,
           headers: { 'Content-Type': 'application/json',
             'User-Agent': UA, Origin: 'https://music.youtube.com',
@@ -602,11 +638,42 @@ class Ytm {
     return out;
   }
   async searchAlbums(q, n) {
-    const o = await this.post('search', {
-      context: this.context(), query: q,
-      params: 'EgWKAQIYAWoKEAkQBRAKEAMQBA==',
+    const want = Math.max(1, Math.min(60, Number(n) || 20));
+    const params = 'EgWKAQIYAWoKEAkQBRAKEAMQBA==';
+    let o = await this.post('search', {
+      context: this.context(), query: q, params,
     }, 8000);
-    return parseAlbumSearch(o, n);
+    let out = parseAlbumSearch(o, want);
+    /* Nome de album: pagina seguinte traz os homonimos que
+       a primeira corta. So quando quem chamou pediu lista
+       maior (busca), nao nas fileiras da home. */
+    let guard = 0;
+    while (out.length < want && guard++ < 2) {
+      const token = searchContinuation(o);
+      if (!token) break;
+      o = await this.post('search?continuation='
+        + encodeURIComponent(token), {
+          context: this.context(),
+        }, 8000);
+      if (!o) break;
+      const before = out.length;
+      out = mergeAlbums(out, parseAlbumSearch(o, want), want);
+      if (out.length === before) break;
+    }
+    /* Sem titulo exato, "nome album" costuma revelar o
+       album famoso que a busca generica enterrou. */
+    const qk = F.albumTitleKey(q);
+    const hasExact = out.some(a =>
+      F.albumTitleKey(a.title) === qk);
+    if (!hasExact && want >= 30
+        && !/\balbum\b/i.test(String(q || ''))) {
+      const extra = await this.post('search', {
+        context: this.context(), query: q + ' album', params,
+      }, 8000);
+      out = mergeAlbums(out, parseAlbumSearch(extra, want),
+        want);
+    }
+    return out;
   }
   async searchPlaylists(q, n) {
     const o = await this.post('search', {
@@ -764,8 +831,22 @@ class Ytm {
     const sd = (data && data.streamingData) || {};
     const audio = [], video = [];
     (sd.adaptiveFormats || []).forEach(f => {
-      if (!f || !f.url
-          || !String(f.mimeType || '').startsWith('audio/'))
+      if (!f || !f.url) return;
+      /* Videoclipe no PC e mudo (audio toca separado):
+         formato adaptativo so-video serve e e a unica
+         fonte que os clients entregam -- progressive
+         (formats) vem vazio e o latest_version do
+         Invidious passou a responder 403/400, entao o
+         clipe nao abria. */
+      if (String(f.mimeType || '').startsWith('video/')) {
+        video.push({ url: f.url, source: name,
+          label: 'local/' + name + '/' + f.itag,
+          ua: CLIENTS[name][2], itag: f.itag,
+          height: f.height || 0,
+          mime: String(f.mimeType || '') });
+        return;
+      }
+      if (!String(f.mimeType || '').startsWith('audio/'))
         return;
       const kbps = Math.round(
         (Number(f.averageBitrate) || Number(f.bitrate) || 0)
@@ -1089,6 +1170,7 @@ class Ytm {
 
 module.exports = { Ytm, parseSearchRow, parseRadioRow, parseClock,
   parseAlbumSearchRow, parseAlbumSearch,
+  searchContinuation, mergeAlbums,
   parsePlaylistSearchRow, parsePlaylistSearch,
   playlistBrowseOk,
   parseBrowseRow, parseTwoRow, parseArtistPage,

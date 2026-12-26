@@ -563,17 +563,39 @@ function setCoverStyle(v) {
   applyCoverAnim();
 }
 function surfacePlayerPreset(surface) {
+  if (surface === 'pc') {
+    const raw = P.get(TVP.surfaceKey('pc',
+      activeProfileId()), null);
+    const value = PZ.presetOf(raw || 'mesa-som');
+    return PZ.PC_PRESETS.includes(value)
+      ? value : 'mesa-som';
+  }
   const key = TVP.surfaceKey(surface, activeProfileId());
   let raw = P.get(key, null);
   if (raw == null && surface === 'pc')
     raw = P.get('pc_player_preset_' + activeProfileId(),
       'classico');
-  return surface === 'tv' ? TVP.presetOf(raw)
+  const value = surface === 'tv' ? TVP.presetOf(raw)
     : PZ.presetOf(raw || 'classico');
+  return surface === 'phone'
+    && (value === 'mesa-som'
+      || value === 'editorial-largo'
+      || value === 'centro-sereno'
+      || value === 'galeria-projetor')
+    ? 'classico' : value;
 }
 function setSurfacePlayerPreset(surface, v) {
-  const value = surface === 'tv' ? TVP.presetOf(v)
+  let value = surface === 'tv' ? TVP.presetOf(v)
     : PZ.presetOf(v);
+  if (surface === 'pc'
+      && !PZ.PC_PRESETS.includes(value))
+    value = 'mesa-som';
+  if (surface === 'phone'
+      && (value === 'mesa-som'
+        || value === 'editorial-largo'
+      || value === 'centro-sereno'
+      || value === 'galeria-projetor'))
+    value = 'classico';
   P.set(TVP.surfaceKey(surface, activeProfileId()), value);
   if (surface === 'pc') {
     document.documentElement.dataset.playerPreset = value;
@@ -1006,6 +1028,7 @@ const ICONS = {
   x: '<path d="M6 6l12 12M18 6L6 18"/>',
   search: '<circle cx="10.8" cy="10.8" r="6.4"/><path d="M15.6 15.6L20.4 20.4"/>',
   layers: '<path d="M12 3l9 5-9 5-9-5z"/><path d="M3 13l9 5 9-5"/>',
+  bookmark: '<path d="M6.5 3.8h11v16.4L12 15.8l-5.5 4.4z"/>',
   panel: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M15 5v14"/>',
   star: '<path class="fill" d="M12 3.6l2.5 5.2 5.7.8-4.1 4 1 5.7-5.1-2.7-5.1 2.7 1-5.7-4.1-4 5.7-.8z"/>',
   note: '<path d="M9.6 17.6V5.2c2.8 1.4 5.8 2 8.6 2v8"/><ellipse class="fill" cx="7.4" cy="17.7" rx="2.8" ry="2.1"/><ellipse class="fill" cx="16" cy="15.3" rx="2.8" ry="2.1"/>',
@@ -1559,7 +1582,7 @@ function rowHtml(title, items) {
     + hscrollArrowsHtml(title)
     + '<div class="row hscroll" tabindex="0" aria-label="'
     + esc(title) + '">'
-    + items.map((it, i) => cardHtml(it, i < 8)).join('')
+    + items.map(it => cardHtml(it, false)).join('')
     + '</div></div>';
 }
 function gridHtml(title, items) {
@@ -1567,7 +1590,7 @@ function gridHtml(title, items) {
   items.forEach(it => { itemByKey[it.type + '|' + it.id] = it; });
   return '<h2 class="sec">' + esc(title) + '</h2>'
     + '<div class="cine-grid">'
-    + items.map((it, i) => cardHtml(it, i < 12)).join('')
+    + items.map((it, i) => cardHtml(it, i < 6)).join('')
     + '</div>';
 }
 /* ---------- rolagem lateral sem pilula (20/12) ----------
@@ -2184,7 +2207,18 @@ function toggleList(it) {
       extra: (it.genres || []).join(', '), origSyn: it.syn })));
   P.set('jam_mylist', list.slice(0, 200));
   if (!had) recordVideoTaste(it, 0.7);
-  toast(had ? 'Removido da Minha lista' : 'Adicionado à Minha lista');
+  const sync = traktWatchlistSync(it, !had);
+  if (sync === 'sending')
+    toast(had ? 'Removendo da Watchlist…'
+      : 'Adicionando à Watchlist…');
+  else if (sync === 'unidentified')
+    toast(had
+      ? 'Removido da Minha lista. Esse título não tem '
+        + 'identificação pro Trakt.'
+      : 'Adicionado à Minha lista. Esse título não tem '
+        + 'identificação pro Trakt.');
+  else toast(had ? 'Removido da Minha lista'
+    : 'Adicionado à Minha lista');
   return !had;
 }
 function favorites() { return P.getJson('jam_favorites', []); }
@@ -2320,6 +2354,36 @@ function continueItems() {
         watchNextReason: w.reason });
       return it;
     }));
+}
+/* Voltar do player nao remonta a home (rolagem/categoria
+   ficam onde estavam), entao a fileira do Continuar precisa
+   ser redesenhada no lugar logo apos salvar o progresso.
+   Sem isto, filme novo so aparecia depois de trocar de tela
+   e voltar. Slot ausente = secao oculta na personalizacao
+   ou outra tela do Cine: respeita e nao inventa fileira. */
+function refreshContinueHome() {
+  if (view !== 'cine') return;
+  const slot = document.querySelector(
+    '[data-home-section="continue"]');
+  if (!slot) return;
+  const draw = () => {
+    if (view !== 'cine' || !slot.isConnected) return;
+    const oldRow = slot.querySelector('.row.hscroll');
+    const left = oldRow ? oldRow.scrollLeft : 0;
+    const cont = continueItems();
+    /* Trakt conectado: o Continuar do app sai da home
+       (o dele fica no menu Trakt > Historico). */
+    slot.innerHTML = cont.length && !(traktReadyNow() && !kidsActive() && traktCache().continue.length)
+      ? ownRow('Continuar assistindo', cont) : '';
+    bindCards(slot);
+    const row = slot.querySelector('.row.hscroll');
+    if (row && left) row.scrollLeft = left;
+  };
+  draw();
+  /* Serie perto do fim: resolve o proximo episodio em
+     segundo plano e redesenha a mesma fileira, sem esperar
+     rede pra mostrar o card que acabou de nascer. */
+  resolveWatchNextEpisodes().then(draw).catch(() => {});
 }
 /* Posicao retomavel de uma entrada do Continuar pra este
    temporada/episodio: proximo episodio e marcador de
@@ -2575,6 +2639,8 @@ function setView(v, opts) {
     cineSub = { kind: 'home', key: '' };
     renderCine(el, preserve ? keepTop : -1, keepLefts);
   }
+  else if (v === 'trakt') renderTraktPage(el);
+  else if (v === 'watchlist') renderWatchlistPage(el);
   else if (v === 'music') renderMusic(el);
   else if (v === 'tv') renderTv(el);
   else if (v === 'library') renderLibrary(el);
@@ -3075,15 +3141,22 @@ async function renderCine(el, restoreTop, keepLefts) {
     + icon('sliders') + '<span>Personalizar</span></button>'
     + searchBtn('cine', 'Buscar filme, série ou dorama')
     + '</div>'
+    + (layout.visible.includes('hero') ? ''
+        : '<div id="cine-trakt"></div>')
     + layout.visible.map(id =>
         '<div data-home-section="' + esc(id) + '">'
         + (id === 'hero'
           ? '<div class="hero" id="hero"></div>' : '')
-        + '</div>').join('')
+        + '</div>'
+        /* Recomendacoes depois do destaque; em seguida a
+           biblioteca padrao do app, como sempre. */
+        + (id === 'hero'
+          ? '<div id="cine-trakt"></div>' : '')).join('')
     + '<div id="archive-classics"></div><div id="archive-cartoons"></div>'
     + '<div id="home-error"></div>'
     + '<div class="loading">Carregando…</div>';
   bindHScroll(el.querySelector('.cine-cats'));
+  traktCineHome(el, token);
   const customize = el.querySelector('#home-customize');
   if (customize) customize.onclick = homeEditorModal;
   const slot = id => el.querySelector(
@@ -3174,7 +3247,8 @@ async function renderCine(el, restoreTop, keepLefts) {
     }
   }
   if (visible.has('continue') && slot('continue')
-      && cont.length)
+      && cont.length && !(traktReadyNow() && !kidsActive()
+        && traktCache().continue.length))
     slot('continue').innerHTML =
       ownRow('Continuar assistindo', cont);
   if (visible.has('mylist') && slot('mylist')
@@ -3910,19 +3984,23 @@ const fmtSize = n => !n ? '' : n > 1073741824
   : n >= 1048576 ? Math.round(n / 1048576) + ' MB'
   : Math.max(1, Math.round(n / 1024)) + ' KB';
 let downloadsFilter = 'all';
+/* Selo Automático em todo estado (baixando, pausado,
+   pronto, falhou): a pessoa sempre sabe o que baixou
+   sozinho e o que ela mesma pediu. */
 function downloadStateLabel(x) {
+  const auto = x.smart === true ? ' · Automático' : '';
   if (x.state === 'done')
-    return 'Baixado' + (x.smart === true
-        ? ' · download inteligente' : '')
+    return 'Baixado' + auto
       + (x.size ? ' · ' + fmtSize(x.size) : '');
   if (x.state === 'downloading')
-    return 'Baixando… ' + (x.pct || 0) + '%'
+    return 'Baixando… ' + (x.pct || 0) + '%' + auto
       + (x.totalBytes ? ' · ' + fmtSize(x.partialBytes || 0)
         + ' de ' + fmtSize(x.totalBytes) : '');
   if (x.state === 'paused')
-    return 'Pausado em ' + (x.pct || 0)
-      + '% · retoma de onde parou nesta sessão';
-  return 'Não concluído · dá pra tentar de novo';
+    return 'Pausado em ' + (x.pct || 0) + '%' + auto
+      + ' · retoma de onde parou nesta sessão';
+  return 'Não concluído' + auto
+    + ' · dá pra tentar de novo';
 }
 async function retryDownloadEntry(kind, entry) {
   if (kind === 'music') { downloadSong(entry); return; }
@@ -3982,12 +4060,19 @@ function renderDownloads(el) {
   const summary = F.downloadsSummary(
     { music: downloadIndex('music'),
       movie: downloadIndex('movie') }, profile, first);
+  const smartSongs = songs.filter(x => x.smart === true);
   const filters = [['all', 'Tudo'], ['music', 'Músicas'],
+    ['auto', 'Automáticos'
+      + (smartSongs.length
+        ? ' · ' + smartSongs.length : '')],
     ['movie', 'Filmes'], ['series', 'Séries']];
   if (!filters.some(f => f[0] === downloadsFilter))
     downloadsFilter = 'all';
   const showMusic = downloadsFilter === 'all'
-    || downloadsFilter === 'music';
+    || downloadsFilter === 'music'
+    || downloadsFilter === 'auto';
+  const songList = downloadsFilter === 'auto'
+    ? smartSongs : songs;
   const showMovies = downloadsFilter === 'all'
     || downloadsFilter === 'movie'
     || downloadsFilter === 'series';
@@ -3996,11 +4081,17 @@ function renderDownloads(el) {
     || (x.type === 'series' ? 'series' : 'movie')
       === downloadsFilter);
   const row = (x, kind) => '<div class="dl-row" data-kind="'
-    + kind + '" data-id="' + esc(x.id) + '">'
+    + kind + '" data-id="' + esc(x.id) + '"'
+    + (x.smart === true ? ' data-smart="1"' : '') + '>'
     + '<img loading="lazy" decoding="async" src="'
     + esc(x.image || '') + '" alt="" '
     + 'class="js-remove-on-error">'
     + '<div class="grow"><div class="t">' + esc(x.title)
+    + (x.smart === true
+      ? ' <span class="dl-auto-badge" title="Download '
+        + 'inteligente: baixou sozinha por você ouvir '
+        + '5 vezes ou mais neste perfil">Automático</span>'
+      : '')
     + '</div><div class="s" data-dl-state>'
     + esc(downloadStateLabel(x)) + '</div>'
     + (x.state === 'downloading' || x.state === 'paused'
@@ -4030,7 +4121,11 @@ function renderDownloads(el) {
     + 'neste PC, neste perfil, pra ouvir e assistir sem '
     + 'internet. Não vão pra conta'
     + (kids ? ' e no infantil só entra o permitido' : '')
-    + '.</p>'
+    + '. Com selo Automático, a música baixou sozinha '
+    + 'por você ouvir 5 vezes ou mais; apagar uma '
+    + 'automática impede ela de voltar sozinha, e seus '
+    + 'downloads manuais nunca são apagados pelo teto '
+    + 'do automático.</p>'
     + '<div class="stats-grid">'
     + '<div class="stats-card"><b>'
     + (fmtSize(summary.totalBytes) || '0 MB')
@@ -4039,6 +4134,10 @@ function renderDownloads(el) {
     + summary.music.count + '</b><span>músicas · '
     + (fmtSize(summary.music.bytes) || '0 MB')
     + '</span></div>'
+    + '<div class="stats-card"><b>'
+    + summary.smart.count + '</b><span>automáticas · '
+    + (fmtSize(summary.smart.bytes) || '0 MB')
+    + ' de 512 MB</span></div>'
     + '<div class="stats-card"><b>' + summary.movie.count
     + '</b><span>filmes · '
     + (fmtSize(summary.movie.bytes) || '0 MB') + '</span></div>'
@@ -4053,12 +4152,19 @@ function renderDownloads(el) {
       + '" data-dl-filter="' + id + '">' + label
       + '</button>').join('') + '</div>'
     + (showMusic
-      ? '<h2 class="sec">Músicas</h2>'
-        + (songs.length
-          ? songs.map(x => row(x, 'music')).join('')
-          : '<p class="muted">Nenhuma música baixada neste '
-            + 'perfil. No player em tela cheia, aperte '
-            + 'Baixar.</p>') : '')
+      ? '<h2 class="sec">'
+        + (downloadsFilter === 'auto'
+          ? 'Músicas automáticas' : 'Músicas') + '</h2>'
+        + (songList.length
+          ? songList.map(x => row(x, 'music')).join('')
+          : downloadsFilter === 'auto'
+            ? '<p class="muted">Nenhuma automática neste '
+              + 'perfil ainda. Ouça a mesma música 5 vezes '
+              + 'ou mais e ela baixa sozinha, com o selo '
+              + 'Automático aqui.</p>'
+            : '<p class="muted">Nenhuma música baixada '
+              + 'neste perfil. No player em tela cheia, '
+              + 'aperte Baixar.</p>') : '')
     + (showMovies
       ? '<h2 class="sec">Filmes e episódios</h2>'
         + (movieList.length
@@ -4105,7 +4211,11 @@ function renderDownloads(el) {
     bind('retry', () => retryDownloadEntry(kind, entry));
     bind('del', () => confirmModal('Apagar o download?',
       '"' + entry.title + '" sai deste PC neste perfil. '
-        + 'Downloads de outros perfis não são tocados.',
+        + 'Downloads de outros perfis não são tocados.'
+        + (entry.smart === true
+          ? ' Como é automática, ela não volta sozinha; '
+            + 'só baixando na mão de novo.'
+          : ''),
       'Apagar', async () => {
         const scope = window.Account.scope();
         if (entry.state === 'downloading'
@@ -4145,9 +4255,11 @@ function playOfflineMovie(entry) {
 }
 
 /* ---------- download inteligente (silencioso) ----------
-   Estilo Spotify, so neste PC: ranking por perfil
-   (contagem + recencia, semeado do historico) baixa as
-   mais ouvidas em segundo plano, uma por vez, sem toast,
+   Estilo Spotify, so neste PC: ouviu a mesma musica
+   mais de 4 vezes neste perfil (5a ouvida), ela entra
+   na fila; ranking por perfil (contagem + recencia,
+   semeado do historico sem inflar) ordena a fila e
+   baixa em segundo plano, uma por vez, sem toast,
    sem pill e sem notificacao (job silent no main).
    Entradas smart:true vivem no mesmo indice/arquivos do
    download manual, com teto proprio (50 faixas/512 MB)
@@ -4228,13 +4340,25 @@ function recordSmartPlay(s) {
   const prof = activeProfileId();
   const stats = ensureSmartRank(prof);
   const prev = stats[s.id] || {};
+  const now = Date.now();
+  /* Skip-spam no comeco da mesma faixa nao conta como
+     ouvida nova; loop/replay de verdade conta. */
+  if (!F.smartPlayCounted(prev, now)) return;
+  const count = (Number(prev.c) || 0) + 1;
   stats[s.id] = Object.assign({}, prev, {
-    c: (Number(prev.c) || 0) + 1,
-    at: Date.now(),
+    c: count,
+    at: now,
+    countedAt: now,
     song: smartSongJson(s),
   });
   saveSmartRank(prof, stats);
-  scheduleSmartDownloads(20000);
+  /* Cruzou o gatilho (5a ouvida): acorda a fila logo,
+     mas quem esta tocando nao baixa em paralelo consigo
+     (smartPick excludeId); as outras elegiveis andam e
+     esta entra na troca de faixa. Antes do gatilho, a
+     fila so acorda no ritmo normal. */
+  scheduleSmartDownloads(
+    count >= F.SMART_DL_REPEAT_MIN ? 3000 : 20000);
 }
 function smartRecordFail(profileId, id) {
   const stats = ensureSmartRank(profileId);
@@ -4327,6 +4451,24 @@ function smartMediaLoading() {
     videoLoading = true;
   return { streamLoading, videoLoading };
 }
+/* Disco livre conhecido (statfs leve no main, cache de
+   2 min): sem dado nao trava; apertado pausa a fila e
+   encolhe o teto do automatico, nunca o manual. */
+let smartDisk = { freeBytes: 0, totalBytes: 0, at: 0 };
+async function refreshSmartDisk(force) {
+  if (!force && Date.now() - smartDisk.at < 120000)
+    return smartDisk;
+  try {
+    const d = window.lilhub.diskFree
+      ? await window.lilhub.diskFree() : null;
+    if (d && Number(d.freeBytes) > 0)
+      smartDisk = { freeBytes: Number(d.freeBytes),
+        totalBytes: Number(d.totalBytes) || 0,
+        at: Date.now() };
+    else smartDisk.at = Date.now();
+  } catch (e) { smartDisk.at = Date.now(); }
+  return smartDisk;
+}
 function smartGateNow(profileId) {
   const conn = navigator.connection || {};
   const media = smartMediaLoading();
@@ -4339,10 +4481,16 @@ function smartGateNow(profileId) {
     hidden: !!document.hidden,
     offline: navigator.onLine === false,
     weak: weakNetOn(),
-    slowNet: /^(slow-)?2g$/.test(conn.effectiveType || '')
+    /* Fundo so em rede boa: 3g pra baixo espera, igual
+       ao cache do Spotify esperando rede decente. */
+    slowNet: /^(slow-)?[23]g$/.test(conn.effectiveType || '')
       || (Number(conn.downlink) > 0
         && Number(conn.downlink) < 1.5),
     saveData: !!conn.saveData,
+    /* Rede medida/celular detectavel: nao gasta franquia
+       com download automatico. */
+    metered: conn.type === 'cellular',
+    lowDisk: F.smartDiskTight(smartDisk),
     batteryLow: smartBatteryLow,
     streamLoading: media.streamLoading,
     videoLoading: media.videoLoading,
@@ -4382,8 +4530,14 @@ async function enforceSmartCap(profileId, scope,
     protectIds) {
   const stats = ensureSmartRank(profileId);
   const ranked = F.smartRank(stats, Date.now());
+  const smartBytes = downloadIndex('music')
+    .filter(x => x.smart === true && x.state === 'done'
+      && String(x.profile || '') === String(profileId))
+    .reduce((sum, x) => sum + (Number(x.size) || 0), 0);
+  const capBytes = F.smartCapBytes(
+    Object.assign({ smartBytes }, smartDisk));
   const plan = F.smartEvictPlan(downloadIndex('music'),
-    ranked, { profileId, protectIds });
+    ranked, { profileId, protectIds, capBytes });
   for (const entry of plan.evict) {
     const cur = downloadIndex('music').find(x =>
       x.id === entry.id && x.smart === true
@@ -4462,21 +4616,49 @@ async function runSmartDownloads() {
     || !smartDlOn(profileId);
   try {
     cleanStaleSmartEntries(profileId);
+    await refreshSmartDisk(true);
+    if (stale()) return;
     await enforceSmartCap(profileId, scope,
       [currentSong() && currentSong().id]);
     let doneThisRun = 0;
     while (!stale() && doneThisRun < 20) {
+      await refreshSmartDisk(false);
       const gate = smartGateNow(profileId);
       if (!gate.ok) {
-        scheduleSmartDownloads(30000);
+        /* Economia/rede medida/disco apertado: espera
+           mais (evento de rede/bateria/visibilidade
+           acorda antes); o resto tenta em 30s. */
+        scheduleSmartDownloads(
+          ['save-data', 'metered', 'low-disk', 'battery',
+            'weak', 'slow-net'].includes(gate.reason)
+            ? 5 * 60000 : 30000);
         return;
       }
       const stats = ensureSmartRank(profileId);
       const ranked = F.smartRank(stats, Date.now());
+      /* Tocando agora nao baixa em paralelo consigo:
+         pre-cache/stream ja servem esta ouvida. */
+      const aNow = typeof audio === 'function'
+        ? audio() : null;
+      const playingId = aNow && !aNow.paused
+        && currentSong() ? currentSong().id : '';
       const pick = F.smartPick(ranked,
         downloadIndex('music'),
-        { profileId, profile, now: Date.now() });
-      if (!pick) return;
+        { profileId, profile, now: Date.now(),
+          excludeId: playingId });
+      if (!pick) {
+        /* So faltou a que esta tocando: volta depois da
+           troca/pausa sem ficar girando. */
+        if (playingId
+            && F.smartRepeatEligible(stats[playingId])
+            && !downloadIndex('music').some(x =>
+              x.id === playingId
+              && String(x.profile || '')
+                === String(profileId)
+              && x.state === 'done'))
+          scheduleSmartDownloads(45000);
+        return;
+      }
       const song = Object.assign({}, pick.song,
         { id: pick.id });
       if (profile && profile.kids
@@ -4530,11 +4712,57 @@ async function smartDownloadOne(song, pick, ctx) {
   }
   let urls = null;
   if (!pick.resume) {
+    /* Ja esta no pre-cache deste perfil: vira automatica
+       por copia local, zero rede. Miss cai no download
+       normal abaixo. */
+    const promotedCache = window.lilhub
+        .downloadFromPrecache
+      ? await window.lilhub.downloadFromPrecache({
+          id: song.id, title: song.title, scope,
+          profileId }).catch(() => null)
+      : null;
+    if (gen !== window.Account.generation())
+      return 'wait';
+    if (promotedCache && promotedCache.ok) {
+      const curCache = downloadIndex('music').find(x =>
+        x.id === song.id
+        && String(x.profile || '') === String(profileId));
+      if (!curCache) {
+        await deleteDownloadFileIfFree(
+          { id: song.id, profile: profileId,
+            file: promotedCache.file }, scope);
+        return 'done';
+      }
+      const wasPromoted = curCache.smart !== true;
+      upsertDownload('music', Object.assign(
+        smartSongJson(song), { profile: profileId },
+        wasPromoted ? {} : { smart: true },
+        { state: 'done', pct: 100,
+          file: promotedCache.file,
+          url: promotedCache.url,
+          size: promotedCache.size,
+          smartAt: wasPromoted
+            ? (curCache.smartAt || 0) : Date.now() }));
+      smartClearFail(profileId, song.id);
+      if (wasPromoted) toast('Baixada: ' + song.title);
+      if (!wasPromoted) {
+        await refreshSmartDisk(true);
+        await enforceSmartCap(profileId, scope,
+          [song.id, currentSong() && currentSong().id]);
+      }
+      if (view === 'downloads')
+        rerenderPreservingScroll($('#view'),
+          () => renderDownloads($('#view')));
+      return 'done';
+    }
+    if (stale()) return 'wait';
     const res = await resolveSong(song).catch(() => null);
     if (stale()) return 'wait';
-    urls = ((res && res.audio) || []).filter(c => c
-      && c.url && /^https?:/i.test(c.url)
-      && !c.precache && c.label !== 'offline');
+    /* Qualidade eficiente: fonte confiavel, ~128 kbps
+       primeiro, no maximo 4 tentativas. */
+    urls = F.smartAudioOrder(((res && res.audio) || [])
+      .filter(c => c && c.url
+        && /^https?:/i.test(c.url)));
     if (!urls.length) {
       removeDownloadEntry('music', song.id, profileId);
       smartRecordFail(profileId, song.id);
@@ -4641,9 +4869,9 @@ async function smartDownloadOne(song, pick, ctx) {
          ainda silencioso. */
       const res = await resolveSong(song).catch(() => null);
       if (stale()) return 'wait';
-      urls = ((res && res.audio) || []).filter(c => c
-        && c.url && /^https?:/i.test(c.url)
-        && !c.precache && c.label !== 'offline');
+      urls = F.smartAudioOrder(((res && res.audio) || [])
+        .filter(c => c && c.url
+          && /^https?:/i.test(c.url)));
       if (urls.length) {
         pick = Object.assign({}, pick, { resume: false });
         continue;
@@ -4967,7 +5195,7 @@ async function runUniversalSearch(rawQ) {
       const [songsRaw, albumsRaw, playlistsRaw] =
         await runLimited([
         () => musicSearch(q),
-        () => window.lilhub.ytmAlbums(q, 12)
+        () => window.lilhub.ytmAlbums(q, 40)
           .catch(() => []),
         () => window.lilhub.ytmPlaylists(q, 12)
           .catch(() => []),
@@ -4977,8 +5205,8 @@ async function runUniversalSearch(rawQ) {
         R.rankSongs(songsRaw || [], activeTaste(),
           { limit: 30 }), q);
       const albums = sortAlbumsForQuery(
-        mergeSongAlbums(albumsRaw || [], songs), q)
-        .slice(0, 12);
+        mergeSongAlbums(albumsRaw || [], songs), q, songs)
+        .slice(0, 24);
       const grouped = F.groupUniversalResults(
         { music: songs, albums,
           playlists: F.dedupeYtmPlaylists(playlistsRaw,
@@ -4991,7 +5219,7 @@ async function runUniversalSearch(rawQ) {
       }
       any = true;
       const bestAlbum = exactAlbumForQuery(
-        grouped.albums, q);
+        grouped.albums, q, grouped.music);
       const restAlbums = bestAlbum
         ? grouped.albums.filter(a => a !== bestAlbum)
         : grouped.albums;
@@ -5166,7 +5394,7 @@ async function runSearch(rawQ, cineOnly) {
         sortSongsForQuery(R.rankSongs(songs, activeTaste(),
           { limit: 30 }), q), 'songs']);
   const albumJob = cineOnly ? Promise.resolve([])
-    : window.lilhub.ytmAlbums(q, 12).catch(() => []);
+    : window.lilhub.ytmAlbums(q, 40).catch(() => []);
   if (special === 'dorama' || special === 'cdrama') {
     let items = await curatedRow(
       special === 'cdrama' ? DATA.cdramas : DATA.doramas);
@@ -5205,9 +5433,10 @@ async function runSearch(rawQ, cineOnly) {
   sections.push(songSection);
   const searchAlbums = cineOnly ? []
     : sortAlbumsForQuery(
-        mergeSongAlbums(await albumJob, songSection[1]), q)
-        .slice(0, 12);
-  const bestAlbum = exactAlbumForQuery(searchAlbums, q);
+        mergeSongAlbums(await albumJob, songSection[1]), q,
+        songSection[1]).slice(0, 24);
+  const bestAlbum = exactAlbumForQuery(searchAlbums, q,
+    songSection[1]);
   const restAlbums = bestAlbum
     ? searchAlbums.filter(a => a !== bestAlbum) : searchAlbums;
   const artistHit = cineOnly ? null
@@ -6451,7 +6680,7 @@ async function animesFhdSources(it, season, episode, mode, signal) {
 }
 /* Acervo livre legal (novo no PC): Wikimedia Commons,
    API publica sem chave e sem link pessoal, ligavel/
-   desligavel em Ajustes > Addons e fontes. So filme,
+   desligavel em Ajustes > Biblioteca e fontes. So filme,
    nunca no perfil infantil (arquivo do Commons nao tem
    classificacao etaria confiavel) e so com licenca
    livre declarada (features.js confere arquivo a
@@ -6486,7 +6715,7 @@ async function commonsSourcesPc(it, signal) {
 }
 /* Archive.org (paridade com o Android, onde ja existia):
    API publica sem chave e sem link pessoal, ligavel/
-   desligavel em Ajustes > Addons e fontes. Nunca no
+   desligavel em Ajustes > Biblioteca e fontes. Nunca no
    perfil infantil (sem sinal de classificacao etaria);
    dublado so com portugues no metadado/rotulo explicito
    (features.js confere candidato e arquivo). Busca +
@@ -7136,20 +7365,37 @@ function drawSubPanel() {
   if (focusKey && !panel.classList.contains('hidden'))
     restoreFocusKey(panel, focusKey, 'sub-close');
 }
+let playerUiGen = 0;
 function pokePlayerUi() {
   const p = $('#player');
+  if (!p || p.classList.contains('hidden')) return;
   p.classList.remove('idle');
   clearTimeout(idleTimer);
-  idleTimer = setTimeout(() => {
-    const panel = $('#sub-panel');
-    const focusInside = p.contains(document.activeElement)
-      && document.activeElement !== document.body;
-    /* UI nao some com foco dentro nem subpainel aberto:
-       controle focado invisivel e armadilha de teclado. */
-    if (!$('#video').paused && !focusInside
-        && !(panel && !panel.classList.contains('hidden')))
+  const gen = ++playerUiGen;
+  const arm = () => {
+    idleTimer = setTimeout(() => {
+      if (gen !== playerUiGen
+          || p.classList.contains('hidden')) return;
+      const panel = $('#sub-panel');
+      const blocked = saverShown
+        || (panel && !panel.classList.contains('hidden'))
+        || !$('#modal').classList.contains('hidden')
+        || !$('#detail').classList.contains('hidden');
+      /* Painel/modal aberto segura a UI; fora isso some
+         sempre apos 3,2s sem mouse/tecla -- inclusive
+         pausado e com foco preso num controle clicado
+         (era isso que deixava as informacoes na tela).
+         Ao sumir, solta o foco pra nao ficar controle
+         invisivel focado; qualquer tecla/mouse volta. */
+      if (blocked) { arm(); return; }
       p.classList.add('idle');
-  }, 3200);
+      const ae = document.activeElement;
+      if (ae && p.contains(ae)
+          && !/^(INPUT|SELECT|TEXTAREA)$/.test(ae.tagName))
+        ae.blur();
+    }, 3200);
+  };
+  arm();
 }
 /* Descanso de tela (estilo Netflix, 25/12): pausado por
    mais de 1 min sem interacao mostra o cartao da obra
@@ -8187,7 +8433,11 @@ function closePlayer() {
   $('#player').classList.add('hidden');
   if (document.fullscreenElement) document.exitFullscreen();
   /* Sem setView: voltar do player mantem a tela e a rolagem
-     onde estavam (categoria continua aberta). */
+     onde estavam (categoria continua aberta). A fileira do
+     Continuar, porem, atualiza na hora com o progresso que
+     acabou de salvar -- inclusive nascendo se estava vazia
+     e sumindo se o filme terminou. */
+  refreshContinueHome();
 }
 
 /* ---------- TV ao vivo (desktop) ----------
@@ -9195,10 +9445,70 @@ const audio = () => playback.active();
 const otherAudio = () => playback.other();
 /* Handlers por propriedade (nunca acumulam): ended so avanca
    uma vez por token, e colisao com next manual nao pula duas. */
+/* Carregamento da musica: mesmo disco animado do video,
+   no centro, so com intencao de tocar e audio travado/
+   resolvendo fonte. Graca curta pra nao piscar em troca
+   rapida; tocando de verdade esconde na hora. So o
+   elemento ativo manda: ocioso/crossfade nao acende. */
+let musicLoadingTimer = 0;
+let musicLoadingGen = 0;
+function musicLoadingWant(on) {
+  const el = $('#music-loading');
+  if (!el) return;
+  if (!on) {
+    musicLoadingGen++;
+    clearTimeout(musicLoadingTimer);
+    musicLoadingTimer = 0;
+    el.classList.add('hidden');
+    return;
+  }
+  if (!musicWantPlay) return;
+  const a = audio();
+  if (a && !a.paused && a.readyState >= 3 && !a.seeking)
+    return;
+  if (!el.classList.contains('hidden')) return;
+  if (musicLoadingTimer) return;
+  const gen = ++musicLoadingGen;
+  musicLoadingTimer = setTimeout(() => {
+    musicLoadingTimer = 0;
+    if (gen !== musicLoadingGen || !musicWantPlay) return;
+    const cur = audio();
+    if (cur && !cur.paused && cur.readyState >= 3
+        && !cur.seeking) return;
+    el.classList.remove('hidden');
+  }, 450);
+}
 function bindAudioHandlers(el) {
   el.ontimeupdate = onAudioTick;
-  el.onplay = updateMusicUi;
-  el.onpause = updateMusicUi;
+  el.onplay = () => {
+    if (el === audio()) updateMusicUi();
+  };
+  el.onplaying = () => {
+    if (el === audio()) musicLoadingWant(false);
+  };
+  el.oncanplay = () => {
+    if (el === audio() && !el.seeking)
+      musicLoadingWant(false);
+  };
+  el.onwaiting = () => {
+    if (el === audio() && musicWantPlay)
+      musicLoadingWant(true);
+  };
+  el.onstalled = el.onwaiting;
+  el.onseeking = () => {
+    if (el === audio() && musicWantPlay)
+      musicLoadingWant(true);
+  };
+  el.onseeked = () => {
+    if (el === audio() && !el.paused)
+      musicLoadingWant(false);
+  };
+  el.onpause = () => {
+    if (el === audio()) {
+      if (!musicWantPlay) musicLoadingWant(false);
+      updateMusicUi();
+    }
+  };
   el.onended = () => {
     if (el !== audio() || crossfading) return;
     if (typeof cnFollowerPlaying === 'function'
@@ -9784,9 +10094,10 @@ function toggleSaveCollection(item) {
 function toggleSaveAlbum(item) {
   return toggleSaveCollection(item);
 }
-function savedAlbumsSection(id, grid) {
-  const items = savedAlbums()
+function savedAlbumsSection(id, grid, limit) {
+  const all = savedAlbums()
     .filter(a => a && a.kind !== 'playlist');
+  const items = limit ? all.slice(0, limit) : all;
   if (!items.length) return null;
   return { html: musicSection('Álbuns salvos',
       '<div class="' + (grid ? 'mgrid' : 'mrow') + '" id="' + id
@@ -9794,9 +10105,10 @@ function savedAlbumsSection(id, grid) {
       + '</div>'),
     bind: () => bindBrowseCards($('#' + id), items, musicHome) };
 }
-function savedPlaylistsSection(id, grid) {
+function savedPlaylistsSection(id, grid, limit) {
   if (kidsActive()) return null;
-  const items = savedPlaylists();
+  const all = savedPlaylists();
+  const items = limit ? all.slice(0, limit) : all;
   if (!items.length) return null;
   return { html: musicSection('Playlists salvas',
       '<div class="' + (grid ? 'mgrid' : 'mrow') + '" id="' + id
@@ -9863,15 +10175,21 @@ function drawMusicTab() {
   const cols = musicCollections(d);
   const artists = musicArtists(d);
   const seen = new Set();
-  const recent = dedupeSongs(d.recent.slice(0, 12), seen);
-  const forYou = dedupeSongs(d.forYou, seen).slice(0, 12);
-  const because = dedupeSongs(d.because, seen).slice(0, 12);
-  const liked = dedupeSongs(d.liked.slice(0, 12), seen);
+  const recent = dedupeSongs(
+    d.recent.slice(0, F.HOME_SONG_ROW_MAX), seen);
+  const forYou = dedupeSongs(d.forYou, seen)
+    .slice(0, F.HOME_SONG_ROW_MAX);
+  const because = dedupeSongs(d.because, seen)
+    .slice(0, F.HOME_SONG_ROW_MAX);
+  const liked = dedupeSongs(
+    d.liked.slice(0, F.HOME_SONG_ROW_MAX), seen);
   const playlistsForYou = F.dedupeYtmPlaylists(
     d.playlistsForYou || [],
     savedPlaylists().map(x => x.browseId), 18)
     .filter(it => F.kidsPlaylistAllowed(
       it, activeProfileSafe()));
+  const playlistsHome = playlistsForYou
+    .slice(0, F.HOME_PLAYLIST_MAX);
   let html = '';
   const binds = [];
   const feedHtml = musicSection('Descobertas pra você',
@@ -9880,7 +10198,7 @@ function drawMusicTab() {
     + '</div><div id="music-more" class="loading">Continue rolando '
     + 'pra descobrir mais</div>');
   const quick = cols.filter(c => c.songs && c.songs.length
-    && !c.explore).slice(0, 8);
+    && !c.explore).slice(0, 6);
   if (musicTab === 'tudo' || musicTab === 'musica') {
     if (musicTab === 'tudo' && quick.length) {
       html += '<div class="mquick">' + quick.map((c, i) =>
@@ -9899,20 +10217,12 @@ function drawMusicTab() {
       });
     }
     if (musicTab === 'tudo') {
-      const feat = cols.filter(c => !c.explore).slice(0, 12);
+      const feat = cols.filter(c => !c.explore)
+        .slice(0, F.HOME_COLLECTION_MAX);
       html += musicSection('Feito pra você',
         '<div class="mrow" id="m-feat">'
         + feat.map((c, i) => collectionCard(c, i)).join('') + '</div>');
       binds.push(() => bindCollectionCards($('#m-feat'), feat));
-      if (playlistsForYou.length) {
-        html += musicSection('Playlists para você',
-          '<div class="mrow" id="m-playlists-foryou">'
-          + playlistsForYou.map((it, i) =>
-              browseCard(it, i)).join('') + '</div>');
-        binds.push(() => bindBrowseCards(
-          $('#m-playlists-foryou'), playlistsForYou,
-          musicHome));
-      }
     }
     if (recent.length) {
       html += musicSection('Tocadas recentemente',
@@ -9924,6 +10234,22 @@ function drawMusicTab() {
         songRowCards(forYou, 'm-foryou'));
       binds.push(() => bindSongCards($('#m-foryou'), forYou));
     }
+    let playlistsHomeShown = false;
+    const addPlaylistsHome = () => {
+      if (musicTab !== 'tudo' || !playlistsHome.length
+          || playlistsHomeShown) return;
+      playlistsHomeShown = true;
+      html += musicSection('Playlists para você',
+        '<div class="mrow" id="m-playlists-foryou">'
+        + playlistsHome.map((it, i) =>
+            browseCard(it, i)).join('') + '</div>');
+      binds.push(() => bindBrowseCards(
+        $('#m-playlists-foryou'), playlistsHome,
+        musicHome));
+    };
+    // Com faixas no topo, playlists entram entre elas;
+    // comeco frio espera porque/fileiras do dia.
+    if (recent.length || forYou.length) addPlaylistsHome();
     if (because.length) {
       html += musicSection('Porque você ouve ' + d.topArtist,
         songRowCards(because, 'm-because'));
@@ -9933,7 +10259,7 @@ function drawMusicTab() {
       // Fileiras geradas do gosto, renovando com a semente do dia.
       (d.dailyRows || []).forEach((r, i) => {
         if (r.albums && r.albums.length) {
-          const items = r.albums.slice(0, 12);
+          const items = r.albums.slice(0, F.HOME_COLLECTION_MAX);
           html += musicSection(r.title,
             '<div class="mrow" id="m-daily-' + i + '">'
             + items.map((it, j) => browseCard(it, j)).join('')
@@ -9941,7 +10267,8 @@ function drawMusicTab() {
           binds.push(() => bindBrowseCards(
             $('#m-daily-' + i), items, musicHome));
         } else if (r.songs && r.songs.length) {
-          const songs = dedupeSongs(r.songs, seen).slice(0, 12);
+          const songs = dedupeSongs(r.songs, seen)
+            .slice(0, F.HOME_SONG_ROW_MAX);
           if (!songs.length) return;
           html += musicSection(r.title,
             songRowCards(songs, 'm-daily-' + i));
@@ -9950,17 +10277,20 @@ function drawMusicTab() {
         }
       });
     }
+    addPlaylistsHome();
     if (musicTab === 'tudo' && artists.length) {
-      const top = artists.slice(0, 12);
+      const top = artists.slice(0, F.HOME_COLLECTION_MAX);
       html += musicSection('Artistas que você ouve',
         '<div class="mrow" id="m-artists">'
         + top.map((a, i) => artistCard(a, i)).join('') + '</div>');
       binds.push(() => bindArtistCards($('#m-artists'), top));
     }
     if (musicTab === 'tudo') {
-      const saved = savedAlbumsSection('m-saved-albums', false);
+      const saved = savedAlbumsSection('m-saved-albums', false,
+        F.HOME_COLLECTION_MAX);
       if (saved) { html += saved.html; binds.push(saved.bind); }
-      const explore = cols.filter(c => c.explore);
+      const explore = cols.filter(c => c.explore)
+        .slice(0, F.HOME_COLLECTION_MAX);
       if (explore.length) {
         html += musicSection('Pra explorar',
           '<div class="mrow" id="m-explore">'
@@ -10760,9 +11090,10 @@ function importYoutubeModal() {
 
 /* ---------- Trakt (opcional, por perfil) -------------
    Desligado por padrao, sem segredo embutido: client ID
-   e token pessoal colados em Ajustes > Addons e fontes
-   ficam so em pc_trakt_<perfil> neste PC (chave pc_:
-   fora do sync, do backup e do music_now; outro perfil,
+   e token pessoal colados em Ajustes > Biblioteca e fontes
+    sincronizam na conta do perfil (trakt_*_<perfil>,
+   mesmas chaves do celular/projetor; cache local pc_*;
+   outro perfil,
    inclusive o infantil, nao ve nem usa). API so no host
    fixo https://api.trakt.tv com plano fechado de
    features.js, sem cookie e sem token em log/tela/cache.
@@ -10789,15 +11120,65 @@ function traktBumpEpoch(profileId) {
   traktEpochByProfile[id] = traktEpoch(id) + 1;
   return traktEpochByProfile[id];
 }
+const traktSyncKeys = pid => ({
+  client: 'trakt_client_id_' + pid,
+  token: 'trakt_token_' + pid,
+  refresh: 'trakt_refresh_' + pid,
+  expires: 'trakt_expires_' + pid,
+  use: 'trakt_use_' + pid,
+});
+function traktSyncAllowed() {
+  try {
+    if (window.Account && window.Account.isGuest()) return false;
+  } catch (e) {}
+  return !kidsActive();
+}
+/* Publica a conexao nas chaves sincronizadas da conta
+   (mesmas do Android). Vazio/false = desconectado, com
+   carimbo do P.set: desconectar aqui reflete nos outros
+   e conexao velha nao ressuscita. */
+function traktPublishSynced(cfg) {
+  if (!traktSyncAllowed()) return;
+  const k = traktSyncKeys(activeProfileId());
+  P.set(k.client, cfg.clientId || '');
+  P.set(k.token, cfg.accessToken || '');
+  P.set(k.refresh, cfg.refreshToken || '');
+  P.set(k.expires, Math.round(cfg.expiresAt || 0));
+  P.set(k.use, cfg.enabled === true);
+}
 function traktConfig() {
-  return F.cleanTraktConfig(
-    P.getJson(traktKey(), null), activeProfileId());
+  const pid = activeProfileId();
+  const local = F.cleanTraktConfig(
+    P.getJson(traktKey(), null), pid);
+  if (!traktSyncAllowed()) return local;
+  const k = traktSyncKeys(pid);
+  const all = P.all();
+  const hasSynced = [k.client, k.token, k.use]
+    .some(key => key in all);
+  if (hasSynced) {
+    /* Conta manda: conexao feita no celular/projetor (ou
+       desconexao feita la) vale aqui. */
+    return F.cleanTraktConfig(Object.assign({}, local, {
+      enabled: P.get(k.use, false) === true,
+      clientId: P.get(k.client, '') || '',
+      accessToken: P.get(k.token, '') || '',
+      refreshToken: P.get(k.refresh, '') || '',
+      expiresAt: Number(P.get(k.expires, 0)) || 0,
+      profileId: pid,
+    }), pid);
+  }
+  /* Migracao: conexao antiga so neste PC publica na conta
+     na primeira leitura, pra aparecer nos outros. */
+  if (local.clientId && local.accessToken)
+    traktPublishSynced(local);
+  return local;
 }
 function saveTraktConfig(patch) {
   const next = F.cleanTraktConfig(Object.assign({},
     traktConfig(), patch || {},
     { profileId: activeProfileId() }), activeProfileId());
   P.set(traktKey(), next);
+  traktPublishSynced(next);
   return next;
 }
 function traktCache() {
@@ -10864,19 +11245,105 @@ async function traktFetch(action, opts, body) {
   } finally { clearTimeout(timer); }
 }
 function traktPending() {
-  const raw = P.getJson(traktPendingKey(), []);
-  return (Array.isArray(raw) ? raw : [])
-    .filter(x => x && (x.action === 'scrobblePause'
-      || x.action === 'scrobbleStop') && x.payload
-      && typeof x.payload === 'object')
-    .slice(0, 20);
+  return F.traktPendingClean(
+    P.getJson(traktPendingKey(), []));
 }
 function traktQueuePending(action, payload) {
-  const key = JSON.stringify(payload);
-  const list = traktPending()
-    .filter(x => JSON.stringify(x.payload) !== key);
-  list.push({ action, payload, at: Date.now() });
-  P.set(traktPendingKey(), list.slice(-20));
+  P.set(traktPendingKey(), F.traktPendingMerge(
+    traktPending(), action, payload, Date.now()));
+}
+function traktDropPending(action, payload, key) {
+  const clean = F.traktPendingClean(
+    [{ action, payload }])[0];
+  const target = JSON.stringify(
+    clean ? clean.payload : payload);
+  const list = F.traktPendingClean(P.getJson(key, []))
+    .filter(x => !(x.action === action
+      && JSON.stringify(x.payload) === target));
+  P.set(key, list);
+}
+function traktPayloadMatchesItem(payload, it) {
+  const series = Array.isArray(payload && payload.shows);
+  const list = series ? payload.shows
+    : payload && payload.movies;
+  const ids = list && list[0] && list[0].ids;
+  if (!ids || !it) return false;
+  if ((series ? 'series' : 'movie')
+      !== normType(it.type)) return false;
+  return !!((ids.imdb && ids.imdb === (it.imdbId || it.id))
+    || (ids.tmdb && Number(ids.tmdb)
+      === Number(it.tmdbId || 0)));
+}
+/* Pendencia de Watchlist que ainda nao subiu manda no
+   cache: refresh nao apaga o que a pessoa acabou de
+   adicionar nem ressuscita o que ela removeu. */
+function traktApplyPendingWatchlist(next, before, pending) {
+  let watchlist = Array.isArray(next.watchlist)
+    ? next.watchlist.slice() : [];
+  (pending || []).forEach(item => {
+    if (item.action === 'watchlistRemove') {
+      watchlist = watchlist.filter(it =>
+        !traktPayloadMatchesItem(item.payload, it));
+    } else if (item.action === 'watchlistAdd'
+        && !watchlist.some(it =>
+          traktPayloadMatchesItem(item.payload, it))) {
+      const local = (before.watchlist || []).find(it =>
+        traktPayloadMatchesItem(item.payload, it));
+      if (local) watchlist.unshift(local);
+    }
+  });
+  next.watchlist = watchlist;
+  return next;
+}
+/* Minha lista x Watchlist: com Trakt ligado neste
+   perfil, adicionar/remover aqui espelha na Watchlist
+   na hora (cache otimista + POST imediato). A pendencia
+   entra ANTES da chamada: rede caindo, app fechando ou
+   troca de perfil nao perde a vontade; sucesso tira da
+   fila. Sem Trakt, vale so a Minha lista local. */
+function traktWatchlistSync(it, added) {
+  if (kidsActive() || !traktReadyNow()
+      || !kidsAllowedItem(it)) return 'off';
+  const payload = F.traktSyncPayload(
+    Object.assign({}, it, { type: normType(it.type) }));
+  if (!payload) return 'unidentified';
+  const profileId = activeProfileId();
+  const gen = window.Account.generation();
+  const epoch = traktEpoch(profileId);
+  const pendingKey = traktPendingKey();
+  const action = added ? 'watchlistAdd' : 'watchlistRemove';
+  const cache = traktCache();
+  const entry = F.traktWatchlistItem(
+    Object.assign({}, it, { type: normType(it.type) }),
+    Date.now());
+  cache.watchlist = (cache.watchlist || []).filter(x =>
+    !traktPayloadMatchesItem(payload, x));
+  if (added && entry) cache.watchlist.unshift(entry);
+  saveTraktCache(cache);
+  P.set(pendingKey, F.traktPendingMerge(
+    F.traktPendingClean(P.getJson(pendingKey, [])),
+    action, payload, Date.now()));
+  traktFetch(action, {}, payload).then(() => {
+    traktDropPending(action, payload, pendingKey);
+    if (gen === window.Account.generation()
+        && profileId === activeProfileId()
+        && epoch === traktEpoch(profileId))
+      toast(added
+        ? 'Adicionado à Watchlist e sincronizado '
+          + 'com o Trakt.'
+        : 'Removido da Watchlist e sincronizado '
+          + 'com o Trakt.');
+  }).catch(() => {
+    if (gen === window.Account.generation()
+        && profileId === activeProfileId()
+        && epoch === traktEpoch(profileId))
+      toast(added
+        ? 'Adicionado à Watchlist aqui; sincroniza '
+          + 'com o Trakt quando der.'
+        : 'Removido da Watchlist aqui; sincroniza '
+          + 'com o Trakt quando der.');
+  });
+  return 'sending';
 }
 let traktSyncingFor = '';
 async function traktSyncNow(opts) {
@@ -10892,6 +11359,9 @@ async function traktSyncNow(opts) {
   const before = traktCache();
   if (!o.force && before.at
       && Date.now() - before.at < 30 * 60 * 1000
+      && before.recMovies.length + before.recShows.length
+        + before.trendMovies.length
+        + before.trendShows.length > 0
       && !traktPending().length)
     return { ok: true, cached: true, cache: before };
   const syncToken = profileId + ':' + epoch;
@@ -10901,8 +11371,11 @@ async function traktSyncNow(opts) {
   try {
     await traktMaybeRefresh(false).catch(() => {});
     if (!scopeOk()) return { ok: false, reason: 'scope' };
-    /* Pendencias de assistido/progresso primeiro. */
+    /* Pendencias primeiro: Watchlist, assistido e
+       progresso. O que entrar na fila durante a sync
+       nao e apagado pela escrita do resto. */
     const pending = traktPending();
+    let pendingLeft = pending;
     if (pending.length) {
       const left = [];
       for (const item of pending) {
@@ -10912,7 +11385,17 @@ async function traktSyncNow(opts) {
         if (!scopeOk()) return { ok: false,
           reason: 'scope' };
       }
-      P.set(traktPendingKey(), left);
+      const original = new Set(pending.map(x =>
+        x.action + '|' + JSON.stringify(x.payload)));
+      let merged = left;
+      traktPending().forEach(item => {
+        if (!original.has(item.action + '|'
+            + JSON.stringify(item.payload)))
+          merged = F.traktPendingMerge(merged,
+            item.action, item.payload, item.at);
+      });
+      pendingLeft = merged;
+      P.set(traktPendingKey(), pendingLeft);
     }
     const jobs = [
       ['me', 'me'], ['watchlistMovies', 'watchlist'],
@@ -10922,6 +11405,10 @@ async function traktSyncNow(opts) {
       ['historyMovies', 'history'],
       ['historyShows', 'history'],
       ['lists', 'lists'],
+      ['recMovies', 'recMovies'],
+      ['recShows', 'recShows'],
+      ['trendMovies', 'trendMovies'],
+      ['trendShows', 'trendShows'],
     ];
     const results = await Promise.all(jobs.map(
       async ([action, section]) => {
@@ -10962,6 +11449,14 @@ async function traktSyncNow(opts) {
         ? bySection.continue : before.continue,
       history: sectionOk('history')
         ? bySection.history : before.history,
+      recMovies: sectionOk('recMovies')
+        ? bySection.recMovies : before.recMovies,
+      recShows: sectionOk('recShows')
+        ? bySection.recShows : before.recShows,
+      trendMovies: sectionOk('trendMovies')
+        ? bySection.trendMovies : before.trendMovies,
+      trendShows: sectionOk('trendShows')
+        ? bySection.trendShows : before.trendShows,
       lists: before.lists,
     };
     const listsResult = results.find(
@@ -10991,6 +11486,8 @@ async function traktSyncNow(opts) {
     const me = results.find(r => r.action === 'me');
     const username = me && me.ok && me.data
       && me.data.username ? me.data.username : '';
+    traktApplyPendingWatchlist(next, traktCache(),
+      traktPending());
     const cache = saveTraktCache(next);
     saveTraktConfig(Object.assign({
       lastSyncAt: Date.now(),
@@ -11066,7 +11563,7 @@ function traktProgressHook(it, season, episode,
   });
 }
 
-/* Trakt em Ajustes > Addons e fontes: toggle desligado
+/* Trakt no menu lateral: toggle desligado
    por padrao, client ID/token mascarados (o valor salvo
    nunca volta pro HTML; campo vazio mantem o salvo) e
    estado honesto da conexao deste perfil. */
@@ -11166,72 +11663,158 @@ async function traktLoginStart(rerender) {
   const deadline = Date.now() + Math.max(60, Math.min(1800,
     Number(start.data.expiresIn) || 600)) * 1000;
   const loginModalId = openModal(
-    '<h1 style="text-align:left;font-size:22px">'
-    + 'Entrar com Trakt</h1>'
-    + '<p class="sub" style="text-align:left">Abra '
-    + 'auth.trakt.tv/activate, entre na sua conta e '
-    + 'digite o código. A conexão termina sozinha aqui.'
-    + '</p><div style="font-size:40px;font-weight:800;'
-    + 'letter-spacing:4px;text-align:center;margin:18px 0">'
-    + esc(start.data.userCode) + '</div>'
+    '<div class="trakt-login set-scope">'
+    + '<span class="trakt-eyebrow">Biblioteca conectada</span>'
+    + '<h1>Entrar com Trakt</h1>'
+    + '<ol class="trakt-login-steps">'
+    + '<li><span>1</span>Abra o Trakt</li>'
+    + '<li><span>2</span>Entre na sua conta</li>'
+    + '<li><span>3</span>Digite este código</li></ol>'
+    + '<p class="trakt-waiting">Seu código é este:</p>'
+    + '<div class="trakt-code">' + esc(start.data.userCode)
+    + '</div><p class="trakt-waiting">Clique em Abrir o '
+    + 'Trakt, entre com seu e-mail e senha e digite o '
+    + 'código. Depois volte pra cá: esperando você '
+    + 'terminar…</p>'
+    + '<div class="trakt-actions">'
     + '<button class="btn green" id="trakt-open">'
     + 'Abrir o Trakt</button>'
-    + '<button class="link" id="trakt-cancel">'
-    + 'Cancelar</button>', false,
-    /* Esc/clique fora/substituicao cancela o poll. */
-    { onDismiss: () => { traktLoginGen++; } });
+    + '<button class="btn" id="trakt-cancel">'
+    + 'Cancelar</button></div></div>', false,
+    /* Travado: Esc, clique fora, trocar de janela ou ir
+       ao navegador nao fecham nem cancelam. So some com
+       login confirmado, recusa/vencimento ou Cancelar. */
+    { locked: true });
+  const statusEl = () => $('#trakt-wait-status');
+  const setStatus = text => {
+    const el = statusEl();
+    if (el) el.textContent = text;
+  };
+  let wakePoll = null;
+  const wake = () => {
+    if (wakePoll) { const w = wakePoll; wakePoll = null; w(); }
+  };
+  const onFocus = () => {
+    if (!alive()) return;
+    setStatus('Voltou pra cá: conferindo se o Trakt já '
+      + 'confirmou…');
+    wake();
+  };
+  const onVisible = () => { if (!document.hidden) onFocus(); };
+  window.addEventListener('focus', onFocus);
+  document.addEventListener('visibilitychange', onVisible);
+  window.addEventListener('online', wake);
+  const cleanup = () => {
+    window.removeEventListener('focus', onFocus);
+    document.removeEventListener('visibilitychange',
+      onVisible);
+    window.removeEventListener('online', wake);
+  };
   const open = $('#trakt-open');
   if (open) open.onclick = () => {
+    setStatus('Trakt aberto no navegador. Esta janela '
+      + 'fica aqui esperando: digite o código lá e volte '
+      + 'pra cá.');
     if (window.lilhub && window.lilhub.openExternal)
       window.lilhub.openExternal(url);
   };
   const cancel = $('#trakt-cancel');
   if (cancel) cancel.onclick = () => {
     traktLoginGen++;
-    closeModal();
+    cleanup();
+    closeModalIf(loginModalId, true);
   };
-  while (Date.now() < deadline) {
-    await new Promise(r => setTimeout(r, interval * 1000));
-    if (!alive()) return;
-    const poll = await traktBrokerPost('/trakt/poll',
-      { session: start.data.session });
-    if (!alive()) return;
-    const status = poll.data.status;
-    if (status === 'ok'
-        && traktSaveTokens(poll.data, epoch, profileId)) {
-      /* So fecha o proprio modal, nunca outro aberto. */
-      closeModalIf(loginModalId);
-      toast('Trakt conectado neste perfil.');
-      await traktSyncNow({ force: true }).catch(() => {});
-      if (rerender && alive()) rerender();
-      return;
+  let waitMs = interval * 1000;
+  try {
+    while (Date.now() < deadline) {
+      await new Promise(r => {
+        const timer = setTimeout(() => {
+          wakePoll = null; r();
+        }, waitMs);
+        wakePoll = () => { clearTimeout(timer); r(); };
+      });
+      if (!alive()) {
+        closeModalIf(loginModalId, true);
+        return;
+      }
+      const poll = await traktBrokerPost('/trakt/poll',
+        { session: start.data.session });
+      if (!alive()) {
+        closeModalIf(loginModalId, true);
+        return;
+      }
+      const status = poll.data.status;
+      if (status === 'ok'
+          && traktSaveTokens(poll.data, epoch, profileId)) {
+        /* So fecha depois do login confirmado e salvo. */
+        closeModalIf(loginModalId, true);
+        toast('Trakt conectado neste perfil.');
+        await traktSyncNow({ force: true }).catch(() => {});
+        if (rerender && alive()) rerender();
+        return;
+      }
+      if (status === 'denied') {
+        closeModalIf(loginModalId, true);
+        toast('Autorização do Trakt recusada.');
+        return;
+      }
+      if (status === 'expired') {
+        closeModalIf(loginModalId, true);
+        toast('O código do Trakt venceu. Toque em Entrar '
+          + 'com Trakt de novo.');
+        return;
+      }
+      if (status === 'slow_down') {
+        waitMs = Math.min(60000, waitMs + 5000);
+        setStatus('O Trakt pediu pra esperar um pouco. '
+          + 'Continuo conferindo aqui, sem fechar.');
+        continue;
+      }
+      if (status === 'pending') {
+        waitMs = interval * 1000;
+        setStatus('Esperando você terminar no Trakt… '
+          + 'Esta janela só fecha quando o login confirmar.');
+        continue;
+      }
+      /* Erro passageiro/rede/servidor: nao fecha nem
+         cancela; tenta de novo ate o codigo vencer. */
+      waitMs = Math.min(30000, Math.max(interval * 1000,
+        waitMs + 2500));
+      setStatus('A conferência falhou agora, mas o código '
+        + 'continua valendo. Tentando de novo…');
     }
-    if (status === 'denied') {
-      closeModalIf(loginModalId);
-      toast('Autorização do Trakt recusada.');
-      return;
-    }
-    if (status === 'expired' || status === 'error') {
-      closeModalIf(loginModalId);
+    if (alive()) {
+      closeModalIf(loginModalId, true);
       toast('O código do Trakt venceu. Toque em Entrar '
         + 'com Trakt de novo.');
-      return;
     }
-    /* pending/slow_down: continua no intervalo. */
-  }
-  if (alive()) {
-    closeModalIf(loginModalId);
-    toast('O código do Trakt venceu. Toque em Entrar '
-      + 'com Trakt de novo.');
-  }
+  } finally { cleanup(); }
 }
 
 function traktSettingsHtml() {
+  if (kidsActive()) {
+    return '<div class="trakt-hero trakt-locked">'
+      + '<span class="trakt-mark">' + icon('library')
+      + '</span><div class="grow"><span class="trakt-eyebrow">'
+      + 'Perfil infantil</span><h3>Não dá pra conectar aqui</h3>'
+      + '<p>Este é o perfil das crianças, então o Trakt '
+      + 'fica de fora. Um adulto pode trocar para o perfil '
+      + 'dele e conectar lá.</p></div>'
+      + '<span class="set-pill">Bloqueado</span>'
+      + '</div>';
+  }
   const cfg = traktConfig();
   const ready = traktReadyNow();
+  const cache = traktCache();
+  const pending = traktPending().length;
+  const statusLabel = traktSyncingFor
+    ? 'Sincronizando'
+    : !cfg.enabled
+      ? (ready ? 'Conectado e desligado' : 'Desligado')
+      : ready ? 'Conectado' : 'Não conectado';
   const status = !cfg.enabled
-    ? 'Desligado neste perfil. Nada do Trakt aparece na '
-      + 'Biblioteca e nenhum progresso sai deste PC.'
+    ? 'Desligado: sua lista do Trakt não aparece aqui, '
+      + 'mas continua guardada no Trakt.'
     : ready
       ? 'Ligado e conectado neste perfil'
         + (cfg.username ? ' como ' + cfg.username : '')
@@ -11240,59 +11823,107 @@ function traktSettingsHtml() {
               .toLocaleString('pt-BR') : '')
         + (cfg.lastError === 'parcial'
             ? ' · última atualização parcial' : '')
+        + (pending ? ' · ' + pending
+            + ' envio(s) aguardando rede' : '')
         + '.'
-      : 'Ligado, mas ainda não conectado neste perfil. '
-        + 'Toque em Entrar com Trakt.';
-  return '<h4 class="set-sub">Trakt (opcional)</h4>'
-    + '<p>Watchlist, Continuar, Histórico e suas listas '
-    + 'do Trakt na Biblioteca, e assistido/progresso '
-    + 'deste perfil subindo pra lá. Toque em Entrar com '
-    + 'Trakt e digite o código: você não cria app nem '
-    + 'cola token. Fica só neste perfil, neste PC: não '
-    + 'sincroniza com celular/projetor, não vai pro '
-    + 'backup e outro perfil (inclusive o infantil) '
-    + 'não usa.</p>'
+      : 'Falta só conectar: clique em Entrar com Trakt '
+        + 'e siga os passos.';
+  const metric = (value, label) =>
+    '<div class="trakt-metric"><b>' + esc(value)
+    + '</b><span>' + esc(label) + '</span></div>';
+  const step = (number, title, body) =>
+    '<li class="trakt-step"><span>' + number
+    + '</span><div><b>' + esc(title) + '</b><p>'
+    + esc(body) + '</p></div></li>';
+  return '<div class="trakt-hero">'
+    + '<span class="trakt-mark">' + icon('library')
+    + '</span><div class="grow"><span class="trakt-eyebrow">'
+    + 'Biblioteca conectada</span>'
+    + '<h3>Sua lista do Trakt aqui no Lil Hub</h3>'
+    + '<p>O Trakt é um site grátis onde você marca os '
+    + 'filmes e séries que quer ver e os que já viu. '
+    + 'Conectando sua conta, essa lista aparece aqui, e '
+    + 'o que você assistir aqui fica marcado lá também. '
+    + 'Não tem conta? Dá pra criar grátis ao conectar.'
+    + '</p></div>'
+    + '<span class="set-pill' + (ready && cfg.enabled
+      ? ' on' : '') + '" id="trakt-state-pill">'
+    + esc(statusLabel) + '</span></div>'
+    + '<div class="trakt-metrics">'
+    + metric(cache.watchlist.length, 'quero assistir')
+    + metric(cache.continue.length, 'pra continuar')
+    + metric(cache.history.length, 'já assistidos')
+    + metric(cache.lists.length, 'listas')
+    + '</div>'
+    + '<h4 class="set-sub">Como conectar</h4>'
+    + '<ol class="trakt-steps">'
+    + step('1', 'Clique em Entrar com Trakt',
+        'Vai aparecer um código na tela, tipo uma senha '
+        + 'curta. Ele vale por poucos minutos.')
+    + step('2', 'Abra o Trakt e digite o código',
+        'Clique em Abrir o Trakt, entre com seu e-mail e '
+        + 'senha do Trakt (ou crie a conta grátis) e '
+        + 'digite o código.')
+    + step('3', 'Volte pra cá e pronto',
+        'É só isso. Sua lista do Trakt aparece no Lil Hub '
+        + 'sozinha, sem você fazer mais nada.')
+    + '</ol>'
+    + '<div class="trakt-actions">'
+    + '<button class="btn green" id="trakt-login">'
+    + (ready ? 'Reconectar o Trakt' : 'Entrar com Trakt')
+    + '</button>'
+    + '<button class="btn" id="trakt-sync">'
+    + 'Atualizar agora</button></div>'
     + '<div class="set-line"><div class="grow">'
-    + '<b>Usar o Trakt neste perfil</b>'
+    + '<b>Mostrar minha lista do Trakt</b>'
     + '<p id="trakt-status">' + esc(status) + '</p></div>'
     + setPill(cfg.enabled)
     + '<button class="switch' + (cfg.enabled ? ' on' : '')
     + '" id="trakt-toggle" role="switch" aria-checked="'
     + cfg.enabled + '" aria-label="Usar o Trakt neste perfil">'
     + '</button></div>'
-    + '<div class="lib-actions">'
-    + '<button class="btn green" id="trakt-login">'
-    + (ready ? 'Reconectar o Trakt' : 'Entrar com Trakt')
-    + '</button></div>'
-    + '<label class="trakt-label">Avançado: client ID '
-    + 'do seu app no Trakt</label>'
+    + '<div class="trakt-sync-grid">'
+    + '<div><b>Sua lista vem pra cá</b><p>O que você '
+    + 'separou pra ver depois fica na Watchlist; onde '
+    + 'parou e o que já assistiu ficam aqui no Trakt.</p></div>'
+    + '<div><b>O que você assistir é marcado lá</b>'
+    + '<p>Terminou um filme ou episódio aqui? Ele fica '
+    + 'marcado como assistido no seu Trakt também.</p></div>'
+    + '<div><b>Só pra você</b><p>A conexão vale só neste '
+    + 'perfil. Quem usa outro perfil neste PC não vê sua '
+    + 'lista.</p></div></div>'
+    + '<details class="set-details trakt-advanced">'
+    + '<summary>Avançado: jeito antigo de conectar</summary>'
+    + '<p>Pode ignorar esta parte. Estes campos são só '
+    + 'pra quem já conectava colando códigos na mão. Se '
+    + 'você entrou pelo botão acima, não mexa em nada '
+    + 'aqui.</p>'
+    + '<label class="trakt-label">Client ID do seu app '
+    + 'no Trakt</label>'
     + '<input type="password" id="trakt-client" '
     + 'autocomplete="off" spellcheck="false" placeholder="'
     + esc(cfg.clientId
       ? 'Salvo (' + F.maskSecret(cfg.clientId)
         + ') — cole pra trocar'
       : 'Cole o client ID') + '">'
-    + '<label class="trakt-label">Avançado: token '
-    + 'pessoal (access token)</label>'
+    + '<label class="trakt-label">Token pessoal '
+    + '(access token)</label>'
     + '<input type="password" id="trakt-token" '
     + 'autocomplete="off" spellcheck="false" placeholder="'
     + esc(cfg.accessToken
       ? 'Salvo (' + F.maskSecret(cfg.accessToken)
         + ') — cole pra trocar'
       : 'Cole o token') + '">'
-    + '<p class="muted">Entrando pelo código, a conexão '
-    + 'renova sozinha antes de vencer. Os campos '
-    + 'avançados são só pra quem já tem app próprio. '
-    + 'A biblioteca local continua normal sem o '
-    + 'Trakt.</p>'
     + '<div class="lib-actions">'
     + '<button class="btn" id="trakt-get">'
     + 'Criar meu app no Trakt</button>'
     + '<button class="btn green" id="trakt-save">'
-    + 'Salvar e conectar</button>'
-    + '<button class="btn" id="trakt-sync">'
-    + 'Atualizar agora</button>'
-    + '<button class="btn" id="trakt-disconnect">'
+    + 'Salvar e conectar</button></div></details>'
+    + '<div class="trakt-danger"><div class="grow">'
+    + '<b>Desconectar</b><p>Sua lista some daqui. Sua '
+    + 'conta no Trakt continua do mesmo jeito, e você '
+    + 'pode conectar de novo quando quiser.</p></div>'
+    + '<button class="btn danger" id="trakt-disconnect">'
     + 'Desconectar</button></div>';
 }
 function bindTraktSettings(el, rerender) {
@@ -11304,6 +11935,15 @@ function bindTraktSettings(el, rerender) {
     if (cfg.enabled) traktBumpEpoch();
     saveTraktConfig({ enabled: !cfg.enabled });
     syncSwitchPill(toggle, !cfg.enabled);
+    const pill = el.querySelector('#trakt-state-pill');
+    if (pill) {
+      pill.textContent = !cfg.enabled
+        ? (traktReadyNow() ? 'Conectado' : 'Não conectado')
+        : (traktReadyNow()
+          ? 'Conectado e desligado' : 'Desligado');
+      pill.classList.toggle('on',
+        !cfg.enabled && traktReadyNow());
+    }
     const status = el.querySelector('#trakt-status');
     if (status) status.textContent = !cfg.enabled
       ? (traktReadyNow()
@@ -11311,7 +11951,7 @@ function bindTraktSettings(el, rerender) {
         : 'Ligado, mas ainda não conectado neste '
           + 'perfil. Toque em Entrar com Trakt.')
       : 'Desligado neste perfil. Nada do Trakt aparece '
-        + 'na Biblioteca e nenhum progresso sai deste PC.';
+        + 'no Lil Hub e nenhum progresso sai deste PC.';
     if (!cfg.enabled && traktReadyNow())
       traktSyncNow({ force: true }).catch(() => {});
   };
@@ -11380,6 +12020,8 @@ function bindTraktSettings(el, rerender) {
            sync/refresh/login velhos nao ressuscitam. */
         traktBumpEpoch();
         traktLoginGen++;
+        traktPublishSynced({ enabled: false, clientId: '',
+          accessToken: '', refreshToken: '', expiresAt: 0 });
         P.del(traktKey());
         P.del(traktCacheKey());
         P.del(traktPendingKey());
@@ -11394,7 +12036,7 @@ function bindTraktSettings(el, rerender) {
    o do proprio perfil, filtrado por classificacao. */
 let libraryTraktSource = 'local';
 let librarySection = '';
-function traktCardHtml(it) {
+function traktCardHtml(it, actions) {
   const pct = Math.max(0, Math.min(100,
     numOr0(it.progressPct)));
   const sub = it.type === 'series' && it.season
@@ -11417,161 +12059,236 @@ function traktCardHtml(it) {
     + 'data-card-play="1" title="Assistir" '
     + 'aria-label="Assistir ' + esc(it.title) + '">'
     + icon('play') + '</button>'
+    + (actions ? '<div class="wl-actions">'
+      + '<button type="button" data-wl-watched="1" title="Marcar assistido" aria-label="Marcar assistido ' + esc(it.title) + '">' + icon('check') + '</button>'
+      + '<button type="button" data-wl-remove="1" title="Remover da Watchlist" aria-label="Remover ' + esc(it.title) + ' da Watchlist">' + icon('x') + '</button></div>' : '')
     + (pct ? '<div class="prog"><i style="width:' + pct
       + '%"></i></div>' : '')
     + '</div><div class="t">' + esc(it.title) + '</div>'
     + '<div class="s">' + esc(sub) + '</div></div>';
 }
-function traktLibrarySection(el) {
-  const host = el.querySelector('#lib-trakt');
+/* Home do Lil Cine com Trakt conectado: recomendados,
+   em alta, watchlist, listas e historico, sem cabecalho
+   nem rotulo da fonte nos titulos; Continuar
+   assistindo dela abre a home;
+   catalogo normal segue abaixo. Cache desenha na hora;
+   sync em segundo plano sem segurar a tela nem pular a
+   rolagem. */
+function traktCineHome(el, token) {
+  const host = el.querySelector('#cine-trakt');
   if (!host) return;
-  const localGrid = el.querySelector('.lib-grid');
-  const localOut = el.querySelector('#lib-out');
-  const setLocalVisible = visible => {
-    if (localGrid)
-      localGrid.style.display = visible ? '' : 'none';
-    if (localOut)
-      localOut.style.display = visible ? '' : 'none';
-  };
-  if (!traktReadyNow()) {
-    libraryTraktSource = 'local';
-    setLocalVisible(true);
-    /* Convite discreto so no adulto: infantil nao recebe
-       oferta de conectar conta externa. */
-    host.innerHTML = kidsActive() ? ''
-      : '<div class="trakt-connect"><div class="grow">'
-        + '<b>Trakt (opcional)</b><span>Watchlist, '
-        + 'Continuar e Histórico do Trakt aqui na '
-        + 'Biblioteca, só neste perfil.</span></div>'
-        + '<button class="btn" id="lib-trakt-connect">'
-        + 'Conectar</button></div>';
-    const connect = host.querySelector('#lib-trakt-connect');
-    if (connect) connect.onclick = () => {
-      settingsTab = 'addons';
-      setView('settings');
-    };
+  if (!traktReadyNow() || kidsActive()) {
+    host.innerHTML = '';
     return;
   }
-  const cfg = traktConfig();
   const cache = traktCache();
-  const sources = [['local', 'Neste PC'],
-    ['watchlist', 'Trakt · Watchlist'],
-    ['continue', 'Trakt · Continuar'],
-    ['history', 'Trakt · Histórico']]
-    .concat(cache.lists.map((l, i) =>
-      ['list:' + i, 'Trakt · ' + l.name]));
-  if (!sources.some(s => s[0] === libraryTraktSource))
-    libraryTraktSource = 'local';
-  const source = libraryTraktSource;
-  const items = source === 'watchlist' ? cache.watchlist
-    : source === 'continue' ? cache.continue
-    : source === 'history' ? cache.history
-    : source.startsWith('list:')
-      ? (cache.lists[Number(source.slice(5))] || {})
-          .items || []
-      : [];
-  const hasCache = !!(cache.watchlist.length
-    || cache.continue.length || cache.history.length
-    || cache.lists.length);
-  const notice = cfg.lastError === '401'
-      || cfg.lastError === '403'
-    ? F.traktErrorMessage(Number(cfg.lastError)) + ' '
-      + F.traktFallbackNotice(hasCache)
-    : cfg.lastError && cfg.lastError !== 'parcial'
-    ? F.traktFallbackNotice(hasCache)
-    : cfg.lastError === 'parcial'
-      ? 'Atualização parcial do Trakt: parte das listas '
-        + 'veio do cache salvo neste perfil.'
-      : '';
-  host.innerHTML = '<div class="trakt-head">'
-    + '<div class="grow"><b>Trakt</b><span>'
-    + esc(cfg.username ? 'Conectado como ' + cfg.username
-      : 'Conectado neste perfil')
-    + (cache.at ? ' · atualizado em '
-        + new Date(cache.at).toLocaleString('pt-BR') : '')
-    + '</span></div>'
-    + '<button class="btn" id="lib-trakt-sync">'
-    + 'Atualizar</button></div>'
-    + '<div class="chips trakt-chips">'
-    + sources.map(s => '<button class="chip'
-        + (s[0] === source ? ' on' : '')
-        + '" data-trakt-source="' + esc(s[0]) + '">'
-        + esc(s[1]) + '</button>').join('')
-    + '</div>'
-    + (notice ? '<p class="trakt-notice">' + esc(notice)
-        + '</p>' : '')
-    + (source === 'local' ? ''
-      : items.length
-        ? '<div class="cine-grid" id="lib-trakt-grid">'
-          + items.map(traktCardHtml).join('') + '</div>'
-        : '<p class="muted">Nada aqui ainda no Trakt '
-          + 'deste perfil. Sua biblioteca local continua '
-          + 'no seletor Neste PC.</p>');
-  setLocalVisible(source === 'local');
-  host.querySelectorAll('[data-trakt-source]')
-    .forEach(b => {
-      b.onclick = () => {
-        libraryTraktSource = b.dataset.traktSource;
-        traktLibrarySection(el);
-      };
-    });
-  const syncBtn = host.querySelector('#lib-trakt-sync');
-  if (syncBtn) syncBtn.onclick = async () => {
-    syncBtn.disabled = true;
-    syncBtn.textContent = 'Atualizando…';
-    const r = await traktSyncNow({ force: true })
-      .catch(() => ({ ok: false, status: 'network' }));
-    if (!r.ok) toast(F.traktErrorMessage(r.status));
-    if (view === 'library' && host.isConnected)
-      traktLibrarySection(el);
-  };
-  const grid = host.querySelector('#lib-trakt-grid');
-  if (grid) {
-    items.forEach(raw => {
+  const row = (title, items) => {
+    const list = (items || []).slice(0, 24);
+    if (!list.length) return '';
+    list.forEach(raw => {
       const it = ptPrepare(Object.assign({}, raw));
-      if (source === 'continue') {
-        const dur = numOr0(raw.runtimeMin) * 60000;
-        it.continueInfo = {
-          season: raw.season || 0,
-          episode: raw.episode || 0,
-          pos: dur ? dur * numOr0(raw.progressPct) / 100 : 0,
-          dur, watchNext: 'resume' };
-        it.traktResumeSec = dur
-          ? dur * numOr0(raw.progressPct) / 100000 : 0;
-      }
       itemByKey[it.type + '|' + it.id] = it;
     });
-    bindCards(grid);
-    /* Play do Continuar do Trakt retoma no episodio e
-       percentual dele (runtime do Trakt); capa abre o
-       detalhe como nos outros cards. */
-    grid.querySelectorAll('.card').forEach(c => {
-      const it = itemByKey[c.dataset.type + '|'
-        + c.dataset.id];
-      const playBtn = c.querySelector('[data-card-play]');
-      if (!it || !playBtn || !it.continueInfo) return;
-      playBtn.onclick = e => {
-        e.preventDefault();
-        e.stopPropagation();
-        if (!kidsAllowedItem(it)) { kidsBlock(); return; }
-        const season = numOr0(it.continueInfo.season);
-        const episode = numOr0(it.continueInfo.episode);
-        playTitle(it, season, episode, 'dubbed', null, 0,
-          Math.max(savedProgress(it, season, episode),
-            it.traktResumeSec || 0));
-      };
-    });
-  }
-  /* Cache velho atualiza sozinho, sem segurar a tela. */
-  if (!cache.at || Date.now() - cache.at > 30 * 60 * 1000) {
+    return '<div class="row-wrap hscroll-wrap">'
+      + '<h2 class="sec">' + esc(title) + '</h2>'
+      + hscrollArrowsHtml(title)
+      + '<div class="row hscroll" tabindex="0" aria-label="'
+      + esc(title) + '">'
+      + list.map(traktCardHtml).join('') + '</div></div>';
+  };
+  const html = row('Continuar assistindo', cache.continue)
+    + row('Recomendados para você · Filmes',
+        cache.recMovies)
+    + row('Recomendados para você · Séries', cache.recShows)
+    + row('Filmes em alta', cache.trendMovies)
+    + row('Séries em alta', cache.trendShows);
+  host.innerHTML = html;
+  host.querySelectorAll('.hscroll').forEach(bindHScroll);
+  bindCards(host);
+  const missing = !cache.recMovies.length
+    && !cache.recShows.length && !cache.trendMovies.length
+    && !cache.trendShows.length;
+  if (missing || !cache.at
+      || Date.now() - cache.at > 30 * 60 * 1000) {
     const profileId = activeProfileId();
+    const top = el.scrollTop;
     traktSyncNow({}).then(r => {
-      if (r && r.ok && view === 'library'
-          && host.isConnected
-          && profileId === activeProfileId())
-        traktLibrarySection(el);
+      if (r && r.ok && view === 'cine'
+          && token === feedToken && host.isConnected
+          && profileId === activeProfileId()) {
+        traktCineHome(el, token);
+        el.scrollTop = top;
+      }
     }).catch(() => {});
   }
+}
+function traktLibrarySection(el) {
+  const host = el.querySelector('#lib-trakt');
+  if (host) host.innerHTML = '';
+  libraryTraktSource = 'local';
+  const localGrid = el.querySelector('.lib-grid');
+  const localOut = el.querySelector('#lib-out');
+  if (localGrid) localGrid.style.display = '';
+  if (localOut) localOut.style.display = '';
+}
+
+/* Menu lateral Trakt + Watchlist: conta, historico e
+   listas aqui; recomendados/em alta so na home. */
+let traktPageTab = 'conta';
+let watchlistState = { filter: 'all', sort: 'recent', q: '' };
+function traktRowsHtml(cache, tab) {
+  const row = (title, items) => {
+    const list = (items || []).slice(0, 60);
+    if (!list.length) return '';
+    list.forEach(raw => { const it = ptPrepare(Object.assign({}, raw)); itemByKey[it.type + '|' + it.id] = it; });
+    return '<div class="row-wrap hscroll-wrap"><h2 class="sec">' + esc(title) + '</h2>'
+      + hscrollArrowsHtml(title)
+      + '<div class="row hscroll" tabindex="0" aria-label="' + esc(title) + '">'
+      + list.map(x => traktCardHtml(x)).join('') + '</div></div>';
+  };
+  if (tab === 'historico')
+    return row('Histórico', cache.history)
+      + row('Continuar assistindo', cache.continue)
+      || '<p class="muted">Histórico vazio por aqui.</p>';
+  if (tab === 'listas')
+    return cache.lists.map(l => row(l.name, l.items)).join('')
+      || '<p class="muted">Nenhuma lista pessoal ainda.</p>';
+  return '';
+}
+function traktPageShell(el, title, sub, bodyHtml, hideSync) {
+  el.innerHTML = '<div class="page-head"><div class="grow"><h1>' + esc(title) + '</h1>'
+    + '<p class="muted">' + esc(sub) + '</p></div>'
+    + (hideSync ? '' : '<button class="btn" id="trakt-page-sync">Atualizar</button>')
+    + '</div>' + bodyHtml;
+  const sync = el.querySelector('#trakt-page-sync');
+  if (sync) sync.onclick = async () => {
+    sync.disabled = true; sync.textContent = 'Atualizando…';
+    const r = await traktSyncNow({ force: true }).catch(() => ({ ok: false, status: 'network' }));
+    if (!r.ok) toast(F.traktErrorMessage(r.status));
+    if (view === 'trakt') renderTraktPage(el);
+    else if (view === 'watchlist') renderWatchlistPage(el);
+  };
+}
+function traktConnectHtml() {
+  return '<div class="trakt-connect"><div class="grow"><b>Conecte sua conta</b>'
+    + '<span>Recomendados, histórico, listas e Watchlist da sua conta, só neste perfil.</span></div>'
+    + '<button class="btn green" id="trakt-page-connect">Conectar</button></div>';
+}
+function bindTraktConnect(el) {
+  const b = el.querySelector('#trakt-page-connect');
+  if (b) b.onclick = () => setView('trakt');
+}
+function maybeTraktRefresh(el, rerender) {
+  const cache = traktCache();
+  if (!traktReadyNow() || (cache.at && Date.now() - cache.at < 30 * 60 * 1000)) return;
+  const pid = activeProfileId();
+  traktSyncNow({}).then(r => {
+    if (r && r.ok && el.isConnected && pid === activeProfileId()
+        && (view === 'trakt' || view === 'watchlist')) rerender(el);
+  }).catch(() => {});
+}
+function renderTraktPage(el) {
+  const cfg = traktConfig(), cache = traktCache();
+  if (kidsActive() || !traktReadyNow()) {
+    traktPageTab = 'conta';
+    traktPageShell(el, 'Trakt',
+      kidsActive() ? 'Indisponível no perfil infantil.'
+        : 'Conecte sua conta e ajuste a sincronização.',
+      traktSettingsHtml(), true);
+    bindTraktSettings(el, () => renderTraktPage(el));
+    return;
+  }
+  if (!['conta', 'historico', 'listas'].includes(traktPageTab))
+    traktPageTab = 'conta';
+  const tabs = [['conta','Conta'],['historico','Histórico'],['listas','Listas']];
+  const body = '<div class="chips trakt-chips">' + tabs.map(t =>
+      '<button class="chip' + (t[0] === traktPageTab ? ' on' : '') + '" data-trakt-tab="' + t[0] + '">' + t[1] + '</button>').join('')
+    + '</div><div id="trakt-page-body">'
+    + (traktPageTab === 'conta' ? traktSettingsHtml() : traktRowsHtml(cache, traktPageTab))
+    + '</div>';
+  traktPageShell(el, 'Trakt',
+    cfg.username ? 'Conectado como ' + cfg.username : 'Conectado neste perfil', body);
+  el.querySelectorAll('[data-trakt-tab]').forEach(b => b.onclick = () => {
+    traktPageTab = b.dataset.traktTab; renderTraktPage(el);
+  });
+  el.querySelectorAll('.hscroll').forEach(bindHScroll);
+  bindCards(el);
+  if (traktPageTab === 'conta') bindTraktSettings(el, () => renderTraktPage(el));
+  maybeTraktRefresh(el, renderTraktPage);
+}
+function watchlistVisible(cache) {
+  const q = watchlistState.q.trim().toLowerCase();
+  let items = (cache.watchlist || []).filter(it =>
+    (watchlistState.filter === 'all' || it.type === watchlistState.filter)
+    && (!q || it.title.toLowerCase().includes(q)));
+  const by = {
+    recent: (a,b) => (b.at||0)-(a.at||0),
+    title: (a,b) => a.title.localeCompare(b.title, 'pt-BR'),
+    year: (a,b) => Number(b.year||0)-Number(a.year||0),
+    rating: (a,b) => (b.rating||0)-(a.rating||0),
+  };
+  return items.sort(by[watchlistState.sort] || by.recent);
+}
+async function watchlistMutate(it, watched) {
+  const payload = F.traktSyncPayload(it);
+  if (!payload) { toast('Não consegui identificar este título.'); return; }
+  const cache = traktCache();
+  cache.watchlist = cache.watchlist.filter(x => !(x.type === it.type && x.id === it.id));
+  if (watched) cache.history = [Object.assign({}, it, { at: Date.now() })].concat(cache.history);
+  saveTraktCache(cache);
+  const pendingKey = traktPendingKey();
+  if (watched) traktQueuePending('historyAdd', payload);
+  traktQueuePending('watchlistRemove', payload);
+  try {
+    if (watched) {
+      await traktFetch('historyAdd', {}, payload);
+      traktDropPending('historyAdd', payload, pendingKey);
+    }
+    await traktFetch('watchlistRemove', {}, payload);
+    traktDropPending('watchlistRemove', payload,
+      pendingKey);
+    toast(watched ? 'Marcado como assistido e sincronizado.'
+      : 'Removido da Watchlist e sincronizado.');
+  } catch (e) {
+    toast('Salvo aqui; sincroniza com o Trakt quando der.');
+  }
+}
+function renderWatchlistPage(el) {
+  if (kidsActive() || !traktReadyNow()) {
+    traktPageShell(el, 'Watchlist', 'O que você quer assistir depois.', kidsActive() ? '<p class="muted">Indisponível no perfil infantil.</p>' : traktConnectHtml(), true);
+    bindTraktConnect(el); return;
+  }
+  const cache = traktCache();
+  const items = watchlistVisible(cache);
+  items.forEach(raw => { const it = ptPrepare(Object.assign({}, raw)); itemByKey[it.type + '|' + it.id] = it; });
+  const chip = (group, val, label) => '<button class="chip'
+    + (watchlistState[group] === val ? ' on' : '') + '" data-wl-' + group + '="' + val + '">' + label + '</button>';
+  const body = '<div class="wl-tools"><input id="wl-q" type="search" placeholder="Buscar na Watchlist…" value="' + esc(watchlistState.q) + '" aria-label="Buscar na Watchlist">'
+    + '<div class="chips">' + chip('filter','all','Tudo') + chip('filter','movie','Filmes') + chip('filter','series','Séries') + '</div>'
+    + '<label class="wl-sort">Ordenar <select id="wl-sort">'
+    + [['recent','Mais recentes'],['title','Nome'],['year','Ano'],['rating','Nota']].map(o =>
+        '<option value="' + o[0] + '"' + (watchlistState.sort === o[0] ? ' selected' : '') + '>' + o[1] + '</option>').join('')
+    + '</select></label></div>'
+    + '<p class="muted">' + items.length + (items.length === 1 ? ' título' : ' títulos') + '</p>'
+    + (items.length ? '<div class="cine-grid">' + items.map(x => traktCardHtml(x, true)).join('') + '</div>'
+      : '<p class="muted">Nada aqui com esse filtro.</p>');
+  traktPageShell(el, 'Watchlist', 'Filmes e séries pra assistir depois.', body);
+  const q = el.querySelector('#wl-q');
+  if (q) q.oninput = () => { watchlistState.q = q.value; const pos = q.selectionStart;
+    renderWatchlistPage(el); const n = el.querySelector('#wl-q');
+    if (n) { n.focus(); try { n.setSelectionRange(pos, pos); } catch (e) {} } };
+  el.querySelectorAll('[data-wl-filter]').forEach(b => b.onclick = () => { watchlistState.filter = b.dataset.wlFilter; renderWatchlistPage(el); });
+  const sort = el.querySelector('#wl-sort');
+  if (sort) sort.onchange = () => { watchlistState.sort = sort.value; renderWatchlistPage(el); };
+  bindCards(el);
+  el.querySelectorAll('.card').forEach(c => {
+    const it = itemByKey[c.dataset.type + '|' + c.dataset.id];
+    if (!it) return;
+    const rm = c.querySelector('[data-wl-remove]'), wt = c.querySelector('[data-wl-watched]');
+    if (rm) rm.onclick = async e => { e.stopPropagation(); await watchlistMutate(it, false); renderWatchlistPage(el); };
+    if (wt) wt.onclick = async e => { e.stopPropagation(); await watchlistMutate(it, true); renderWatchlistPage(el); };
+  });
+  maybeTraktRefresh(el, renderWatchlistPage);
 }
 
 /* Classe de rede pra saude adaptativa dos resolvers: so
@@ -11716,7 +12433,10 @@ function bindMusicSearch() {
   const input = $('#music-q'), box = $('#music-suggest');
   if (!input || !box) return;
   let timer = 0, seq = 0;
-  const hide = () => { box.classList.add('hidden'); box.innerHTML = ''; };
+  const hide = () => {
+    seq++; clearTimeout(timer);
+    box.classList.add('hidden'); box.innerHTML = '';
+  };
   const show = async q => {
     const my = ++seq;
     if (!q || q.length < 2) { hide(); return; }
@@ -11834,35 +12554,16 @@ function queryMatchScore(name, qn) {
   return words.length ? hits / words.length * 25 : 0;
 }
 function albumArtistName(a) {
-  return a.artist || String(a.subtitle || '')
-    .replace(/^[^·•]*[·•]\s*/, '').split(/[·•]/)[0].trim();
+  return F.albumArtistOf(a);
 }
-function albumQueryScore(a, q) {
-  const qn = norm(q);
-  const artist = albumArtistName(a);
-  let score = queryMatchScore(a.title, qn);
-  if (artist && norm(a.title + ' ' + artist) === qn) score = 110;
-  if (artist && norm(artist + ' ' + a.title) === qn) score = 110;
-  if (artist && norm(artist) === qn) score += 15;
-  return score;
+function albumQueryScore(a, q, songs) {
+  return F.albumSearchScore(a, q, 0, songs || []);
 }
-function sortAlbumsForQuery(albums, q) {
-  const seen = new Set(), out = [];
-  (albums || []).forEach(a => {
-    if (!a || !a.browseId) return;
-    const k = a.browseId + '|' + norm(a.title) + '|'
-      + norm(albumArtistName(a));
-    if (seen.has(a.browseId) || seen.has(k)) return;
-    seen.add(a.browseId); seen.add(k);
-    out.push(a);
-  });
-  return out.map((a, i) => ({ a, i, score: albumQueryScore(a, q) }))
-    .sort((x, y) => y.score - x.score || x.i - y.i)
-    .map(x => x.a);
+function sortAlbumsForQuery(albums, q, songs) {
+  return F.sortAlbumsForSearch(albums, q, songs || []);
 }
-function exactAlbumForQuery(albums, q) {
-  const top = (albums || [])[0];
-  return top && albumQueryScore(top, q) >= 100 ? top : null;
+function exactAlbumForQuery(albums, q, songs) {
+  return F.exactAlbumForSearch(albums, q, songs || []);
 }
 function songQueryScore(song, q) {
   const qn = norm(q);
@@ -11907,6 +12608,9 @@ function mergeSongAlbums(albums, songs) {
   return out;
 }
 async function musicInto(q, autoplay) {
+  const sug = $('#music-suggest');
+  if (sug) { sug.classList.add('hidden'); sug.innerHTML = ''; }
+  hideSuggest();
   const out = $('#music-out');
   if (!out) return;
   const seq = ++musicViewSeq;
@@ -11920,7 +12624,7 @@ async function musicInto(q, autoplay) {
   try {
     const found = await runLimited([
       () => musicSearch(q).catch(() => []),
-      () => window.lilhub.ytmAlbums(q, 20).catch(() => []),
+      () => window.lilhub.ytmAlbums(q, 40).catch(() => []),
       () => window.lilhub.ytmPlaylists(q, 20).catch(() => []),
     ], weakNet().searchConcurrency);
     songs = sortSongsForQuery(
@@ -11929,8 +12633,8 @@ async function musicInto(q, autoplay) {
     albums = found[1] || [];
     playlistsFound = found[2] || [];
   } catch (e) {}
-  albums = sortAlbumsForQuery(mergeSongAlbums(albums, songs), q)
-    .slice(0, 12);
+  albums = sortAlbumsForQuery(
+    mergeSongAlbums(albums, songs), q, songs).slice(0, 24);
   playlistsFound = F.dedupeYtmPlaylists(playlistsFound,
     albums.map(a => a.browseId), 12)
     .filter(it => F.kidsPlaylistAllowed(
@@ -11944,7 +12648,7 @@ async function musicInto(q, autoplay) {
     musicViewSeq++;
     /* Melhor resultado: album exato primeiro, artista exato
        depois, musicas em seguida. */
-    const bestAlbum = exactAlbumForQuery(albums, q);
+    const bestAlbum = exactAlbumForQuery(albums, q, songs);
     const restAlbums = bestAlbum
       ? albums.filter(a => a !== bestAlbum) : albums;
     const artistHit = artistHitForQuery(songs, q);
@@ -12480,35 +13184,71 @@ async function openBrowseCollection(item, autoplay, backFn) {
 /* Ver album: com albumId abre direto; sem ele (fila antiga,
    radio) resolve o album de verdade pela propria musica na
    busca -- nunca monta lista generica de outras musicas. */
-async function openSongAlbum(s) {
+const albumEnrichTried = new Set();
+async function resolveSongAlbum(s) {
+  if (!s || (s.album && s.albumId)) return !!(s && s.albumId);
   const norm = t => String(t || '').toLowerCase()
     .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
     .replace(/[^a-z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim();
-  if (!s.albumId) {
-    toast('Abrindo álbum…');
-    try {
-      const hits = await window.lilhub.ytmSearch(
-        R.cleanArtist(s.artist) + ' ' + s.title, 20)
+  try {
+    const hits = await window.lilhub.ytmSearch(
+      R.cleanArtist(s.artist) + ' ' + s.title, 20)
+      .catch(() => []);
+    let match = (hits || []).find(h => h.id === s.id && h.albumId)
+      || (hits || []).find(h => h.albumId
+        && norm(h.title) === norm(s.title)
+        && norm(h.artist).includes(norm(R.cleanArtist(s.artist))));
+    if (match) {
+      if (match.album) s.album = match.album;
+      s.albumId = match.albumId;
+      if (!s.artistId) s.artistId = match.artistId || '';
+    } else if (s.album) {
+      const albums = await window.lilhub.ytmAlbums(
+        R.cleanArtist(s.artist) + ' ' + s.album, 20)
         .catch(() => []);
-      let match = (hits || []).find(h => h.id === s.id && h.albumId)
-        || (hits || []).find(h => h.albumId
-          && norm(h.title) === norm(s.title)
-          && norm(h.artist).includes(norm(R.cleanArtist(s.artist))));
-      if (match) {
-        s.album = match.album; s.albumId = match.albumId;
-        if (!s.artistId) s.artistId = match.artistId || '';
-      } else if (s.album) {
-        const albums = await window.lilhub.ytmAlbums(
-          R.cleanArtist(s.artist) + ' ' + s.album, 20)
-          .catch(() => []);
-        const exact = (albums || []).filter(
-          a => norm(a.title) === norm(s.album));
-        const pick = exact.find(a => norm(a.subtitle || a.artist)
-          .includes(norm(R.cleanArtist(s.artist)))) || exact[0];
-        if (pick) s.albumId = pick.browseId;
-      }
-    } catch (e) {}
+      const exact = (albums || []).filter(
+        a => norm(a.title) === norm(s.album));
+      const pick = exact.find(a => norm(a.subtitle || a.artist)
+        .includes(norm(R.cleanArtist(s.artist)))) || exact[0];
+      if (pick) s.albumId = pick.browseId;
+    }
+  } catch (e) {}
+  if (s.album || s.albumId) {
+    queue.forEach(q => {
+      if (q.id !== s.id) return;
+      if (s.album) q.album = s.album;
+      if (s.albumId) q.albumId = s.albumId;
+      if (!q.artistId && s.artistId) q.artistId = s.artistId;
+    });
+    saveQueueState();
   }
+  return !!s.albumId;
+}
+/* Faixa de fila/radio as vezes chega sem album: o cartao
+   nao pode chamar de Single. Resolve em segundo plano e
+   redesenha so se ainda for a faixa atual. */
+function enrichSongAlbum(s) {
+  if (!s || !s.id || (s.album && s.albumId)
+      || albumEnrichTried.has(s.id)) return;
+  albumEnrichTried.add(s.id);
+  const gen = window.Account.generation();
+  const profileId = activeProfileId();
+  resolveSongAlbum(s).then(ok => {
+    if (!ok && !s.album) return;
+    if (gen !== window.Account.generation()
+        || profileId !== activeProfileId()) return;
+    const cur = currentSong();
+    if (cur && cur.id === s.id
+        && !$('#nowplaying').classList.contains('hidden')) {
+      npDrawnSig = '';
+      drawNowPlaying();
+    }
+    updateMusicUi();
+  }).catch(() => {});
+}
+async function openSongAlbum(s) {
+  if (!s.albumId) toast('Abrindo álbum…');
+  await resolveSongAlbum(s);
   if (!s.albumId) {
     toast('Não achei o álbum desta música.');
     return;
@@ -12595,17 +13335,22 @@ function songMenu(s) {
     };
   });
 }
-function addToPlaylistDialog(s) {
+function addToPlaylistDialog(s, opts) {
+  const o = opts || {};
   const pls = playlists();
   const names = Object.keys(pls);
-  openModal('<h1 style="text-align:left;font-size:22px">'
+  openModal((o.back ? npMenuBackHtml('Adicionar a playlist', s.title) : '')
+    + '<h1 style="text-align:left;font-size:22px">'
     + 'Adicionar a playlist</h1><div class="choice-list">'
     + names.map(n => '<button class="choice" data-pl="'
       + esc(n) + '">' + icon('queue') + '<span>' + esc(n)
       + '<small>' + pls[n].length + ' músicas</small></span></button>')
       .join('')
     + '<button class="choice" data-pl="__new">' + icon('plus')
-    + '<span>Nova playlist</span></button></div>');
+    + '<span>Nova playlist</span></button></div>',
+    false, o.anchor ? { anchor: o.anchor,
+      returnFocus: o.returnFocus } : undefined);
+  if (o.back) bindNpMenuBack(o.back);
   document.querySelectorAll('#modal .choice').forEach(b => {
     b.onclick = () => {
       const name = b.dataset.pl;
@@ -12616,7 +13361,9 @@ function addToPlaylistDialog(s) {
           all[n] = [window.LilData.songJson(s)];
           P.set('playlists', all);
           toast('Adicionada a ' + n + '.');
-        });
+        }, o.anchor ? { anchor: o.anchor,
+          returnFocus: o.returnFocus,
+          back: () => addToPlaylistDialog(s, o) } : undefined);
         return;
       }
       const all = playlists();
@@ -12874,6 +13621,63 @@ function msDeviceId() {
   }
   return id;
 }
+/* Nome real/modelo/apelido dos aparelhos: apelido manda
+   na exibicao; sem apelido vale o nome real (hostname no
+   PC, nome do sistema/modelo no Android). Modelo vai no
+   subtitulo pra varias TVs/PCs nao virarem a mesma linha. */
+function cnMyRealName() {
+  const host = window.lilhub && window.lilhub.deviceName
+    ? String(window.lilhub.deviceName).trim() : '';
+  return host || 'Computador';
+}
+function cnMyModel() {
+  return window.lilhub && window.lilhub.deviceModel
+    ? String(window.lilhub.deviceModel).trim() : 'Computador';
+}
+function cnMyNickname() {
+  return String(P.get('connect_device_nickname', '') || '')
+    .trim().replace(/\s+/g, ' ').slice(0, 40);
+}
+function cnMyDisplayName() {
+  return cnMyNickname() || cnMyRealName();
+}
+function cnPlatformLabel(platform) {
+  if (platform === 'phone') return 'Celular';
+  if (platform === 'pc') return 'Computador';
+  if (platform === 'androidtv') return 'Android TV';
+  return 'TV';
+}
+function cnDisplayName(d) {
+  if (!d) return 'Aparelho';
+  if (d.deviceNickname) return d.deviceNickname;
+  const n = String(d.deviceName || '').trim();
+  const generic = !n || ['TV', 'Celular', 'PC',
+    'Computador', 'Android TV'].includes(n);
+  if (!generic) return n;
+  return d.deviceModel || cnPlatformLabel(d.platform);
+}
+function cnDeviceSubtitle(d, status) {
+  const display = cnDisplayName(d);
+  const parts = [];
+  if (d && d.deviceModel
+      && !display.toLowerCase().includes(
+        String(d.deviceModel).toLowerCase()))
+    parts.push(d.deviceModel);
+  parts.push(cnPlatformLabel(d && d.platform));
+  if (status) parts.push(status);
+  return parts.join(' · ');
+}
+function cnUniqueDisplay(d, all) {
+  const display = cnDisplayName(d);
+  const same = (all || []).filter(o =>
+    cnDisplayName(o) === display
+    && String(o.deviceModel || '')
+      === String(d.deviceModel || '')).length;
+  if (same <= 1) return display;
+  const tail = String(d.deviceId || '')
+    .replace(/[^A-Za-z0-9]/g, '').slice(-4).toUpperCase();
+  return tail ? display + ' · código ' + tail : display;
+}
 function cnUid() {
   const id = window.Account.identity();
   return id.kind === 'uid' ? id.uid : '';
@@ -12976,8 +13780,8 @@ function cnRemoteLabel() {
   const s = cnRemoteSession();
   if (!s) return '';
   const dev = cnDoc.now.devices[s.activeDeviceId];
-  const name = s.deviceName
-    || (dev && dev.deviceName) || 'outro aparelho';
+  const name = cnDisplayName(s.deviceName || s.deviceModel
+    ? s : dev);
   const playing = cnEffectivePlaying();
   return (playing ? 'Tocando em ' : 'Pausado em ') + name;
 }
@@ -12991,7 +13795,9 @@ function msQueueSig() {
 }
 function cnDeviceEntry(offline, profileId) {
   return {
-    deviceId: msDeviceId(), deviceName: 'PC', platform: 'pc',
+    deviceId: msDeviceId(), deviceName: cnMyDisplayName(),
+    deviceModel: cnMyModel(), deviceNickname: cnMyNickname(),
+    platform: 'pc',
     profileId: profileId || cnProfileId(),
     lastSeen: offline ? Date.now() - CN.ONLINE_MS - 5000
       : Date.now(),
@@ -13019,7 +13825,8 @@ function cnLocalSession(profileId) {
   return CN.buildSession({
     profileId: profileId || cnProfileId(),
     activeDeviceId: msDeviceId(),
-    deviceName: 'PC', platform: 'pc',
+    deviceName: cnMyDisplayName(), deviceModel: cnMyModel(),
+    deviceNickname: cnMyNickname(), platform: 'pc',
     song: window.LilData.songJson(cur),
     posMs: cnLocalPosMs(),
     durMs: Math.floor((audio().duration || cur.duration || 0)
@@ -13509,6 +14316,12 @@ function cnApply() {
     }
     /* Comando meu ainda nao confirmado: snapshot antigo
        nao reverte seek/shuffle/fila/faixa otimistas. */
+    /* Ativo trocou de faixa depois do meu comando: adota
+       ja, sem esperar ack/expirar (tempo/proxima velhos). */
+    if (cnOptimisticHere() && session.song
+        && session.song.id !== cnOptimistic.baseSongId
+        && session.updatedAt > cnOptimistic.at)
+      cnOptimistic = null;
     if (cnOptimisticHere()
         && !CN.commandExpired(cnOptimistic.command, now)
         && session.lastCommandId
@@ -13600,7 +14413,7 @@ function cnTransferTo(target) {
   if (!usePending && session && !session.released
       && session.activeDeviceId === target.deviceId) {
     toast('Já está tocando em '
-      + (target.deviceName || 'outro aparelho'));
+      + cnDisplayName(target));
     return;
   }
   const next = CN.transferSession(session, target, {
@@ -13638,7 +14451,7 @@ function cnTransferTo(target) {
   };
   cnPendingHandoff = {
     targetDeviceId: target.deviceId,
-    targetName: target.deviceName || 'outro aparelho',
+    targetName: cnDisplayName(target),
     profileId: cnProfileId(), at: now,
     sessionUpdatedAt: now,
   };
@@ -13819,7 +14632,8 @@ function cnSendCommand(type, payload, optimistic) {
   });
   if (!command) return false;
   cnOptimistic = Object.assign({}, optimistic || {},
-    { command, at: Date.now(), profileId: command.profileId });
+    { command, at: Date.now(), profileId: command.profileId,
+      baseSongId: session.song ? session.song.id : '' });
   cnWrite(pid => ({
     device: cnProfileId() === pid
       ? cnDeviceEntry(false, pid) : null,
@@ -14117,12 +14931,17 @@ function cnUpdateFollowerUi(posMsOverride) {
   if (npSeek && durSec
       && document.activeElement !== npSeek) {
     npSeek.value = Math.floor(posMs / 1000 / durSec * 1000);
+    const npEl = $('#nowplaying');
+    if (npEl) npEl.style.setProperty('--np-progress',
+      (posMs / 1000 / durSec * 100) + '%');
+    npWavePaint(posMs / 1000 / durSec);
     $('#np-cur').textContent = fmtT(posMs / 1000);
     $('#np-dur').textContent = fmtT(durSec);
   }
 }
 /* Seletor de aparelhos + dialogo de conflito (mesma tela). */
-function openDevicesModal(mode) {
+function openDevicesModal(mode, opts) {
+  const o = opts || {};
   const conflict = mode === 'conflict';
   const session = cnSession();
   const profileId = cnProfileId();
@@ -14132,10 +14951,8 @@ function openDevicesModal(mode) {
     : [];
   const activeId = session ? session.activeDeviceId : '';
   const activeName = session
-    ? (session.deviceName
-      || (cnDoc.now.devices[activeId]
-        && cnDoc.now.devices[activeId].deviceName)
-      || 'outro aparelho') : '';
+    ? cnDisplayName(session.deviceName || session.deviceModel
+      ? session : cnDoc.now.devices[activeId]) : '';
   const minePlaying = cnLocalPlaying() && cnIsActiveMe();
   const rows = [];
   if (conflict && session) {
@@ -14151,10 +14968,14 @@ function openDevicesModal(mode) {
     rows.push('<button class="choice'
       + (activeId === msDeviceId() ? ' on' : '')
       + '" data-dev="here">' + icon('devices')
-      + '<span>Este aparelho<small>'
-      + (minePlaying ? 'Tocando aqui agora'
-        : activeId === msDeviceId()
-          ? 'Ativo aqui, pausado' : 'PC')
+      + '<span>Este aparelho · ' + esc(cnMyDisplayName())
+      + '<small>' + esc(cnDeviceSubtitle({
+          deviceName: cnMyDisplayName(),
+          deviceModel: cnMyModel(),
+          deviceNickname: cnMyNickname(), platform: 'pc' },
+        minePlaying ? 'Tocando aqui agora'
+          : activeId === msDeviceId()
+            ? 'Ativo aqui, pausado' : 'Online'))
       + '</small></span></button>');
   }
   online.forEach(d => {
@@ -14169,9 +14990,18 @@ function openDevicesModal(mode) {
     rows.push('<button class="choice' + (isActive ? ' on' : '')
       + '" data-dev="' + esc(d.deviceId) + '">'
       + icon('devices') + '<span>'
-      + esc(d.deviceName || 'Aparelho')
-      + '<small>' + esc(state) + '</small></span></button>');
+      + esc(cnUniqueDisplay(d, online))
+      + '<small>' + esc(cnDeviceSubtitle(d, state))
+      + '</small></span></button>');
   });
+  if (!conflict)
+    rows.push('<button class="choice" data-dev="nickname">'
+      + icon('devices') + '<span>Apelido deste aparelho'
+      + '<small>' + esc(cnMyNickname()
+        ? 'Aparece como ' + cnMyNickname() + ' · '
+          + cnMyRealName()
+        : 'Sem apelido · aparece como ' + cnMyRealName())
+      + '</small></span></button>');
   if (conflict && session && session.playing)
     rows.push('<button class="choice" data-dev="pause-remote">'
       + icon('pause') + '<span>Pausar em ' + esc(activeName)
@@ -14187,7 +15017,8 @@ function openDevicesModal(mode) {
     note = 'Nenhum outro aparelho online neste perfil agora. '
       + 'Abra o Lil Hub no celular ou na TV com o mesmo '
       + 'perfil pra transferir.';
-  openModal('<div class="set-scope">'
+  openModal((o.back ? npMenuBackHtml('Aparelhos', '') : '')
+    + '<div class="set-scope">'
     + '<div class="set-eyebrow">Lil Hub</div>'
     + '<h1 class="set-modal-title">'
     + (conflict ? 'Onde você quer ouvir?' : 'Aparelhos')
@@ -14199,7 +15030,10 @@ function openDevicesModal(mode) {
     + (note ? '<p class="sub" style="text-align:left">'
       + esc(note) + '</p>' : '')
     + '<div class="choice-list">' + rows.join('')
-    + '</div></div>');
+    + '</div></div>', false, o.anchor
+      ? { anchor: o.anchor, returnFocus: o.returnFocus }
+      : undefined);
+  if (o.back) bindNpMenuBack(o.back);
   document.querySelectorAll('#modal .choice').forEach(b => {
     b.onclick = () => {
       const dev = b.dataset.dev;
@@ -14214,6 +15048,24 @@ function openDevicesModal(mode) {
       } else if (dev === 'here') {
         if (!conflict && cnIsActiveMe()) return;
         cnClaimHere();
+      } else if (dev === 'nickname') {
+        promptModal('Apelido deste aparelho',
+          'Ex.: PC do quarto (vazio volta ao nome real)',
+          v => {
+            const nick = String(v || '').trim()
+              .replace(/\s+/g, ' ').slice(0, 40);
+            P.set('connect_device_nickname', nick);
+            toast(nick
+              ? 'Este aparelho agora aparece como '
+                + nick + '.'
+              : 'Apelido removido. Vale o nome real: '
+                + cnMyRealName() + '.');
+            if (cnEnabled()) { cnLastHeartbeatAt = 0; cnHeartbeat(); }
+            updateMusicUi();
+          }, { initial: cnMyNickname(),
+            allowEmpty: true,
+            anchor: o.anchor,
+            returnFocus: o.returnFocus });
       } else if (dev === 'pause-remote') {
         cnPauseRemote();
       } else {
@@ -14546,9 +15398,12 @@ async function openCastModal() {
   const posSec = Math.max(0, $('#video').currentTime || 0);
   const rows = decision.ok ? targets.map((d, i) =>
     '<button class="choice" data-cast="' + i + '">'
-    + icon('cast') + '<span>' + esc(d.deviceName)
-    + '<small>' + (d.isPlaying ? 'Tocando agora · ' : '')
-    + 'Online neste perfil · com o Lil Hub</small>'
+    + icon('cast') + '<span>'
+    + esc(cnUniqueDisplay(d, targets))
+    + '<small>' + esc(cnDeviceSubtitle(d,
+        (d.isPlaying ? 'Tocando agora · ' : '')
+        + 'Online neste perfil · com o Lil Hub'))
+    + '</small>'
     + '</span></button>').join('')
     : '';
   openModal('<div class="set-scope">'
@@ -14611,13 +15466,20 @@ async function openCastModal() {
       + '</span></div>';
     return;
   }
-  list.innerHTML = renderers.map((r, i) =>
-    '<button class="choice" data-dlna-cast="' + i + '">'
-    + icon('cast') + '<span>' + esc(r.name)
+  list.innerHTML = renderers.map((r, i) => {
+    const same = renderers.filter(o => o.name === r.name
+      && String(o.model || '') === String(r.model || ''))
+      .length;
+    const tail = String(r.udn || r.id || '')
+      .replace(/[^A-Za-z0-9]/g, '').slice(-4).toUpperCase();
+    const name = same > 1 && tail
+      ? r.name + ' · código ' + tail : r.name;
+    return '<button class="choice" data-dlna-cast="' + i + '">'
+    + icon('cast') + '<span>' + esc(name)
     + '<small>' + esc([r.manufacturer, r.model]
         .filter(Boolean).join(' · ')
       || 'TV na rede local')
-    + ' · sem o app</small></span></button>').join('');
+    + ' · sem o app</small></span></button>'; }).join('');
   list.querySelectorAll('[data-dlna-cast]').forEach(b => {
     b.onclick = () => {
       const renderer = renderers[Number(b.dataset.dlnaCast)];
@@ -14645,7 +15507,7 @@ async function castContinueFallback(target, ctx, posSec,
     ? window.Account.e2eState() : {};
   if (outcome === 'ok' && e2e.code !== 'e2e-write-disabled')
     toast(why + ' Guardei a posição: abra Continuar '
-      + 'assistindo em ' + target.deviceName
+      + 'assistindo em ' + cnDisplayName(target)
       + ', no mesmo perfil, pra retomar de '
       + fmtT(posSec) + '.');
   else if (outcome === 'timeout')
@@ -14669,7 +15531,7 @@ async function castToTv(target, ctx, profileId, gen) {
   }
   if (!castTvTargets(profileId)
       .some(d => d.deviceId === target.deviceId)) {
-    toast(target.deviceName + ' não está mais online '
+    toast(cnDisplayName(target) + ' não está mais online '
       + 'neste perfil. Confira o Lil Hub na TV e tente '
       + 'de novo.');
     return;
@@ -14727,7 +15589,7 @@ async function castToTv(target, ctx, profileId, gen) {
   }
   castBusy = true;
   try {
-    toast('Transmitindo para ' + target.deviceName + '…');
+    toast('Transmitindo para ' + cnDisplayName(target) + '…');
     const sent = await cnWrite(pid => ({
       device: cnProfileId() === pid
         ? cnDeviceEntry(false, pid) : null,
@@ -14736,7 +15598,7 @@ async function castToTv(target, ctx, profileId, gen) {
     if (!sent) {
       await castContinueFallback(target, ctx, posSec,
         durSec, 'Não consegui mandar a transmissão pra '
-          + target.deviceName + ' agora.');
+          + cnDisplayName(target) + ' agora.');
       return;
     }
     /* Ack da TV (lastCommandId) em ate 20s, igual Android;
@@ -14750,7 +15612,7 @@ async function castToTv(target, ctx, profileId, gen) {
         session ? session.lastCommandId : '', sentAt,
         Date.now(), F.CAST_TIMEOUT_MS);
       if (state === 'confirmed') {
-        toast('Transmitindo para ' + target.deviceName
+        toast('Transmitindo para ' + cnDisplayName(target)
           + '.');
         if (playCtx === ctx) {
           try { $('#video').pause(); } catch (e) {}
@@ -14759,7 +15621,7 @@ async function castToTv(target, ctx, profileId, gen) {
       }
       if (state === 'timeout') {
         await castContinueFallback(target, ctx, posSec,
-          durSec, target.deviceName + ' não confirmou a '
+          durSec, cnDisplayName(target) + ' não confirmou a '
             + 'transmissão. Confira se ela está no mesmo '
             + 'perfil (perfil infantil pode bloquear o '
             + 'título).');
@@ -14923,6 +15785,7 @@ function cnOnProfileSwitch(prev, next) {
     lyricState = 'none';
     lyricVersion++;
     lyricFetchSeq++;
+    lyricClock = null;
     $('#musicbar').classList.add('hidden');
     if (!$('#nowplaying').classList.contains('hidden'))
       closeNowPlaying();
@@ -15474,6 +16337,7 @@ async function playSong(opts) {
   if (opts.fresh) clearMusicResume();
   else if (queueResumeSongId !== s.id) clearMusicResume();
   musicWantPlay = true;
+  musicLoadingWant(true);
   /* Pre-carregada no ocioso: toca nele, mas o anterior sofre
      teardown ANTES (era aqui que os dois tocavam juntos). */
   const preloaded = !opts.intoOther
@@ -15748,6 +16612,7 @@ async function playSong(opts) {
       if (mySeq === candSeq) {
         advanced = true; // tocando: erro tardio nao troca a fonte
         candStarted = true;
+        musicLoadingWant(false);
         reportStreamOutcome(cand, true,
           performance.now() - candT0, '');
         console.log('[lilhub-stream] first-audio source='
@@ -15790,6 +16655,7 @@ function showMusicBar(s) {
 let volumeLevel = 0.9;
 function pauseMusic() {
   musicWantPlay = false;
+  musicLoadingWant(false);
   if (crossfading) finishCrossfadeInstant();
   playback.pauseAll();
   const clip = $('#np-clip');
@@ -15818,6 +16684,7 @@ async function toggleMusicPlay() {
     cnCapturePending({ kind: 'resume' }));
   if (gate !== 'play') { updateMusicUi(); return; }
   musicWantPlay = true;
+  musicLoadingWant(true);
   /* Fonte carregada de outra faixa (troca ainda resolvendo):
      nunca retomar o audio velho atras da UI nova. */
   if (!a.src || loadedSongId !== currentSong().id) {
@@ -16059,6 +16926,17 @@ function parseLrc(synced) {
   });
   return { times, lines };
 }
+function lyricCandidateScore(x, s, artist, title, dur) {
+  if (!x || !x.syncedLyrics) return Infinity;
+  let score = dur && x.duration
+    ? Math.abs(Number(x.duration) - dur) * 4 : 8;
+  const normEq = (a, b) => norm(a || '') === norm(b || '');
+  if (!normEq(x.trackName, title)) score += 6;
+  if (!normEq(x.artistName, artist)) score += 6;
+  if (s.album && x.albumName)
+    score += normEq(x.albumName, s.album) ? -3 : 3;
+  return score;
+}
 async function fetchLyrics(s) {
   const seq = ++lyricFetchSeq;
   lyricLines = []; lyricTimes = []; plainLines = [];
@@ -16066,37 +16944,43 @@ async function fetchLyrics(s) {
   lyricState = 'loading';
   lyricVersion++;
   lyricActiveIdx = -2;
+  lyricClock = null;
   const artist = String(s.artist || '').split(',')[0].trim();
   const title = cleanTrackTitle(s.title);
-  const dur = Math.round(s.duration || s.dur || 0);
-  let o = await getJson('https://lrclib.net/api/get?artist_name='
-    + encodeURIComponent(artist) + '&track_name='
-    + encodeURIComponent(title)
-    + (s.album ? '&album_name=' + encodeURIComponent(s.album) : '')
-    + (dur ? '&duration=' + dur : ''), 10000);
-  if (seq !== lyricFetchSeq || lyricFor !== s.id) return;
-  let parsed = o && o.syncedLyrics
-    ? parseLrc(o.syncedLyrics) : { times: [], lines: [] };
-  if (!parsed.lines.length) {
-    const arr = await getJson('https://lrclib.net/api/search'
+  /* Duracao real do audio carregado manda: o metadado da
+     busca pode ser do video (intro/outro) e a letra de
+     outra versao dessincroniza a musica inteira. */
+  const realDur = loadedSongId === s.id && audio().duration
+    ? audio().duration : 0;
+  const dur = Math.round(realDur || s.duration || s.dur || 0);
+  const [o, arr] = await Promise.all([
+    getJson('https://lrclib.net/api/get?artist_name='
+      + encodeURIComponent(artist) + '&track_name='
+      + encodeURIComponent(title)
+      + (s.album ? '&album_name=' + encodeURIComponent(s.album) : '')
+      + (dur ? '&duration=' + dur : ''), 10000),
+    getJson('https://lrclib.net/api/search'
       + '?artist_name=' + encodeURIComponent(artist)
-      + '&track_name=' + encodeURIComponent(title), 10000);
-    if (seq !== lyricFetchSeq || lyricFor !== s.id) return;
-    let best = null, bestDiff = Infinity, bestPlain = null;
-    (Array.isArray(arr) ? arr : []).forEach(x => {
-      const d = Math.abs((x.duration || 0) - dur);
-      if (x.syncedLyrics && d < bestDiff) {
-        bestDiff = d; best = x;
-      }
-      if (!bestPlain && x.plainLyrics) bestPlain = x;
-    });
-    if (best) parsed = parseLrc(best.syncedLyrics);
-    if (!parsed.lines.length) {
-      const plain = (o && o.plainLyrics)
-        || (bestPlain && bestPlain.plainLyrics) || '';
-      plainLines = String(plain).split('\n')
-        .map(x => x.trim()).filter(Boolean);
-    }
+      + '&track_name=' + encodeURIComponent(title), 10000),
+  ]);
+  if (seq !== lyricFetchSeq || lyricFor !== s.id) return;
+  const cands = [o].concat(Array.isArray(arr) ? arr : [])
+    .filter(x => x && (x.syncedLyrics || x.plainLyrics));
+  let best = null, bestScore = Infinity, bestPlain = null;
+  cands.forEach(x => {
+    const score = lyricCandidateScore(x, s, artist, title, dur);
+    if (score < bestScore) { bestScore = score; best = x; }
+    if (!bestPlain && x.plainLyrics
+        && norm(x.trackName || '') === norm(title))
+      bestPlain = x;
+  });
+  let parsed = best && best.syncedLyrics
+    ? parseLrc(best.syncedLyrics) : { times: [], lines: [] };
+  if (!parsed.lines.length) {
+    const plain = (bestPlain && bestPlain.plainLyrics)
+      || (o && o.plainLyrics) || '';
+    plainLines = String(plain).split('\n')
+      .map(x => x.trim()).filter(Boolean);
   }
   lyricTimes = parsed.times;
   lyricLines = parsed.lines;
@@ -16111,6 +16995,8 @@ async function fetchLyrics(s) {
 }
 function ensureLyrics(s, force) {
   if (!s || !s.id) return;
+  if (lyricFor === s.id && lyricState === 'none'
+      && P.get('set_karaoke', true)) force = true;
   if (lyricFor === s.id && !force) return;
   if (lyricFor === s.id && lyricState === 'loading') return;
   fetchLyrics(s);
@@ -16125,6 +17011,77 @@ function effectivePosSec() {
   if (s && queueResumeSongId === s.id) return queueResumeSec || 0;
   return audio().currentTime || 0;
 }
+/* Ajuste fino por musica (menu Mais > Letra): fonte com
+   intro diferente desloca tudo; o ajuste fica guardado
+   so pra aquela faixa. Positivo adianta a letra. */
+function lyricOffsets() {
+  try {
+    return JSON.parse(localStorage.getItem(
+      'pc_lyric_offsets_v1') || '{}') || {};
+  } catch (e) { return {}; }
+}
+function lyricOffsetSec(song) {
+  const s = song || currentSong();
+  if (!s || !s.id) return 0;
+  const ms = Number(lyricOffsets()[s.id]) || 0;
+  return Math.max(-10, Math.min(10, ms / 1000));
+}
+function setLyricOffsetSec(song, sec) {
+  if (!song || !song.id) return;
+  const map = lyricOffsets();
+  const ms = Math.round(Math.max(-10,
+    Math.min(10, sec)) * 1000);
+  if (ms) map[song.id] = ms; else delete map[song.id];
+  const keys = Object.keys(map);
+  if (keys.length > 300)
+    keys.slice(0, keys.length - 300)
+      .forEach(k => delete map[k]);
+  try {
+    localStorage.setItem('pc_lyric_offsets_v1',
+      JSON.stringify(map));
+  } catch (e) {}
+  lyricClock = null;
+  updateLyricsUi(true);
+}
+/* Relogio da letra: currentTime pode andar em degraus;
+   interpola com performance.now entre amostras e ancora
+   de novo a cada leitura real (seek/pausa/troca resetam
+   pela divergencia). Desconta a latencia de saida do
+   WebAudio: o som ouvido sai depois do currentTime. */
+let lyricClock = null;
+function lyricPosSec() {
+  const raw = effectivePosSec();
+  const s = currentSong();
+  const playing = cnEffectivePlaying();
+  const now = performance.now();
+  let pos = raw;
+  if (playing && s && lyricClock
+      && lyricClock.id === s.id) {
+    const predicted = lyricClock.pos
+      + (now - lyricClock.at) / 1000
+        * (audio().playbackRate || 1);
+    if (Math.abs(predicted - raw) <= 0.35)
+      pos = Math.max(raw, predicted);
+  }
+  lyricClock = playing && s
+    ? { id: s.id, pos: raw, at: now } : null;
+  let latency = 0;
+  if (!cnIsFollower() && !clipMode && actx)
+    latency = Math.min(0.3,
+      actx.outputLatency || actx.baseLatency || 0);
+  return Math.max(0, pos - latency + lyricOffsetSec(s));
+}
+/* Fim cantado da linha: nao estica ate a proxima quando
+   ha pausa instrumental; estima pelo tamanho do texto. */
+function lyricSungEnd(idx) {
+  const start = lyricTimes[idx];
+  const next = idx + 1 < lyricTimes.length
+    ? lyricTimes[idx + 1] : start + 4;
+  const chars = String(lyricLines[idx] || '')
+    .replace(/\s+/g, '').length;
+  const sung = Math.max(0.9, chars / 13.5 + 0.35);
+  return start + Math.min(next - start, sung);
+}
 function lyricIndexAt(pos) {
   let lo = 0, hi = lyricTimes.length - 1, ans = -1;
   while (lo <= hi) {
@@ -16134,6 +17091,23 @@ function lyricIndexAt(pos) {
   }
   return ans;
 }
+function lyricWordProgress(frac, total, start, len) {
+  if (!total || !len) return 0;
+  return Math.max(0, Math.min(1,
+    (frac * total - start) / len));
+}
+function lyricLineHtml(line) {
+  if (!line) return icon('note');
+  let start = 0;
+  return String(line).split(/(\s+)/).map(part => {
+    const at = start;
+    start += part.length;
+    if (!part || /^\s+$/.test(part)) return esc(part);
+    return '<span class="lyr-word" data-lyr-start="' + at
+      + '" data-lyr-len="' + part.length + '">'
+      + esc(part) + '</span>';
+  }).join('');
+}
 function lyricsListHtml(compact) {
   if (lyricState === 'loading')
     return '<div class="lyr-state">Buscando a letra…</div>';
@@ -16142,8 +17116,9 @@ function lyricsListHtml(compact) {
       + lyricVersion + '"><div class="lyr-pad"></div>'
       + lyricLines.map((l, i) =>
         '<button type="button" class="lyr-line" data-lyr-t="'
-        + lyricTimes[i] + '" data-lyr-i="' + i + '">'
-        + (l ? esc(l) : icon('note')) + '</button>').join('')
+        + lyricTimes[i] + '" data-lyr-i="' + i
+        + '" data-lyr-total="' + String(l || '').length + '">'
+        + lyricLineHtml(l) + '</button>').join('')
       + '<div class="lyr-pad"></div></div>';
   }
   if (lyricState === 'plain' && plainLines.length) {
@@ -16169,7 +17144,7 @@ function bindLyricsBox(box) {
     if (!Number.isFinite(t)) return;
     /* Local busca aqui; seguidor manda seek remoto
        (seekMusicTo ja decide e aplica otimista). */
-    seekMusicTo(t);
+    seekMusicTo(Math.max(0, t - lyricOffsetSec()));
     lyricUserScrollUntil = 0;
     setTimeout(() => updateLyricsUi(true), 60);
   });
@@ -16181,8 +17156,8 @@ function bindLyricsBox(box) {
 }
 /* Tick leve da letra: so classe/scroll/fracao quando muda.
    Reconstruir a lista a cada tick matava clique e scroll. */
-function updateLyricsUi(force) {
-  const pos = effectivePosSec();
+function updateLyricsUi(force, frameAt) {
+  const pos = lyricPosSec();
   const idx = lyricState === 'synced' ? lyricIndexAt(pos) : -1;
   ['#np-lyrics', '#side-lyric'].forEach(sel => {
     const box = $(sel);
@@ -16194,12 +17169,22 @@ function updateLyricsUi(force) {
       box.innerHTML = lyricsListHtml(sel === '#side-lyric');
       box.dataset.lyrVersion = String(lyricVersion);
       box.dataset.activeIdx = '-2';
+      box._lyrSc = null;
+      box._lyrActive = null;
     }
     if (lyricState !== 'synced') return;
-    const sc = box.querySelector('.lyr-scroll');
+    const sc = box._lyrSc && box._lyrSc.isConnected
+      ? box._lyrSc : box.querySelector('.lyr-scroll');
     if (!sc) return;
+    box._lyrSc = sc;
     if (force || idx !== Number(box.dataset.activeIdx)
-        || !sc.querySelector('.lyr-line.on')) {
+        || (idx >= 0 && !box._lyrActive)) {
+      const oldActive = box._lyrActive;
+      if (oldActive && oldActive.isConnected)
+        oldActive.querySelectorAll('.lyr-word').forEach(w => {
+          w.dataset.wfrac = '0';
+          w.style.setProperty('--lyr-word-frac', '0%');
+        });
       box.dataset.activeIdx = String(idx);
       sc.querySelectorAll('.lyr-line').forEach((el, i) => {
         const d = Math.abs(i - idx);
@@ -16210,30 +17195,86 @@ function updateLyricsUi(force) {
           el.setAttribute('aria-current', 'true');
         else el.removeAttribute('aria-current');
       });
-      const active = sc.querySelector('.lyr-line.on');
+      const active = idx >= 0
+        ? sc.children[idx + 1] : null;
+      box._lyrActive = active;
       if (active && Date.now() > lyricUserScrollUntil) {
-        const top = active.offsetTop
-          - sc.clientHeight / 2 + active.clientHeight / 2;
-        if (Math.abs(sc.scrollTop - top) > 4)
-          sc.scrollTo({ top, behavior: force ? 'auto'
-            : 'smooth' });
+        /* offsetTop e relativo ao offsetParent (player),
+           nao a lista: usar retangulos mantem a linha ativa
+           exatamente no centro, alinhada com a posicao. */
+        const ar = active.getBoundingClientRect();
+        const sr = sc.getBoundingClientRect();
+        const top = sc.scrollTop + (ar.top - sr.top)
+          - sc.clientHeight / 2 + ar.height / 2;
+        sc.dataset.lyrTarget = String(top);
+        if (force) sc.scrollTop = top;
       }
     }
-    const active = sc.querySelector('.lyr-line.on');
+    const active = box._lyrActive;
     if (active && idx >= 0) {
       const start = lyricTimes[idx];
-      const end = idx + 1 < lyricTimes.length
-        ? lyricTimes[idx + 1] : start + 4;
+      const end = lyricSungEnd(idx);
       const frac = Math.max(0, Math.min(1,
         (pos - start) / Math.max(0.5, end - start)));
-      const pct = Math.round(frac * 100);
+      const pct = Math.round(frac * 1000) / 10;
       if (active.dataset.frac !== String(pct)) {
         active.dataset.frac = String(pct);
-        active.style.setProperty('--lyr-frac', pct + '%');
+        /* Palavra a palavra na ordem do texto: numa linha
+           que quebra em duas, a primeira fileira enche
+           inteira antes da segunda comecar. */
+        const total = Number(active.dataset.lyrTotal) || 0;
+        active.querySelectorAll('.lyr-word').forEach(w => {
+          const wp = Math.round(lyricWordProgress(frac, total,
+            Number(w.dataset.lyrStart) || 0,
+            Number(w.dataset.lyrLen) || 0) * 1000) / 10;
+          if (w.dataset.wfrac !== String(wp)) {
+            w.dataset.wfrac = String(wp);
+            w.style.setProperty('--lyr-word-frac', wp + '%');
+          }
+        });
+      }
+      /* Rolagem interpolada quadro a quadro (60fps): o alvo
+         e o centro da linha ativa; cada frame anda uma
+         fracao do caminho, sem reiniciar animacao suave. */
+      if (!force && Date.now() > lyricUserScrollUntil
+          && sc.dataset.lyrTarget != null) {
+        const target = Number(sc.dataset.lyrTarget);
+        const diff = target - sc.scrollTop;
+        const now = frameAt || performance.now();
+        const dt = Math.max(1, Math.min(50,
+          now - (sc._lyrFrameAt || now - 16.7)));
+        sc._lyrFrameAt = now;
+        /* Suavizacao por tempo, nao por quadro: mesma
+           velocidade a 60, 120 ou 144Hz. */
+        const step = 1 - Math.exp(-dt / 96);
+        if (Math.abs(diff) > 0.5)
+          sc.scrollTop += diff * step;
+        else if (diff) sc.scrollTop = target;
       }
     }
   });
   lyricActiveIdx = idx;
+  scheduleLyricsFrame();
+}
+/* Letra a 60fps: enquanto houver letra sincronizada visivel
+   e musica tocando, um requestAnimationFrame atualiza a
+   fracao cantada e interpola a rolagem. Pausado/oculto/sem
+   letra: o loop para sozinho (tick de 250ms retoma). */
+let lyricRafId = 0;
+function scheduleLyricsFrame() {
+  if (lyricRafId || document.hidden) return;
+  if (lyricState !== 'synced' || !lyricLines.length) return;
+  const np = $('#nowplaying');
+  const npOpen = !np.classList.contains('hidden');
+  const lyricVisible = npOpen
+    && !np.classList.contains('np-lyrics-off')
+    && P.get('set_karaoke', true);
+  if (!lyricVisible && !npSideWanted) return;
+  if (!cnEffectivePlaying()) return;
+  lyricRafId = requestAnimationFrame(frameAt => {
+    lyricRafId = 0;
+    updateLyricsUi(false, frameAt);
+  });
 }
 
 /* ---------- videoclipe / So Clipe ---------- */
@@ -16265,10 +17306,14 @@ function pickClipCand(cands) {
     : qp === 1 ? 720 : qp === 2 ? 480 : qp === 3 ? 360 : 720;
   if (weakNetOn())
     target = Math.min(target, weakNet().clipTargetHeight);
+  /* mp4/avc primeiro (decodifica em qualquer PC),
+     Invidious por ultimo (latest_version bloqueado). */
+  const rank = c => ((c.label || '').startsWith('invidious')
+      ? 4 : 0)
+    + (String(c.mime || '').includes('mp4') ? 0 : 1);
   const sorted = list.slice().sort((a, b) =>
     (clipCandHeight(b) - clipCandHeight(a))
-    || ((a.label || '').startsWith('invidious') ? 1 : 0)
-    - ((b.label || '').startsWith('invidious') ? 1 : 0));
+    || (rank(a) - rank(b)));
   return sorted.find(c => clipCandHeight(c) <= target)
     || sorted[sorted.length - 1];
 }
@@ -16822,11 +17867,77 @@ function restoreFocusKey(root, key, fallbackId) {
   }
   return false;
 }
+/* Popover ancorado (menu Mais): nasce logo abaixo do
+   botao que abriu, alinhado a direita dele, nunca no
+   centro longe do clique. Sem espaco embaixo, abre logo
+   acima; sempre dentro da janela, com rolagem propria. */
+function anchorRectOf(anchor) {
+  if (!anchor) return null;
+  const r = typeof anchor.getBoundingClientRect === 'function'
+    ? anchor.getBoundingClientRect() : anchor;
+  if (!r || !Number.isFinite(r.left)
+      || !Number.isFinite(r.top)) return null;
+  return { left: r.left, right: r.right, top: r.top,
+    bottom: r.bottom, width: r.width || 0,
+    height: r.height || 0 };
+}
+function positionAnchoredModal() {
+  const m = $('#modal');
+  const card = m && m.querySelector('.modal-card.anchored');
+  const rect = modalState && modalState.anchorRect;
+  if (!card || !rect) return;
+  const gap = 10, edge = 16;
+  /* Respeita os espacos do player: se o botao esta dentro
+     do player aberto, o menu fica dentro dele; senao, na
+     janela. Nunca cobre o botao nem estoura a borda. */
+  let bounds = { left: 0, top: 0, right: window.innerWidth,
+    bottom: window.innerHeight };
+  const np = $('#nowplaying');
+  const anchorEl = modalState.anchorEl;
+  if (np && !np.classList.contains('hidden') && anchorEl
+      && np.contains(anchorEl)) {
+    const nr = np.getBoundingClientRect();
+    if (nr.width > 0 && nr.height > 0) bounds = nr;
+  }
+  const availW = Math.max(240,
+    bounds.right - bounds.left - edge * 2);
+  const wantW = modalState.anchorWidth || 348;
+  const width = Math.min(wantW, availW);
+  card.style.width = width + 'px';
+  card.style.maxHeight = 'none';
+  const natural = card.scrollHeight;
+  const below = bounds.bottom - edge - (rect.bottom + gap);
+  const above = (rect.top - gap) - (bounds.top + edge);
+  /* Cabe embaixo: embaixo. Nao cabe e cabe em cima: em
+     cima (botao no rodape do player). Nao cabe em nenhum:
+     lado com mais espaco, com rolagem propria. */
+  const placeBelow = below >= natural ? true
+    : above >= natural ? false : below >= above;
+  const space = Math.max(160, placeBelow ? below : above);
+  const height = Math.min(natural, space);
+  card.style.maxHeight = height + 'px';
+  const top = placeBelow ? rect.bottom + gap
+    : rect.top - gap - height;
+  const left = Math.max(bounds.left + edge, Math.min(
+    rect.right - width, bounds.right - edge - width));
+  card.style.left = left + 'px';
+  card.style.top = top + 'px';
+  card.classList.toggle('anchor-above', !placeBelow);
+  card.classList.toggle('anchor-below', placeBelow);
+}
+window.addEventListener('resize', () => {
+  if (modalState && modalState.anchorRect)
+    positionAnchoredModal();
+});
 function openModal(html, wide, opts) {
   const o = opts || {};
   const m = $('#modal');
   const wasOpen = !m.classList.contains('hidden')
     && !!modalState;
+  /* Modal travado (login Trakt): nada substitui nem fecha
+     ate confirmar ou cancelar no proprio botao. */
+  if (wasOpen && modalState.locked && o.force !== true)
+    return modalState.id;
   const prevReturn = wasOpen
     ? modalState.returnFocus : null;
   /* Substituir modal aberto e dispensa do anterior:
@@ -16838,20 +17949,35 @@ function openModal(html, wide, opts) {
     try { prev.onDismiss(); } catch (e) {}
   }
   const active = document.activeElement;
+  const anchorEl = o.anchor
+      && typeof o.anchor.getBoundingClientRect === 'function'
+    ? o.anchor : null;
   const returnFocus = prevReturn
       && document.contains(prevReturn)
       && !m.contains(prevReturn)
     ? prevReturn
-    : (active && active !== document.body
-        && !m.contains(active) ? active : null);
+    : (o.returnFocus && document.contains(o.returnFocus)
+        ? o.returnFocus
+        : (anchorEl && document.contains(anchorEl)
+            ? anchorEl
+            : (active && active !== document.body
+                && !m.contains(active) ? active : null)));
   modalState = { id: ++modalSeq,
+    locked: o.locked === true,
     onDismiss: typeof o.onDismiss === 'function'
       ? o.onDismiss : null,
     returnFocus,
+    anchorRect: anchorRectOf(o.anchor),
+    anchorEl,
+    anchorWidth: o.anchorWidth || 0,
     restoreFocus: o.restoreFocus !== false };
   m.innerHTML = '<div class="modal-card' + (wide ? ' wide' : '')
+    + (modalState.anchorRect ? ' anchored' : '')
     + '" role="dialog" aria-modal="true">' + html + '</div>';
+  m.classList.toggle('modal-anchored',
+    !!modalState.anchorRect);
   m.classList.remove('hidden');
+  positionAnchoredModal();
   m.querySelectorAll('.js-close-modal').forEach(b =>
     b.addEventListener('click', dismissModal));
   if (o.initialFocus !== false) {
@@ -16874,12 +18000,13 @@ function openModal(html, wide, opts) {
 function modalToken() {
   return modalState ? modalState.id : 0;
 }
-function closeModalIf(id) {
+function closeModalIf(id, force) {
   if (!modalState || modalState.id !== id) return false;
-  closeModal();
+  closeModal(force === true);
   return true;
 }
 function dismissModal() {
+  if (modalState && modalState.locked) return false;
   if (typeof loginGateActive !== 'undefined'
       && loginGateActive && loginRequired()) return false;
   const st = modalState;
@@ -16889,7 +18016,9 @@ function dismissModal() {
   }
   return true;
 }
-function closeModal() {
+function closeModal(force) {
+  if (modalState && modalState.locked && force !== true)
+    return;
   // Portao de login nao fecha sem sessao (conta ou convidado):
   // clicar fora, Esc ou qualquer codigo nao derruba a tela.
   if (typeof loginGateActive !== 'undefined' && loginGateActive
@@ -16898,28 +18027,34 @@ function closeModal() {
   modalState = null;
   const m = $('#modal');
   m.classList.add('hidden');
+  m.classList.remove('modal-anchored');
   m.innerHTML = '';
   if (st && st.restoreFocus && st.returnFocus
       && document.contains(st.returnFocus)
       && !st.returnFocus.closest('.hidden'))
     st.returnFocus.focus({ preventScroll: true });
 }
-function promptModal(title, placeholder, cb) {
+function promptModal(title, placeholder, cb, opts) {
+  const o = opts || {};
   openModal('<h1 style="text-align:left;font-size:22px">' + esc(title)
     + '</h1><label>' + esc(placeholder) + '</label>'
     + '<input type="text" id="pm-input" placeholder="'
-    + esc(placeholder) + '">'
+    + esc(placeholder) + '" value="'
+    + esc(o.initial || '') + '">'
     + '<button class="btn green" id="pm-ok">Salvar</button>'
-    + '<button class="link" id="pm-cancel">Cancelar</button>');
+    + '<button class="link" id="pm-cancel">Cancelar</button>',
+    false, o.anchor ? { anchor: o.anchor,
+      returnFocus: o.returnFocus } : undefined);
+  if (o.back) bindNpMenuBack(o.back);
   const input = $('#pm-input');
   input.focus();
   const done = () => {
     const v = input.value.trim();
-    if (!v) { input.focus(); return; }
+    if (!v && !o.allowEmpty) { input.focus(); return; }
     closeModal(); cb(v);
   };
   $('#pm-ok').onclick = done;
-  $('#pm-cancel').onclick = closeModal;
+  $('#pm-cancel').onclick = o.back ? o.back : closeModal;
   input.onkeydown = e => { if (e.key === 'Enter') done(); };
 }
 function confirmModal(title, text, label, cb) {
@@ -18814,6 +19949,31 @@ function mountClip() {
   if (Math.abs((clip.currentTime || 0) - pos) > 1.5)
     clip.currentTime = pos;
   clip.dataset.playSeq = String(playback.seq);
+  /* Candidata morta nao deixa tela preta: tenta as
+     proximas (outra altura/fonte) e, se nenhuma abrir,
+     volta pra musica avisando. */
+  clip.onerror = () => {
+    if (currentSong() !== s || !clipMode) return;
+    const tried = new Set(
+      (clip.dataset.clipTried || '').split(',').filter(Boolean));
+    tried.add(clip.dataset.clipKey || '');
+    clip.dataset.clipTried = [...tried].join(',');
+    const nextCand = (clipCands[s.id] || [])
+      .filter(c => c && c.url
+        && !tried.has(s.id + '|' + (c.label || '')))
+      .sort((x, y) => clipCandHeight(y) - clipCandHeight(x))[0];
+    if (nextCand) {
+      clipCache[s.id] = nextCand;
+      clip.dataset.clipKey = '';
+      mountClip();
+      return;
+    }
+    clipMode = false;
+    clipPref = false;
+    delete clipCache[s.id];
+    toast('Videoclipe indisponível nesta música.');
+    drawNowPlaying();
+  };
   /* Seguidor: clipe mudo acompanha o remoto; audio local
      continua pausado. */
   if (!cnEffectivePlaying()) clip.pause();
@@ -18915,58 +20075,165 @@ function applyNpPalette(song) {
   img.src = songImage(song, 226);
 }
 
-let quickPlayerSurface = 'pc';
-function openPlayerQuickSwitch(surface) {
-  quickPlayerSurface = surface || 'pc';
-  pzPreviewSurface = quickPlayerSurface;
-  pzPreviewMode = PZ.PREVIEW_PLAYER;
-  const isTv = quickPlayerSurface === 'tv';
-  const ids = isTv ? TVP.PRESETS : PZ.PRESETS;
-  const labels = isTv ? TVP.LABELS : PZ.PRESET_LABELS;
-  const descs = isTv ? TVP.DESCRIPTIONS
-    : PZ.PRESET_DESCRIPTIONS;
-  const current = surfacePlayerPreset(quickPlayerSurface);
-  openModal('<div class="pz-sheet" role="dialog" '
-    + 'aria-label="Trocar player"><h2>Trocar player</h2>'
-    + '<p class="muted">A música continua tocando</p>'
-    + '<div class="pz-preview-tabs" role="tablist">'
-    + [['pc', 'PC'], ['tv', 'TV'], ['phone', 'Celular']]
-      .map(x => '<button class="pz-preview-tab'
-        + (x[0] === quickPlayerSurface ? ' on' : '')
-        + '" data-quick-surface="' + x[0] + '">'
-        + x[1] + '</button>').join('') + '</div>'
-    + '<div class="pz-sheet-preview-wrap">'
-    + pzPreviewHtml(PZ.PREVIEW_PLAYER) + '</div>'
-    + '<div class="pz-sheet-options pz-kind-grid" '
-    + 'role="radiogroup" aria-label="Players">'
-    + ids.map(id => '<button class="pz-option'
-      + (id === current ? ' on' : '')
-      + '" role="radio" aria-checked="'
-      + (id === current) + '" data-quick-preset="'
-      + esc(id) + '"><i class="pz-radio-dot"></i><span><b>'
-      + esc(labels[id]) + '</b><small>'
-      + esc(descs[id] || '') + '</small></span></button>')
-      .join('') + '</div>'
-    + '<div class="pz-sheet-actions">'
-    + '<button class="btn green" id="quick-close">'
-    + 'Pronto</button></div></div>', true);
-  document.querySelectorAll('[data-quick-surface]')
-    .forEach(b => b.onclick = () =>
-      openPlayerQuickSwitch(b.dataset.quickSurface));
-  document.querySelectorAll('[data-quick-preset]')
-    .forEach(b => b.onclick = () => {
-      setSurfacePlayerPreset(quickPlayerSurface,
-        b.dataset.quickPreset);
-      openPlayerQuickSwitch(quickPlayerSurface);
+/* Troca de player so dentro do menu Mais: nenhum icone
+   solto no player. Lista compacta, so players do PC. */
+let npMoreAnchor = null, npMoreAnchorEl = null;
+function npMenuBackHtml(title, sub) {
+  return '<div class="np-more-head np-sub-head">'
+    + '<button type="button" class="np-menu-back" '
+    + 'id="np-menu-back" title="Voltar" '
+    + 'aria-label="Voltar">' + icon('back')
+    + '<span>Voltar</span></button>'
+    + '<b>' + esc(title) + '</b>'
+    + (sub ? '<span>' + esc(sub) + '</span>' : '')
+    + '</div>';
+}
+function bindNpMenuBack(back) {
+  const b = $('#np-menu-back');
+  if (b) b.onclick = back;
+}
+function npSubmenuOpts(song, width) {
+  return { anchor: npMoreAnchor,
+    returnFocus: npMoreAnchorEl,
+    anchorWidth: width || 348,
+    back: () => openNpMoreMenu(song) };
+}
+function playerPreviewHtml(pr, song) {
+  const art = song ? songImage(song, 400) : '';
+  const cover = art ? '<img src="' + esc(art) + '" alt="">' : '<i></i>';
+  const lines = '<span class="pp-line w70"></span><span class="pp-line w45"></span>';
+  if (pr === 'galeria-projetor')
+    return '<span class="player-preview pp-galeria" aria-hidden="true">'
+      + '<span class="pp-galeria-side pp-galeria-prev">' + cover + '</span>'
+      + '<span class="pp-galeria-main">' + cover + '</span>'
+      + '<span class="pp-galeria-side pp-galeria-next">' + cover + '</span>'
+      + '<span class="pp-galeria-lines"><b></b>' + lines + '</span>'
+      + '<span class="pp-seek"><i></i></span>'
+      + '<span class="pp-play"></span></span>';
+  if (pr === 'centro-sereno')
+    return '<span class="player-preview pp-centro" aria-hidden="true">'
+      + '<span class="pp-centro-cover">' + cover + '</span>'
+      + '<span class="pp-centro-lines"><b></b>' + lines + '</span>'
+      + '<span class="pp-seek"><i></i></span>'
+      + '<span class="pp-play"></span></span>';
+  if (pr === 'editorial-largo')
+    return '<span class="player-preview pp-editorial" aria-hidden="true">'
+      + '<span class="pp-bleed">' + cover + '</span>'
+      + '<span class="pp-side"><b></b>' + lines
+      + '<span class="pp-seek"><i></i></span>'
+      + '<span class="pp-play"></span></span></span>';
+  return '<span class="player-preview pp-mesa" aria-hidden="true">'
+    + '<span class="pp-cover">' + cover + '</span>'
+    + '<span class="pp-side"><b></b>' + lines + '</span>'
+    + '<span class="pp-wave">' + '<i></i>'.repeat(18) + '</span>'
+    + '<span class="pp-play"></span></span>';
+}
+function openPlayerQuickSwitch(song) {
+  const s = song || currentSong();
+  const cur = playerPreset();
+  openModal('<div class="np-more-menu player-switch" role="dialog" '
+    + 'aria-label="Trocar player">'
+    + npMenuBackHtml('Player', '')
+    + '<div class="player-switch-grid">'
+    + PZ.PC_PRESETS.map(pr =>
+        '<button class="player-switch-card'
+        + (pr === cur ? ' on' : '') + '" data-np-player="'
+        + esc(pr) + '" aria-pressed="' + (pr === cur) + '">'
+        + playerPreviewHtml(pr, s)
+        + '<span class="player-switch-name">'
+        + esc(PZ.PRESET_LABELS[pr])
+        + (pr === cur ? icon('check') : '') + '</span>'
+        + '</button>').join('')
+    + '</div></div>', false, { anchor: npMoreAnchor,
+      returnFocus: npMoreAnchorEl, anchorWidth: 760 });
+  bindNpMenuBack(() => openNpMoreMenu(s));
+  document.querySelectorAll('[data-np-player]')
+    .forEach(b => {
+      b.onclick = () => {
+        closeModal();
+        setSurfacePlayerPreset('pc', b.dataset.npPlayer);
+      };
     });
-  $('#quick-close').onclick = () => {
-    closeModal();
-    const back = $('#np-player-switch');
-    if (back) back.focus({ preventScroll: true });
-  };
-  const sel = document.querySelector(
-    '[data-quick-preset].on');
-  if (sel) sel.focus({ preventScroll: true });
+}
+function npWavePaint(frac) {
+  const wave = document.querySelector('.np-wave');
+  if (!wave) return;
+  const on = Math.round(Math.max(0, Math.min(1, frac || 0))
+    * wave.children.length);
+  if (wave.dataset.on === String(on)) return;
+  wave.dataset.on = String(on);
+  Array.from(wave.children).forEach((bar, i) =>
+    bar.classList.toggle('on', i < on));
+}
+function openNpMoreMenu(song, anchor) {
+  if (anchor) {
+    npMoreAnchor = anchorRectOf(anchor) || anchor;
+    npMoreAnchorEl = anchor.nodeType ? anchor : null;
+  }
+  const s = song || currentSong();
+  if (!s) return;
+  const dl = downloadedEntry('music', s.id);
+  const rows = [
+    ['layers', 'Trocar player',
+      PZ.PRESET_LABELS[playerPreset()] || '', 'np-player'],
+    ['devices', 'Aparelhos', cnRemoteLabel() || 'Onde ouvir', 'np-devices'],
+    ['shuffle', 'Aleatório', shuffleOn ? 'Ligado' : 'Desligado', 'np-shuffle'],
+    ['repeat', 'Repetir', repeatMode === 2 ? 'Esta música'
+      : repeatMode === 1 ? 'A fila' : 'Desligado', 'np-repeat'],
+    ['sliders', 'Som', 'Equalizador e crossfade', 'np-sound'],
+    ['mic', 'Letra', P.get('set_karaoke', true)
+      ? 'Mostrando' : 'Oculta', 'np-lyric'],
+    ['film', 'Só clipes', onlyClips ? 'Ligado' : 'Desligado',
+      'np-onlyclips'],
+    ['plus', 'Adicionar a playlist', '', 'np-playlist'],
+    [dl ? 'check' : 'download', dl ? 'Baixada' : 'Baixar',
+      dl ? 'Disponível offline' : 'Guardar neste PC', 'np-dl'],
+    ['moon', 'Dormir', sleepLabel(), 'np-sleep'],
+  ];
+  openModal('<div class="np-more-menu" role="dialog" '
+    + 'aria-label="Mais opções"><div class="np-more-head">'
+    + '<b>Mais opções</b><span>' + esc(s.title) + '</span></div>'
+    + '<div class="np-more-grid">'
+    + rows.map(r => '<button class="np-more-row" '
+      + 'data-np-more="' + r[3] + '">' + icon(r[0])
+      + '<span>' + esc(r[1]) + '</span>'
+      + (r[2] ? '<small>' + esc(r[2]) + '</small>' : '')
+      + '</button>').join('')
+    + '</div></div>', false, { anchor: npMoreAnchor,
+      returnFocus: npMoreAnchorEl });
+  document.querySelectorAll('[data-np-more]').forEach(b => {
+    b.onclick = () => {
+      /* Submenu substitui o menu no mesmo lugar ancorado,
+         sempre com Voltar pro menu. */
+      if (b.dataset.npMore === 'np-player') {
+        openPlayerQuickSwitch(s);
+        return;
+      }
+      if (b.dataset.npMore === 'np-devices') {
+        openDevicesModal('picker', npSubmenuOpts(s));
+        return;
+      }
+      if (b.dataset.npMore === 'np-sound') {
+        soundModal(npSubmenuOpts(s, 520));
+        return;
+      }
+      if (b.dataset.npMore === 'np-playlist') {
+        addToPlaylistDialog(s, npSubmenuOpts(s));
+        return;
+      }
+      if (b.dataset.npMore === 'np-lyric') {
+        lyricModal(s, npSubmenuOpts(s));
+        return;
+      }
+      if (b.dataset.npMore === 'np-sleep') {
+        sleepModal(npSubmenuOpts(s));
+        return;
+      }
+      const target = document.getElementById(b.dataset.npMore);
+      closeModal();
+      if (target) target.click();
+    };
+  });
 }
 function drawNowPlaying() {
   const s = currentSong();
@@ -18977,6 +20244,7 @@ function drawNowPlaying() {
   const clipQH = clipMode && hasClipNow
     ? clipCandHeight(clipCache[s.id]) : 0;
   const next = queue[queueAt + 1];
+  const prevSongItem = queue[queueAt - 1];
   const dl = downloadedEntry('music', s.id);
   const remoteLabel = cnRemoteLabel();
   const karaoke = P.get('set_karaoke', true);
@@ -18993,7 +20261,13 @@ function drawNowPlaying() {
     clipMode, clipPref, hasClipNow, clipQH, isLiked(s),
     onlyClips, !!dl, karaoke, remoteLabel, queueDrawerOpen,
     sleepEndOfTrack ? 'end' : sleepAtMs ? 'on' : 'off',
-    lyricVersion, lyricState, playerPreset()].join('|');
+    lyricVersion, lyricState, playerPreset(),
+    playerPreset() === 'mesa-som'
+      ? queue.slice(queueAt + 1, queueAt + 3)
+          .map(n => n.id).join(',')
+      : playerPreset() === 'galeria-projetor'
+        ? [queue[queueAt - 1], queue[queueAt + 1]]
+            .map(n => n ? n.id : '').join(',') : ''].join('|');
   if (sig === npDrawnSig && $('#np-ui')) {
     applyCoverAnim();
     setPlayIcon($('#np-play'), cnEffectivePlaying());
@@ -19048,13 +20322,46 @@ function drawNowPlaying() {
         + '<button id="np-mode-clip" class="' + (clipMode ? 'on' : '')
         + '">Videoclipe</button></div>' : '')
     + '</div><div id="np-main"><div id="np-left">'
+    + '<button type="button" class="np-gallery np-gallery-prev" '
+    + 'id="np-gallery-prev"'
+    + (prevSongItem ? ' title="Anterior: '
+        + esc(prevSongItem.title) + '" aria-label="Anterior: '
+        + esc(prevSongItem.title) + '"'
+        : ' disabled aria-label="Sem música anterior"')
+    + '>' + (prevSongItem && songImage(prevSongItem, 800)
+        ? '<img loading="lazy" decoding="async" src="'
+          + esc(songImage(prevSongItem, 800)) + '"'
+          + songCoverAttr(prevSongItem, 800) + ' alt="">'
+        : '<span class="np-gallery-fallback">'
+          + esc(prevSongItem
+              ? prevSongItem.title.slice(0, 1).toUpperCase()
+              : '') + '</span>')
+    + '<span class="np-gallery-label">Anterior'
+    + (prevSongItem ? ' · ' + esc(prevSongItem.title) : '')
+    + '</span></button>'
     + (clipMode ? '' : '<img id="np-cover" decoding="async" src="'
         + esc(songImage(s, 1600)) + '"' + songCoverAttr(s, 1600)
         + ' alt="">')
+    + '<button type="button" class="np-gallery np-gallery-next" '
+    + 'id="np-gallery-next"'
+    + (next ? ' title="Próxima: ' + esc(next.title)
+        + '" aria-label="Próxima: ' + esc(next.title) + '"'
+        : ' disabled aria-label="Sem próxima música"')
+    + '>' + (next && songImage(next, 800)
+        ? '<img loading="lazy" decoding="async" src="'
+          + esc(songImage(next, 800)) + '"'
+          + songCoverAttr(next, 800) + ' alt="">'
+        : '<span class="np-gallery-fallback">'
+          + esc(next ? next.title.slice(0, 1).toUpperCase()
+              : '') + '</span>')
+    + '<span class="np-gallery-label">Próxima'
+    + (next ? ' · ' + esc(next.title) : '')
+    + '</span></button>'
     + '<div class="np-arch np-chips" aria-hidden="true">'
-    + '<span>' + esc(s.album || 'Single') + '</span><span>'
+    + '<span>' + esc(s.album || 'Álbum') + '</span><span>'
     + esc(s.artist) + '</span></div>'
-    + '<div id="np-info"><div id="np-title">' + esc(s.title)
+    + '<div id="np-info"><div class="np-eyebrow">'
+    + 'Tocando agora</div><div id="np-title">' + esc(s.title)
     + '</div><div class="np-meta-row"><div id="np-artist">'
     + esc(s.artist)
     + (s.album ? ' · ' + esc(s.album) : '') + '</div>'
@@ -19062,10 +20369,23 @@ function drawNowPlaying() {
     + '" id="np-like" title="' + (isLiked(s) ? 'Curtida' : 'Curtir')
     + '" aria-label="' + (isLiked(s) ? 'Curtida' : 'Curtir')
     + '" aria-pressed="' + (isLiked(s) ? 'true' : 'false') + '">'
-    + icon(isLiked(s) ? 'heartFill' : 'heart') + '</button></div>'
+    + icon(isLiked(s) ? 'heartFill' : 'heart')
+    + '<span class="np-like-label">'
+    + (isLiked(s) ? 'Curtida' : 'Curtir')
+    + '</span></button></div>'
     + (remoteLabel
       ? '<div class="np-remote">' + icon('devices')
         + esc(remoteLabel) + '</div>' : '')
+    + '<button type="button" class="np-context" '
+    + 'id="np-album" title="Abrir álbum" '
+    + 'aria-label="Abrir álbum de ' + esc(s.title) + '">'
+    + '<img src="'
+    + esc(songImage(s, 226)) + '"' + songCoverAttr(s, 226)
+    + ' alt=""><span><small>'
+    + esc(s.album ? 'Do álbum' : 'Álbum') + '</small><b>'
+    + esc(s.album || 'Abrir álbum') + '</b><em>'
+    + esc(s.artist) + (durSec ? ' · ' + fmtT(durSec) : '')
+    + '</em></span>' + icon('chevronRight') + '</button>'
     + '</div>'
     /* Fila nunca embutida no player: so no botao Fila
        das ferramentas, que abre a gaveta sob demanda. */
@@ -19076,11 +20396,12 @@ function drawNowPlaying() {
     + (remoteLabel ? ' on' : '')
     + '" id="np-devices" title="Aparelhos">'
     + icon('devices') + 'Aparelhos</button>'
-    + '<button class="tool" id="np-player-switch" '
-    + 'title="Trocar player">' + icon('layers')
-    + 'Trocar player</button>'
-    + '<button class="tool" id="np-queue">' + icon('queue')
-    + 'Fila</button>'
+    + '<button class="tool" id="np-queue" '
+    + 'aria-expanded="' + (queueDrawerOpen ? 'true' : 'false')
+    + '">' + icon('queue') + 'Fila</button>'
+    + '<button class="tool" id="np-more" title="Menu" '
+    + 'aria-label="Menu">' + icon('dotsH')
+    + 'Menu</button>'
     + '<button class="tool" id="np-sound">' + icon('sliders')
     + 'Som</button>'
     + '<button class="tool' + (karaoke ? ' on' : '')
@@ -19095,7 +20416,14 @@ function drawNowPlaying() {
     + '<button class="tool" id="np-sleep">' + icon('moon')
     + esc(sleepLabel()) + '</button>'
     + '</div>'
-    + '<div id="np-seekwrap"><span id="np-cur">'
+    + '<div id="np-seekwrap"><div class="np-wave" '
+    + 'aria-hidden="true">'
+    + Array.from({ length: 112 }, (_, i) =>
+        '<i style="--h:' + (18 + Math.round(34 *
+          Math.abs(Math.sin(i * 1.37) * .62
+            + Math.sin(i * .31) * .38))) + 'px;--x:'
+          + (i / 111 * 100).toFixed(2) + '%"></i>').join('')
+    + '</div><span id="np-cur">'
     + fmtT(posSec) + '</span>'
     + '<input id="np-seek" type="range" min="0" max="1000" value="'
     + (durSec ? Math.floor(posSec / durSec * 1000) : 0)
@@ -19120,17 +20448,34 @@ function drawNowPlaying() {
     + '" id="np-repeat" title="Repetir" aria-label="Repetir">'
     + icon('repeat')
     + (repeatMode === 2 ? '<small>1</small>' : '') + '</button>'
-    + '</div></div>'
+    + '</div>'
+    + '<div id="np-volume">' + icon('volume')
+    + '<input id="np-volume-range" type="range" min="0" '
+    + 'max="100" value="' + Math.round(volumeLevel * 100)
+    + '" aria-label="Volume"></div>'
+    + '<div id="np-nextup" aria-label="A seguir">'
+    + queue.slice(queueAt + 1, queueAt + 3).map((n, i) =>
+        '<button class="np-next-card" data-next-at="'
+        + (queueAt + 1 + i) + '" title="Tocar '
+        + esc(n.title) + '"><img loading="lazy" '
+        + 'decoding="async" src="' + esc(songImage(n, 226))
+        + '"' + songCoverAttr(n, 226) + ' alt=""><span><b>'
+        + esc(n.title) + '</b><small>' + esc(n.artist)
+        + '</small></span></button>').join('') + '</div></div>'
     + (karaoke
       ? '<div id="np-lyrics">' + karaokeHtml(posSec)
         + '</div>' : '<div id="np-lyrics" class="np-no-lyrics">'
         + '</div>')
     + '</div></div>'
     + (queueDrawerOpen ? queueDrawerHtml() : '');
+  np.style.setProperty('--np-progress',
+    (durSec ? posSec / durSec * 100 : 0) + '%');
+  npWavePaint(durSec ? posSec / durSec : 0);
   const npPlay = $('#np-play');
   if (npPlay) npPlay.dataset.playIcon =
     cnEffectivePlaying() ? 'pause' : 'play';
   np.classList.toggle('np-clip-mode', !!clipMode);
+  np.classList.toggle('np-lyrics-off', !karaoke);
   npCoverSongId = s.id;
   setupCanvasPc(s);
   applyCoverAnim();
@@ -19200,8 +20545,42 @@ function drawNowPlaying() {
   $('#np-next').onclick = () => nextSong(false);
   $('#np-play').onclick = () => { toggleMusicPlay(); };
   $('#np-devices').onclick = () => openDevicesModal('picker');
-  $('#np-player-switch').onclick = () =>
-    openPlayerQuickSwitch('pc');
+  $('#np-more').onclick = e => openNpMoreMenu(s, e.currentTarget);
+  const npGalleryPrev = $('#np-gallery-prev');
+  if (npGalleryPrev && prevSongItem)
+    npGalleryPrev.onclick = prevSong;
+  const npGalleryNext = $('#np-gallery-next');
+  if (npGalleryNext && next)
+    npGalleryNext.onclick = () => nextSong(false);
+  const npVolume = $('#np-volume-range');
+  if (npVolume) npVolume.oninput = e =>
+    setVolumeUi(Number(e.target.value));
+  const npAlbum = $('#np-album');
+  if (npAlbum) npAlbum.onclick = () => {
+    closeNowPlaying();
+    openSongAlbum(s);
+  };
+  enrichSongAlbum(s);
+  np.querySelectorAll('[data-next-at]').forEach(card => {
+    card.onclick = () => {
+      const at = Number(card.dataset.nextAt);
+      const song = queue[at];
+      if (cnFollowerCommand('select',
+          { index: at, songId: song && song.id },
+          { playing: true, posMs: 0 }, () => {
+            queueAt = at;
+            musicWantPlay = false;
+            playback.pauseAll();
+            loadedSongId = '';
+            if (song) {
+              setMusicResume(0, song.id);
+              showMusicBar(song);
+            }
+          })) return;
+      queueAt = at;
+      playSong({ fresh: true });
+    };
+  });
   $('#np-seek').oninput = e => {
     const dur = audio().duration
       || (s && (s.duration || s.dur)) || 0;
@@ -19270,8 +20649,12 @@ let queueDragAt = -1;
 function queueDrawerHtml() {
   const items = queue.slice(Math.max(0, queueAt - 2), queueAt + 30);
   const base = Math.max(0, queueAt - 2);
-  return '<div id="queue-drawer"><h2>Fila</h2>'
-    + '<p class="muted" style="margin:-6px 0 12px">'
+  return '<div id="queue-drawer"><div class="qd-head">'
+    + '<h2>Fila</h2>'
+    + '<button type="button" id="qd-close" '
+    + 'title="Fechar fila" aria-label="Fechar fila">'
+    + icon('x') + '</button></div>'
+    + '<p class="muted qd-sub">'
     + 'Arraste as próximas pra mudar a ordem.</p>'
     + '<button class="btn" id="qd-clear" style="margin-bottom:14px">'
     + 'Limpar próximas</button>'
@@ -19339,6 +20722,13 @@ function applyQueueCmdOptimistic(cmd) {
   drawSidePanel();
 }
 function bindQueueDrawer() {
+  const close = $('#qd-close');
+  if (close) close.onclick = () => {
+    queueDrawerOpen = false;
+    drawNowPlaying();
+    const back = $('#np-queue');
+    if (back) back.focus({ preventScroll: true });
+  };
   const clear = $('#qd-clear');
   if (!clear) return;
   clear.onclick = () => {
@@ -19587,7 +20977,8 @@ function drawSidePanel() {
     restoreFocusKey(panel, focusKey, 'side-play');
 }
 
-function soundModal() {
+function soundModal(opts) {
+  const o = opts || {};
   ensureEq();
   const preset = P.get('set_eq_preset', 0);
   const fade = P.get('set_crossfade_sec', 5);
@@ -19596,7 +20987,8 @@ function soundModal() {
   const follower = cnIsFollower();
   const volNow = Math.round((mprisState()
     ? mprisState().volume : volumeLevel) * 100);
-  openModal('<div class="set-scope">'
+  openModal((o.back ? npMenuBackHtml('Som', '') : '')
+    + '<div class="set-scope">'
     + '<div class="set-eyebrow">Lil Hub</div>'
     + '<h1 class="set-modal-title">Som</h1>'
     + '<p class="sub set-modal-sub">Crossfade de '
@@ -19630,20 +21022,24 @@ function soundModal() {
       + bandVal(i) + '" data-band="' + i + '"><span>'
       + (f >= 1000 ? (f / 1000) + 'k' : f) + ' Hz</span></div>').join('')
     + '</div><button class="btn green js-close-modal">'
-    + 'Pronto</button></div>', true);
+    + 'Pronto</button></div>', !o.anchor,
+    o.anchor ? { anchor: o.anchor,
+      returnFocus: o.returnFocus,
+      anchorWidth: o.anchorWidth || 520 } : undefined);
+  if (o.back) bindNpMenuBack(o.back);
   const smVol = $('#sm-vol');
   if (smVol) smVol.oninput = e =>
     setVolumeUi(Number(e.target.value));
   document.querySelectorAll('#sm-fade .chip').forEach(b => {
     b.onclick = () => {
       P.set('set_crossfade_sec', Number(b.dataset.v));
-      soundModal();
+      soundModal(o);
     };
   });
   document.querySelectorAll('#sm-eq .chip').forEach(b => {
     b.onclick = () => {
       P.set('set_eq_preset', Number(b.dataset.v));
-      applyEq(); soundModal();
+      applyEq(); soundModal(o);
     };
   });
   document.querySelectorAll('#modal [data-band]').forEach(r => {
@@ -19654,21 +21050,77 @@ function soundModal() {
     };
   });
 }
-function sleepModal() {
-  const opts = [[0, 'Desligado'], [-1, 'No fim desta música'],
+function lyricModal(song, opts) {
+  const o = opts || {};
+  const s = song || currentSong();
+  const on = P.get('set_karaoke', true);
+  const off = lyricOffsetSec(s);
+  const offLabel = !off ? 'sem ajuste'
+    : (off > 0 ? 'adiantada ' : 'atrasada ')
+      + Math.abs(off).toFixed(2).replace('.', ',') + 's';
+  openModal((o.back ? npMenuBackHtml('Letra', '') : '')
+    + '<div class="set-scope">'
+    + '<div class="set-eyebrow">Lil Hub</div>'
+    + '<h1 class="set-modal-title">Letra</h1>'
+    + '<p class="sub set-modal-sub">Karaokê '
+    + (on ? 'ligado' : 'desligado') + ' · sincronia '
+    + esc(offLabel) + ' nesta música.</p>'
+    + '<div class="choice-list">'
+    + '<button class="choice" data-lyr-act="toggle">'
+    + icon('mic') + '<span>'
+    + (on ? 'Ocultar letra' : 'Mostrar letra')
+    + '</span></button>'
+    + '<button class="choice" data-lyr-act="fwd">'
+    + icon('next') + '<span>Adiantar a letra'
+    + '</span><small>+0,25s</small></button>'
+    + '<button class="choice" data-lyr-act="back">'
+    + icon('prev') + '<span>Atrasar a letra'
+    + '</span><small>-0,25s</small></button>'
+    + (off ? '<button class="choice" data-lyr-act="zero">'
+      + icon('check') + '<span>Zerar o ajuste'
+      + '</span></button>' : '')
+    + '</div></div>', false, o.anchor
+      ? { anchor: o.anchor, returnFocus: o.returnFocus }
+      : undefined);
+  if (o.back) bindNpMenuBack(o.back);
+  document.querySelectorAll('#modal [data-lyr-act]')
+    .forEach(b => {
+      b.onclick = () => {
+        const act = b.dataset.lyrAct;
+        if (act === 'toggle') {
+          P.set('set_karaoke', !on);
+          ensureLyrics(s, lyricState === 'none');
+          drawNowPlaying();
+        } else if (act === 'fwd')
+          setLyricOffsetSec(s, off + 0.25);
+        else if (act === 'back')
+          setLyricOffsetSec(s, off - 0.25);
+        else if (act === 'zero')
+          setLyricOffsetSec(s, 0);
+        lyricModal(s, o);
+      };
+    });
+}
+function sleepModal(opts) {
+  const o = opts || {};
+  const sleepOpts = [[0, 'Desligado'], [-1, 'No fim desta música'],
     [5, '5 minutos'], [10, '10 minutos'], [15, '15 minutos'],
     [30, '30 minutos'], [45, '45 minutos'], [60, '1 hora'],
     [90, '1 hora e meia']];
-  openModal('<div class="set-scope">'
+  openModal((o.back ? npMenuBackHtml('Dormir', '') : '')
+    + '<div class="set-scope">'
     + '<div class="set-eyebrow">Lil Hub</div>'
     + '<h1 class="set-modal-title">Sleep timer</h1>'
     + '<p class="sub set-modal-sub">'
     + 'Pausa a música (e o vídeo) sozinho, com o som abaixando '
     + 'no fim. Agora: ' + esc(sleepLabel()) + '.</p>'
     + '<div class="choice-list">'
-    + opts.map(o => '<button class="choice" data-v="' + o[0] + '">'
+    + sleepOpts.map(o => '<button class="choice" data-v="' + o[0] + '">'
       + icon('moon') + '<span>' + o[1] + '</span></button>').join('')
-    + '</div></div>');
+    + '</div></div>', false, o.anchor
+      ? { anchor: o.anchor, returnFocus: o.returnFocus }
+      : undefined);
+  if (o.back) bindNpMenuBack(o.back);
   document.querySelectorAll('#modal .choice').forEach(b => {
     b.onclick = () => { closeModal(); setSleep(Number(b.dataset.v)); };
   });
@@ -19957,18 +21409,22 @@ function remoteStatusHtml() {
       + 'bloqueado; pausar e volume continuam.</span>');
   return lines.join('');
 }
-/* Ajustes por categorias/abas: grade de cards dentro de
-   cada aba, funções existentes preservadas, nenhum toggle
-   novo. Aba fica só na memória da sessão. */
+/* Ajustes em grupos claros (espelho do Android): cada
+   config no seu menu, grade de cards dentro de cada aba,
+   funções existentes preservadas, nenhum toggle novo.
+   Conta e perfis / Assistir e ouvir / Personalização /
+   Biblioteca e fontes / Downloads e backup / Sobre e
+   atualização / Avançado (nuvem e diagnóstico recolhidos).
+   Aba fica só na memória da sessão. */
 let settingsTab = 'conta';
 const SETTINGS_TABS = [
-  ['conta', 'Conta'],
-  ['neste-pc', 'Neste PC'],
-  ['seguranca', 'Segurança da nuvem'],
-  ['atualizacao', 'Atualização'],
-  ['addons', 'Addons e fontes'],
-  ['backup', 'Backup e downloads'],
-  ['sobre', 'Sobre'],
+  ['conta', 'Conta e perfis', 'user'],
+  ['assistir', 'Assistir e ouvir', 'play'],
+  ['personalizacao', 'Personalização', 'sliders'],
+  ['biblioteca', 'Biblioteca e fontes', 'library'],
+  ['downloads', 'Downloads e backup', 'download'],
+  ['sobre', 'Sobre e atualização', 'info'],
+  ['avancado', 'Avançado', 'shield'],
 ];
 const setDetails = body =>
   '<details class="set-details"><summary>Ver detalhes'
@@ -19987,10 +21443,10 @@ function applySettingsTab(el, tab) {
   });
 }
 let pzPreviewMode = PZ.PREVIEW_APP;
-let pzPreviewSurface = 'pc';
+const pzPreviewSurface = 'pc';
 function pzPreviewHtml(mode) {
   const th = themeNow();
-  const m = PZ.previewMode(mode || pzPreviewMode);
+  const m = PZ.PREVIEW_APP; /* sem personalizacao do player no menu: previa so do App */
   const tok = PZ.skinTokens(th.skin, th.kids);
   const accent = th.kids ? '#ffb020'
     : ACCENT_COLORS_PC[th.accent] || ACCENT_COLORS_PC[0];
@@ -19998,15 +21454,7 @@ function pzPreviewHtml(mode) {
     + tok[1] + ';--pz-card:' + tok[2] + ';--pz-txt:'
     + tok[3] + ';--pz-mut:' + tok[4]
     + ';--pz-accent:' + accent;
-  const tabs = '<div class="pz-preview-tabs" role="tablist" '
-    + 'aria-label="Prévia">'
-    + [PZ.PREVIEW_APP, PZ.PREVIEW_PLAYER].map(x =>
-      '<button class="pz-preview-tab'
-      + (x === m ? ' on' : '') + '" role="tab" '
-      + 'aria-selected="' + (x === m)
-      + '" data-pz-preview-mode="' + x + '">'
-      + (x === PZ.PREVIEW_APP ? 'App' : 'Player')
-      + '</button>').join('') + '</div>';
+  const tabs = '';
   if (m === PZ.PREVIEW_APP) {
     const cards = [['Filme', 'film'], ['Série', 'tv'],
       ['Música', 'note']].map((c, i) =>
@@ -20029,7 +21477,7 @@ function pzPreviewHtml(mode) {
       + '</div></div></div>';
   }
   const song = currentSong();
-  if (pzPreviewSurface === 'tv') {
+  if (false && pzPreviewSurface === 'tv') {
     const tvPreset = surfacePlayerPreset('tv');
     const tvSpec = TVP.specOf(tvPreset);
     const tvArt = song && PZ.isPublicHttps(songImage(song, 640))
@@ -20067,8 +21515,7 @@ function pzPreviewHtml(mode) {
       + '</div>';
   /* Previa da superficie certa: celular mostra o preset
      do celular, nao o do PC (TV tem ramo proprio acima). */
-  const previewPreset = pzPreviewSurface === 'phone'
-    ? surfacePlayerPreset('phone') : playerPreset();
+  const previewPreset = playerPreset();
   const dock = previewPreset === 'classico'
     ? '<div class="pz-dock">' + PZ.PREVIEW_ICONS.map(
         (ic, i) => '<span class="pz-ico" title="'
@@ -20088,9 +21535,7 @@ function pzPreviewHtml(mode) {
     + esc(song ? song.title : 'Sua música aqui')
     + '</b><span>' + esc(song ? song.artist : 'Artista')
     + '</span><span>'
-    + esc((pzPreviewSurface === 'phone'
-        ? 'Celular' : 'PC') + ' · '
-      + PZ.PRESET_LABELS[previewPreset])
+    + esc('PC · ' + PZ.PRESET_LABELS[previewPreset])
     + '</span><div class="pz-bar"><i></i></div>'
     + '<div class="pz-controls"><span class="pz-ico" '
     + 'title="Anterior">' + icon('prev') + '</span>'
@@ -20165,15 +21610,16 @@ function renderSettings(el) {
     + '<div class="view-head settings-title"><div>'
     + '<div class="set-eyebrow">Lil Hub</div>'
     + '<h2 class="sec set-page-title">Ajustes</h2>'
-    + '<p class="muted set-page-sub">Conta, aparência, música, '
-    + 'vídeo e fontes num lugar só.</p></div>'
+    + '<p class="muted set-page-sub">Conta, player, aparência, '
+    + 'fontes e downloads, cada um no seu lugar.</p></div>'
     + searchBtn('settings', 'Buscar') + '</div>'
     + '<div class="set-tabs" role="tablist" '
     + 'aria-label="Categorias de ajustes">'
     + SETTINGS_TABS.map(t =>
         '<button class="set-tab" role="tab" '
         + 'aria-selected="false" data-set-tab-btn="'
-        + t[0] + '">' + esc(t[1]) + '</button>').join('')
+        + t[0] + '">' + icon(t[2]) + '<span>' + esc(t[1])
+        + '</span></button>').join('')
     + '</div>'
     + '<div class="settings-grid">'
     + '<section class="set-row set-wide" data-set-tab="conta">'
@@ -20198,15 +21644,17 @@ function renderSettings(el) {
       ? ' <button class="btn danger" id="set-delete-account">'
         + 'Excluir minha conta</button>' : '')
     + '</section>'
-    + '<section class="set-row set-wide set-e2e" data-set-tab="seguranca">'
+    + '<section class="set-row set-wide set-e2e" data-set-tab="avancado">'
     + setHead('shield', 'Segurança da nuvem',
       'Chave da conta e leitura cifrada')
+    + '<details class="set-details set-collapse">'
+    + '<summary>Mostrar segurança da nuvem</summary>'
     + '<div id="e2e-lines"><p>Conferindo a chave…</p></div>'
     + '<div id="e2e-actions" class="e2e-actions"></div>'
-    + '</section>'
-    + '<section class="set-row set-wide set-update" data-set-tab="atualizacao">'
-    + setHead('download', 'Atualização',
-      'Versão nova sem sair do app')
+    + '</details></section>'
+    + '<section class="set-row set-wide set-update" data-set-tab="sobre">'
+    + setHead('info', 'Sobre e atualização',
+      'Versão nova sem sair do app · Windows e Linux')
     + '<p id="set-update-status">Lil Hub PC v'
     + '<span id="set-update-ver">…</span>. '
     + 'Verifique se tem versão nova e baixe o instalador '
@@ -20244,40 +21692,15 @@ function renderSettings(el) {
           + '<button class="btn" id="set-linux-copy">'
           + 'Copiar comando</button></div>')
       : '')
+    + setDetails('<p>Mesma conta do Android. Limitação '
+      + 'honesta: fonte só em HEVC/MKV pode não tocar no '
+      + 'navegador do app; nesse caso troque a fonte na '
+      + 'lista do player ou baixe o título.</p>')
     + '</section>'
-    + '<section class="set-row" data-set-tab="neste-pc">'
+    + '<section class="set-row" data-set-tab="assistir">'
     + setHead('note', 'Música', 'Letra, som e sleep timer')
     + switchRow('set_karaoke', true, 'Letra karaokê',
       'Mostra a letra acompanhando a música no player em tela cheia.')
-    + switchRow(smartDlKey(), true, 'Download inteligente',
-      'Baixa suas músicas mais ouvidas em segundo plano, '
-      + 'neste perfil e neste PC, pra tocar sem internet. '
-      + 'Silencioso, uma por vez, com teto de 50 faixas '
-      + 'e 512 MB; pausa em internet fraca, sem rede, '
-      + 'janela oculta ou enquanto algo está carregando. '
-      + 'Desligar interrompe a fila e não apaga seus '
-      + 'downloads manuais.')
-    + '<div class="set-line"><div class="grow"><b>Efeito da capa</b>'
-    + '<p id="cover-style-desc">'
-    + esc(CA.DESCRIPTIONS[coverStyle()])
-    + '. Só movimento na capa em alta qualidade, neste perfil '
-    + 'e neste PC. Em segundo plano, economia ou internet '
-    + 'fraca o movimento reduz sozinho.</p>'
-    + '</div>'
-    + (currentSong() && songImage(currentSong(), 300)
-      ? '<img id="cover-style-preview" class="cover-preview cover-'
-        + coverStyle() + '" src="'
-        + esc(songImage(currentSong(), 300)) + '" alt="">'
-      : '<div id="cover-style-preview" class="cover-preview cover-'
-        + coverStyle() + ' cover-fallback"></div>')
-    + '<div class="theme-choices" role="group" '
-    + 'aria-label="Efeito da capa">'
-    + CA.STYLES.map(st => '<button class="chip theme-choice'
-      + (coverStyle() === st ? ' on' : '')
-      + '" data-cover-style="' + st + '" aria-pressed="'
-      + (coverStyle() === st) + '">'
-      + esc(CA.LABELS[st]) + '</button>').join('')
-    + '</div></div>'
     + '<div class="set-line"><div class="grow"><b>Som</b>'
     + '<p>Crossfade de ' + P.get('set_crossfade_sec', 5)
     + 's · equalizador ' + EQ_PRESETS[P.get('set_eq_preset', 0)]
@@ -20292,7 +21715,7 @@ function renderSettings(el) {
     + '<p>' + esc(sleepLabel()) + '.</p></div>'
     + '<button class="btn" id="set-sleep">Abrir</button></div></section>'
     + '<section class="set-row set-wide pz-central" '
-    + 'data-set-tab="neste-pc">'
+    + 'data-set-tab="personalizacao">'
     + '<div class="pz-head"><h3>Personalização</h3>'
     + '<div class="pz-scope" role="group" '
     + 'aria-label="Escopo">'
@@ -20317,12 +21740,6 @@ function renderSettings(el) {
     + '<div class="pz-block"><h4>'
     + esc(PZ.EDITORIAL_BLOCKS[1]) + '</h4><p>'
     + esc(PZ.EDITORIAL_SUPPORT[1]) + '</p>'
-    + pzRow('preset', 'Player do PC',
-        PZ.PRESET_LABELS[playerPreset()])
-    + pzRow('tvpreset', 'Player da TV',
-        TVP.LABELS[surfacePlayerPreset('tv')])
-    + pzRow('phonepreset', 'Player do celular',
-        PZ.PRESET_LABELS[surfacePlayerPreset('phone')])
     + pzRow('canvas', 'Capa animada',
         PZ.canvasModeForCoverStyle(coverStyle())
           ? PZ.CANVAS_CHIPS[
@@ -20340,6 +21757,31 @@ function renderSettings(el) {
     + pzRow('text', 'Texto',
         themePc.text === 'large' ? 'Grande' : 'Normal')
     + '</div></section>'
+    + '<section class="set-row" data-set-tab="personalizacao">'
+    + setHead('note', 'Capa da música',
+      'Todos os efeitos, neste perfil e neste PC')
+    + '<div class="set-line"><div class="grow"><b>Efeito da capa</b>'
+    + '<p id="cover-style-desc">'
+    + esc(CA.DESCRIPTIONS[coverStyle()])
+    + '. Só movimento na capa em alta qualidade, neste perfil '
+    + 'e neste PC. Em segundo plano, economia ou internet '
+    + 'fraca o movimento reduz sozinho.</p>'
+    + '</div>'
+    + (currentSong() && songImage(currentSong(), 300)
+      ? '<img id="cover-style-preview" class="cover-preview cover-'
+        + coverStyle() + '" src="'
+        + esc(songImage(currentSong(), 300)) + '" alt="">'
+      : '<div id="cover-style-preview" class="cover-preview cover-'
+        + coverStyle() + ' cover-fallback"></div>')
+    + '<div class="theme-choices" role="group" '
+    + 'aria-label="Efeito da capa">'
+    + CA.STYLES.map(st => '<button class="chip theme-choice'
+      + (coverStyle() === st ? ' on' : '')
+      + '" data-cover-style="' + st + '" aria-pressed="'
+      + (coverStyle() === st) + '">'
+      + esc(CA.LABELS[st]) + '</button>').join('')
+    + '</div></div>'
+    + '</section>'
     + '<section class="set-row" data-set-tab="conta">'
     + setHead('devices', 'Controle pelo celular',
       'Mesma conta, mesmo perfil, um aparelho tocando')
@@ -20347,15 +21789,17 @@ function renderSettings(el) {
     + remoteStatusHtml() + '</div>'
     + '<button class="btn" id="set-devices">Aparelhos'
     + '</button></section>'
-    + '<section class="set-row" data-set-tab="conta">'
-    + setHead('home', 'Início, histórico e busca',
-      'Neste perfil, neste PC')
+    + '<section class="set-row" data-set-tab="personalizacao">'
+    + setHead('home', 'Início', 'Neste perfil, neste PC')
     + '<div class="set-line"><div class="grow">'
     + '<b>Personalizar início</b>'
     + '<p>Ordem e visibilidade das seções e fileiras do '
     + 'Lil Cine e atalhos fixados deste perfil.</p></div>'
     + '<button class="btn" id="set-home-customize">Abrir'
-    + '</button></div>'
+    + '</button></div></section>'
+    + '<section class="set-row" data-set-tab="biblioteca">'
+    + setHead('library', 'Histórico e busca',
+      'Neste perfil, neste PC')
     + '<div class="set-line"><div class="grow">'
     + '<b>Histórico</b>'
     + '<p>Filmes, séries, músicas e TV ao vivo deste '
@@ -20368,7 +21812,7 @@ function renderSettings(el) {
     + 'numa busca só, agrupados.</p></div>'
     + '<button class="btn" id="set-universal">Buscar'
     + '</button></div></section>'
-    + '<section class="set-row" data-set-tab="neste-pc">'
+    + '<section class="set-row" data-set-tab="assistir">'
     + setHead('sliders', 'Internet fraca',
       'Pra conexão lenta ou limitada')
     + '<div class="set-line"><div class="grow">'
@@ -20387,7 +21831,7 @@ function renderSettings(el) {
     + '" id="set-weak-net" role="switch" aria-checked="'
     + weakNetOn() + '" aria-label="Modo internet fraca">'
     + '</button></div></section>'
-    + '<section class="set-row" data-set-tab="neste-pc">'
+    + '<section class="set-row" data-set-tab="assistir">'
     + setHead('film', 'Player de vídeo',
       'Abertura e próximo episódio')
     + switchRow('set_skip_intro', true, 'Pular abertura/resumo',
@@ -20402,12 +21846,14 @@ function renderSettings(el) {
     + 'ajusta faixa, tamanho, cor, fundo e posição por '
     + 'perfil, com prévia ao vivo.</p></div></div>'
     + '</section>'
-    + '<section class="set-row set-wide" data-set-tab="sobre">'
+    + '<section class="set-row set-wide" data-set-tab="avancado">'
     + setHead('info', 'Diagnóstico',
       'Rede, conta, Connect, broker, MPRIS, cache e erros')
-    + setDetails('<p>Resumo sanitizado: sem e-mail, sem '
-      + 'código da conta, sem token e sem link de fonte. '
-      + 'Dá pra copiar ou exportar pra pedir ajuda.</p>')
+    + '<details class="set-details set-collapse">'
+    + '<summary>Mostrar diagnóstico</summary>'
+    + '<p>Resumo sanitizado: sem e-mail, sem '
+    + 'código da conta, sem token e sem link de fonte. '
+    + 'Dá pra copiar ou exportar pra pedir ajuda.</p>'
     + '<div id="diag-lines"><p class="muted">Carregando…</p></div>'
     + '<button class="btn" id="diag-copy">Copiar resumo</button> '
     + '<button class="btn" id="diag-export">Exportar resumo</button> '
@@ -20417,8 +21863,9 @@ function renderSettings(el) {
     + 'Enviar erros: conferindo…</button> '
     + '<button class="btn" id="debug-send">'
     + 'Tentar enviar erros</button>'
-    + '<p class="muted" id="debug-remote-status"></p></section>'
-    + '<section class="set-row set-wide" data-set-tab="addons">'
+    + '<p class="muted" id="debug-remote-status"></p>'
+    + '</details></section>'
+    + '<section class="set-row set-wide" data-set-tab="biblioteca">'
     + setHead('layers', 'Addons e fontes',
       'Dublado PT-BR primeiro, espanhol recusado')
     + setDetails('<p>As fontes que já vêm no app entram '
@@ -20492,10 +21939,9 @@ function renderSettings(el) {
     + '<button class="btn" id="set-rd-show">Mostrar</button> '
     + '<button class="btn green" id="set-sources">Salvar fontes'
     + '</button>'
-    + traktSettingsHtml()
     + '</section>'
-    + '<section class="set-row" data-set-tab="backup">'
-    + setHead('download', 'Backup e downloads',
+    + '<section class="set-row set-wide" data-set-tab="downloads">'
+    + setHead('download', 'Downloads e backup',
       'O que fica só neste PC') + '<p>'
     + dlSongs + ' música(s) e ' + dlMovies
     + ' filme(s)/episódio(s) baixados neste PC.</p>'
@@ -20506,6 +21952,18 @@ function renderSettings(el) {
       + 'importando. O pré-cache silencioso da música '
       + 'também fica só neste PC, neste perfil, com teto '
       + 'de 512 MB.</p>')
+    + switchRow(smartDlKey(), true, 'Download inteligente',
+      'Ouviu a mesma música 5 vezes ou mais neste '
+      + 'perfil, ela baixa sozinha em segundo plano '
+      + 'neste PC, pra tocar sem internet, e aparece em '
+      + 'Downloads com o selo Automático. Silencioso, '
+      + 'uma por vez, qualidade eficiente, teto de 50 '
+      + 'faixas e 512 MB; pausa em internet fraca ou '
+      + 'medida, economia de dados, bateria baixa, disco '
+      + 'apertado, janela oculta ou enquanto algo está '
+      + 'carregando. Desligar interrompe a fila e não '
+      + 'apaga nada; download manual nunca é apagado '
+      + 'pelo teto do automático.')
     + '<button class="btn" id="set-export">Exportar backup</button> '
     + '<button class="btn" id="set-import">Importar backup</button>'
     + '<input type="file" id="set-file" accept=".json,application/json" '
@@ -20513,15 +21971,7 @@ function renderSettings(el) {
     + '<div style="height:12px"></div>'
     + '<button class="btn" id="set-clear">Limpar dados deste PC'
     + '</button></section>'
-    + '<section class="set-row" data-set-tab="sobre">'
-    + setHead('panel', 'Sobre', 'Versão e limites honestos')
-    + '<p>Lil Hub PC v'
-    + '<span id="set-ver">…</span> · Windows e Linux.</p>'
-    + setDetails('<p>Mesma conta do Android. Limitação '
-      + 'honesta: fonte só em HEVC/MKV pode não tocar no '
-      + 'navegador do app; nesse caso troque a fonte na '
-      + 'lista do player ou baixe o título.</p>')
-    + '</section></div></div>';
+    + '</div></div>';
   bindSwitches(el, (key, on) => {
     if (key === smartDlKey()) {
       if (on) scheduleSmartDownloads(1500);
@@ -20530,6 +21980,19 @@ function renderSettings(el) {
   });
   el.querySelectorAll('[data-set-tab-btn]').forEach(b => {
     b.onclick = () => applySettingsTab(el, b.dataset.setTabBtn);
+    b.onkeydown = e => {
+      const tabs = [...el.querySelectorAll('[data-set-tab-btn]')];
+      const i = tabs.indexOf(b);
+      const j = e.key === 'ArrowRight' ? (i + 1) % tabs.length
+        : e.key === 'ArrowLeft'
+          ? (i - 1 + tabs.length) % tabs.length
+        : e.key === 'Home' ? 0
+        : e.key === 'End' ? tabs.length - 1 : -1;
+      if (j < 0) return;
+      e.preventDefault();
+      applySettingsTab(el, tabs[j].dataset.setTabBtn);
+      tabs[j].focus({ preventScroll: true });
+    };
   });
   applySettingsTab(el, settingsTab);
   const weakBtn = $('#set-weak-net');
@@ -20578,8 +22041,19 @@ function renderSettings(el) {
   };
   $('#debug-send').onclick = async () => {
     const r = await window.lilhub.debugRemoteFlush();
-    toast(r.sent > 0 ? 'Erros enviados: ' + r.sent
-      : 'Ainda não deu para enviar; fila mantida');
+    toast(r.sent > 0 && !r.queued
+      ? 'Pronto, erros enviados. Obrigado!'
+      : r.sent > 0
+      ? 'Enviei ' + r.sent + '; faltam ' + r.queued
+        + '. Tente de novo daqui a pouco.'
+      : r.status === 503
+      ? 'O servidor ainda não está recebendo erros. '
+        + 'Eles ficam guardados aqui e saem sozinhos depois.'
+      : r.status === 429
+      ? 'Muitos envios seguidos. Espere um minuto e '
+        + 'tente de novo.'
+      : 'Sem internet agora. Os erros ficam guardados '
+        + 'e saem sozinhos depois.');
     paintDebugRemote(true);
   };
   $('#diag-copy').onclick = async () => {
@@ -20623,9 +22097,8 @@ function renderSettings(el) {
     });
   window.lilhub.version().then(v => {
     if (!v) return;
-    const a = $('#set-update-ver'), b = $('#set-ver');
+    const a = $('#set-update-ver');
     if (a) a.textContent = v;
-    if (b) b.textContent = v;
   }).catch(() => {});
   /* Tema muda no lugar, sem redesenhar a tela: o foco do
      teclado fica no botao apertado e a rolagem nao anda. */
@@ -20756,25 +22229,6 @@ function renderSettings(el) {
           label: n, color: ACCENT_COLORS_PC[i] })),
         get: () => th.accent,
         set: v => saveThemePc({ accent: Number(v) }) },
-      preset: { label: 'Player do PC', kind: 'grid',
-        options: PZ.PRESETS.map(pr => ({ v: pr,
-          label: PZ.PRESET_LABELS[pr],
-          desc: PZ.PRESET_DESCRIPTIONS[pr] })),
-        get: () => playerPreset(),
-        set: v => setPlayerPreset(v) },
-      tvpreset: { label: 'Player da TV', kind: 'grid',
-        options: TVP.PRESETS.map(pr => ({ v: pr,
-          label: TVP.LABELS[pr],
-          desc: TVP.DESCRIPTIONS[pr] })),
-        get: () => surfacePlayerPreset('tv'),
-        set: v => setSurfacePlayerPreset('tv', v) },
-      phonepreset: { label: 'Player do celular',
-        kind: 'grid',
-        options: PZ.PRESETS.map(pr => ({ v: pr,
-          label: PZ.PRESET_LABELS[pr],
-          desc: PZ.PRESET_DESCRIPTIONS[pr] })),
-        get: () => surfacePlayerPreset('phone'),
-        set: v => setSurfacePlayerPreset('phone', v) },
       canvas: { label: 'Capa animada', kind: 'radio',
         options: PZ.CANVAS_MODES.map(m => ({ v: m,
           label: PZ.CANVAS_CHIPS[m],
@@ -20808,8 +22262,7 @@ function renderSettings(el) {
     const fam = pzFamilies()[family];
     if (!fam) return;
     pzPreviewMode = PZ.previewModeForFamily(family);
-    pzPreviewSurface = family === 'tvpreset' ? 'tv'
-      : family === 'phonepreset' ? 'phone' : 'pc';
+    /* Previa sempre do PC nesta tela. */
     const original = fam.get();
     const snapshot = fam.snapshot ? fam.snapshot()
       : original;
@@ -20937,6 +22390,17 @@ function renderSettings(el) {
   const updBtn = $('#set-update');
   if (updBtn) {
     let updReady = false;
+    let updDownloading = false;
+    /* Barra so existe durante o download: concluir,
+       cancelar ou errar apaga ela (a mensagem de status
+       fica), senao parecia download eterno em Ajustes. */
+    const clearUpdateBar = () => {
+      const bar = $('#set-update-bar');
+      if (!bar) return;
+      bar.classList.remove('on');
+      const fill = bar.querySelector('i');
+      if (fill) fill.style.width = '0%';
+    };
     if (window.lilhub.onUpdateProgress)
       window.lilhub.onUpdateProgress(p => {
         const bar = $('#set-update-bar');
@@ -20949,12 +22413,31 @@ function renderSettings(el) {
       });
     updBtn.onclick = async () => {
       const st = $('#set-update-status');
-      if (updReady) {
+      if (updDownloading) {
         updBtn.disabled = true;
-        updBtn.textContent = 'Baixando…';
-        const r = await window.lilhub.updateDownload();
+        updBtn.textContent = 'Cancelando…';
+        if (window.lilhub.updateCancel)
+          window.lilhub.updateCancel();
+        return;
+      }
+      if (updReady) {
+        updDownloading = true;
         updBtn.disabled = false;
-        if (r && r.ok && r.cancelled) {
+        updBtn.textContent = 'Cancelar download';
+        let r = null;
+        try {
+          r = await window.lilhub.updateDownload();
+        } finally {
+          updDownloading = false;
+          clearUpdateBar();
+        }
+        updBtn.disabled = false;
+        if (r && r.cancelledDownload) {
+          updBtn.textContent = 'Baixar e instalar de novo';
+          updReady = true;
+          if (st) st.textContent = 'Download cancelado. '
+            + 'Nada ficou baixando.';
+        } else if (r && r.ok && r.cancelled) {
           updBtn.textContent = 'Baixar e instalar de novo';
           updReady = true;
           if (st) st.textContent = 'Atualização baixada e '
@@ -20979,6 +22462,7 @@ function renderSettings(el) {
         }
         return;
       }
+      clearUpdateBar();
       updBtn.disabled = true;
       updBtn.textContent = 'Verificando…';
       const c = await window.lilhub.updateCheck();
@@ -21040,8 +22524,6 @@ function renderSettings(el) {
     P.set('rd_token', $('#set-rd').value.trim());
     toast('Fontes salvas.');
   };
-  bindTraktSettings(el, () =>
-    rerenderPreservingScroll(el, () => renderSettings(el)));
   const rdShow = $('#set-rd-show');
   if (rdShow) rdShow.onclick = () => {
     const input = $('#set-rd');
@@ -21213,10 +22695,6 @@ function renderSettings(el) {
         location.reload();
       });
   };
-  window.lilhub.version().then(v => {
-    const s = $('#set-ver');
-    if (s && v) s.textContent = v;
-  }).catch(() => {});
 }
 
 /* ---------- busca global + sugestoes (max 4) ---------- */
@@ -21230,8 +22708,12 @@ function saveRecentSearch(q) {
   P.set('pc_recent_searches', list);
 }
 function hideSuggest() {
-  $('#suggest').innerHTML = '';
-  $('#suggest').style.display = 'none';
+  suggestSeq++;
+  clearTimeout(suggestTimer);
+  const box = $('#suggest');
+  if (!box) return;
+  box.innerHTML = '';
+  box.style.display = 'none';
 }
 function submitSearch(q) {
   q = String(q || '').trim();
@@ -21307,6 +22789,10 @@ function onAudioTick(e) {
   if (npSeek && a.duration) {
     setSeekIfChanged(npSeek,
       Math.floor(a.currentTime / a.duration * 1000));
+    const npEl = $('#nowplaying');
+    if (npEl) npEl.style.setProperty('--np-progress',
+      (a.currentTime / a.duration * 100) + '%');
+    npWavePaint(a.currentTime / a.duration);
     setTextIfChanged($('#np-cur'), fmtT(a.currentTime));
     setTextIfChanged($('#np-dur'), fmtT(a.duration));
   }
@@ -21552,9 +23038,16 @@ function bindEvents() {
     if (document.fullscreenElement) document.exitFullscreen();
     else if (p.requestFullscreen) p.requestFullscreen();
   };
-  $('#player').onmousemove = () => {
+  const playerActivity = () => {
     if (!saverNoteActivity()) pokePlayerUi();
   };
+  $('#player').onmousemove = playerActivity;
+  $('#player').addEventListener('pointerdown',
+    playerActivity);
+  $('#player').addEventListener('wheel', playerActivity,
+    { passive: true });
+  $('#player').addEventListener('touchstart',
+    playerActivity, { passive: true });
   /* Descanso na tela: clique/tecla acordam e morrem aqui,
      sem pausar/tocar nem fechar o player. */
   $('#player').addEventListener('click', e => {
@@ -21569,6 +23062,7 @@ function bindEvents() {
       saverNoteActivity();
     } else if (!$('#player').classList.contains('hidden')) {
       saverNoteActivity();
+      pokePlayerUi();
     }
   }, true);
   document.addEventListener('visibilitychange', () => {
@@ -21673,7 +23167,12 @@ function bindEvents() {
        e na linha aberta, sem redesenhar a tela. */
     ['music', 'movie'].forEach(kind => {
       const list = downloadIndex(kind);
-      const at = list.findIndex(x => x.id === p.id
+      /* Mesmo id em dois perfis: progresso vai pra
+         entrada do perfil ativo primeiro. */
+      let at = list.findIndex(x => x.id === p.id
+        && x.state === 'downloading'
+        && String(x.profile || '') === activeProfileId());
+      if (at < 0) at = list.findIndex(x => x.id === p.id
         && x.state === 'downloading');
       if (at < 0) return;
       list[at] = Object.assign({}, list[at],
@@ -21685,8 +23184,12 @@ function bindEvents() {
       document.querySelectorAll('.dl-row').forEach(r => {
         if (r.dataset.id !== p.id) return;
         const st = r.querySelector('[data-dl-state]');
-        if (st) st.textContent = 'Baixando… '
-          + (p.pct || 0) + '%';
+        /* Mantem o selo Automático durante o progresso. */
+        if (st) st.textContent = downloadStateLabel({
+          state: 'downloading', pct: p.pct || 0,
+          smart: r.dataset.smart === '1',
+          partialBytes: p.done || 0,
+          totalBytes: p.total || 0 });
         const bar = r.querySelector('.dl-bar i');
         if (bar) bar.style.width = (p.pct || 0) + '%';
       });
@@ -21734,12 +23237,48 @@ function bindEvents() {
       el.classList.remove('hidden');
     }
   });
+  const shown = sel =>
+    !$(sel).classList.contains('hidden');
+  const isSpaceKey = e => e.key === ' '
+    || e.key === 'Spacebar' || e.code === 'Space';
+  /* Espaco pausa/despausa a musica (e o filme no Lil
+     Cine) mesmo com foco num botao do player. So nao
+     age digitando (busca, texto, select), atras de
+     modal/detalhe/busca, no painel de legenda, nem em
+     controle de ligar/escolher (switch, radio, aba,
+     checkbox), onde o espaco e do controle. Slider
+     (seek/volume) nao e digitacao: espaco pausa. */
+  const spaceToggleBlocked = e => {
+    const tag = (e.target.tagName || '').toLowerCase();
+    const type = String(e.target.type || '').toLowerCase();
+    if (e.ctrlKey || e.metaKey || e.altKey) return true;
+    if (shown('#patch-notes') || shown('#modal')
+        || shown('#detail') || shown('#search-pop'))
+      return true;
+    if ((tag === 'input' && type !== 'range')
+        || tag === 'textarea' || tag === 'select'
+        || e.target.isContentEditable) return true;
+    if (e.target.closest && e.target.closest(
+      '[role="switch"], [role="radio"], [role="tab"], '
+      + '[role="checkbox"]')) return true;
+    const subOpen = shown('#player') && $('#sub-panel')
+      && !$('#sub-panel').classList.contains('hidden');
+    if (subOpen && e.target.closest && e.target.closest(
+      'button, input, select, textarea')) return true;
+    return false;
+  };
+  /* Soltar o espaco nao ativa o botao focado por cima
+     do pause (ativacao nativa de botao e no keyup). */
+  document.addEventListener('keyup', e => {
+    if (isSpaceKey(e) && !spaceToggleBlocked(e))
+      e.preventDefault();
+  });
   document.addEventListener('keydown', e => {
     const tag = (e.target.tagName || '').toLowerCase();
-    const typing = tag === 'input' || tag === 'textarea'
+    const type = String(e.target.type || '').toLowerCase();
+    const typing = (tag === 'input' && type !== 'range')
+      || tag === 'textarea'
       || tag === 'select' || e.target.isContentEditable;
-    const shown = sel =>
-      !$(sel).classList.contains('hidden');
     if (shown('#patch-notes')) {
       if (e.key === 'Escape') {
         const btn = $('#patch-continue');
@@ -21808,19 +23347,18 @@ function bindEvents() {
     if (overlay || typing) return;
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     const playerOpen = shown('#player');
-    if (e.key === ' ') {
-      /* Espaco em botao/link/controle e do controle
-         (ativacao nativa), nao play/pause global. */
-      if (e.target.closest && e.target.closest(
-        'button, a[href], [role="button"], '
-        + '[role="switch"], [role="radio"], [role="tab"], '
-        + '[role="checkbox"], input, select, textarea'))
-        return;
+    if (isSpaceKey(e)) {
+      if (spaceToggleBlocked(e)) return;
+      if (e.repeat) { e.preventDefault(); return; }
       e.preventDefault();
-      if (playerOpen) toggleVideoPlay();
-      else toggleMusicPlay();
+      if (playerOpen) {
+        toggleVideoPlay();
+        pokePlayerUi();
+      } else toggleMusicPlay();
     } else if (e.key === 'ArrowRight'
         || e.key === 'ArrowLeft') {
+      /* Slider focado: seta ajusta o slider, nao seek. */
+      if (tag === 'input' && type === 'range') return;
       const delta = e.key === 'ArrowRight' ? 10 : -10;
       if (playerOpen) {
         videoSeekTo(v.currentTime + delta);

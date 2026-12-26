@@ -9,7 +9,8 @@
    (session-store.js), nunca em texto puro no disco. Fechar
    o app nao desloga. */
 const { app, BrowserWindow, Menu, shell, ipcMain, protocol,
-  safeStorage, Notification, dialog, session } = require('electron');
+  safeStorage, Notification, dialog, session, screen } =
+  require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -539,6 +540,63 @@ function precacheDrop(id, scope, profileId) {
     return true;
   } catch (e) { return false; }
 }
+/* Download inteligente reaproveitando o pré-cache: a
+   faixa já está em disco neste perfil/conta, então vira
+   download automático por cópia local, sem rede de novo.
+   Isolamento igual ao pré-cache (hash conta+perfil) e o
+   destino é a pasta de downloads da mesma conta; sem
+   notificação. Miss devolve ok:false e o app baixa. */
+function downloadFromPrecache(job) {
+  if (!job || typeof job !== 'object'
+      || !precacheIdOk(job.id))
+    return { ok: false, error: 'pedido invalido' };
+  const id = String(job.id);
+  const scope = typeof job.scope === 'string'
+    ? job.scope.slice(0, 200) : '';
+  const profileId = typeof job.profileId === 'string'
+    ? job.profileId.slice(0, 200) : '';
+  if (!scope || !profileId)
+    return { ok: false, error: 'sem escopo' };
+  if (activeDownloads.has(downloadKey(id, scope)))
+    return { ok: false, busy: true };
+  const hit = precacheLookup(id, scope, profileId, false);
+  if (!hit) return { ok: false, error: 'sem pre-cache' };
+  const srcDir = precacheDir(scope, profileId);
+  const entries = precacheIndexRead(srcDir);
+  const entry = entries[id];
+  if (!entry) return { ok: false, error: 'sem pre-cache' };
+  const src = path.join(srcDir, entry.file);
+  const title = String(job.title || '').slice(0, 300);
+  const file = safeName('music-' + id + '-' + title)
+    + '.m4a';
+  const dest = path.join(downloadsDir(scope), file);
+  try {
+    const size = fs.statSync(src).size;
+    if (size < 100000)
+      return { ok: false, error: 'pre-cache pequeno' };
+    fs.copyFileSync(src, dest + '.part');
+    if (fs.statSync(dest + '.part').size !== size)
+      throw new Error('copia nao confere');
+    fs.renameSync(dest + '.part', dest);
+    return { ok: true, file, size, fromPrecache: true,
+      url: 'file://' + dest.replace(/\\/g, '/') };
+  } catch (e) {
+    fs.rmSync(dest + '.part', { force: true });
+    return { ok: false,
+      error: String(e && e.message || '') };
+  }
+}
+/* Disco livre leve (só statfs, sem varrer cache): o
+   download inteligente consulta antes de baixar pra não
+   apertar o disco. Sem dado, devolve null e não trava. */
+function diskFree() {
+  try {
+    const st = fs.statfsSync(app.getPath('userData'));
+    return { freeBytes: Number(st.bavail)
+        * Number(st.bsize),
+      totalBytes: Number(st.blocks) * Number(st.bsize) };
+  } catch (e) { return null; }
+}
 const activePrecache = new Map();
 async function precachePut(job) {
   if (!job || typeof job !== 'object'
@@ -615,7 +673,7 @@ async function precachePut(job) {
 }
 
 /* ---------- atualizacao do PC ----------
-   Botao visivel em Ajustes > Atualizacao. Consulta a release
+   Botao visivel em Ajustes > Sobre e atualizacao. Consulta a release
    publica mais recente, escolhe o instalador certo do sistema
    (LilHub-PC-Windows.zip no Windows, LilHub-PC-Linux.tar.gz
    no Linux, nome exato e sem fallback), baixa com progresso,
@@ -796,6 +854,75 @@ async function checkUpdate() {
   }
 }
 let updateDownloading = false;
+let updateAbort = null;
+/* O parcial da atualizacao NUNCA fica em Downloads: a barra
+   do sistema (ex.: Prism no Hyprland) vigia essa pasta e um
+   LilHub-PC-*.part orfao, deixado ao cancelar/fechar o app
+   no meio, vira indicador de download eterno. Baixa pra
+   pasta temporaria do app e so o arquivo final ja conferido
+   (tamanho/sha256) e entregue em Downloads, que e onde o
+   comando manual do Linux e o "Agora nao" esperam ele. */
+function updateStagingDir() {
+  return path.join(app.getPath('temp'), 'lil-hub-update');
+}
+function cleanStaleUpdateParts() {
+  if (updateDownloading) return 0;
+  let removed = 0;
+  const sweep = (dir, stale) => {
+    let names = [];
+    try { names = fs.readdirSync(dir); } catch (e) { return; }
+    for (const name of names) {
+      if (!stale(name)) continue;
+      const p = path.join(dir, name);
+      try {
+        if (fs.lstatSync(p).isFile()) {
+          fs.rmSync(p, { force: true });
+          removed++;
+        }
+      } catch (e) {}
+    }
+  };
+  /* Legado em Downloads: so parcial do proprio Lil Hub,
+     nunca .part de outro programa nem o arquivo final. */
+  try {
+    sweep(app.getPath('downloads'),
+      name => LilFeatures.isStaleUpdatePart(name));
+  } catch (e) {}
+  /* Staging e so nosso: qualquer resto de tentativa morta
+     (fechar/matar o app no meio) sai na proxima abertura. */
+  try {
+    sweep(updateStagingDir(),
+      name => /^lilhub-pc-/i.test(name));
+  } catch (e) {}
+  return removed;
+}
+function moveVerifiedUpdate(staged, dest) {
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  try {
+    fs.renameSync(staged, dest);
+    return;
+  } catch (e) {
+    if (!e || e.code !== 'EXDEV') throw e;
+  }
+  /* Temp em outro sistema de arquivos (tmpfs x home): copia
+     pra nome temporario SEM sufixo .part dentro de Downloads
+     e renomeia no mesmo diretorio, entao o arquivo final
+     nunca aparece pela metade nem como download em curso. */
+  const tmp = dest + '.lilhub-tmp-' + process.pid
+    + '-' + Date.now();
+  try {
+    fs.copyFileSync(staged, tmp);
+    fs.renameSync(tmp, dest);
+  } finally {
+    try { fs.rmSync(tmp, { force: true }); } catch (e) {}
+    try { fs.rmSync(staged, { force: true }); } catch (e) {}
+  }
+}
+function cancelUpdateDownload() {
+  if (!updateAbort) return false;
+  updateAbort.abort();
+  return true;
+}
 async function downloadUpdate() {
   if (updateDownloading) return { ok: false, busy: true };
   /* Reconfere na hora de baixar: cache velho nao baixa
@@ -805,19 +932,33 @@ async function downloadUpdate() {
   if (!c.newer || !updateCache.asset)
     return { ok: false,
       error: 'Você já está na versão mais nova do PC.' };
+  /* Limpa legado antes de comecar (ainda sem download em
+     andamento, entao nada vivo e apagado). */
+  cleanStaleUpdateParts();
   updateDownloading = true;
+  updateAbort = new AbortController();
+  const asset = updateCache.asset;
+  let dest = '';
+  let staged = '';
   try {
-    const asset = updateCache.asset;
-    const dir = app.getPath('downloads');
-    fs.mkdirSync(dir, { recursive: true });
-    const dest = path.join(dir, path.basename(asset.name));
+    dest = path.join(app.getPath('downloads'),
+      path.basename(asset.name));
+    staged = path.join(updateStagingDir(),
+      path.basename(asset.name));
+    fs.mkdirSync(updateStagingDir(), { recursive: true });
     send('update-progress', { pct: 0 });
-    await downloadOne(asset.url, dest, 1000000,
+    await downloadOne(asset.url, staged, 1000000,
       pct => send('update-progress', { pct }),
       { httpsOnly: true, hosts: GITHUB_HOSTS,
         maxBytes: 1024 * 1024 * 1024,
         expectedSize: asset.size,
-        expectedDigest: asset.digest });
+        expectedDigest: asset.digest,
+        signal: updateAbort.signal });
+    /* Conferido: so agora o arquivo final entra em
+       Downloads. Cancelar/fechar antes disso nao deixa
+       .part nenhum la. */
+    moveVerifiedUpdate(staged, dest);
+    updateAbort = null;
     send('update-progress', { pct: 100 });
     const linux = process.platform === 'linux';
     const choice = await dialog.showMessageBox(win, {
@@ -861,10 +1002,25 @@ async function downloadUpdate() {
     return { ok: true, file: dest, opened: !err,
       platform: process.platform, arch: isArchLinux() };
   } catch (e) {
+    /* Cancelado/erro: o parcial vivia no temp e o
+       downloadOne ja apaga o .part dele; varre o resto do
+       staging pra nao acumular, sem tocar em Downloads. */
+    const wasCancelled = !!(updateAbort
+      && updateAbort.signal.aborted);
+    try { fs.rmSync(staged, { force: true }); } catch (err) {}
+    try {
+      fs.rmSync(staged + '.part', { force: true });
+    } catch (err) {}
+    if (wasCancelled)
+      return { ok: false, cancelledDownload: true,
+        error: 'Download cancelado.' };
     return { ok: false,
       error: 'Download não concluído ou não conferiu. '
         + 'Tenta de novo.' };
-  } finally { updateDownloading = false; }
+  } finally {
+    updateDownloading = false;
+    updateAbort = null;
+  }
 }
 
 
@@ -1776,6 +1932,11 @@ function registerIpc() {
   handle('download-cancel', (id, scope) =>
     cancelDownload(strArg(id, 300) || '',
       strArg(scope, 200) || ''));
+  handle('download-from-precache', job =>
+    jsonSize(job) > 16 * 1024
+      ? { ok: false, error: 'pedido grande demais' }
+      : downloadFromPrecache(job));
+  handle('disk-free', () => diskFree());
   handle('precache-get', (id, scope, profileId) =>
     precacheLookup(strArg(id, 64) || '',
       strArg(scope, 200) || '',
@@ -1858,8 +2019,10 @@ function registerIpc() {
 
 /* Debug opt-in + correcoes rapidas (config allowlist).
    Estado local no userData; envio sem conta/token ao broker
-   ja configurado. Endpoint /debug/report aguarda deploy
-   aprovado: sem ele, fila fica guardada. Patch nunca e
+   ja configurado. O servidor guarda no KV DEBUG_KV; sem
+   esse binding responde 503 e a fila fica guardada aqui.
+   Toque manual fura a espera entre tentativas e o ultimo
+   codigo HTTP volta pra tela dizer o motivo. Patch nunca e
    codigo: asset da Latest conferido por SHA-256 da API. */
 function debugRemoteFile() {
   return path.join(app.getPath('userData'), 'debug-remote.json');
@@ -1870,12 +2033,14 @@ function debugRemoteLoad() {
     return { optin: !!o.optin,
       queue: Array.isArray(o.queue) ? o.queue.slice(0, 20) : [],
       failures: Number(o.failures) || 0,
+      lastStatus: Number(o.lastStatus) || 0,
       nextTry: Number(o.nextTry) || 0,
       patchAt: Number(o.patchAt) || 0,
       patchRaw: String(o.patchRaw || ''),
       patchDigest: String(o.patchDigest || '') };
   } catch (e) {
-    return { optin: false, queue: [], failures: 0, nextTry: 0,
+    return { optin: false, queue: [], failures: 0,
+      lastStatus: 0, nextTry: 0,
       patchAt: 0, patchRaw: '', patchDigest: '' };
   }
 }
@@ -1894,14 +2059,18 @@ function debugRemotePatch(st) {
   } catch (e) {}
   return { ...DebugRemote.DEFAULTS };
 }
-async function debugRemoteFlush() {
+async function debugRemoteFlush(force) {
   const st = debugRemoteLoad();
-  if (!st.optin || Date.now() < st.nextTry) return 0;
+  if (!st.optin || (!force && Date.now() < st.nextTry))
+    return { sent: 0, status: st.lastStatus || 0,
+      queued: st.queue.length };
   const cfg = loadConfig();
   const base = String(cfg.googleAuthBrokerUrl || '')
     .replace(/\/+$/, '');
-  if (!/^https:\/\//.test(base)) return 0;
+  if (!/^https:\/\//.test(base))
+    return { sent: 0, status: 0, queued: st.queue.length };
   let sent = 0;
+  let status = 0;
   while (st.queue.length) {
     try {
       const r = await netFetch(base + '/debug/report', {
@@ -1909,16 +2078,19 @@ async function debugRemoteFlush() {
         headers: { 'Content-Type': 'application/json',
           'User-Agent': 'LilHub-Debug' },
         body: st.queue[st.queue.length - 1] });
+      status = r.status;
       if (!r.ok) break;
       st.queue.pop(); sent++;
-    } catch (e) { break; }
+    } catch (e) { status = 0; break; }
   }
   st.failures = sent ? 0 : st.failures + 1;
+  st.lastStatus = !st.queue.length && sent ? 202 : status;
   st.nextTry = st.queue.length
     ? Date.now() + Math.min(6 * 3600000,
         60000 << Math.min(8, st.failures)) : 0;
   debugRemoteSave(st);
-  return sent;
+  return { sent, status: st.lastStatus,
+    queued: st.queue.length };
 }
 async function debugRemoteRefresh(force) {
   const st = debugRemoteLoad();
@@ -1974,7 +2146,7 @@ async function debugRemoteRefresh(force) {
     st.optin = !!on;
     if (!st.optin) st.queue = [];
     debugRemoteSave(st);
-    if (st.optin) debugRemoteFlush().catch(() => {});
+    if (st.optin) debugRemoteFlush(true).catch(() => {});
     return { optin: st.optin, queued: st.queue.length };
   });
   handle('debug-remote-enqueue', async input => {
@@ -1989,9 +2161,10 @@ async function debugRemoteRefresh(force) {
     debugRemoteFlush().catch(() => {});
     return { queued: st.queue.length };
   });
-  handle('debug-remote-flush', async () => ({
-    sent: await debugRemoteFlush(),
-    queued: debugRemoteLoad().queue.length }));
+  /* Botao manual: force fura o backoff (antes caia na
+     espera de ate 6h e parecia que nao enviava). */
+  handle('debug-remote-flush', async () =>
+    debugRemoteFlush(true));
   handle('diagnostics', async () => {
     const st = firebase.state();
     let disk = null;
@@ -2032,6 +2205,7 @@ async function debugRemoteRefresh(force) {
   });
   handle('update-check', () => checkUpdate());
   handle('update-download', () => downloadUpdate());
+  handle('update-cancel', () => cancelUpdateDownload());
   /* MPRIS: renderer manda o estado efetivo (local/seguidor);
      comandos do widget voltam pra ele decidir local x remoto.
      Raise/Quit sao do processo principal. */
@@ -2328,6 +2502,21 @@ function registerMediaProxy() {
   });
 }
 
+let frameRateApplied = 0;
+function syncFrameRate() {
+  if (!win || win.isDestroyed()) return;
+  try {
+    const display = screen.getDisplayMatching(win.getBounds());
+    const hz = Math.round(display.displayFrequency || 60);
+    const fps = Math.max(30, Math.min(240, hz || 60));
+    if (fps !== frameRateApplied) {
+      frameRateApplied = fps;
+      /* Electron limita a 60fps por padrao: acompanha a
+         taxa real da tela onde a janela esta. */
+      win.webContents.setFrameRate(fps);
+    }
+  } catch (e) {}
+}
 function createWindow() {
   win = new BrowserWindow({
     width: 1440, height: 920, minWidth: 980, minHeight: 620,
@@ -2349,6 +2538,11 @@ function createWindow() {
     },
   });
   Menu.setApplicationMenu(null);
+  syncFrameRate();
+  win.on('move', syncFrameRate);
+  screen.on('display-metrics-changed', syncFrameRate);
+  screen.on('display-added', syncFrameRate);
+  screen.on('display-removed', syncFrameRate);
   /* Permissao so o minimo que a interface usa (tela cheia do
      player e copiar texto); camera/mic/localizacao/etc: nao. */
   const ALLOWED_PERMISSIONS = new Set(['fullscreen',
@@ -2413,6 +2607,9 @@ else {
     /* Comeca a restaurar ja; account-state aguarda a mesma
        tentativa antes de a interface decidir login. */
     firebase.restoreSession().catch(() => {});
+    /* Resto de atualizacao cancelada/fechada na sessao
+       anterior sai ja na abertura (so parcial do Lil Hub). */
+    cleanStaleUpdateParts();
     mpris.start();
     registerMediaProxy();
     registerIpc();
@@ -2424,6 +2621,7 @@ else {
   /* Fechar janela/processo NAO limpa sessao nem cookies:
      so Sair da conta, exclusao ou revogacao apagam. */
   app.on('before-quit', () => {
+    cancelUpdateDownload();
     mpris.stop();
     dlnaShutdown();
   });

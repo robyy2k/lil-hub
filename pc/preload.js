@@ -1,9 +1,16 @@
 'use strict';
 /* Ponte minima e tipada entre interface e processo principal. */
 const { contextBridge, ipcRenderer } = require('electron');
+const os = require('os');
 
 contextBridge.exposeInMainWorld('lilhub', {
   platform: process.platform,
+  // Nome real do computador pra lista de Aparelhos nao
+  // confundir varios PCs/TVs. So o hostname, limitado.
+  deviceName: String(os.hostname() || '').slice(0, 48),
+  deviceModel: (process.platform === 'win32' ? 'Windows'
+    : process.platform === 'darwin' ? 'macOS' : 'Linux')
+    + ' · ' + process.arch,
   accountState: () => ipcRenderer.invoke('account-state'),
   login: (email, pass, register) =>
     ipcRenderer.invoke('account-login', email, pass, register),
@@ -69,6 +76,9 @@ contextBridge.exposeInMainWorld('lilhub', {
     ipcRenderer.invoke('download-resume', id, scope),
   downloadCancel: (id, scope) =>
     ipcRenderer.invoke('download-cancel', id, scope),
+  downloadFromPrecache: job =>
+    ipcRenderer.invoke('download-from-precache', job),
+  diskFree: () => ipcRenderer.invoke('disk-free'),
   precacheGet: (id, scope, profileId) =>
     ipcRenderer.invoke('precache-get', id, scope, profileId),
   precachePut: job => ipcRenderer.invoke('precache-put', job),
@@ -90,6 +100,7 @@ contextBridge.exposeInMainWorld('lilhub', {
     ipcRenderer.invoke('diag-clear-http-cache'),
   updateCheck: () => ipcRenderer.invoke('update-check'),
   updateDownload: () => ipcRenderer.invoke('update-download'),
+  updateCancel: () => ipcRenderer.invoke('update-cancel'),
   onUpdateProgress: cb => ipcRenderer.on('update-progress',
     (_e, p) => cb(p)),
   onGoogleCode: cb => ipcRenderer.on('google-code',
