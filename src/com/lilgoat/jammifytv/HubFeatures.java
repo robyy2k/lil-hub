@@ -163,6 +163,7 @@ class HubFeatures {
                 && firebaseLogged())
             deletingAccount = true;
         reconcileDownloads();
+        migrateLegacyMusicControls();
         applyEqualizer();
         snapshotLists();
         prefsListener = new SharedPreferences.OnSharedPreferenceChangeListener() {
@@ -748,7 +749,7 @@ class HubFeatures {
     // Otimista do seguidor: estado ja mostrado na tela
     // esperando o ativo confirmar; snapshot anterior ao
     // comando nao reverte a tela (anti-snapshot).
-    String msOptCommandId = "", msOptType = "";
+    String msOptCommandId = "", msOptType = "", msOptSongId = "";
     String msOptProfile = "";
     long msOptUntil = 0, msOptCreatedAt = 0;
     // Fila otimista do arrastar (seguidor): snapshot anterior
@@ -817,8 +818,150 @@ class HubFeatures {
         } catch (Exception ignored) {}
         return a.PHONE ? "phone" : "tv";
     }
+    // Nome real deste aparelho: nome dado no sistema
+    // (ex.: "Galaxy A17", "TV da sala") quando existe;
+    // senao fabricante + modelo. Nunca so "TV"/"Celular"
+    // quando o aparelho sabe dizer quem ele e -- varias
+    // TVs na lista nao podem virar a mesma linha.
+    String connectDeviceModel() {
+        String maker = Build.MANUFACTURER == null ? ""
+            : Build.MANUFACTURER.trim();
+        String model = Build.MODEL == null ? ""
+            : Build.MODEL.trim();
+        if (model.isEmpty()) return maker;
+        if (maker.isEmpty()
+                || model.toLowerCase(java.util.Locale.ROOT)
+                    .startsWith(maker.toLowerCase(
+                        java.util.Locale.ROOT)))
+            return model;
+        return maker + " " + model;
+    }
+    String connectDeviceRealName() {
+        String system = "";
+        try {
+            system = Settings.Global.getString(
+                a.getContentResolver(),
+                Settings.Global.DEVICE_NAME);
+        } catch (Exception ignored) {}
+        system = system == null ? "" : system.trim()
+            .replaceAll("\\s+", " ");
+        String low = system.toLowerCase(java.util.Locale.ROOT);
+        boolean generic = system.isEmpty()
+            || low.equals("tv") || low.equals("android tv")
+            || low.equals("celular") || low.equals("phone")
+            || low.equals("projetor")
+            || low.equals("unknown")
+            || low.equals("android");
+        if (!generic)
+            return system.length() > 48
+                ? system.substring(0, 48) : system;
+        String model = connectDeviceModel();
+        return model.isEmpty()
+            ? ConnectCore.defaultDeviceName(connectPlatform())
+            : model;
+    }
+    String connectDeviceNickname() {
+        String nick = a.prefs.getString(
+            "connect_device_nickname", "");
+        nick = nick == null ? "" : nick.trim()
+            .replaceAll("\\s+", " ");
+        return nick.length() > 40 ? nick.substring(0, 40)
+            : nick;
+    }
+    // Nome de exibicao publicado: apelido manda; sem
+    // apelido, nome real. Modelo vai junto no subtitulo.
     String connectDeviceName() {
-        return ConnectCore.defaultDeviceName(connectPlatform());
+        String nick = connectDeviceNickname();
+        return nick.isEmpty() ? connectDeviceRealName() : nick;
+    }
+    String connectPlatformLabel(String platform) {
+        if ("phone".equals(platform)) return "Celular";
+        if ("pc".equals(platform)) return "Computador";
+        if ("androidtv".equals(platform)) return "Android TV";
+        return "TV";
+    }
+    String connectDisplayName(String name, String model,
+                              String nickname, String platform) {
+        if (nickname != null && !nickname.trim().isEmpty())
+            return nickname.trim();
+        String n = name == null ? "" : name.trim();
+        boolean generic = n.isEmpty() || n.equals("TV")
+            || n.equals("Celular") || n.equals("PC")
+            || n.equals("Computador")
+            || n.equals("Android TV");
+        if (!generic) return n;
+        if (model != null && !model.trim().isEmpty())
+            return model.trim();
+        return ConnectCore.defaultDeviceName(platform);
+    }
+    String connectDeviceSubtitle(String display, String model,
+                                 String platform, String status) {
+        StringBuilder sb = new StringBuilder();
+        if (model != null && !model.trim().isEmpty()
+                && !display.toLowerCase(java.util.Locale.ROOT)
+                    .contains(model.trim().toLowerCase(
+                        java.util.Locale.ROOT)))
+            sb.append(model.trim());
+        String plat = connectPlatformLabel(platform);
+        if (sb.length() > 0) sb.append(" · ");
+        sb.append(plat);
+        if (status != null && !status.isEmpty())
+            sb.append(" · ").append(status);
+        return sb.toString();
+    }
+    String connectSessionDisplay(ConnectCore.Session s) {
+        if (s == null)
+            return ConnectCore.defaultDeviceName("");
+        return connectDisplayName(s.deviceName, s.deviceModel,
+            s.deviceNickname, s.platform);
+    }
+    String connectDeviceDisplay(ConnectCore.Device d) {
+        if (d == null) return "Aparelho";
+        return connectDisplayName(d.deviceName, d.deviceModel,
+            d.deviceNickname, d.platform);
+    }
+    // Duas TVs iguais (mesmo nome e modelo): desempata
+    // com o final do codigo interno, so nessa linha.
+    String connectUniqueDisplay(ConnectCore.Device d,
+            java.util.List<ConnectCore.Device> all) {
+        String display = connectDeviceDisplay(d);
+        int same = 0;
+        if (all != null) for (ConnectCore.Device o : all)
+            if (connectDeviceDisplay(o).equals(display)
+                    && nz(o.deviceModel).equals(
+                        nz(d.deviceModel)))
+                same++;
+        if (same <= 1) return display;
+        String id = nz(d.deviceId).replaceAll(
+            "[^A-Za-z0-9]", "");
+        String tail = id.length() > 4
+            ? id.substring(id.length() - 4) : id;
+        return display + " · código " + tail.toUpperCase(
+            java.util.Locale.ROOT);
+    }
+    void connectEditNickname() {
+        a.textInputDialog("Apelido deste aparelho",
+            connectDeviceNickname(),
+            new MainActivity.Cb<String>() {
+            public void ok(String name) {
+                String nick = name == null ? "" : name.trim()
+                    .replaceAll("\\s+", " ");
+                if (nick.length() > 40)
+                    nick = nick.substring(0, 40);
+                a.prefs.edit().putString(
+                    "connect_device_nickname", nick).apply();
+                a.toast(nick.isEmpty()
+                    ? "Apelido removido. Vale o nome real: "
+                        + connectDeviceRealName() + "."
+                    : "Este aparelho agora aparece como "
+                        + nick + ".");
+                // Republica presenca/sessao com o nome novo
+                // pros outros aparelhos verem na hora.
+                if (connectOn())
+                    connectPush(null, null, true);
+                a.refreshPlayerBar();
+            }
+        });
     }
     String musicDeviceId() {
         if (!msDeviceId.isEmpty()) return msDeviceId;
@@ -849,7 +992,8 @@ class HubFeatures {
         return q != null && pid.equals(q.profileId) ? q : null;
     }
     boolean musicFollowerFresh() {
-        return connectOn() && ConnectCore.isFollower(
+        return connectOn() && !connectLocalClaimFresh()
+            && ConnectCore.isFollower(
             connectSession(), musicDeviceId(),
             System.currentTimeMillis(), connectProfileId());
     }
@@ -859,8 +1003,16 @@ class HubFeatures {
     // a tela inteira (icone, posicao, seek) segue a sessao
     // remota, mesmo pausada -- nao so quando o rotulo
     // "Tocando em ..." esta aceso.
+    boolean connectLocalClaimFresh() {
+        ConnectCore.Session s = connectSession();
+        return msLeader.equals(musicDeviceId())
+            && !msMyCommandId.isEmpty()
+            && (s == null
+                || msMySessionUpdatedAt >= s.sessionUpdatedAt);
+    }
     boolean connectIsFollowerUi() {
-        if (!connectOn()) return false;
+        if (!connectOn() || connectLocalClaimFresh())
+            return false;
         ConnectCore.NowDoc doc = msSnapshot;
         return ConnectCore.canCommand(connectSession(),
             doc == null ? null : doc.devices, musicDeviceId(),
@@ -869,7 +1021,8 @@ class HubFeatures {
     // Playing pra tela do seguidor: sessao remota, com o
     // otimista por cima ate o ack. null = nao e seguidor.
     Boolean connectFollowerPlaying() {
-        if (!connectOn()) return null;
+        if (!connectOn() || connectLocalClaimFresh())
+            return null;
         ConnectCore.NowDoc doc = msSnapshot;
         // Otimista so vale pro perfil que enviou o comando:
         // trocar de perfil nao carrega o playing do outro.
@@ -887,9 +1040,7 @@ class HubFeatures {
         Boolean playing = connectFollowerPlaying();
         if (playing == null) return "";
         ConnectCore.Session s = connectSession();
-        String name = s == null || s.deviceName.isEmpty()
-            ? ConnectCore.defaultDeviceName(
-                s == null ? "" : s.platform) : s.deviceName;
+        String name = connectSessionDisplay(s);
         return (playing.booleanValue()
             ? "Tocando em " : "Pausado em ") + name;
     }
@@ -907,6 +1058,8 @@ class HubFeatures {
         ConnectCore.Device d = new ConnectCore.Device();
         d.deviceId = musicDeviceId();
         d.deviceName = connectDeviceName();
+        d.deviceModel = connectDeviceModel();
+        d.deviceNickname = connectDeviceNickname();
         d.platform = connectPlatform();
         d.profileId = profileId == null ? "" : profileId;
         d.lastSeen = now;
@@ -976,6 +1129,8 @@ class HubFeatures {
         s.profileId = connectProfileId();
         s.activeDeviceId = musicDeviceId();
         s.deviceName = connectDeviceName();
+        s.deviceModel = connectDeviceModel();
+        s.deviceNickname = connectDeviceNickname();
         s.platform = connectPlatform();
         s.song = cur == null ? null
             : ConnectCore.parseJson(cur.toJson().toString());
@@ -1798,6 +1953,19 @@ class HubFeatures {
     // nunca toca junto: adota pausado. So toca aqui se a sessao
     // disser que o ativo sou eu com comando novo (transferencia
     // pra ca) -- e mesmo assim nao por cima de filme/TV/radio.
+    // Ativo trocou de faixa (outra musica, publicada depois
+    // do meu comando): o otimista nao segura a tela na faixa
+    // antiga -- tempo e proxima ficavam os da velha.
+    boolean leaderChangedTrack(ConnectCore.Session s) {
+        try {
+            MainActivity.Song in = songFromSession(s);
+            if (in == null || in.id.isEmpty()) return false;
+            if (in.id.equals(msOptSongId)) return false;
+            MainActivity.Song cur = a.currentSong();
+            if (cur != null && in.id.equals(cur.id)) return true;
+            return s.updatedAt > msOptCreatedAt;
+        } catch (Exception e) { return false; }
+    }
     void applyRemoteMusic() {
         try {
             ConnectCore.Session s = connectSession();
@@ -1829,11 +1997,10 @@ class HubFeatures {
                 if (msOptCommandId.equals(s.lastCommandId)) {
                     clearOptimistic();
                 } else if (now < msOptUntil
-                        && !s.activeDeviceId.equals(me)) {
+                        && !s.activeDeviceId.equals(me)
+                        && !leaderChangedTrack(s)) {
                     connectSetFollowerLabel(msOptPlaying
-                        ? "Tocando em " + (s.deviceName.isEmpty()
-                            ? ConnectCore.defaultDeviceName(
-                                s.platform) : s.deviceName)
+                        ? "Tocando em " + connectSessionDisplay(s)
                         : "");
                     return;
                 } else {
@@ -1925,9 +2092,7 @@ class HubFeatures {
             boolean fresh = age <= ConnectCore.GATE_FRESH_MS;
             if (s.playing && fresh)
                 connectSetFollowerLabel("Tocando em "
-                    + (s.deviceName.isEmpty()
-                        ? ConnectCore.defaultDeviceName(s.platform)
-                        : s.deviceName));
+                    + connectSessionDisplay(s));
             else connectSetFollowerLabel("");
             if (decision == ConnectCore.APPLY_PAUSE_AND_ADOPT) {
                 // Outro assumiu (claim pelo dialogo, transferencia
@@ -1998,6 +2163,9 @@ class HubFeatures {
             + (entry == null ? "" : remoteQueueSig(entry));
         if (same && !playHere && adoptSig.equals(msAdoptSig)) {
             a.setMusicResume(target, song.id);
+            if (a.expandedOpen) {
+                a.refreshExpanded(); a.refreshUpNext();
+            }
             msPrevSongId = song.id; msPrevWant = false;
             msPrevPos = target; msPrevPosAt = now;
             return;
@@ -2074,7 +2242,15 @@ class HubFeatures {
             }
             a.refreshPlayerBar();
         }
-        if (!same) a.refreshQueueViewsRemote();
+        if (!same) {
+            // Troca remota remonta o player expandido inteiro:
+            // titulo/capa/tempo/proxima novos na hora (antes
+            // so a barra mudava e a tela ficava na antiga).
+            a.progSongId = "";
+            a.refreshQueueViewsRemote();
+            if (a.expandedOpen) a.showExpanded();
+            else a.refreshPlayerBar();
+        }
         msPrevSongId = song.id; msPrevWant = playHere;
         msPrevPos = target; msPrevPosAt = now;
         msPrevQueueSig = musicQueueSig();
@@ -2382,8 +2558,29 @@ class HubFeatures {
                     List<ConnectRow> rows =
                         new ArrayList<ConnectRow>();
                     for (final LanCast.Device d : devices) {
+                        // Nome real + modelo no subtitulo;
+                        // TVs iguais desempatam pelo final
+                        // do identificador da rede.
+                        String lanName = d.label();
+                        int sameLan = 0;
+                        for (LanCast.Device o : devices)
+                            if (o.label().equals(lanName)
+                                    && nz(o.model).equals(
+                                        nz(d.model)))
+                                sameLan++;
+                        if (sameLan > 1) {
+                            String uid = nz(d.udn)
+                                .replaceAll("[^A-Za-z0-9]", "");
+                            String tail = uid.length() > 4
+                                ? uid.substring(
+                                    uid.length() - 4) : uid;
+                            if (!tail.isEmpty())
+                                lanName += " · código "
+                                    + tail.toUpperCase(
+                                        java.util.Locale.ROOT);
+                        }
                         rows.add(new ConnectRow("devices",
-                            d.label(), d.sub(),
+                            lanName, d.sub(),
                             new Runnable() { public void run() {
                                 lanCastSend(d, media);
                             }}, 3));
@@ -2594,7 +2791,7 @@ class HubFeatures {
         if (msRemoteUnreadable
                 || (msRemoteV3 && !E2eCore.WRITE_V3_ENABLED)) {
             a.toast("A nuvem protegida está bloqueando o envio "
-                + "agora. Confira em Ajustes, Conta.");
+                + "agora. Confira em Ajustes → Você → Conta.");
             return;
         }
         if (!msPolledOnce
@@ -2619,9 +2816,11 @@ class HubFeatures {
                     d.deviceId, musicDeviceId(), d.profileId,
                     profile, d.lastSeen, now))
                 continue;
+            String castName = connectDeviceDisplay(d);
             rows.add(new ConnectRow(
-                connectDeviceIcon(d.platform), d.deviceName,
-                "Online neste perfil",
+                connectDeviceIcon(d.platform), castName,
+                connectDeviceSubtitle(castName, d.deviceModel,
+                    d.platform, "Online neste perfil"),
                 new Runnable() { public void run() {
                     castSend(d);
                 }}, 3));
@@ -2714,11 +2913,11 @@ class HubFeatures {
             cmd.expiresAt = cmd.createdAt
                 + ConnectCore.COMMAND_TTL_MS;
             castCommandId = cmd.commandId;
-            castTargetName = target.deviceName;
+            castTargetName = connectDeviceDisplay(target);
             castProfile = cmd.profileId;
             castSentAt = cmd.createdAt;
             connectPush(null, null, false, cmd);
-            a.toast("Transmitindo para " + target.deviceName
+            a.toast("Transmitindo para " + connectDeviceDisplay(target)
                 + "...");
             final long gen = accountGeneration;
             final String uid = currentUid();
@@ -3137,20 +3336,22 @@ class HubFeatures {
     void connectShowGateDialog(final ConnectCore.Session s,
             final Runnable proceed, final Runnable extra) {
         long now = System.currentTimeMillis();
-        String activeName = s.deviceName.isEmpty()
-            ? ConnectCore.defaultDeviceName(s.platform) : s.deviceName;
+        String activeName = connectSessionDisplay(s);
         MainActivity.Song song = songFromSession(s);
         List<ConnectRow> rows = new ArrayList<ConnectRow>();
         rows.add(new ConnectRow(connectDeviceIcon(s.platform),
             "Continuar em " + activeName,
-            song == null ? "Tocando agora"
-                : "Tocando agora: " + a.songTitle(song),
+            connectDeviceSubtitle(activeName, s.deviceModel,
+                s.platform, song == null ? "Tocando agora"
+                : "Tocando agora: " + a.songTitle(song)),
             new Runnable() { public void run() {
                 // Fica mudo aqui, com a fila sincronizada visivel.
                 applyRemoteMusic();
             }}, 1));
         rows.add(new ConnectRow("devices", "Ouvir neste aparelho",
-            connectDeviceName(), new Runnable() {
+            connectDeviceSubtitle(connectDeviceName(),
+                connectDeviceModel(), connectPlatform(), ""),
+            new Runnable() {
                 public void run() {
                     msMySessionUpdatedAt =
                         System.currentTimeMillis();
@@ -3163,8 +3364,11 @@ class HubFeatures {
                 }}));
         for (final ConnectCore.Device d : connectOnlineDevices(now)) {
             if (d.deviceId.equals(s.activeDeviceId)) continue;
+            String gateName = connectDeviceDisplay(d);
             rows.add(new ConnectRow(connectDeviceIcon(d.platform),
-                "Ouvir em " + d.deviceName, "Transferir pra la",
+                "Ouvir em " + gateName,
+                connectDeviceSubtitle(gateName, d.deviceModel,
+                    d.platform, "Transferir pra lá"),
                 new Runnable() { public void run() {
                     connectTransferTo(d);
                 }}, 3));
@@ -3227,20 +3431,23 @@ class HubFeatures {
         // Opcao segura primeiro (foco inicial no D-pad): onde a
         // musica ja esta.
         if (follower) {
-            String activeName = s.deviceName.isEmpty()
-                ? ConnectCore.defaultDeviceName(s.platform)
-                : s.deviceName;
+            String activeName = connectSessionDisplay(s);
             rows.add(new ConnectRow(connectDeviceIcon(s.platform),
-                activeName, "Tocando agora",
+                activeName,
+                connectDeviceSubtitle(activeName, s.deviceModel,
+                    s.platform, "Tocando agora"),
                 new Runnable() { public void run() {
                     applyRemoteMusic();
                 }}, 1));
         }
-        rows.add(new ConnectRow("devices", "Este aparelho",
-            iAmActive
-                ? (s.playing ? "Tocando agora" : "Ativo pausado")
-                : follower ? "Ouvir aqui"
-                : connectDeviceName(),
+        rows.add(new ConnectRow("devices",
+            "Este aparelho · " + connectDeviceName(),
+            connectDeviceSubtitle(connectDeviceName(),
+                connectDeviceModel(), connectPlatform(),
+                iAmActive
+                    ? (s.playing ? "Tocando agora"
+                        : "Ativo pausado")
+                    : follower ? "Ouvir aqui" : "Online"),
             new Runnable() { public void run() {
                 boolean bringHere = follower || (s != null
                     && !s.released
@@ -3251,19 +3458,37 @@ class HubFeatures {
                 msMyCommandId = connectNewCommandId();
                 msLeader = musicDeviceId();
                 connectSetFollowerLabel("");
-                if ("music".equals(a.nowKind)
-                        && a.currentSong() != null
-                        && songFromSession(s) != null
-                        && a.currentSong().id.equals(
-                            songFromSession(s).id)) {
-                    if (!a.musicWantPlay) {
-                        msBypass++;
-                        try { a.togglePlay(); }
-                        finally { msBypass--; }
-                    }
-                } else if (songFromSession(s) != null) {
+                // Assume aqui de verdade: adota fila/faixa/
+                // posicao e toca neste aparelho. Antes isto
+                // chamava togglePlay, que lia o playing do
+                // outro aparelho e mandava pause remoto --
+                // o celular nunca assumia e o PC continuava.
+                if (songFromSession(s) != null) {
                     connectAdopt(s, connectQueueEntry(),
                         songFromSession(s), true);
+                    a.toast("Tocando neste aparelho.");
+                    final String claimProfile =
+                        connectProfileId();
+                    final long claimAt = msMySessionUpdatedAt;
+                    a.ui.postDelayed(new Runnable() {
+                        public void run() {
+                            if (!claimProfile.equals(
+                                    connectProfileId())) return;
+                            ConnectCore.Session cur =
+                                connectSession();
+                            boolean mine = cur != null
+                                && cur.activeDeviceId.equals(
+                                    musicDeviceId())
+                                && !cur.released;
+                            if (!mine && cur != null
+                                    && !cur.released
+                                    && cur.sessionUpdatedAt
+                                        > claimAt
+                                    && !a.musicWantPlay)
+                                a.toast("Não consegui trazer a "
+                                    + "música pra este aparelho "
+                                    + "agora. Tente de novo.");
+                        }}, 8000);
                 }
                 connectQueueClaimPublish();
             }}, iAmActive ? (s.playing ? 1 : 2) : 0));
@@ -3272,19 +3497,20 @@ class HubFeatures {
                     && follower) continue;
             boolean isActive = s != null
                 && d.deviceId.equals(s.activeDeviceId) && !s.released;
+            String devName = connectUniqueDisplay(d, online);
             rows.add(new ConnectRow(connectDeviceIcon(d.platform),
-                d.deviceName,
-                isActive ? (s.playing ? "Tocando agora"
-                        : "Ativo pausado")
-                    : "Online",
+                devName,
+                connectDeviceSubtitle(devName, d.deviceModel,
+                    d.platform,
+                    isActive ? (s.playing ? "Tocando agora"
+                            : "Ativo pausado")
+                        : "Online"),
                 new Runnable() { public void run() {
                     connectTransferTo(d);
                 }}, isActive ? (s.playing ? 1 : 2) : 3));
         }
         if (follower) {
-            String activeName = s.deviceName.isEmpty()
-                ? ConnectCore.defaultDeviceName(s.platform)
-                : s.deviceName;
+            String activeName = connectSessionDisplay(s);
             // Painel de controle: play/pause, faixas, volume,
             // fila e busca pra tocar la (Connect existente).
             rows.add(new ConnectRow("devices",
@@ -3299,6 +3525,16 @@ class HubFeatures {
                     connectPauseRemote();
                 }}));
         }
+        rows.add(new ConnectRow("devices",
+            "Apelido deste aparelho",
+            connectDeviceNickname().isEmpty()
+                ? "Sem apelido · aparece como "
+                    + connectDeviceRealName()
+                : "Aparece como " + connectDeviceNickname()
+                    + " · " + connectDeviceRealName(),
+            new Runnable() { public void run() {
+                connectEditNickname();
+            }}));
         rows.add(new ConnectRow("devices",
             "TV sem o aplicativo",
             "Enviar a música pra Samsung/smart TV (DLNA)",
@@ -3361,20 +3597,20 @@ class HubFeatures {
         msMyCommandId = "";
         msMySessionUpdatedAt = 0;
         msHandoffTargetId = target.deviceId;
-        msHandoffTargetName = target.deviceName;
+        msHandoffTargetName = connectDeviceDisplay(target);
         msHandoffProfile = connectProfileId();
         msHandoffAt = now;
         msHandoffWasPlaying = out.playing
             && "music".equals(a.nowKind) && a.musicWantPlay;
         connectSetFollowerLabel(out.playing
-            ? "Tocando em " + target.deviceName : "");
+            ? "Tocando em " + connectDeviceDisplay(target) : "");
         // Origem pausa ja, sem esperar o proximo poll.
         if ("music".equals(a.nowKind) && a.musicWantPlay) {
             a.musicWantPlay = false;
             try { a.player.pause(); } catch (Exception ignored) {}
             a.refreshPlayerBar();
         }
-        a.toast("Música em " + target.deviceName + ".");
+        a.toast("Música em " + connectDeviceDisplay(target) + ".");
     }
     void connectPauseRemote() {
         ConnectCore.Session s = connectSession();
@@ -3443,9 +3679,7 @@ class HubFeatures {
     String connectActiveDeviceName() {
         ConnectCore.Session s = connectSession();
         if (s == null) return "";
-        return s.deviceName.isEmpty()
-            ? ConnectCore.defaultDeviceName(s.platform)
-            : s.deviceName;
+        return connectSessionDisplay(s);
     }
     double connectActiveVolume() {
         ConnectCore.Session s = connectSession();
@@ -3454,7 +3688,9 @@ class HubFeatures {
     public boolean connectRemoteCommand(String type,
             String payloadJson) {
         try {
-            if (type == null || !connectOn()) return false;
+            if (type == null || !connectOn() || msBypass > 0
+                    || connectLocalClaimFresh())
+                return false;
             long now = System.currentTimeMillis();
             ConnectCore.Session s = connectSession();
             ConnectCore.NowDoc doc = msSnapshot;
@@ -3582,7 +3818,7 @@ class HubFeatures {
     }
     int msOptCount = 0, msOptStep = 1;
     void clearOptimistic() {
-        msOptCommandId = ""; msOptType = ""; msOptProfile = "";
+        msOptCommandId = ""; msOptType = ""; msOptProfile = ""; msOptSongId = "";
         msOptUntil = 0; msOptCreatedAt = 0; msOptCount = 0;
         msOptQueueSig = ""; msOptQueueBaseSig = "";
         msOptQueueAt = 0;
@@ -3599,6 +3835,8 @@ class HubFeatures {
         if ("volume".equals(cmd.type)) return;
         msOptCommandId = cmd.commandId;
         msOptType = cmd.type;
+        MainActivity.Song baseSong = songFromSession(s);
+        msOptSongId = baseSong == null ? "" : baseSong.id;
         msOptProfile = cmd.profileId;
         msOptCreatedAt = cmd.createdAt;
         msOptUntil = cmd.createdAt + 7000;
@@ -3617,9 +3855,7 @@ class HubFeatures {
         else if ("pause".equals(cmd.type))
             msOptPlaying = false;
         connectSetFollowerLabel(msOptPlaying
-            ? "Tocando em " + (s.deviceName.isEmpty()
-                ? ConnectCore.defaultDeviceName(s.platform)
-                : s.deviceName) : "");
+            ? "Tocando em " + connectSessionDisplay(s) : "");
     }
     // Fila inteira vinda no payload (add/remover/reordenar/
     // escolher): adota sem tocar, preservando a faixa atual.
@@ -3775,9 +4011,7 @@ class HubFeatures {
             // HUD otimista na hora, a cada tecla (pilula na
             // tela, sem fila de toast): mostra o alvo ja
             // coalescido, nao o volume velho da sessao.
-            String name = s.deviceName.isEmpty()
-                ? ConnectCore.defaultDeviceName(s.platform)
-                : s.deviceName;
+            String name = connectSessionDisplay(s);
             a.showRemoteVolumeHud(level >= 0
                 ? "Volume em " + name + ": "
                     + Math.round(level) + "%"
@@ -4304,6 +4538,8 @@ class HubFeatures {
         if (ImportTraktCore.isTraktSecretKey(k)) return "s";
         if (k.startsWith("trakt_use_") && k.length() <= 90)
             return "b";
+        if (k.startsWith("trakt_expires_") && k.length() <= 90)
+            return "l";
         if (k.startsWith("trakt_list_") && k.length() <= 90)
             return "s";
         // Bloco 4 por perfil: tema e playlists importadas
@@ -5905,96 +6141,11 @@ class HubFeatures {
         int[] downloads = countOfflineDownloads();
         return downloads[0] + downloads[1] > 0;
     }
-    private int guestNoticeDeferrals = 0;
-    // Aviso periodico (7 dias) so para convidado/sem conta com
-    // algo a perder. Nunca sobre reproducao, overlay ou
-    // portao de login: adia e tenta de novo nesta sessao.
-    void maybeShowGuestMigrationNotice() {
-        a.ui.postDelayed(new Runnable() { public void run() {
-            showGuestMigrationNoticeIfDue();
-        }}, 6000);
-    }
-    void showGuestMigrationNoticeIfDue() {
-        try {
-            if (a.isFinishing() || guestMigrationReady()
-                    || firebaseLogged()) return;
-            if (loginGateActive || loginRequired()) return;
-            if (!guestActive() && firebaseConfigured()) return;
-            if (!hasLocalDataToProtect()) return;
-            long last = a.prefs.getLong(
-                "guest_migration_notice_at", 0);
-            if (System.currentTimeMillis() - last
-                    < 7L * 24 * 60 * 60 * 1000) return;
-            boolean busy = a.cinePlayerOpen
-                || a.overlayHost.getVisibility() == View.VISIBLE
-                || (a.player != null && a.player.isPlaying());
-            if (busy) {
-                if (guestNoticeDeferrals < 10) {
-                    guestNoticeDeferrals++;
-                    a.ui.postDelayed(new Runnable() {
-                        public void run() {
-                            if (!a.isFinishing())
-                                showGuestMigrationNoticeIfDue();
-                        }}, 60000);
-                }
-                return;
-            }
-            guestNoticeDeferrals = 0;
-            a.prefs.edit()
-                .putLong("guest_migration_notice_at",
-                    System.currentTimeMillis())
-                .putInt("guest_migration_notice_count",
-                    a.prefs.getInt(
-                        "guest_migration_notice_count", 0) + 1)
-                .apply();
-            int[] downloads = countOfflineDownloads();
-            StringBuilder msg = new StringBuilder();
-            msg.append("O Lil Hub vai trocar a assinatura do "
-                + "app numa versão futura. Sem conta, suas "
-                + "coisas ficam só neste aparelho e podem "
-                + "apagar nessa troca.\n\n");
-            msg.append("Para não perder perfis, curtidas, "
-                + "playlists e onde você parou, crie uma conta "
-                + "grátis ou guarde um backup agora.");
-            if (downloads[0] + downloads[1] > 0) {
-                msg.append("\n\nVocê tem ");
-                if (downloads[0] > 0)
-                    msg.append(downloads[0])
-                        .append(downloads[0] == 1
-                            ? " filme baixado" : " filmes baixados");
-                if (downloads[0] > 0 && downloads[1] > 0)
-                    msg.append(" e ");
-                if (downloads[1] > 0)
-                    msg.append(downloads[1])
-                        .append(downloads[1] == 1
-                            ? " música baixada"
-                            : " músicas baixadas");
-                msg.append(". Downloads não vão no backup nem "
-                    + "na conta: depois da troca, precisa baixar "
-                    + "de novo.");
-            }
-            if (Edition.SECURE_ONLY)
-                msg.append("\n\nEste aviso é do próprio Lil Hub, "
-                    + "dentro do app. Ninguém vai pedir sua senha "
-                    + "fora da tela de entrar.");
-            new AlertDialog.Builder(a,
-                    android.R.style.Theme_Material_Dialog_Alert)
-                .setTitle("Guarde suas coisas do Lil Hub")
-                .setMessage(msg.toString())
-                .setPositiveButton("Criar conta grátis",
-                    new DialogInterface.OnClickListener() {
-                        public void onClick(DialogInterface d, int w) {
-                            showLoginModal(true);
-                        } })
-                .setNeutralButton("Guardar backup agora",
-                    new DialogInterface.OnClickListener() {
-                        public void onClick(DialogInterface d, int w) {
-                            exportBackup();
-                        } })
-                .setNegativeButton("Depois", null)
-                .show();
-        } catch (Exception ignored) {}
-    }
+    // UI do aviso de troca de assinatura removida (assinatura
+    // definitiva): nada aparece pra pessoa. O preparo interno
+    // continua igual -- markGuestMigrationReady e os dados
+    // guest_migration_* nao sao apagados nem alterados.
+    void maybeShowGuestMigrationNotice() {}
     String ensureGuestId() {
         String id = a.prefs.getString("guest_id", "");
         if (id.isEmpty()) {
@@ -6611,7 +6762,7 @@ class HubFeatures {
             }
             if ("settings".equals(a.screen)) {
                 a.settingsDetailOpen = false;
-                a.settingsFocusTag = "set_acct_primary";
+                a.settingsFocusTag = "set_cat9";
                 a.showSettings();
             }
             // Login/troca de conta fora do portao (Ajustes):
@@ -8856,7 +9007,7 @@ class HubFeatures {
         final String base = lanBase();
         final String code = a.prefs.getString("remote_code", "").trim();
         if (base.isEmpty() || code.isEmpty()) {
-            toast("Configure o IP do projetor e o código em Ajustes → Conta e sincronização.");
+            toast("Configure o IP do projetor e o código de pareamento.");
             return;
         }
         a.net.execute(new Runnable() { public void run() {
@@ -10984,6 +11135,34 @@ class HubFeatures {
             View.OnClickListener click) {
         return a.settingsValueRow(tag, label, value, sub, click);
     }
+    // Migracao unica dos controles duplicados antigos de
+    // Musica (crossfade/EQ do aparelho): roda na abertura e
+    // ao abrir o painel, pra nada ficar ativo escondido se
+    // um aparelho antigo sincronizar as chaves de volta.
+    void migrateLegacyMusicControls() {
+        // Migracao unica dos controles duplicados antigos:
+        // crossfade_secs vira o crossfade canonico (se ele
+        // nunca foi mexido) e o preset de EQ do aparelho e
+        // desligado pra nao brigar com o equalizador do app.
+        // Sem UI duplicada, nada fica ativo escondido.
+        if (a.prefs.contains("crossfade_secs")) {
+            if (!a.prefs.contains("set_crossfade_sec")) {
+                int old = a.prefs.getInt("crossfade_secs", 0);
+                int[] opts = {0, 3, 5, 8, 12};
+                int best = 0;
+                for (int o : opts)
+                    if (Math.abs(o - old)
+                            < Math.abs(best - old)) best = o;
+                a.prefs.edit().putInt("set_crossfade_sec", best)
+                    .apply();
+            }
+            a.prefs.edit().remove("crossfade_secs").apply();
+        }
+        if (a.prefs.getInt("eq_preset", -1) >= 0) {
+            a.prefs.edit().putInt("eq_preset", -1).apply();
+            eqSession = -1; applyEqualizer();
+        }
+    }
     void addMusicRows(LinearLayout page) {
         final int[] sleeps = {0, 15, 30, 45, 60, 90};
         a.addSettingsRow(page, action("set_sleep", "Sleep timer", sleepLabel(),
@@ -10996,26 +11175,7 @@ class HubFeatures {
                 setSleepMinutes(next);
                 a.settingsFocusTag = "set_sleep"; a.showSettings();
             }}));
-        final int[] fades = {0, 3, 6, 10};
-        a.addSettingsRow(page, action("set_crossfade_hub", "Crossfade entre músicas",
-            a.prefs.getInt("crossfade_secs", 0) == 0 ? "Desligado"
-                : a.prefs.getInt("crossfade_secs", 0) + " segundos",
-            "Suaviza a troca de faixa baixando e subindo o volume.",
-            new View.OnClickListener() { public void onClick(View v) {
-                int cur = a.prefs.getInt("crossfade_secs", 0);
-                int next = fades[0];
-                for (int i = 0; i < fades.length; i++)
-                    if (fades[i] == cur) next = fades[(i + 1) % fades.length];
-                a.prefs.edit().putInt("crossfade_secs", next).apply();
-                if (next == 0 && a.player != null) a.player.setVolume(1f);
-                a.settingsFocusTag = "set_crossfade_hub"; a.showSettings();
-            }}));
-        a.addSettingsRow(page, action("set_eq_hub", "Equalizador do aparelho", eqPresetName(),
-            "Presets de som do aparelho (rock, pop, jazz…). OK troca.",
-            new View.OnClickListener() { public void onClick(View v) {
-                cycleEqPreset();
-                a.settingsFocusTag = "set_eq_hub"; a.showSettings();
-            }}));
+        migrateLegacyMusicControls();
         final int[] basses = {0, 1, 2, 3, 4, 5};
         a.addSettingsRow(page, action("set_bass", "Reforço de graves",
             a.prefs.getInt("eq_bass", 0) == 0 ? "Desligado"
@@ -11079,14 +11239,6 @@ class HubFeatures {
             new View.OnClickListener() { public void onClick(View v) {
                 downloadCurrentMovie();
             }}));
-        a.addSettingsRow(page, action("set_movie_list", "Meus downloads",
-            "Gerenciar (" + movieIndex().length()
-                + (movieIndex().length() == 1 ? " título)" : " títulos)"),
-            "Gerenciar arquivos salvos de filmes e séries em Ajustes → Backup e downloads.",
-            new View.OnClickListener() { public void onClick(View v) {
-                a.settingsCategory = 10; a.settingsDetailOpen = true;
-                a.showSettings();
-            }}));
     }
     void settingsPanel(LinearLayout page, int cat) {
         if (cat == 9) accountPanel(page);
@@ -11108,6 +11260,7 @@ class HubFeatures {
                 + "e o ponto onde você parou ficam guardados na conta e "
                 + "iguais no celular e no projetor.",
                 15, MainActivity.MUT, false), a.lpM(-1, -2, 0, 8, 0, 22));
+            a.settingsSection(page, "Sincronização");
             a.addSettingsRow(page, action("set_fb_sync", "Atualizar agora",
                 "Atualizar", "Deixa tudo igual nos seus aparelhos.",
                 new View.OnClickListener() { public void onClick(View v) {
@@ -11140,6 +11293,7 @@ class HubFeatures {
                 "Privacidade",
                 AndroidBlocksCore.privacyNotice(
                     E2eCore.WRITE_V3_ENABLED)));
+            a.settingsSection(page, "Conta");
             a.addSettingsRow(page, action("set_fb_delete",
                 "Apagar minha conta", "Apagar",
                 "Remove a nuvem e os dados deste aparelho "
@@ -11148,6 +11302,22 @@ class HubFeatures {
                 new View.OnClickListener() {
                     public void onClick(View v) {
                         deleteAccountFlow();
+                    }}));
+            a.addSettingsRow(page, action("set_fb_switch",
+                "Trocar de conta", "Trocar",
+                "Sai desta conta neste aparelho e abre a tela "
+                    + "de entrar. Suas coisas ficam guardadas "
+                    + "na conta.",
+                new View.OnClickListener() {
+                    public void onClick(View v) {
+                        a.kidsExitGuard(new Runnable() {
+                            public void run() {
+                                firebaseLogout(false,
+                                    new Runnable() {
+                                        public void run() {
+                                            showLoginModal(false);
+                                        }});
+                            }});
                     }}));
             a.addSettingsRow(page, action("set_fb_logout", "Sair da conta",
                 "Sair", "Guarda tudo na conta e tira deste aparelho. "
@@ -11207,58 +11377,64 @@ class HubFeatures {
         }
     }
     void backupPanel(LinearLayout page) {
-        a.settingsHeader(page, "Backup e downloads",
-            "Exporte tudo para um arquivo, importe em outro aparelho e gerencie filmes baixados.");
-        a.settingsSection(page, "Cópia dos seus dados");
-        a.addSettingsRow(page, action("set_backup_export", "Exportar backup",
-            "Exportar", "Arquivo cifrado com senha que você escolhe: perfis, curtidas, playlists e continuar. Addons e tokens só se você escolher na hora. Senha esquecida, backup perdido.",
-            new View.OnClickListener() { public void onClick(View v) { exportBackup(); } }));
-        if (a.kidsActive()) {
-            a.addSettingsRow(page, a.settingsInfo(
-                "Permitir addons e tokens no backup",
-                "Configurado pelo responsável fora do perfil "
-                    + "infantil."));
-        } else {
-            a.addSettingsRow(page, a.toggleRow("set_backup_secrets",
-                "Permitir addons e tokens no backup", "backup_include_secrets",
-                "Sem isto, addons, links pessoais e tokens não entram nem saem no backup. Com isto, vão cifrados dentro do arquivo: "
-                + "quem tiver o arquivo e a senha usa suas contas. Na conta do Lil Hub esses tokens "
-                + "também sincronizam entre seus aparelhos.", false));
-        }
-        a.addSettingsRow(page, action("set_backup_import", "Importar backup",
-            "Importar", "Aceita backup cifrado (pede a senha) e backup antigo. Substitui os dados pelos do arquivo (conta/pareamento ficam).",
-            new View.OnClickListener() { public void onClick(View v) { importBackup(); } }));
-        e2e.addSettingsRows(page);
+        a.settingsHeader(page, "Downloads e backup",
+            "Filmes e músicas offline deste aparelho e cópia "
+            + "dos seus dados pra guardar ou levar pra outro "
+            + "aparelho.");
         a.settingsSection(page, "Músicas baixadas");
-        JSONArray songs = a.musicDownloadIndex();
-        if (songs.length() == 0) {
+        // Manual + automatico (selo Automatico) da lista
+        // unica de Downloads, ja filtrada por perfil/
+        // infantil; manual da mesma faixa manda.
+        java.util.Map<String, JSONObject> dlRaw =
+            new java.util.HashMap<>();
+        java.util.List<Bloco3Core.DlEntry> dlSongs =
+            new java.util.ArrayList<>();
+        for (Bloco3Core.DlEntry e : a.downloadEntries(dlRaw))
+            if (Bloco3Core.DL_MUSIC.equals(e.kind)
+                    && Bloco3Core.downloadVisible(e,
+                        a.profilePart(), a.kidsActive()))
+                dlSongs.add(e);
+        if (dlSongs.isEmpty()) {
             a.addSettingsRow(page, a.settingsInfo("Nenhuma música baixada",
-                "Segure numa música e escolha Baixar para ouvir offline."));
+                "Segure numa música e escolha Baixar, ou ouça a mesma "
+                + "mais de 4 vezes que ela baixa sozinha."));
         }
-        for (int i = 0; i < songs.length(); i++) {
-            final JSONObject o = songs.optJSONObject(i);
-            if (o == null) continue;
-            Bloco3Core.DlEntry de = new Bloco3Core.DlEntry();
-            de.kind = Bloco3Core.DL_MUSIC;
-            de.title = o.optString("title");
-            de.sub = o.optString("artist");
-            de.profile = o.optString("profile");
-            if (!Bloco3Core.downloadVisible(de,
-                    a.profilePart(), a.kidsActive())) continue;
-            String st = o.optString("state", "done");
-            String sub = st.equals("downloading")
-                ? "Baixando… " + o.optInt("pct") + "%"
-                : st.equals("failed") ? "Falhou · segurar apaga"
-                : fmtSize(o.optLong("size")) + " · OK toca offline · segurar apaga";
-            a.addSettingsRow(page, action("set_song_dl_" + i,
-                o.optString("title"), "Tocar", sub,
-                new View.OnClickListener() { public void onClick(View v) {
-                    a.playDownloadedSong(o);
-                }}));
-            View srow = page.getChildAt(page.getChildCount() - 1);
-            srow.setOnLongClickListener(new View.OnLongClickListener() {
+        for (int i = 0; i < dlSongs.size(); i++) {
+            final Bloco3Core.DlEntry e = dlSongs.get(i);
+            final JSONObject o = dlRaw.get(e.automatic
+                ? "smart|" + e.id : "music|" + e.id);
+            String sub = "downloading".equals(e.state)
+                ? "Baixando… " + e.pct + "%"
+                : "failed".equals(e.state)
+                    ? "Falhou · segurar apaga"
+                : fmtSize(e.size)
+                    + " · OK toca offline · segurar apaga";
+            if (e.automatic) sub = "Automático · " + sub;
+            if (!e.sub.isEmpty()) sub = e.sub + " · " + sub;
+            a.addSettingsRow(page, action(
+                e.automatic ? "set_song_auto_" + i
+                    : "set_song_dl_" + i,
+                e.title,
+                e.automatic ? "Automático" : "Tocar", sub,
+                new View.OnClickListener() {
+                    public void onClick(View v) {
+                        if (o == null) return;
+                        if (e.automatic)
+                            a.playSmartDownloadedSong(o);
+                        else a.playDownloadedSong(o);
+                    }}));
+            View srow = page.getChildAt(
+                page.getChildCount() - 1);
+            srow.setOnLongClickListener(
+                new View.OnLongClickListener() {
                 public boolean onLongClick(View v) {
-                    a.removeDownload(MainActivity.Song.fromJson(o));
+                    if (o != null) {
+                        if (e.automatic)
+                            a.removeSmartDownload(
+                                MainActivity.Song.fromJson(o));
+                        else a.removeDownload(
+                            MainActivity.Song.fromJson(o));
+                    }
                     a.showSettings(); return true;
                 }
             });
@@ -11267,7 +11443,7 @@ class HubFeatures {
         JSONArray idx = movieIndex();
         if (idx.length() == 0) {
             a.addSettingsRow(page, a.settingsInfo("Nenhum filme baixado",
-                "Abra um filme, comece a assistir e baixe em Ajustes → Lil Cine "
+                "Abra um filme, comece a assistir e baixe em Assistir → Lil Cine "
                 + "→ Baixar filme/série atual."));
         }
         for (int i = 0; i < idx.length(); i++) {
@@ -11309,12 +11485,24 @@ class HubFeatures {
                 }
             });
         }
-        a.settingsSection(page, "Assinatura do app");
-        a.addSettingsRow(page, a.settingsInfo("Troca de assinatura",
-            guestMigrationReady()
-                ? "Suas coisas já estão guardadas para a troca futura do app."
-                : "Numa versão futura o app troca de assinatura. Sem conta "
-                    + "nem backup, suas coisas podem apagar nessa troca. "
-                    + "Downloads offline precisam baixar de novo."));
+        a.settingsSection(page, "Cópia dos seus dados");
+        a.addSettingsRow(page, action("set_backup_export", "Exportar backup",
+            "Exportar", "Arquivo cifrado com senha que você escolhe: perfis, curtidas, playlists e continuar. Addons e tokens só se você escolher na hora. Senha esquecida, backup perdido.",
+            new View.OnClickListener() { public void onClick(View v) { exportBackup(); } }));
+        if (a.kidsActive()) {
+            a.addSettingsRow(page, a.settingsInfo(
+                "Permitir addons e tokens no backup",
+                "Configurado pelo responsável fora do perfil "
+                    + "infantil."));
+        } else {
+            a.addSettingsRow(page, a.toggleRow("set_backup_secrets",
+                "Permitir addons e tokens no backup", "backup_include_secrets",
+                "Sem isto, addons, links pessoais e tokens não entram nem saem no backup. Com isto, vão cifrados dentro do arquivo: "
+                + "quem tiver o arquivo e a senha usa suas contas. Na conta do Lil Hub esses tokens "
+                + "também sincronizam entre seus aparelhos.", false));
+        }
+        a.addSettingsRow(page, action("set_backup_import", "Importar backup",
+            "Importar", "Aceita backup cifrado (pede a senha) e backup antigo. Substitui os dados pelos do arquivo (conta/pareamento ficam).",
+            new View.OnClickListener() { public void onClick(View v) { importBackup(); } }));
     }
 }
