@@ -9,6 +9,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 /**
  * Nucleo puro da TV ao vivo (25/12/2026): o mesmo canal vindo
@@ -22,9 +23,24 @@ import java.util.Set;
 final class LiveTvCore {
     private LiveTvCore() {}
 
+    private static final Pattern MARKS =
+        Pattern.compile("\\p{M}");
+    private static final Pattern BRACKETS =
+        Pattern.compile("\\[[^]]*]");
+    private static final Pattern QUALITY_PAREN =
+        Pattern.compile(
+            "\\((br|brasil|brazil|\\d{3,4}p|hd|fhd|uhd|4k|sd)\\)");
+    private static final Pattern SUBSTITUTE =
+        Pattern.compile("\\(substituto[^)]*\\)");
+    private static final Pattern NON_ALNUM =
+        Pattern.compile("[^a-z0-9]+");
+    private static final Pattern NUMBER_PREFIX =
+        Pattern.compile("^\\d{3,5} ");
+
     static String norm(String s) {
-        String x = Normalizer.normalize(s == null ? "" : s,
-            Normalizer.Form.NFD).replaceAll("\\p{M}", "");
+        String x = MARKS.matcher(Normalizer.normalize(
+            s == null ? "" : s, Normalizer.Form.NFD))
+            .replaceAll("");
         return x.toLowerCase(Locale.ROOT).trim();
     }
 
@@ -61,13 +77,11 @@ final class LiveTvCore {
     /** Chave do canal: nome sem qualidade/regiao/grafia. */
     static String channelKey(String title) {
         String x = norm(title);
-        x = x.replaceAll("\\[[^]]*]", " ");
-        x = x.replaceAll(
-            "\\((br|brasil|brazil|\\d{3,4}p|hd|fhd|uhd|4k|sd)\\)",
-            " ");
-        x = x.replaceAll("\\(substituto[^)]*\\)", " ");
-        x = x.replaceAll("[^a-z0-9]+", " ").trim();
-        x = x.replaceAll("^\\d{3,5} ", ""); // numero Samsung/LG
+        x = BRACKETS.matcher(x).replaceAll(" ");
+        x = QUALITY_PAREN.matcher(x).replaceAll(" ");
+        x = SUBSTITUTE.matcher(x).replaceAll(" ");
+        x = NON_ALNUM.matcher(x).replaceAll(" ").trim();
+        x = NUMBER_PREFIX.matcher(x).replaceAll(""); // numero Samsung/LG
         // Sufixos de qualidade/transmissao nao sao outro canal.
         boolean changed = true;
         while (changed) {
@@ -159,6 +173,11 @@ final class LiveTvCore {
     };
 
     static String bucketOf(String title, String group) {
+        return bucketOf(title, group, channelKey(title));
+    }
+
+    private static String bucketOf(String title, String group,
+            String key) {
         // Categoria forte da lista manda (SBT Kids e infantil,
         // nao emissora); nome conhecido decide o resto.
         String g = norm(group);
@@ -173,7 +192,6 @@ final class LiveTvCore {
         if (g.contains("filme") || g.contains("movie")
                 || g.contains("serie"))
             return "filmes";
-        String key = channelKey(title);
         for (String[] bucket : DESTAQUE_BUCKETS)
             for (int i = 1; i < bucket.length; i++)
                 if (key.equals(bucket[i])
@@ -213,22 +231,27 @@ final class LiveTvCore {
         for (String[] b : DESTAQUE_BUCKETS)
             byBucket.put(b[0], new ArrayList<Integer>());
         Set<String> seen = new HashSet<>();
+        // Chave/rank uma vez por canal. Antes o comparador
+        // recalculava channelKey (regex) a cada comparacao
+        // na thread principal e gerava ANR no projetor.
+        Map<Integer, String> keys = new HashMap<>();
         for (int i = 0; i < rows.size(); i++) {
             String key = channelKey(rows.get(i)[0]);
             if (key.isEmpty() || excluded.contains(key)
                     || !seen.add(key))
                 continue;
-            byBucket.get(bucketOf(rows.get(i)[0], rows.get(i)[1]))
-                .add(i);
+            keys.put(i, key);
+            byBucket.get(bucketOf(rows.get(i)[0], rows.get(i)[1],
+                key)).add(i);
         }
         for (Map.Entry<String, List<Integer>> e
                 : byBucket.entrySet()) {
             final String bucket = e.getKey();
+            Map<Integer, Integer> ranks = new HashMap<>();
+            for (int idx : e.getValue())
+                ranks.put(idx, preferredRank(bucket, keys.get(idx)));
             e.getValue().sort((a, b) -> {
-                int d = preferredRank(bucket,
-                        channelKey(rows.get(a)[0]))
-                    - preferredRank(bucket,
-                        channelKey(rows.get(b)[0]));
+                int d = ranks.get(a) - ranks.get(b);
                 return d != 0 ? d : a - b;
             });
         }

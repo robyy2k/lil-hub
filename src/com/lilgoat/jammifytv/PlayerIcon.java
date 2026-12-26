@@ -157,11 +157,23 @@ public class PlayerIcon extends View {
             c.drawCircle(12, 15.5f, 1.5f, fill);
         } else if ("back".equals(kind)) {
             poly(c, 15, 5, 8, 12, 15, 19);
-        } else if ("lyrics".equals(kind)) {   // microfone + linhas da letra
-            c.drawRoundRect(new RectF(9, 3, 15, 13), 3, 3, stroke);
-            c.drawArc(new RectF(6, 8, 18, 18), 0, 180, false, stroke);
-            line(c, 12, 18, 12, 21);
-            line(c, 8.5f, 21, 15.5f, 21);
+        } else if ("lyrics".equals(kind)) {
+            // Letra = aspas grandes + linhas de texto.
+            // Linhas sozinhas confundiam com o icone de
+            // fila (lista + play) nos prints de 25/12
+            // 22:04; aspas leem "letra" ate no tamanho
+            // pequeno do dock, sem parecer microfone.
+            for (float qx : new float[]{7.2f, 15.2f}) {
+                c.drawCircle(qx, 6.8f, 2.9f, fill);
+                Path tail = new Path();
+                tail.moveTo(qx - 2.7f, 8.2f);
+                tail.lineTo(qx + 2.7f, 8.2f);
+                tail.lineTo(qx - 1.6f, 12.4f);
+                tail.close();
+                c.drawPath(tail, fill);
+            }
+            line(c, 4, 16.2f, 20, 16.2f);
+            line(c, 4, 20.4f, 14.5f, 20.4f);
         } else if ("lyricsBubble".equals(kind)) { // balao de fala (referencia)
             Path bp = new Path();
             bp.moveTo(7, 4.5f); bp.lineTo(17, 4.5f);

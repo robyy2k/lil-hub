@@ -39,6 +39,25 @@ public class OrbBackdrop extends View {
     private long fadeMs = 640;
     private boolean artHidden = false;
     private boolean ambientOnly = false;
+    // TV Classico (backdropMode "ambient"): o blur da capa
+    // e o fundo. D/E ("ambient-veil") ficam so no veu/cor.
+    private boolean ambientBlur = false;
+    // Classico/Vidro (celular): veu mais fechado no topo
+    // pra mancha escura do blur nao ficar atras do
+    // chevron/"..." (print capa vermelha 25/12).
+    private boolean softTopVeil = false;
+    public void setSoftTopVeil(boolean v) {
+        softTopVeil = v; invalidate();
+    }
+    // Sereno Claro: fundo claro derivado da capa -- o
+    // blur aparece mais e o veu (na cor base ja
+    // clareada) entra leve, pra cor da capa mandar sem
+    // virar branco/cinza generico nem escurecer o texto
+    // escuro por cima.
+    private boolean lightWash = false;
+    public void setLightWash(boolean v) {
+        lightWash = v; invalidate();
+    }
     // Presets do player (PersonalizationCore): legado
     // sangra a capa no topo, vinil recorta em disco,
     // AMOLED fecha o fundo em preto puro.
@@ -50,9 +69,17 @@ public class OrbBackdrop extends View {
     private boolean drawArt = true;
     private float ambientVeil = 1f;
     private ValueAnimator fadeAnim;
+    // Ambiente da TV pre-renderizado pequeno (480px) e
+    // reusado: redesenhar blur+3 gradientes em 1920x1080 a
+    // cada invalidate travava o projetor fraco. O cache so
+    // refaz quando cena/veu/tamanho mudam; o desenho por
+    // quadro vira um drawBitmap escalado (GPU).
+    private Bitmap ambientCache, prevAmbientCache;
+    private boolean ambientDirty = true;
 
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG
-            | Paint.FILTER_BITMAP_FLAG);
+            | Paint.FILTER_BITMAP_FLAG
+            | Paint.DITHER_FLAG);
     private final Paint maskPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Rect src = new Rect();
     private final RectF dst = new RectF();
@@ -68,7 +95,11 @@ public class OrbBackdrop extends View {
     public float getArtZoom() { return artZoom; }
     /** TV: so o ambiente da capa (blur + cor), sem a capa nitida. */
     public void setAmbientOnly(boolean ambient) {
-        ambientOnly = ambient; invalidate();
+        ambientOnly = ambient; ambientDirty = true; invalidate();
+    }
+    /** TV: desenha o blur da capa no fundo ambiente. */
+    public void setAmbientBlur(boolean blur) {
+        ambientBlur = blur; ambientDirty = true; invalidate();
     }
     public void setPresetArt(boolean bleed, boolean disc,
             boolean black) {
@@ -83,6 +114,7 @@ public class OrbBackdrop extends View {
     public boolean drawsArt() { return drawArt; }
     public void setAmbientVeil(float veil) {
         ambientVeil = Math.max(0.4f, Math.min(1.2f, veil));
+        ambientDirty = true;
         invalidate();
     }
     /** Videoclipe no lugar da capa: fundo fica, capa some. */
@@ -135,6 +167,7 @@ public class OrbBackdrop extends View {
         if (fadeAnim != null) { fadeAnim.cancel(); fadeAnim = null; }
         if (fade < 1f) {
             prevArt = null; prevBlur = null;
+            prevAmbientCache = null;
             fade = 1f;
             invalidate();
         }
@@ -146,6 +179,8 @@ public class OrbBackdrop extends View {
         if (fadeAnim != null) { fadeAnim.cancel(); fadeAnim = null; }
         if (animate && (art != null || blur != null) && newArt != art) {
             prevArt = art; prevBlur = blur; prevBase = base;
+            prevAmbientCache = ambientCache;
+            ambientCache = null; ambientDirty = true;
             art = newArt; blur = newBlur; base = newBase;
             fade = 0f;
             fadeAnim = ValueAnimator.ofFloat(0f, 1f);
@@ -162,6 +197,8 @@ public class OrbBackdrop extends View {
             fadeAnim.start();
         } else {
             prevArt = null; prevBlur = null;
+            prevAmbientCache = null;
+            ambientCache = null; ambientDirty = true;
             art = newArt; blur = newBlur; base = newBase;
             fade = 1f;
             invalidate();
@@ -257,6 +294,54 @@ public class OrbBackdrop extends View {
         return m;
     }
 
+    /** Ambiente da TV (blur da capa + veus) em w x h. */
+    private void drawAmbient(Canvas c, int w, int h,
+            Bitmap sceneBlur, int sceneBase, float alphaMul) {
+        int a255 = Math.round(255f * alphaMul);
+        // Apple Music TV: a capa vira o ambiente. Cor base
+        // escurecida em gradiente, blur da capa por cima quase
+        // inteiro e um veu preto leve so pra leitura -- a cor
+        // da capa manda no fundo, sem tinta fixa por cima.
+        int topA = mix(sceneBase, Color.BLACK, 0.42f);
+        int midA = mix(sceneBase, Color.BLACK, 0.58f);
+        int botA = mix(sceneBase, Color.BLACK, 0.78f);
+        paint.setAlpha(a255);
+        paint.setShader(new LinearGradient(0, 0, 0, h,
+                new int[]{topA, midA, botA},
+                new float[]{0f, 0.55f, 1f}, Shader.TileMode.CLAMP));
+        c.drawRect(0, 0, w, h, paint);
+        paint.setShader(null); paint.setAlpha(255);
+        if (ambientBlur && sceneBlur != null) {
+            float over = Math.max(w, h) * 0.22f
+                * Math.max(1f, artZoom);
+            float px = artPanX * w, py = artPanY * h;
+            drawCover(c, sceneBlur, -over + px, -over + py,
+                    w + over + px, h + over + py,
+                    Math.round(a255 * 0.80f));
+        }
+        // Brilho suave atras do carrossel, na cor da capa.
+        paint.setAlpha(a255);
+        paint.setShader(new android.graphics.RadialGradient(
+                w / 2f, h * 0.42f, Math.max(w, h) * 0.55f,
+                new int[]{alpha(mix(sceneBase, Color.WHITE, 0.35f),
+                        Math.round(36 * ambientVeil)),
+                        alpha(sceneBase, 0)},
+                new float[]{0f, 1f}, Shader.TileMode.CLAMP));
+        c.drawRect(0, 0, w, h, paint);
+        paint.setShader(null);
+        // Veu de leitura: leve no topo, fecha embaixo.
+        paint.setShader(new LinearGradient(0, 0, 0, h,
+                new int[]{alpha(Color.BLACK,
+                        Math.round(70 * ambientVeil)),
+                        alpha(Color.BLACK,
+                        Math.round(38 * ambientVeil)),
+                        alpha(Color.BLACK,
+                        Math.round(150 * ambientVeil))},
+                new float[]{0f, 0.45f, 1f}, Shader.TileMode.CLAMP));
+        c.drawRect(0, 0, w, h, paint);
+        paint.setShader(null); paint.setAlpha(255);
+    }
+
     private void drawScene(Canvas c, Bitmap sceneArt, Bitmap sceneBlur,
                            int sceneBase, float alphaMul) {
         int w = getWidth(), h = getHeight();
@@ -265,48 +350,8 @@ public class OrbBackdrop extends View {
         boolean light = luminance(sceneBase) > 0.5f;
         int a255 = Math.round(255f * alphaMul);
         if (ambientOnly) {
-            // Apple Music TV: a capa vira o ambiente. Cor base
-            // escurecida em gradiente, blur da capa por cima quase
-            // inteiro e um veu preto leve so pra leitura -- a cor
-            // da capa manda no fundo, sem tinta fixa por cima.
-            int topA = mix(sceneBase, Color.BLACK, 0.42f);
-            int midA = mix(sceneBase, Color.BLACK, 0.58f);
-            int botA = mix(sceneBase, Color.BLACK, 0.78f);
-            paint.setAlpha(a255);
-            paint.setShader(new LinearGradient(0, 0, 0, h,
-                    new int[]{topA, midA, botA},
-                    new float[]{0f, 0.55f, 1f}, Shader.TileMode.CLAMP));
-            c.drawRect(0, 0, w, h, paint);
-            paint.setShader(null); paint.setAlpha(255);
-            if (drawArt && sceneBlur != null) {
-                float over = Math.max(w, h) * 0.22f
-                    * Math.max(1f, artZoom);
-                float px = artPanX * w, py = artPanY * h;
-                drawCover(c, sceneBlur, -over + px, -over + py,
-                        w + over + px, h + over + py,
-                        Math.round(a255 * 0.80f));
-            }
-            // Brilho suave atras do carrossel, na cor da capa.
-            paint.setAlpha(a255);
-            paint.setShader(new android.graphics.RadialGradient(
-                    w / 2f, h * 0.42f, Math.max(w, h) * 0.55f,
-                    new int[]{alpha(mix(sceneBase, Color.WHITE, 0.35f),
-                            Math.round(36 * ambientVeil)),
-                            alpha(sceneBase, 0)},
-                    new float[]{0f, 1f}, Shader.TileMode.CLAMP));
-            c.drawRect(0, 0, w, h, paint);
-            paint.setShader(null);
-            // Veu de leitura: leve no topo, fecha embaixo.
-            paint.setShader(new LinearGradient(0, 0, 0, h,
-                    new int[]{alpha(Color.BLACK,
-                            Math.round(70 * ambientVeil)),
-                            alpha(Color.BLACK,
-                            Math.round(38 * ambientVeil)),
-                            alpha(Color.BLACK,
-                            Math.round(150 * ambientVeil))},
-                    new float[]{0f, 0.45f, 1f}, Shader.TileMode.CLAMP));
-            c.drawRect(0, 0, w, h, paint);
-            paint.setShader(null); paint.setAlpha(255);
+            drawAmbient(c, w, h, sceneBlur, sceneBase,
+                alphaMul);
             return;
         }
 
@@ -332,18 +377,44 @@ public class OrbBackdrop extends View {
         // settleFade/coverAnimLevel existentes. A capa do
         // fluxo segue nitida por cima.
         if (!bleedArt && sceneBlur != null && !artHidden) {
-            float over = Math.max(w, h) * 0.18f;
+            // Blur bem mais espalhado e fraco nos players
+            // novos: a faixa vertical clara e os borroes
+            // dos prints (Sereno 22:19, Vinil/Deck 22:21)
+            // eram a figura da capa vazando no fundo.
+            float over = Math.max(w, h)
+                * (lightWash || softTopVeil ? 0.48f : 0.18f);
             drawCover(c, sceneBlur, -over, -over,
                     w + over, h + over,
-                    Math.round(a255 * (pureBlack ? 0.38f : 0.82f)));
+                    Math.round(a255 * (pureBlack ? 0.38f
+                        : lightWash ? 0.58f
+                        : softTopVeil ? 0.60f : 0.82f)));
             paint.setAlpha(a255);
-            paint.setShader(new LinearGradient(0, 0, 0, h,
+            // Classico/Vidro: veu em 4 paradas suaves --
+            // faixa dura de cor no topo (vermelho do print)
+            // e banding do blur somem, cor da capa fica.
+            paint.setShader(lightWash && !pureBlack
+                ? new LinearGradient(0, 0, 0, h,
+                    new int[]{alpha(sceneBase, 132),
+                        alpha(sceneBase, 152),
+                        alpha(sceneBase, 176),
+                        alpha(sceneBase, 205)},
+                    new float[]{0f, 0.35f, 0.70f, 1f},
+                    Shader.TileMode.CLAMP)
+                : softTopVeil && !pureBlack
+                ? new LinearGradient(0, 0, 0, h,
+                    new int[]{alpha(sceneBase, 168),
+                        alpha(sceneBase, 184),
+                        alpha(sceneBase, 208),
+                        alpha(sceneBase, 236)},
+                    new float[]{0f, 0.35f, 0.70f, 1f},
+                    Shader.TileMode.CLAMP)
+                : new LinearGradient(0, 0, 0, h,
                     new int[]{alpha(sceneBase,
-                            pureBlack ? 205 : 118),
+                            pureBlack ? 205 : 92),
                         alpha(sceneBase,
-                            pureBlack ? 225 : 168),
+                            pureBlack ? 225 : 150),
                         alpha(sceneBase,
-                            pureBlack ? 238 : 205)},
+                            pureBlack ? 238 : 222)},
                     new float[]{0f, 0.55f, 1f},
                     Shader.TileMode.CLAMP));
             c.drawRect(0, 0, w, h, paint);
@@ -353,21 +424,25 @@ public class OrbBackdrop extends View {
 
         if (drawArt && sceneArt != null && !artHidden
                 && bleedArt && !discArt) {
-            // CLASSICO sem recorte: a capa HQ cobre a tela
-            // INTEIRA (sem retangulo de 64% nem mascara que
-            // revelava faixa/cinza/selo fantasma atras do
-            // titulo, print 25/12 15:12). O derretimento e
-            // um veu longo da cor derivada da propria capa,
-            // comecando alto e fechando so no pe da tela:
-            // nao existe borda onde a arte "termina".
+            // CLASSICO (Orb): fundo e o blur da propria capa
+            // ocupando a tela TODA; a capa nitida vive no topo
+            // e derrete no blur com mascara de fade longa.
+            // Nada de blur comecando no meio da tela (emenda
+            // seca do print 25/12 21:17) nem pessoa nitida
+            // gigante atras dos controles.
+            if (sceneBlur != null) {
+                float over = Math.max(w, h) * 0.22f;
+                drawCover(c, sceneBlur, -over, -over,
+                        w + over, h + over, a255);
+            }
+            int layer = c.saveLayer(0, 0, w, h, null);
             int save = c.save();
             float cx = w / 2f, cy = h / 2f;
             c.translate(cx + artPanX * w, cy + artPanY * h);
             c.rotate(artRot);
             float tiltScale = (float) Math.cos(
                     Math.toRadians(artTilt));
-            // Zoom minimo cobre pan/rotacao sem revelar borda.
-            float coverZoom = Math.max(1.04f, artZoom);
+            float coverZoom = Math.max(1.03f, artZoom);
             c.scale(coverZoom * Math.max(0.92f, tiltScale),
                     coverZoom);
             c.translate(-cx, -cy);
@@ -387,47 +462,69 @@ public class OrbBackdrop extends View {
                 paint.setShader(null);
             }
             c.restoreToCount(save);
-            // Cor do derretimento amostrada do pe da capa
-            // misturada a base: a tela inteira fica tingida
-            // pela capa, nunca cinza generico.
+            // Mascara: nitida ate ~30% da altura, some por
+            // completo aos ~62%, onde entram titulo/letra.
+            // Em paisagem o fade vai da esquerda pra direita.
+            if (landscape) {
+                maskPaint.setShader(new LinearGradient(
+                        0, 0, w, 0,
+                        new int[]{0xFF000000, 0xFF000000,
+                            0xB4000000, 0x46000000, 0x00000000},
+                        new float[]{0f, 0.34f, 0.50f, 0.62f,
+                            0.74f},
+                        Shader.TileMode.CLAMP));
+            } else {
+                maskPaint.setShader(new LinearGradient(
+                        0, 0, 0, h,
+                        new int[]{0xFF000000, 0xFF000000,
+                            0xD9000000, 0x73000000, 0x00000000},
+                        new float[]{0f, 0.30f, 0.44f, 0.55f,
+                            0.64f},
+                        Shader.TileMode.CLAMP));
+            }
+            c.drawRect(0, 0, w, h, maskPaint);
+            maskPaint.setShader(null);
+            c.restoreToCount(layer);
+            // Veu da cor derivada da capa fechando a metade
+            // de baixo: cores vivas, texto legivel.
             int melt = meltColor(sceneArt, sceneBase);
             paint.setAlpha(a255);
             if (landscape) {
                 paint.setShader(new LinearGradient(
                         0, 0, w, 0,
-                        new int[]{alpha(melt, 18),
-                            alpha(melt, 52),
-                            alpha(melt, 128),
-                            alpha(melt, 205),
-                            alpha(melt, 244),
-                            alpha(melt, 255)},
-                        new float[]{0f, 0.30f, 0.52f, 0.72f,
-                            0.90f, 1f},
+                        new int[]{alpha(melt, 0),
+                            alpha(melt, 40),
+                            alpha(melt, 140),
+                            alpha(melt, 220),
+                            alpha(melt, 248)},
+                        new float[]{0f, 0.38f, 0.58f, 0.80f,
+                            1f},
                         Shader.TileMode.CLAMP));
                 c.drawRect(0, 0, w, h, paint);
-                paint.setShader(new LinearGradient(
-                        0, h * 0.45f, 0, h,
-                        new int[]{alpha(melt, 0),
-                            alpha(melt, 92),
-                            alpha(melt, 190)},
-                        new float[]{0f, 0.62f, 1f},
-                        Shader.TileMode.CLAMP));
-                c.drawRect(0, h * 0.45f, w, h * 0.55f, paint);
             } else {
                 paint.setShader(new LinearGradient(
                         0, 0, 0, h,
                         new int[]{alpha(melt, 0),
-                            alpha(melt, 16),
-                            alpha(melt, 58),
-                            alpha(melt, 126),
-                            alpha(melt, 196),
-                            alpha(melt, 238),
-                            alpha(melt, 255)},
-                        new float[]{0f, 0.30f, 0.46f, 0.60f,
-                            0.74f, 0.88f, 1f},
+                            alpha(melt, 0),
+                            alpha(melt, 84),
+                            alpha(melt, 168),
+                            alpha(melt, 218),
+                            alpha(melt, 242)},
+                        new float[]{0f, 0.34f, 0.52f, 0.66f,
+                            0.84f, 1f},
                         Shader.TileMode.CLAMP));
                 c.drawRect(0, 0, w, h, paint);
             }
+            // Veu curto no topo pra chevron/album/menu
+            // lerem sobre qualquer capa.
+            paint.setShader(new LinearGradient(
+                    0, 0, 0, h * 0.16f,
+                    new int[]{alpha(Color.BLACK,
+                            Math.round(a255 * 0.38f)),
+                        alpha(Color.BLACK, 0)},
+                    new float[]{0f, 1f},
+                    Shader.TileMode.CLAMP));
+            c.drawRect(0, 0, w, h * 0.16f, paint);
             paint.setShader(null);
             paint.setAlpha(255);
             return;
@@ -525,8 +622,42 @@ public class OrbBackdrop extends View {
         }
     }
 
+    @Override protected void onSizeChanged(int w, int h,
+            int ow, int oh) {
+        super.onSizeChanged(w, h, ow, oh);
+        ambientDirty = true;
+    }
+
     @Override protected void onDraw(Canvas c) {
         super.onDraw(c);
+        if (ambientOnly) {
+            int w = getWidth(), h = getHeight();
+            if (w <= 0 || h <= 0) return;
+            if (ambientDirty || ambientCache == null) {
+                int cw = 480;
+                int ch = Math.max(1, Math.min(480,
+                    Math.round(480f * h / w)));
+                if (ambientCache == null
+                        || ambientCache.getWidth() != cw
+                        || ambientCache.getHeight() != ch)
+                    ambientCache = Bitmap.createBitmap(cw, ch,
+                        Bitmap.Config.ARGB_8888);
+                drawAmbient(new Canvas(ambientCache), cw, ch,
+                    blur, base, 1f);
+                ambientDirty = false;
+            }
+            paint.setShader(null);
+            if (fade < 1f && prevAmbientCache != null) {
+                paint.setAlpha(255);
+                dst.set(0, 0, w, h);
+                c.drawBitmap(prevAmbientCache, null, dst, paint);
+                paint.setAlpha(Math.round(255f * fade));
+            } else paint.setAlpha(255);
+            dst.set(0, 0, w, h);
+            c.drawBitmap(ambientCache, null, dst, paint);
+            paint.setAlpha(255);
+            return;
+        }
         if (fade < 1f && (prevArt != null || prevBlur != null)) {
             drawScene(c, prevArt, prevBlur, prevBase, 1f);
             drawScene(c, art, blur, base, fade);

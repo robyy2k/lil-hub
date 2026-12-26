@@ -12,9 +12,10 @@ import org.json.JSONArray;
 
 /** Fila local opt-in. Envio somente HTTPS ao broker ja
  * configurado, sem Authorization, cookie, UID ou e-mail.
- * Endpoint /debug/report precisa deploy aprovado do Worker;
- * ate la 404 mantem a fila (nada e perdido nem enviado a
- * outro lugar). */
+ * O servidor guarda no KV DEBUG_KV; sem esse binding ele
+ * responde 503 e a fila fica aqui (nada se perde). O toque
+ * manual fura a espera entre tentativas e o ultimo codigo
+ * HTTP fica guardado pra tela dizer o motivo real. */
 final class DebugReporter {
     private final SharedPreferences prefs;
     private final String appVersion, platform;
@@ -57,30 +58,41 @@ final class DebugReporter {
             : e.getClass().getSimpleName(),
             DebugCore.stackFingerprint(e));
     }
+    /** Ultimo codigo HTTP do envio (0 = sem rede/resposta). */
+    int lastStatus() { return prefs.getInt("debug_last_status", 0); }
     /** Retorna quantos sairam. Chamar fora da thread de UI. */
-    int flush(String brokerUrl) {
+    int flush(String brokerUrl) { return flush(brokerUrl, false); }
+    /** force = toque manual: tenta agora, sem esperar o backoff
+     * (antes o toque caia na espera de ate 6h e parecia morto). */
+    int flush(String brokerUrl, boolean force) {
         if (!enabled() || brokerUrl == null) return 0;
         String base = brokerUrl.trim();
         while (base.endsWith("/")) base = base.substring(0, base.length() - 1);
         if (!GoogleFlow.brokerOk(base)) return 0;
         long now = System.currentTimeMillis();
-        if (now < prefs.getLong("debug_next_try", 0)) return 0;
+        if (!force && now < prefs.getLong("debug_next_try", 0))
+            return 0;
         List<String> q = queue();
         int sent = 0;
+        int status = 0;
         while (!q.isEmpty()) {
             String event = q.get(q.size() - 1); // mais antigo
-            if (!post(base + "/debug/report", event)) break;
+            status = post(base + "/debug/report", event);
+            if (status < 200 || status >= 300) break;
             q.remove(q.size() - 1); sent++; save(q);
         }
         int failures = sent > 0 ? 0
             : prefs.getInt("debug_failures", 0) + 1;
         prefs.edit().putInt("debug_failures", failures)
+            .putInt("debug_last_status", q.isEmpty() && sent > 0
+                ? 202 : status)
             .putLong("debug_next_try",
                 q.isEmpty() ? 0 : now + DebugCore.backoffMs(failures))
             .apply();
         return sent;
     }
-    private boolean post(String url, String json) {
+    /** Codigo HTTP, ou 0 se nem resposta houve. */
+    private int post(String url, String json) {
         HttpURLConnection c = null;
         try {
             c = (HttpURLConnection) new URL(url).openConnection();
@@ -94,9 +106,8 @@ final class DebugReporter {
             c.setDoOutput(true);
             OutputStream out = c.getOutputStream();
             out.write(body); out.close();
-            int code = c.getResponseCode();
-            return code >= 200 && code < 300;
-        } catch (Exception e) { return false; }
+            return c.getResponseCode();
+        } catch (Exception e) { return 0; }
         finally { if (c != null) c.disconnect(); }
     }
 }

@@ -1,36 +1,29 @@
 package com.lilgoat.jammifytv;
 
 /**
- * Players de musica da TV: catalogo proprio, separado do
- * celular e do PC. As referencias sao de linguagem visual
- * (palco, galeria, fluxo, cinema, vinil e monolito), sem
- * nome, logo, cor-assinatura ou layout copiado de outro
- * app. Logica pura para harness: geometria 16:9, ordem de
- * foco D-pad e chaves por superficie/perfil.
+ * Players de musica da TV/projetor: catalogo proprio,
+ * separado do celular e do PC. So tres: o Classico
+ * (galeria anterior/atual/proxima, exatamente como era
+ * antes das previas de 25/12/2026), D Cinema Letra e
+ * E Mesa TV. Spotify TV saiu a pedido dele; valor
+ * guardado dele e dos antigos cai no mais parecido.
+ * Logica pura: geometria 16:9, foco D-pad e chaves.
  */
 final class TvPlayerCore {
     private TvPlayerCore() {}
 
-    static final String PALCO = "palco";
-    static final String GALERIA = "galeria";
-    static final String FLUXO = "fluxo";
-    static final String CINEMA = "cinema";
-    static final String VINIL = "vinil-sala";
-    static final String MONOLITO = "monolito-sala";
-    static final String[] PRESETS = {PALCO, GALERIA, FLUXO,
-        CINEMA, VINIL, MONOLITO};
-    static final String[] LABELS = {"Palco Vivo",
-        "Galeria Serena", "Fluxo Neon", "Cinema Sonoro",
-        "Vinil Lounge", "Monólito Sala"};
-    static final String[] DESCRIPTIONS = {
-        "Capa à esquerda, fila viva e controles na base",
-        "Carrossel de capas com ambiente da música",
-        "Letra em coluna e energia de pista",
-        "Arte larga de cinema e próximas em faixa",
-        "Disco, créditos e respiro de sala de audição",
-        "Preto absoluto, tipo grande e o essencial"};
-    static final String[] CHIPS = {"Palco", "Galeria",
-        "Fluxo", "Cinema", "Vinil", "Monólito"};
+    static final String CLASSICO = "classico";
+    static final String CINEMA_LETRA = "cinema-letra";
+    static final String MESA_TV = "mesa-tv";
+    static final String[] PRESETS = {CLASSICO,
+        CINEMA_LETRA, MESA_TV};
+    static final String[] LABELS = {"Clássico",
+        "Cinema Letra", "Mesa TV"};
+    // Sem descricao no menu de trocar player (pedido dele
+    // 25/12): a pessoa sabe olhando a previa viva.
+    static final String[] DESCRIPTIONS = {"", "", ""};
+    static final String[] CHIPS = {"Clássico", "Cinema",
+        "Mesa"};
 
     static String norm(String raw) {
         return raw == null ? "" : raw.trim()
@@ -40,22 +33,22 @@ final class TvPlayerCore {
     }
     static String presetOf(String raw) {
         String s = norm(raw);
-        if ("palco-vivo".equals(s)) return PALCO;
-        if ("galeria-serena".equals(s)) return GALERIA;
-        if ("fluxo-neon".equals(s)) return FLUXO;
-        if ("cinema-sonoro".equals(s)) return CINEMA;
-        if ("vinil".equals(s) || "vinil-lounge".equals(s))
-            return VINIL;
-        if ("monolito".equals(s)
-                || "monolito-sala".equals(s)) return MONOLITO;
         for (String p : PRESETS) if (p.equals(s)) return p;
-        return GALERIA;
+        if ("cinema-letra".equals(s) || "cinema".equals(s)
+                || "cinema-sonoro".equals(s)
+                || "fluxo".equals(s) || "fluxo-neon".equals(s))
+            return CINEMA_LETRA;
+        if ("galeria".equals(s) || "galeria-serena".equals(s))
+            return CLASSICO;
+        // Spotify TV removido e demais antigos/desconhecidos
+        // caem na Mesa TV.
+        return MESA_TV;
     }
     static int indexOf(String raw) {
         String p = presetOf(raw);
         for (int i = 0; i < PRESETS.length; i++)
             if (PRESETS[i].equals(p)) return i;
-        return 1;
+        return 2;
     }
     static String label(String raw) { return LABELS[indexOf(raw)]; }
     static String description(String raw) {
@@ -102,70 +95,22 @@ final class TvPlayerCore {
         sp.sidePad = 64; sp.coverSize = 510;
         sp.neighborSize = 430; sp.titleSize = 21;
         sp.ambientArt = true;
-        if (PALCO.equals(sp.preset)) {
-            sp.layout = "cover-left|meta+queue-right>transport";
-            sp.artMode = "square-stage"; sp.metaAlign = "left";
-            sp.lyricsMode = "toggle"; sp.queueMode = "side-list";
-            sp.controlsMode = "transport-pill";
-            sp.progressMode = "straight";
-            sp.backdropMode = "ambient-veil";
-            sp.coverSize = 560; sp.titleSize = 30;
-            sp.focusOrder = new String[]{"clipVideo", "shuffle",
-                "repeat", "infinity", "lyricsToggle", "playerSwitch", "devices",
-                "carousel", "queue", "add", "menu", "prev",
-                "play", "next", "seek"};
-        } else if (FLUXO.equals(sp.preset)) {
-            sp.layout = "cover-left|lyrics-right>dock";
-            sp.artMode = "square-pulse"; sp.metaAlign = "left";
+        // Poucos icones visiveis (curtir/fila/menu ou as
+        // pilulas do Spotify); o resto vive no menu.
+        String[] focus = {"carousel", "prev", "play",
+            "next", "heart", "queue", "menu", "seek"};
+        if (CINEMA_LETRA.equals(sp.preset)) {
+            sp.layout = "lyrics-left|cover-right>transport";
+            sp.artMode = "contained-right"; sp.metaAlign = "left";
             sp.lyricsMode = "column"; sp.queueMode = "on-demand";
-            sp.controlsMode = "dock";
-            sp.progressMode = "straight";
-            sp.backdropMode = "neon-veil";
-            sp.coverSize = 470; sp.titleSize = 27;
-            sp.focusOrder = new String[]{"clipVideo", "shuffle",
-                "repeat", "infinity", "lyricsToggle", "playerSwitch", "devices",
-                "carousel", "add", "menu", "prev", "play",
-                "next", "seek"};
-        } else if (CINEMA.equals(sp.preset)) {
-            sp.layout = "wide-art>meta+queue-strip>transport";
-            sp.artMode = "wide-16x9"; sp.metaAlign = "left";
-            sp.lyricsMode = "toggle"; sp.queueMode = "strip";
             sp.controlsMode = "transport";
-            sp.progressMode = "thin";
-            sp.backdropMode = "cinema-veil";
-            sp.coverSize = 760; sp.titleSize = 28;
-            sp.focusOrder = new String[]{"clipVideo", "shuffle",
-                "repeat", "infinity", "lyricsToggle", "playerSwitch", "devices",
-                "carousel", "queue", "add", "menu", "prev",
-                "play", "next", "seek"};
-        } else if (VINIL.equals(sp.preset)) {
-            sp.layout = "disc-left|credits-right>hairline";
-            sp.artMode = "disc"; sp.metaAlign = "left-credits";
-            sp.lyricsMode = "toggle"; sp.queueMode = "on-demand";
-            sp.controlsMode = "minimal";
-            sp.progressMode = "hairline";
-            sp.backdropMode = "warm-veil";
-            sp.discArt = true; sp.coverSize = 540;
-            sp.titleSize = 29;
-            sp.focusOrder = new String[]{"clipVideo", "shuffle",
-                "repeat", "infinity", "lyricsToggle", "playerSwitch", "devices",
-                "carousel", "add", "menu", "prev", "play",
-                "next", "seek"};
-        } else if (MONOLITO.equals(sp.preset)) {
-            sp.layout = "type-left|cover-right>hairline";
-            sp.artMode = "contained-right";
-            sp.metaAlign = "left-huge";
-            sp.lyricsMode = "toggle"; sp.queueMode = "side-list";
-            sp.controlsMode = "minimal";
-            sp.progressMode = "hairline";
-            sp.backdropMode = "pure-black";
-            sp.pureBlack = true; sp.ambientArt = false;
-            sp.coverSize = 520; sp.titleSize = 42;
-            sp.focusOrder = new String[]{"clipVideo", "shuffle",
-                "repeat", "infinity", "lyricsToggle", "playerSwitch", "devices",
-                "carousel", "queue", "add", "menu", "prev",
-                "play", "next", "seek"};
-        } else {
+            sp.progressMode = "straight";
+            sp.backdropMode = "ambient";
+            sp.coverSize = 560; sp.titleSize = 34;
+            sp.focusOrder = focus;
+        } else if (CLASSICO.equals(sp.preset)) {
+            // Spec exata da Galeria Serena (o classico do
+            // projetor) como estava no historico.
             sp.layout = "carousel-center>meta>actions";
             sp.artMode = "carousel"; sp.metaAlign = "center";
             sp.lyricsMode = "toggle"; sp.queueMode = "on-demand";
@@ -173,10 +118,25 @@ final class TvPlayerCore {
             sp.progressMode = "thin";
             sp.backdropMode = "ambient";
             sp.focusOrder = new String[]{"clipVideo", "shuffle",
-                "repeat", "infinity", "lyricsToggle", "playerSwitch", "devices",
-                "carousel", "add", "menu", "seek"};
+                "repeat", "infinity", "lyricsToggle",
+                "playerSwitch", "devices", "carousel", "add",
+                "menu", "seek"};
+        } else {
+            sp.layout = "cover-left|meta+lyrics-right>wave";
+            sp.artMode = "square-stage"; sp.metaAlign = "left";
+            sp.lyricsMode = "column"; sp.queueMode = "up-next-card";
+            sp.controlsMode = "transport";
+            sp.progressMode = "wave";
+            sp.backdropMode = "ambient";
+            sp.coverSize = 450; sp.titleSize = 34;
+            sp.focusOrder = focus;
         }
         return sp;
+    }
+    /** Letra sempre na tela (D e E); no Classico ela
+     *  liga/desliga no botao de letras do topo, como era. */
+    static boolean lyricsAlways(String raw) {
+        return !"toggle".equals(specOf(raw).lyricsMode);
     }
 
     /** Zonas 16:9 [x,y,w,h] normalizadas: capa, meta,
@@ -185,30 +145,18 @@ final class TvPlayerCore {
     static float[][] layoutBoxes(String raw, int w, int h) {
         String p = presetOf(raw);
         float[][] b;
-        if (PALCO.equals(p)) b = new float[][]{
-            {.05f,.16f,.30f,.54f},{.39f,.16f,.34f,.20f},
-            {.39f,.40f,.34f,.30f},{.39f,.74f,.34f,.10f},
-            {.05f,.90f,.90f,.05f}};
-        else if (FLUXO.equals(p)) b = new float[][]{
-            {.06f,.18f,.27f,.48f},{.06f,.70f,.27f,.14f},
-            {.40f,.16f,.54f,.56f},{.40f,.76f,.54f,.10f},
-            {.06f,.90f,.88f,.05f}};
-        else if (CINEMA.equals(p)) b = new float[][]{
-            {.08f,.13f,.62f,.50f},{.08f,.66f,.42f,.14f},
-            {.54f,.66f,.38f,.14f},{.08f,.82f,.42f,.09f},
-            {.08f,.93f,.84f,.04f}};
-        else if (VINIL.equals(p)) b = new float[][]{
-            {.07f,.15f,.30f,.54f},{.43f,.20f,.48f,.30f},
-            {.43f,.54f,.48f,.14f},{.43f,.72f,.48f,.10f},
-            {.07f,.90f,.86f,.04f}};
-        else if (MONOLITO.equals(p)) b = new float[][]{
-            {.62f,.16f,.30f,.54f},{.06f,.18f,.50f,.30f},
-            {.06f,.52f,.50f,.18f},{.06f,.74f,.50f,.10f},
-            {.06f,.90f,.88f,.03f}};
-        else b = new float[][]{
+        if (CINEMA_LETRA.equals(p)) b = new float[][]{
+            {.64f,.10f,.31f,.56f},{.04f,.12f,.54f,.16f},
+            {.04f,.32f,.54f,.42f},{.04f,.84f,.54f,.10f},
+            {.04f,.78f,.92f,.05f}};
+        else if (CLASSICO.equals(p)) b = new float[][]{
             {.30f,.14f,.40f,.54f},{.25f,.70f,.50f,.12f},
             {0,0,0,0},{.42f,.84f,.16f,.08f},
             {.06f,.93f,.88f,.04f}};
+        else b = new float[][]{
+            {.04f,.12f,.25f,.46f},{.33f,.14f,.60f,.16f},
+            {.33f,.34f,.60f,.34f},{.28f,.84f,.44f,.10f},
+            {.04f,.70f,.92f,.10f}};
         float[][] out = new float[b.length][4];
         for (int i = 0; i < b.length; i++) {
             out[i][0] = b[i][0] * w; out[i][1] = b[i][1] * h;
@@ -229,7 +177,7 @@ final class TvPlayerCore {
             int n = i + (dir < 0 ? -1 : 1);
             return n < 0 || n >= order.length ? role : order[n];
         }
-        return "carousel";
+        return CLASSICO.equals(presetOf(raw)) ? "carousel" : "play";
     }
     static boolean previewIsTv(String family, boolean phone) {
         return "tvpreset".equals(family) || !phone;

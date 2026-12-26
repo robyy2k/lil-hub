@@ -17,24 +17,29 @@ final class PersonalizationCore {
 
     // ---------- presets do player ----------
     static final String CLASSICO = "classico";
+    static final String VIDRO = "vidro";
+    static final String SERENO = "sereno";
     static final String EDITORIAL = "editorial";
     static final String COMPACTO = "compacto";
     static final String VINIL = "vinil";
     static final String AMOLED = "amoled";
     static final String SPLIT = "split";
-    static final String[] PRESETS = {CLASSICO, EDITORIAL,
-        COMPACTO, VINIL, AMOLED, SPLIT};
+    // Celular: so estes cinco (Monolito AMOLED, Split e
+    // Editorial removidos em 25/12; Sereno Claro entrou
+    // no lugar do Editorial). Quem estava nos removidos
+    // cai no Classico pelo presetOf. TV/PC tem listas
+    // proprias e nao mudam com esta.
+    static final String[] PRESETS = {CLASSICO, VIDRO,
+        SERENO, COMPACTO, VINIL};
     static final String[] PRESET_LABELS = {
-        "Clássico / Legado", "Editorial",
-        "Deck / Spotify-like", "Vinil / Disco",
-        "Monólito AMOLED", "Split / Estúdio"};
+        "Clássico", "Vidro Fosco", "Sereno Claro", "Deck",
+        "Vinil"};
     static final String[] PRESET_DESCRIPTIONS = {
-        "Capa inteira em destaque, pause grande e dock flutuante",
-        "Capa ampla, tipografia limpa e respiro",
+        "Capa inteira sobre o fundo da capa, letra e dock",
+        "Capa contida e painel de vidro fosco",
+        "Claro e sereno, nas cores da capa",
         "Capa compacta, chips e ações rápidas",
-        "Palco circular com sulcos e controles laterais",
-        "Preto absoluto, bordas finas, sem cartões",
-        "Duas colunas: arte, controles e letra"};
+        "Palco circular com sulcos e controles laterais"};
 
     static String presetKey(String profilePart) {
         return TvPlayerCore.surfaceKey("phone", profilePart);
@@ -53,16 +58,26 @@ final class PersonalizationCore {
         String s = norm(raw);
         if ("legado".equals(s) || "classico/legado".equals(s))
             return CLASSICO;
+        if ("vidrofosco".equals(s) || "glass".equals(s)
+                || "frosted".equals(s)) return VIDRO;
         if ("disco".equals(s)) return VINIL;
-        if ("minimalista".equals(s)
-                || "minimalistaamoled".equals(s)) return AMOLED;
-        if ("apple".equals(s)) return EDITORIAL;
+        if ("serenoclaro".equals(s) || "claro".equals(s))
+            return SERENO;
+        // Editorial removido do celular em 25/12: quem
+        // estava nele cai no Classico.
+        if ("editorial".equals(s) || "apple".equals(s))
+            return CLASSICO;
         if ("spotify".equals(s) || "deck".equals(s))
             return COMPACTO;
-        if ("estudio".equals(s)
-                || "split/estudio".equals(s)) return SPLIT;
-        if ("monolito".equals(s)
-                || "monolitoamoled".equals(s)) return AMOLED;
+        // Removidos do celular: cai no Classico sem quebrar
+        // a configuracao salva.
+        if ("amoled".equals(s) || "split".equals(s)
+                || "minimalista".equals(s)
+                || "minimalistaamoled".equals(s)
+                || "estudio".equals(s)
+                || "split/estudio".equals(s)
+                || "monolito".equals(s)
+                || "monolitoamoled".equals(s)) return CLASSICO;
         for (String p : PRESETS) if (p.equals(s)) return p;
         return CLASSICO;
     }
@@ -83,8 +98,7 @@ final class PersonalizationCore {
     // Rotulos curtos da direcao editorial: chip nunca
     // precisa de reticencias pra caber.
     static final String[] PRESET_CHIPS = {"Clássico",
-        "Editorial", "Deck", "Disco", "AMOLED",
-        "Estúdio"};
+        "Vidro Fosco", "Sereno Claro", "Deck", "Vinil"};
     static String presetChip(String raw) {
         return PRESET_CHIPS[indexOf(PRESETS, presetOf(raw))];
     }
@@ -98,10 +112,10 @@ final class PersonalizationCore {
     }
     // Tres blocos da Central, um apoio curto por bloco.
     static final String[] EDITORIAL_BLOCKS = {"Aparência",
-        "Player & Capa", "Comportamento & Espaço"};
+        "Capa", "Comportamento & Espaço"};
     static final String[] EDITORIAL_SUPPORT = {
         "Tema e cor deste perfil",
-        "Formato do player e movimento da capa",
+        "Capa animada e movimento",
         "Fundo, densidade e atalhos"};
     // Icones da previa (nunca texto concatenado).
     static final String[] PREVIEW_ICONS = {"shuffle",
@@ -146,16 +160,24 @@ final class PersonalizationCore {
         String p = presetOf(raw);
         // {flexTopo, flexMeio, fila, flexBaixo}
         if (COMPACTO.equals(p))
-            return new float[]{1.7f, 0.65f, 0f, 0.35f};
+            // Deck reequilibrado: topo minimo ocupa o
+            // alto; nada de metade da tela vazia.
+            return new float[]{0.35f, 0.55f, 0f, 0.30f};
         if (SPLIT.equals(p))
             return new float[]{1f, 0.7f, 0f, 0.4f};
         if (CLASSICO.equals(p))
-            // Flex no topo empurra titulo/controles pra
-            // baixo sobre o derretimento; pouco flex depois
-            // dos controles fecha o buraco ate o dock
-            // (print 25/12 15:12).
-            return new float[]{0.45f, 0.18f, 0f, 0.08f};
-        if (EDITORIAL.equals(p) || VINIL.equals(p))
+            // Classico novo (previa F, 25/12): a capa
+            // sangrada ocupa o topo e o bloco titulo/letra/
+            // onda/controles/dock ancora na base, como na
+            // referencia; flex so absorve tela mais alta.
+            return new float[]{0.08f, 0.22f, 0f, 0.05f};
+        if (VIDRO.equals(p))
+            return new float[]{0.06f, 0.04f, 0f, 0.02f};
+        if (SERENO.equals(p))
+            return new float[]{0.10f, 0.30f, 0f, 0.10f};
+        if (VINIL.equals(p))
+            return new float[]{0.25f, 0.45f, 0f, 0.20f};
+        if (EDITORIAL.equals(p))
             return new float[]{1.4f, 0.7f, 0f, 0.4f};
         return new float[]{1.5f, 1f, 0f, 1f}; // amoled
     }
@@ -207,15 +229,15 @@ final class PersonalizationCore {
             {.14f,.74f,.72f,.09f},{0,0,0,0},
             {.08f,.88f,.84f,.07f}};
         else if (COMPACTO.equals(p)) b = new float[][]{
-            {.06f,.05f,.34f,.20f},{.44f,.07f,.50f,.13f},
-            {.06f,.42f,.88f,.05f},{.06f,.58f,.88f,.03f},
-            {.14f,.66f,.72f,.10f},{0,0,0,0},
-            {.06f,.90f,.88f,.06f}};
+            {.06f,.10f,.44f,.24f},{.54f,.14f,.40f,.12f},
+            {.06f,.52f,.88f,.07f},{.06f,.62f,.88f,.03f},
+            {.14f,.70f,.72f,.10f},{0,0,0,0},
+            {.08f,.90f,.84f,.06f}};
         else if (VINIL.equals(p)) b = new float[][]{
-            {.10f,.03f,.80f,.44f},{.08f,.50f,.84f,.08f},
-            {.08f,.60f,.84f,.05f},{.08f,.68f,.84f,.03f},
-            {.14f,.74f,.72f,.09f},{0,0,0,0},
-            {.08f,.88f,.84f,.07f}};
+            {.14f,.08f,.72f,.38f},{.08f,.49f,.84f,.08f},
+            {.08f,.58f,.84f,.07f},{.08f,.67f,.84f,.03f},
+            {.16f,.73f,.68f,.09f},{0,0,0,0},
+            {.17f,.89f,.66f,.06f}};
         else if (AMOLED.equals(p)) b = new float[][]{
             {.08f,.04f,.84f,.42f},{.08f,.49f,.84f,.08f},
             {.08f,.78f,.84f,.05f},{.08f,.60f,.84f,.02f},
@@ -226,11 +248,21 @@ final class PersonalizationCore {
             {.08f,.55f,.84f,.04f},{.08f,.63f,.84f,.03f},
             {.14f,.70f,.72f,.09f},{0,0,0,0},
             {.08f,.90f,.84f,.06f}};
-        else b = new float[][]{ // classico: artTouch 0-.50
-            {0,0,1,.50f},{.08f,.515f,.84f,.075f},
-            {.08f,.60f,.84f,.045f},{.08f,.66f,.84f,.04f},
-            {.14f,.72f,.72f,.10f},{0,0,0,0},
-            {.10f,.875f,.80f,.075f}};
+        else if (VIDRO.equals(p)) b = new float[][]{
+            {.14f,.07f,.72f,.34f},{.10f,.52f,.80f,.07f},
+            {.10f,.59f,.80f,.055f},{.10f,.655f,.80f,.03f},
+            {.14f,.70f,.72f,.09f},{0,0,0,0},
+            {.10f,.84f,.80f,.07f}};
+        else if (SERENO.equals(p)) b = new float[][]{
+            {.14f,.10f,.72f,.34f},{.10f,.50f,.80f,.07f},
+            {.10f,.58f,.80f,.055f},{.10f,.65f,.80f,.03f},
+            {.14f,.71f,.72f,.09f},{0,0,0,0},
+            {.10f,.88f,.80f,.07f}};
+        else b = new float[][]{ // classico: capa inteira
+            {.08f,.07f,.84f,.38f},{.075f,.48f,.85f,.07f},
+            {.075f,.56f,.85f,.065f},{.075f,.65f,.85f,.035f},
+            {.16f,.72f,.68f,.085f},{0,0,0,0},
+            {.17f,.88f,.66f,.06f}};
         float[][] out = new float[b.length][4];
         for (int i = 0; i < b.length; i++) {
             out[i][0] = b[i][0] * w; out[i][1] = b[i][1] * h;
@@ -244,22 +276,26 @@ final class PersonalizationCore {
         // Raiz da colisao: so o legado pinta capa no fundo.
         // Os outros montam a arte no fluxo, com margem
         // propria: titulo/chips/fila nao alcancam a capa.
-        sp.backdropArt = CLASSICO.equals(sp.preset);
-        sp.flowArt = !sp.backdropArt;
-        sp.waveProgress = sp.backdropArt;
+        // Capa sempre inteira no fluxo (classico e vidro
+        // inclusos): o fundo e o blur das cores dela.
+        // Sangrar a capa quadrada pra tela toda deformava
+        // a arte e agigantava a pessoa (video 25/12).
+        sp.backdropArt = false;
+        sp.flowArt = true;
+        sp.waveProgress = CLASSICO.equals(sp.preset);
         if (EDITORIAL.equals(sp.preset)) {
             sp.artFraction = 0.42f; sp.sidePad = 92;
             sp.playSize = 132; sp.playRadius = 999;
             sp.titleSize = 30; sp.floatingDock = false;
         } else if (COMPACTO.equals(sp.preset)) {
-            sp.artFraction = 0.28f; sp.sidePad = 44;
-            sp.playSize = 124; sp.playRadius = 999;
-            sp.titleSize = 21; sp.floatingDock = false;
+            sp.artFraction = 0.26f; sp.sidePad = 44;
+            sp.playSize = 132; sp.playRadius = 999;
+            sp.titleSize = 22; sp.floatingDock = true;
         } else if (VINIL.equals(sp.preset)) {
             sp.discArt = true; sp.spinDisc = true;
-            sp.artFraction = 0.40f; sp.sidePad = 76;
-            sp.playSize = 132; sp.playRadius = 999;
-            sp.titleSize = 23; sp.floatingDock = false;
+            sp.artFraction = 0.38f; sp.sidePad = 54;
+            sp.playSize = 138; sp.playRadius = 999;
+            sp.titleSize = 24; sp.floatingDock = true;
         } else if (SPLIT.equals(sp.preset)) {
             sp.artFraction = 0.34f; sp.sidePad = 44;
             sp.playSize = 126; sp.playRadius = 999;
@@ -269,11 +305,25 @@ final class PersonalizationCore {
             sp.artFraction = 0.40f; sp.sidePad = 76;
             sp.playSize = 132; sp.playRadius = 999;
             sp.titleSize = 23; sp.floatingDock = false;
-        } else { // classico/legado da captura
-            sp.bleedArt = true; sp.floatingDock = true;
-            sp.artFraction = 0.485f; sp.sidePad = 76;
-            sp.playSize = 148; sp.playRadius = 42;
-            sp.titleSize = 23;
+        } else if (VIDRO.equals(sp.preset)) {
+            sp.floatingDock = false;
+            sp.artFraction = 0.34f; sp.sidePad = 46;
+            sp.playSize = 132; sp.playRadius = 999;
+            sp.titleSize = 25;
+        } else if (SERENO.equals(sp.preset)) {
+            // Sereno Claro (previa G aprovada): claro
+            // derivado das cores da capa, capa contida com
+            // sombra, titulo centrado, pause circular
+            // escuro e fileira letra/aparelhos/fila.
+            sp.floatingDock = false;
+            sp.artFraction = 0.36f; sp.sidePad = 72;
+            sp.playSize = 132; sp.playRadius = 999;
+            sp.titleSize = 25;
+        } else { // classico (referencia Orb)
+            sp.bleedArt = false; sp.floatingDock = true;
+            sp.artFraction = 0.40f; sp.sidePad = 54;
+            sp.playSize = 138; sp.playRadius = 44;
+            sp.titleSize = 26;
         }
         // Arvore/grade propria: nao e reskin de cor.
         if (EDITORIAL.equals(sp.preset)) {
@@ -317,9 +367,23 @@ final class PersonalizationCore {
             sp.queueMode = "on-demand";
             sp.lyricsMode = "column";
             sp.dockMode = "none"; sp.columns = 2;
+        } else if (VIDRO.equals(sp.preset)) {
+            sp.tree = "contained>glass-panel>straight";
+            sp.artMode = "contained"; sp.metaAlign = "left";
+            sp.progressMode = "straight";
+            sp.controlsMode = "center-big";
+            sp.queueMode = "on-demand"; sp.lyricsMode = "row";
+            sp.dockMode = "panel-tools"; sp.columns = 1;
+        } else if (SERENO.equals(sp.preset)) {
+            sp.tree = "contained>centered-meta>lyric>straight";
+            sp.artMode = "contained"; sp.metaAlign = "center";
+            sp.progressMode = "straight";
+            sp.controlsMode = "center-big";
+            sp.queueMode = "on-demand"; sp.lyricsMode = "row";
+            sp.dockMode = "bottom-tools"; sp.columns = 1;
         } else {
-            sp.tree = "bleed-hero>meta>wave>play>dock";
-            sp.artMode = "bleed-hero"; sp.metaAlign = "left";
+            sp.tree = "contained>meta>lyric>wave>play>dock";
+            sp.artMode = "contained"; sp.metaAlign = "left";
             sp.progressMode = "wave";
             sp.controlsMode = "center-big";
             sp.queueMode = "on-demand"; sp.lyricsMode = "row";
@@ -528,6 +592,8 @@ final class PersonalizationCore {
     }
     static int previewArtHeight(String preset, boolean phone) {
         String p = presetOf(preset);
+        if (VIDRO.equals(p)) return phone ? 158 : 148;
+        if (SERENO.equals(p)) return phone ? 164 : 152;
         if (COMPACTO.equals(p)) return phone ? 118 : 108;
         if (VINIL.equals(p)) return phone ? 176 : 164;
         if (AMOLED.equals(p)) return phone ? 150 : 140;

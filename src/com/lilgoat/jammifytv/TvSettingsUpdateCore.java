@@ -93,6 +93,40 @@ final class TvSettingsUpdateCore {
         return session == currentSession && !panelDismissed;
     }
 
+    /** Home agrupada: pos[i] = {fileira visual, coluna}.
+     * Esquerda/direita so dentro da fileira; cima/baixo cai
+     * na coluna mais perto da fileira vizinha (grupos tem
+     * quantidades diferentes de cards, fileira de 1 card
+     * largo e coluna 0). Borda fica no proprio card. */
+    static int groupedNeighbor(int[][] pos, int index,
+            int dx, int dy) {
+        if (pos == null || index < 0 || index >= pos.length
+                || pos[index] == null || pos[index].length < 2)
+            return index;
+        int row = pos[index][0], col = pos[index][1];
+        if (dx != 0) {
+            for (int i = 0; i < pos.length; i++)
+                if (pos[i] != null && pos[i].length >= 2
+                        && pos[i][0] == row
+                        && pos[i][1] == col + dx) return i;
+            return index;
+        }
+        if (dy != 0) {
+            int best = index, bestDist = Integer.MAX_VALUE;
+            for (int i = 0; i < pos.length; i++) {
+                if (pos[i] == null || pos[i].length < 2
+                        || pos[i][0] != row + dy) continue;
+                int dist = Math.abs(pos[i][1] - col);
+                if (dist < bestDist || (dist == bestDist
+                        && pos[i][1] < pos[best][1])) {
+                    best = i; bestDist = dist;
+                }
+            }
+            return best;
+        }
+        return index;
+    }
+
     static String updateStateTitle(int state) {
         switch (state) {
             case UPDATE_CHECKING: return "Verificando atualização…";

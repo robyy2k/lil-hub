@@ -324,6 +324,9 @@ final class ImportTraktCore {
     static String traktListKey(String profileId) {
         return "trakt_list_" + safeProfile(profileId);
     }
+    static String traktPendingKey(String profileId) {
+        return "trakt_pending_" + safeProfile(profileId);
+    }
     private static String safeProfile(String profileId) {
         String p = profileId == null ? "" : profileId.trim();
         return p.isEmpty() ? "padrao" : p;
@@ -446,7 +449,33 @@ final class ImportTraktCore {
         String id = listId == null ? "" : listId.trim();
         if (!id.matches("[A-Za-z0-9_-]{1,80}")) return "";
         return TRAKT_API + "/users/me/lists/" + id
-            + "/items?extended=full&limit=100";
+            + "/items?extended=full&limit="
+            + TRAKT_LIST_ITEMS_LIMIT;
+    }
+    // Home do Lil Cine: recomendados da conta e em alta
+    // global, sempre extended=full (genero/certificacao/
+    // nota) com limite de fileira. Recomendados voltam como
+    // objetos diretos de filme/serie; em alta volta como
+    // {watchers, movie|show}. parseTraktItems aceita os dois.
+    static final int TRAKT_HOME_LIMIT = 30;
+    static final int TRAKT_LIST_ROWS_MAX = 8;
+    static final int TRAKT_LIST_ITEMS_LIMIT = 40;
+    static String traktRecommendationsUrl(String type) {
+        return TRAKT_API + "/recommendations/"
+            + ("shows".equals(type) ? "shows" : "movies")
+            + "?extended=full&limit=" + TRAKT_HOME_LIMIT;
+    }
+    static String traktTrendingUrl(String type) {
+        return TRAKT_API + "/"
+            + ("shows".equals(type) ? "shows" : "movies")
+            + "/trending?extended=full&limit="
+            + TRAKT_HOME_LIMIT;
+    }
+    static String traktWatchlistAddUrl() {
+        return TRAKT_API + "/sync/watchlist";
+    }
+    static String traktWatchlistRemoveUrl() {
+        return TRAKT_API + "/sync/watchlist/remove";
     }
     static String traktHistoryPostUrl() {
         return TRAKT_API + "/sync/history";
@@ -477,6 +506,8 @@ final class ImportTraktCore {
         String title = "", imdb = "", genres = "", cert = "";
         long tmdb = 0, traktId = 0, atMs = 0;
         int year = 0, season = 0, episode = 0, runtimeMin = 0;
+        int watchers = 0; // em alta: assistindo agora
+        double rating = 0; // nota Trakt 0..10, 0 sem nota
         double progressPct = -1; // playback 0..100, -1 sem
         String episodeTitle = "";
         /** ID que o detalhe existente entende: IMDb quando
@@ -508,13 +539,22 @@ final class ImportTraktCore {
     /**
      * Parse de watchlist/playback/history/itens de lista do
      * Trakt (array de {type, movie|show|episode, progress,
-     * watched_at/paused_at/listed_at}). Item sem titulo ou
-     * sem id mapeavel (IMDb/TMDB) fica fora: card que nao
-     * abre detalhe nao entra. Dedupe mantendo o mais
-     * recente primeiro (ordem da API).
+     * watched_at/paused_at/listed_at}), de recomendados
+     * (objeto direto do filme/serie, sem embrulho) e de em
+     * alta ({watchers, movie|show}). kindHint ("movie" ou
+     * "series") diz o tipo quando o endpoint ja sabe
+     * (recomendados/em alta por tipo); sem hint, objeto
+     * direto de serie se reconhece pelos campos so de serie
+     * do extended=full. Item sem titulo ou sem id mapeavel
+     * (IMDb/TMDB) fica fora: card que nao abre detalhe nao
+     * entra. Dedupe mantendo a ordem da API.
      */
     static List<TraktItem> parseTraktItems(String json,
             int limit) {
+        return parseTraktItems(json, limit, "");
+    }
+    static List<TraktItem> parseTraktItems(String json,
+            int limit, String kindHint) {
         List<TraktItem> out = new ArrayList<>();
         List<Object> arr =
             ConnectCore.asList(ConnectCore.parseJson(json));
@@ -532,10 +572,32 @@ final class ImportTraktCore {
                 ConnectCore.asMap(e.get("movie"));
             Map<String, Object> ep =
                 ConnectCore.asMap(e.get("episode"));
-            boolean series = show != null
-                || type.equals("show") || type.equals("episode")
-                || type.equals("season");
-            Map<String, Object> media = series ? show : movie;
+            // Objeto direto (recomendados): titulo+ids no
+            // proprio item, sem movie/show embrulhando.
+            boolean direct = show == null && movie == null
+                && ep == null
+                && !ConnectCore.asStr(e.get("title"))
+                    .trim().isEmpty()
+                && ConnectCore.asMap(e.get("ids")) != null;
+            boolean series;
+            Map<String, Object> media;
+            if (direct) {
+                media = e;
+                series = "series".equals(kindHint)
+                    || (!"movie".equals(kindHint)
+                        && (e.containsKey("aired_episodes")
+                            || e.containsKey("first_aired")
+                            || e.containsKey("network")
+                            || e.containsKey("airs")));
+            } else {
+                series = show != null
+                    || type.equals("show")
+                    || type.equals("episode")
+                    || type.equals("season")
+                    || (movie == null
+                        && "series".equals(kindHint));
+                media = series ? show : movie;
+            }
             if (media == null) continue;
             TraktItem it = new TraktItem();
             it.kind = series ? "series" : "movie";
@@ -547,6 +609,11 @@ final class ImportTraktCore {
                 media.get("runtime"), 0);
             it.cert = ConnectCore.asStr(
                 media.get("certification")).trim();
+            double nota = ConnectCore.asDouble(
+                media.get("rating"), 0);
+            if (nota > 0 && nota <= 10) it.rating = nota;
+            it.watchers = (int) Math.max(0,
+                ConnectCore.asLong(e.get("watchers"), 0));
             List<Object> gs =
                 ConnectCore.asList(media.get("genres"));
             if (gs != null) {
@@ -706,6 +773,154 @@ final class ImportTraktCore {
             + ",\"progress\":" + pctStr + "}";
     }
 
+    // ---------- fila de pendencias por perfil ----------
+    // Watchlist/assistido/progresso que ainda nao subiram.
+    // So ids da obra + titulo/ano/generos pra reconstruir o
+    // card otimista; nunca token, URL de fonte ou cookie.
+    // Adicionar e remover o mesmo titulo se substituem:
+    // vale a ultima vontade da pessoa.
+    static final class TraktPending {
+        String action = ""; // watchlistAdd|watchlistRemove|
+                            // historyAdd|scrobblePause|
+                            // scrobbleStop
+        boolean series = false;
+        String imdb = "", title = "", genres = "";
+        String cert = "", overview = "";
+        long tmdb = 0, atMs = 0;
+        int year = 0, season = 0, episode = 0;
+        double rating = 0, progress = 0;
+        String mediaKey() {
+            return (series ? "series" : "movie") + "|"
+                + (!imdb.isEmpty() ? imdb : "tmdb:" + tmdb);
+        }
+        String key() {
+            return action + "|" + mediaKey() + "|"
+                + season + "x" + episode;
+        }
+        boolean watchlist() {
+            return "watchlistAdd".equals(action)
+                || "watchlistRemove".equals(action);
+        }
+        boolean scrobble() {
+            return "scrobblePause".equals(action)
+                || "scrobbleStop".equals(action);
+        }
+        String body() {
+            if (scrobble())
+                return traktScrobbleBody(series, imdb, tmdb,
+                    season, episode, progress);
+            return traktHistoryBody(series, imdb, tmdb,
+                season, episode);
+        }
+        String url() {
+            if ("watchlistAdd".equals(action))
+                return traktWatchlistAddUrl();
+            if ("watchlistRemove".equals(action))
+                return traktWatchlistRemoveUrl();
+            if ("historyAdd".equals(action))
+                return traktHistoryPostUrl();
+            return traktScrobbleUrl(
+                "scrobbleStop".equals(action));
+        }
+    }
+    private static boolean traktPendingActionOk(String a) {
+        return "watchlistAdd".equals(a)
+            || "watchlistRemove".equals(a)
+            || "historyAdd".equals(a)
+            || "scrobblePause".equals(a)
+            || "scrobbleStop".equals(a);
+    }
+    static List<TraktPending> parseTraktPending(String raw) {
+        List<TraktPending> out = new ArrayList<>();
+        if (raw == null || raw.isEmpty()) return out;
+        for (String line : raw.split("\n")) {
+            String[] f = line.split("\\|", -1);
+            if (f.length < 14
+                    || !traktPendingActionOk(f[0])) continue;
+            TraktPending p = new TraktPending();
+            p.action = f[0];
+            p.series = "1".equals(f[1]);
+            p.imdb = dec(f[2]);
+            if (!p.imdb.matches("tt\\d{5,10}")) p.imdb = "";
+            try {
+                p.tmdb = Math.max(0, Long.parseLong(f[3]));
+                p.season = Math.max(0,
+                    Integer.parseInt(f[4]));
+                p.episode = Math.max(0,
+                    Integer.parseInt(f[5]));
+                p.progress = Math.max(0, Math.min(100,
+                    Double.parseDouble(f[6])));
+                p.atMs = Math.max(0, Long.parseLong(f[7]));
+                p.year = Math.max(0,
+                    Integer.parseInt(f[8]));
+                p.rating = Math.max(0, Math.min(10,
+                    Double.parseDouble(f[9])));
+            } catch (Exception ignored) { continue; }
+            p.title = dec(f[10]);
+            p.genres = dec(f[11]);
+            p.cert = dec(f[12]);
+            p.overview = dec(f[13]);
+            if (!traktIdsUsable(p.imdb, p.tmdb)) continue;
+            if (p.scrobble() && !(p.progress > 0)) continue;
+            out.add(p);
+            if (out.size() >= 50) break;
+        }
+        return out;
+    }
+    static String formatTraktPending(
+            List<TraktPending> list) {
+        StringBuilder b = new StringBuilder();
+        int n = 0;
+        if (list != null) for (TraktPending p : list) {
+            if (p == null || n >= 50
+                    || !traktPendingActionOk(p.action)
+                    || !traktIdsUsable(p.imdb, p.tmdb))
+                continue;
+            if (b.length() > 0) b.append('\n');
+            b.append(p.action).append('|')
+                .append(p.series ? '1' : '0').append('|')
+                .append(enc(p.imdb)).append('|')
+                .append(Math.max(0, p.tmdb)).append('|')
+                .append(Math.max(0, p.season)).append('|')
+                .append(Math.max(0, p.episode)).append('|')
+                .append(String.format(Locale.US, "%.2f",
+                    Math.max(0, Math.min(100, p.progress))))
+                .append('|').append(Math.max(0, p.atMs))
+                .append('|').append(Math.max(0, p.year))
+                .append('|').append(String.format(Locale.US,
+                    "%.2f", Math.max(0,
+                        Math.min(10, p.rating))))
+                .append('|').append(enc(p.title))
+                .append('|').append(enc(p.genres))
+                .append('|').append(enc(p.cert))
+                .append('|').append(enc(p.overview));
+            n++;
+        }
+        return b.toString();
+    }
+    static List<TraktPending> mergeTraktPending(
+            List<TraktPending> raw, TraktPending next) {
+        List<TraktPending> out = new ArrayList<>();
+        if (raw != null) for (TraktPending p : raw) {
+            if (p == null) continue;
+            if (next != null
+                    && p.mediaKey().equals(next.mediaKey())
+                    && p.season == next.season
+                    && p.episode == next.episode
+                    && (p.action.equals(next.action)
+                        || p.watchlist() && next.watchlist()
+                        || p.scrobble() && next.scrobble()))
+                continue;
+            out.add(p);
+        }
+        if (next != null
+                && traktPendingActionOk(next.action)
+                && traktIdsUsable(next.imdb, next.tmdb))
+            out.add(next);
+        while (out.size() > 50) out.remove(0);
+        return out;
+    }
+
     // ---------- cache local por perfil (dono conferido) ---
 
     static final long TRAKT_CACHE_FRESH_MS = 30L * 60 * 1000;
@@ -716,6 +931,14 @@ final class ImportTraktCore {
         String playback = "", historyMovies = "";
         String historyShows = "", lists = "";
         String listItems = "", listId = "";
+        // Home do Lil Cine: recomendados/em alta por tipo e
+        // itens de TODAS as listas pessoais (nao so a
+        // escolhida), pra fileira por lista offline tambem.
+        // Campo "" = nunca buscado com sucesso (cache antigo
+        // ou falha); "[]" = buscado e vazio de verdade.
+        String recMovies = "", recShows = "";
+        String trendMovies = "", trendShows = "";
+        String listItemsAll = "";
         boolean fresh(long now) {
             return atMs > 0 && now - atMs < TRAKT_CACHE_FRESH_MS;
         }
@@ -725,8 +948,61 @@ final class ImportTraktCore {
                 || !playback.isEmpty()
                 || !historyMovies.isEmpty()
                 || !historyShows.isEmpty()
-                || !lists.isEmpty();
+                || !lists.isEmpty()
+                || !recMovies.isEmpty()
+                || !recShows.isEmpty()
+                || !trendMovies.isEmpty()
+                || !trendShows.isEmpty();
         }
+        /** Dados da home ja buscados alguma vez? Cache de
+         *  versao antiga (sem os campos novos) devolve
+         *  false e forca uma atualizacao mesmo "fresco". */
+        boolean homeReady() {
+            return !recMovies.isEmpty() && !recShows.isEmpty()
+                && !trendMovies.isEmpty()
+                && !trendShows.isEmpty()
+                && !listItemsAll.isEmpty();
+        }
+    }
+
+    /** Itens por lista: id|jsonCodificado por linha. "-"
+     *  marca "buscado, nenhuma lista" (diferente de nunca
+     *  buscado). Teto de listas igual ao das fileiras. */
+    static String formatTraktListItemsAll(
+            Map<String, String> byListId) {
+        if (byListId == null || byListId.isEmpty()) return "-";
+        StringBuilder b = new StringBuilder();
+        int n = 0;
+        for (Map.Entry<String, String> e
+                : byListId.entrySet()) {
+            // +1: a lista escolhida da Biblioteca entra
+            // mesmo fora das primeiras fileiras da home.
+            if (n >= TRAKT_LIST_ROWS_MAX + 1) break;
+            String id = e.getKey() == null ? ""
+                : e.getKey().trim();
+            if (!id.matches("[A-Za-z0-9_-]{1,80}")) continue;
+            if (b.length() > 0) b.append('\n');
+            b.append(id).append('|')
+                .append(enc(e.getValue() == null ? ""
+                    : e.getValue()));
+            n++;
+        }
+        return b.length() == 0 ? "-" : b.toString();
+    }
+    static Map<String, String> parseTraktListItemsAll(
+            String raw) {
+        Map<String, String> out = new LinkedHashMap<>();
+        if (raw == null || raw.isEmpty() || raw.equals("-"))
+            return out;
+        for (String line : raw.split("\n")) {
+            if (out.size() >= TRAKT_LIST_ROWS_MAX + 1) break;
+            int bar = line.indexOf('|');
+            if (bar <= 0) continue;
+            String id = line.substring(0, bar).trim();
+            if (!id.matches("[A-Za-z0-9_-]{1,80}")) continue;
+            out.put(id, dec(line.substring(bar + 1)));
+        }
+        return out;
     }
 
     /** Cache em texto com dono: leitura de outro perfil
@@ -742,7 +1018,10 @@ final class ImportTraktCore {
             {"wm", v.watchlistMovies}, {"ws", v.watchlistShows},
             {"pb", v.playback}, {"hm", v.historyMovies},
             {"hs", v.historyShows}, {"ls", v.lists},
-            {"li", v.listItems}, {"lid", v.listId}};
+            {"li", v.listItems}, {"lid", v.listId},
+            {"rm", v.recMovies}, {"rs", v.recShows},
+            {"tm", v.trendMovies}, {"ts", v.trendShows},
+            {"lia", v.listItemsAll}};
         for (String[] row : rows)
             b.append('\n').append(row[0]).append('|')
                 .append(enc(row[1] == null ? "" : row[1]));
@@ -783,6 +1062,11 @@ final class ImportTraktCore {
         c.lists = nz(vals.get("ls"));
         c.listItems = nz(vals.get("li"));
         c.listId = nz(vals.get("lid"));
+        c.recMovies = nz(vals.get("rm"));
+        c.recShows = nz(vals.get("rs"));
+        c.trendMovies = nz(vals.get("tm"));
+        c.trendShows = nz(vals.get("ts"));
+        c.listItemsAll = nz(vals.get("lia"));
         return c;
     }
     private static String nz(String s) {

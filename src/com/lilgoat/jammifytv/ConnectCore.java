@@ -97,6 +97,11 @@ final class ConnectCore {
 
     static final class Session {
         String profileId = "", activeDeviceId = "", deviceName = "";
+        // Nome real/modelo/apelido: campos aditivos do v2.
+        // Cliente antigo ignora; ao republicar, o aparelho
+        // dono recoloca. deviceName ja e o nome de exibicao
+        // (apelido se houver, senao nome real).
+        String deviceModel = "", deviceNickname = "";
         String platform = "", commandId = "";
         Object song; // arvore JSON da faixa (Map) ou null
         long posMs, durMs, updatedAt, sessionUpdatedAt, seq;
@@ -109,6 +114,8 @@ final class ConnectCore {
             Session s = new Session();
             s.profileId = profileId; s.activeDeviceId = activeDeviceId;
             s.deviceName = deviceName; s.platform = platform;
+            s.deviceModel = deviceModel;
+            s.deviceNickname = deviceNickname;
             s.commandId = commandId; s.song = song;
             s.posMs = posMs; s.durMs = durMs; s.updatedAt = updatedAt;
             s.sessionUpdatedAt = sessionUpdatedAt; s.seq = seq;
@@ -121,12 +128,15 @@ final class ConnectCore {
     }
     static final class Device {
         String deviceId = "", deviceName = "", platform = "";
+        String deviceModel = "", deviceNickname = "";
         String profileId = "";
         long lastSeen;
         boolean isPlaying;
         Device copy() {
             Device d = new Device();
             d.deviceId = deviceId; d.deviceName = deviceName;
+            d.deviceModel = deviceModel;
+            d.deviceNickname = deviceNickname;
             d.platform = platform; d.profileId = profileId;
             d.lastSeen = lastSeen; d.isPlaying = isPlaying;
             return d;
@@ -717,6 +727,8 @@ final class ConnectCore {
                 ? "" : profileFallback;
         s.activeDeviceId = asStr(m.get("activeDeviceId"));
         s.deviceName = asStr(m.get("deviceName"));
+        s.deviceModel = asStr(m.get("deviceModel"));
+        s.deviceNickname = asStr(m.get("deviceNickname"));
         s.platform = asStr(m.get("platform"));
         s.commandId = asStr(m.get("commandId"));
         s.song = m.get("song");
@@ -761,6 +773,8 @@ final class ConnectCore {
         Device d = new Device();
         d.deviceId = asStr(m.get("deviceId"));
         d.deviceName = asStr(m.get("deviceName"));
+        d.deviceModel = asStr(m.get("deviceModel"));
+        d.deviceNickname = asStr(m.get("deviceNickname"));
         d.platform = asStr(m.get("platform"));
         d.profileId = asStr(m.get("profileId"));
         d.lastSeen = asLong(m.get("lastSeen"), 0);
@@ -928,6 +942,8 @@ final class ConnectCore {
                 d = new Device();
                 d.deviceId = sess.activeDeviceId;
                 d.deviceName = sess.deviceName;
+                d.deviceModel = sess.deviceModel;
+                d.deviceNickname = sess.deviceNickname;
                 d.platform = sess.platform;
                 d.profileId = sess.profileId;
                 d.lastSeen = sess.updatedAt;
@@ -936,6 +952,11 @@ final class ConnectCore {
             } else if (sess.updatedAt > d.lastSeen) {
                 d.lastSeen = sess.updatedAt;
                 d.isPlaying = sess.playing;
+                if (!sess.deviceName.isEmpty())
+                    d.deviceName = sess.deviceName;
+                if (!sess.deviceModel.isEmpty())
+                    d.deviceModel = sess.deviceModel;
+                d.deviceNickname = sess.deviceNickname;
                 if (d.profileId.isEmpty())
                     d.profileId = sess.profileId;
             }
@@ -1009,6 +1030,8 @@ final class ConnectCore {
             m.put("profileId", sess.profileId);
             m.put("activeDeviceId", sess.activeDeviceId);
             m.put("deviceName", sess.deviceName);
+            m.put("deviceModel", sess.deviceModel);
+            m.put("deviceNickname", sess.deviceNickname);
             m.put("platform", sess.platform);
             m.put("song", sess.song);
             m.put("posMs", Long.valueOf(sess.posMs));
@@ -1052,6 +1075,8 @@ final class ConnectCore {
                 new LinkedHashMap<String, Object>();
             m.put("deviceId", d.deviceId);
             m.put("deviceName", d.deviceName);
+            m.put("deviceModel", d.deviceModel);
+            m.put("deviceNickname", d.deviceNickname);
             m.put("platform", d.platform);
             m.put("profileId", d.profileId);
             m.put("lastSeen", Long.valueOf(d.lastSeen));
@@ -1587,6 +1612,8 @@ final class ConnectCore {
         out.posMs = extrapolatedPos(s, now);
         out.activeDeviceId = target.deviceId;
         out.deviceName = target.deviceName;
+        out.deviceModel = target.deviceModel;
+        out.deviceNickname = target.deviceNickname;
         out.platform = target.platform;
         out.released = false;
         out.updatedAt = now;

@@ -629,6 +629,7 @@ final class Bloco3Core {
         long size = 0, at = 0;
         String profile = "";    // "" = legado sem dono
         String genres = "", ageRating = "";
+        boolean automatic = false; // download inteligente
     }
 
     /**

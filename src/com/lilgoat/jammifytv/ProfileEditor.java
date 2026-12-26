@@ -173,7 +173,7 @@ class ProfileEditor {
         panel.setFocusable(true);
         panel.setFocusableInTouchMode(true);
         if (a.PHONE) a.pad(panel, 36, 30, 36, 30);
-        else a.pad(panel, 52, 34, 52, 30);
+        else a.pad(panel, 44, 26, 44, 24);
 
         ScrollView scroll = new MainActivity.FocusScrollView(a, !a.PHONE);
         scroll.setVerticalScrollBarEnabled(false);
@@ -181,7 +181,19 @@ class ProfileEditor {
         scroll.setClipToPadding(false);
         LinearLayout inner = a.col();
         scroll.addView(inner, new ViewGroup.LayoutParams(-1, -2));
-        panel.addView(scroll, new LinearLayout.LayoutParams(-1, -1));
+        if (a.PHONE) {
+            panel.addView(scroll,
+                new LinearLayout.LayoutParams(-1, -1));
+        } else {
+            // TV: scroll ocupa o meio e o rodape com
+            // Cancelar/Criar fica fixo embaixo, sempre
+            // visivel (antes os botoes caiam pra fora da
+            // tela, depois do painel infantil).
+            LinearLayout.LayoutParams slp =
+                new LinearLayout.LayoutParams(-1, 0);
+            slp.weight = 1;
+            panel.addView(scroll, slp);
+        }
 
         // Cabecalho
         inner.addView(a.tv(draft.creating()
@@ -201,20 +213,26 @@ class ProfileEditor {
         inner.addView(body, new LinearLayout.LayoutParams(-1, -2));
         body.addView(previewColumn(),
             a.PHONE ? new LinearLayout.LayoutParams(-1, -2)
-                    : a.lp(a.s(340), -2));
+                    : a.lp(a.s(300), -2));
         LinearLayout form = formColumn();
         if (a.PHONE) body.addView(form, a.lpM(-1, -2, 0, 28, 0, 0));
         else {
-            body.addView(form, a.lpM(0, -2, 44, 0, 0, 0));
+            body.addView(form, a.lpM(0, -2, 36, 0, 0, 0));
             ((LinearLayout.LayoutParams) form.getLayoutParams()).weight = 1;
         }
 
-        inner.addView(buttonsRow(), a.lpM(-1, -2, 0, 26, 0, 0));
+        if (a.PHONE) {
+            inner.addView(buttonsRow(),
+                a.lpM(-1, -2, 0, 26, 0, 0));
+        } else {
+            panel.addView(buttonsRow(),
+                a.lpM(-1, -2, 0, 18, 0, 0));
+        }
         if (a.PHONE && deleteBtn != null)
             inner.addView(deleteBtn, a.lpM(-1, -2, 0, 18, 0, 0));
 
         FrameLayout.LayoutParams mp = new FrameLayout.LayoutParams(
-            a.PHONE ? -1 : a.s(1240), a.PHONE ? -1 : a.s(980));
+            a.PHONE ? -1 : a.s(1360), a.PHONE ? -1 : a.s(960));
         if (a.PHONE) mp.setMargins(a.s(24), a.s(28), a.s(24), a.s(28));
         mp.gravity = Gravity.CENTER;
         fr.addView(panel, mp);
@@ -237,7 +255,7 @@ class ProfileEditor {
     LinearLayout previewColumn() {
         LinearLayout col = a.col();
         col.setGravity(Gravity.CENTER_HORIZONTAL);
-        int size = a.PHONE ? 172 : 228;
+        int size = a.PHONE ? 172 : 176;
         previewRing = new FrameLayout(a);
         a.pad(previewRing, 8, 8, 8, 8);
         previewHost = new FrameLayout(a);
@@ -252,14 +270,14 @@ class ProfileEditor {
         previewName.setEllipsize(
             android.text.TextUtils.TruncateAt.END);
         col.addView(previewName,
-            a.lpM(a.PHONE ? -1 : a.s(340), -2, 0, 18, 0, 0));
+            a.lpM(a.PHONE ? -1 : a.s(300), -2, 0, 14, 0, 0));
         previewSub = a.tv("", 13, MainActivity.MUT, false);
         previewSub.setGravity(Gravity.CENTER);
         previewSub.setMaxLines(1);
         previewSub.setEllipsize(
             android.text.TextUtils.TruncateAt.END);
         col.addView(previewSub,
-            a.lpM(a.PHONE ? -1 : a.s(340), -2, 0, 6, 0, 0));
+            a.lpM(a.PHONE ? -1 : a.s(300), -2, 0, 6, 0, 0));
         // Selo de estado; refresh() troca pra Infantil (ambar)
         // quando a restricao esta ligada no rascunho.
         previewPill = a.tv("", 12, MainActivity.GREEN, true);
@@ -290,7 +308,7 @@ class ProfileEditor {
             new InputFilter.LengthFilter(ProfileEditorCore.MAX_NAME)});
         nameField.setBackground(a.roundStroke(0x1AFFFFFF, 18,
             0x59FFFFFF, 2));
-        a.pad(nameField, 24, 16, 24, 16);
+        a.pad(nameField, 24, a.PHONE ? 16 : 12, 24, a.PHONE ? 16 : 12);
         nameField.setText(draft.name);
         nameField.setSelection(nameField.getText().length());
         nameField.setOnFocusChangeListener(
@@ -314,7 +332,7 @@ class ProfileEditor {
         form.addView(nameField, a.lpM(-1, -2, 0, 10, 0, 0));
         nameHint = a.tv("", 12, MainActivity.MUT, false);
         setNameHint(false);
-        form.addView(nameHint, a.lpM(-1, -2, 2, 8, 0, 18));
+        form.addView(nameHint, a.lpM(-1, -2, 2, 6, 0, a.PHONE ? 18 : 12));
 
         LinearLayout avatarHead = a.row();
         avatarHead.setGravity(Gravity.CENTER_VERTICAL);
@@ -336,7 +354,7 @@ class ProfileEditor {
         colorHead.addView(colorSelLabel, a.lpM(0, -2, 16, 0, 0, 0));
         ((LinearLayout.LayoutParams)
             colorSelLabel.getLayoutParams()).weight = 1;
-        form.addView(colorHead, a.lpM(-1, -2, 0, 20, 0, 8));
+        form.addView(colorHead, a.lpM(-1, -2, 0, a.PHONE ? 20 : 14, 0, 6));
         form.addView(colorRow());
 
         // Perfil infantil + PIN num painel proprio, sempre
@@ -349,7 +367,7 @@ class ProfileEditor {
         // (focusable captura o fundo); quem muda de cor com o
         // estado e o painel/selos, que nao recebem foco.
         kidsPanel = a.col();
-        a.pad(kidsPanel, 24, 20, 24, 20);
+        a.pad(kidsPanel, 24, a.PHONE ? 20 : 14, 24, a.PHONE ? 20 : 14);
         LinearLayout kidsHead = a.row();
         kidsHead.setGravity(Gravity.CENTER_VERTICAL);
         TextView kidsTitle = a.tv("{lock}  Perfil infantil",
@@ -388,7 +406,8 @@ class ProfileEditor {
                 draft.kids = !draft.kids;
                 refresh();
             }});
-        kidsPanel.addView(kidsBtn, a.lpM(-1, -2, 0, 16, 0, 0));
+        if (a.PHONE)
+            kidsPanel.addView(kidsBtn, a.lpM(-1, -2, 0, 16, 0, 0));
         kidsPinBtn = a.tv("", 15, MainActivity.TXT, true);
         kidsPinBtn.setId(View.generateViewId());
         kidsPinBtn.setGravity(Gravity.CENTER);
@@ -401,8 +420,21 @@ class ProfileEditor {
         a.focusable(kidsPinBtn, 0x00000000, 40);
         kidsPinBtn.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) { changePin(); }});
-        kidsPanel.addView(kidsPinBtn, a.lpM(-1, -2, 0, 12, 0, 0));
-        form.addView(kidsPanel, a.lpM(-1, -2, 0, 24, 0, 0));
+        if (a.PHONE) {
+            kidsPanel.addView(kidsPinBtn,
+                a.lpM(-1, -2, 0, 12, 0, 0));
+        } else {
+            LinearLayout kidsRow = a.row();
+            kidsRow.addView(kidsBtn, a.lpM(0, -2, 0, 0, 8, 0));
+            ((LinearLayout.LayoutParams)
+                kidsBtn.getLayoutParams()).weight = 1;
+            kidsRow.addView(kidsPinBtn, a.lpM(0, -2, 8, 0, 0, 0));
+            ((LinearLayout.LayoutParams)
+                kidsPinBtn.getLayoutParams()).weight = 1;
+            kidsPanel.addView(kidsRow, a.lpM(-1, -2, 0, 12, 0, 0));
+        }
+        form.addView(kidsPanel,
+            a.lpM(-1, -2, 0, a.PHONE ? 24 : 16, 0, 0));
         return form;
     }
 
@@ -505,7 +537,7 @@ class ProfileEditor {
         cell.setGravity(Gravity.CENTER_HORIZONTAL);
         a.pad(cell, 10, 11, 10, 10);
         a.focusable(cell, MainActivity.CARD2, 20);
-        int size = a.PHONE ? 92 : 104;
+        int size = a.PHONE ? 92 : 86;
         FrameLayout ring = new FrameLayout(a);
         a.pad(ring, 5, 5, 5, 5);
         FrameLayout host = new FrameLayout(a);
@@ -542,7 +574,7 @@ class ProfileEditor {
     void fillGridHost(int idx) {
         FrameLayout host = gridHosts.get(idx);
         host.removeAllViews();
-        int size = a.PHONE ? 92 : 104;
+        int size = a.PHONE ? 92 : 86;
         String name = draft.cleanName().isEmpty()
             ? "Novo" : draft.cleanName();
         int color = Taste.PROFILE_COLORS[draft.colorIdx];
@@ -598,7 +630,7 @@ class ProfileEditor {
             a.focusable(cell, 0x00000000, 18);
             FrameLayout ring = new FrameLayout(a);
             a.pad(ring, 4, 4, 4, 4);
-            int size = a.PHONE ? 58 : 62;
+            int size = a.PHONE ? 58 : 50;
             View dot = new View(a);
             dot.setBackground(a.round(Taste.PROFILE_COLORS[i], 999));
             ring.addView(dot, new FrameLayout.LayoutParams(
@@ -704,7 +736,7 @@ class ProfileEditor {
         if (draft == null) return;
         int color = Taste.PROFILE_COLORS[draft.colorIdx];
         String clean = draft.cleanName();
-        int pSize = a.PHONE ? 172 : 228;
+        int pSize = a.PHONE ? 172 : 176;
         previewRing.setBackground(a.roundStroke(0x00000000, 999,
             draft.kids ? KIDS_AMBER : color, draft.kids ? 6 : 4));
         previewHost.removeAllViews();

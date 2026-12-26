@@ -181,13 +181,13 @@ final class E2eCore {
                     + "Nada foi apagado nem enviado. Aprove este "
                     + "aparelho em outro que já tem a chave, ou "
                     + "use seu código de recuperação em Ajustes "
-                    + "> Backup e downloads > Segurança da nuvem.";
+                    + "> Você > Conta > Segurança da nuvem.";
             case ST_BAD:
                 return "Não consegui abrir suas coisas "
                     + "protegidas da nuvem. Nada foi apagado nem "
                     + "enviado. Confira se este aparelho tem a "
-                    + "chave certa da conta em Ajustes > Backup "
-                    + "e downloads > Segurança da nuvem.";
+                    + "chave certa da conta em Ajustes > Você "
+                    + "> Conta > Segurança da nuvem.";
             case ST_UNSUPPORTED:
                 return "Suas coisas na nuvem estão num formato "
                     + "mais novo que esta versão entende. "

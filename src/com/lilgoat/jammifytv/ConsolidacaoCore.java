@@ -220,10 +220,20 @@ final class ConsolidacaoCore {
         boolean full = true;
     }
 
-    /** Quantas proximas e com que orcamento: espera a atual
-     *  (quem chama so comeca com a atual em folga), rede
-     *  medida/fraca reduz, teto por perfil e global e reserva
-     *  de disco mandam. Sem tocar: plano nao toca audio. */
+    /** Quantas proximas e com que orcamento: a atual inteira
+     *  vem primeiro (precacheMayRun) e as proximas baixam em
+     *  sequencia, por inteiro. Rede normal: ate 5. Rede fraca:
+     *  so a proxima, mas inteira (ela vai tocar em seguida;
+     *  baixar antes e o que evita o engasgo nela). Rede
+     *  medida: so o comeco da proxima, pra nao gastar plano
+     *  de dados com faixa que talvez nem toque.
+     *  O teto do cache e LRU (quem chama usa evictor): cache
+     *  cheio de faixa velha NAO bloqueia a proxima, o velho
+     *  sai. O que bloqueia de verdade e disco sem reserva.
+     *  Teto por perfil e macio: estourou, so a proxima
+     *  imediata entra (nunca fica sem pre-carga por contagem
+     *  velha). budgetBytes e estimativa/reserva; quem baixa
+     *  faixa inteira usa o tamanho real da fonte. */
     static List<PrecacheItem> precachePlan(
             List<String> nextIds, List<Long> estBytes,
             boolean metered, boolean weakNet, boolean phone,
@@ -231,18 +241,16 @@ final class ConsolidacaoCore {
             long diskFreeBytes) {
         List<PrecacheItem> out = new ArrayList<>();
         if (nextIds == null || nextIds.isEmpty()) return out;
-        if (weakNet) return out;
-        int max = metered ? 1 : 3;
+        int max = metered || weakNet ? 1 : 5;
         long profileCap = phone ? PRECACHE_PROFILE_CAP_PHONE
             : PRECACHE_PROFILE_CAP_TV;
-        long profileRoom = Math.max(0,
-            profileCap - Math.max(0, profileUsedBytes));
-        long globalRoom = Math.max(0,
-            PRECACHE_GLOBAL_CAP - Math.max(0, globalUsedBytes));
+        if (Math.max(0, profileUsedBytes) >= profileCap)
+            max = Math.min(max, 1);
         long diskRoom = diskFreeBytes <= 0 ? Long.MAX_VALUE
             : Math.max(0, diskFreeBytes - PRECACHE_DISK_RESERVE);
-        long room = Math.min(profileRoom,
-            Math.min(globalRoom, diskRoom));
+        // globalUsedBytes so informa o tamanho do LRU; faixa
+        // velha e descartavel, entao nao vira parede aqui.
+        long room = diskRoom;
         for (int i = 0; i < nextIds.size()
                 && out.size() < max; i++) {
             String id = nextIds.get(i);
@@ -251,30 +259,41 @@ final class ConsolidacaoCore {
                     && estBytes.get(i) != null
                 ? Math.max(0, estBytes.get(i)) : 12L * 1024 * 1024;
             long want = metered ? 384L * 1024
-                : Math.min(48L * 1024 * 1024,
-                    Math.max(4L * 1024 * 1024, est));
+                : Math.min(96L * 1024 * 1024,
+                    Math.max(8L * 1024 * 1024, est));
             if (room < 384L * 1024) break;
             PrecacheItem item = new PrecacheItem();
             item.id = id;
             item.budgetBytes = Math.min(want, room);
-            item.full = !metered && item.budgetBytes >= want;
+            // Inteira sempre que nao e rede medida e ha disco
+            // pra estimativa; se a fonte real for maior que a
+            // estimativa, quem baixa segue ate o fim dela
+            // (o LRU e a reserva de disco seguram o total).
+            item.full = !metered
+                && room >= Math.min(want, 24L * 1024 * 1024);
             out.add(item);
-            room -= item.budgetBytes;
+            room -= Math.min(item.budgetBytes, room);
         }
         return out;
     }
 
-    /** Atual primeiro: pre-cache so anda com a atual inteira
-     *  no buffer, pausada, ou perto do fim com folga (a
-     *  proxima precisa estar pronta na troca). */
+    /** Atual primeiro, sem excecao: pre-carga das proximas so
+     *  usa rede com a atual inteira no buffer, pausada, ou
+     *  perto do fim com folga segura (a proxima precisa estar
+     *  pronta na troca e a atual ja nao depende da rede pra
+     *  terminar). Folga grande no meio NAO libera mais: era
+     *  a pre-carga disputando banda com a atual ainda
+     *  baixando e derrubando as duas numa rede apertada.
+     *  Duracao desconhecida (stream sem fim declarado): folga
+     *  de 2 min libera, senao nunca pre-carregaria. */
     static boolean precacheMayRun(long posMs, long bufferedMs,
             long durMs, boolean wantPlay) {
         if (!wantPlay) return true;
         long slack = Math.max(0, bufferedMs - posMs);
         if (durMs > 0 && bufferedMs >= durMs - 2500) return true;
-        if (durMs > 0 && durMs - posMs <= 45000
-                && slack >= 8000) return true;
-        return slack >= 120000;
+        if (durMs > 0 && durMs - posMs <= 30000
+                && slack >= 15000) return true;
+        return durMs <= 0 && slack >= 120000;
     }
 
     /** Troca de posicao: cache completo/comeco suficiente

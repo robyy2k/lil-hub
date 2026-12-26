@@ -689,7 +689,7 @@ class E2eHub {
             && "synced".equals(wrapsState());
     }
 
-    // ---------- tela: Ajustes > Seguranca da nuvem ----------
+    // ---------- tela: Ajustes > Conta > Seguranca da nuvem ----------
 
     void addSettingsRows(LinearLayout page) {
         a.settingsSection(page, "Segurança da nuvem");
@@ -1668,7 +1668,7 @@ class E2eHub {
     void approveInfoFlow() {
         LinearLayout panel = panelBase("Aprovar outro aparelho",
             "No aparelho novo, entre na mesma conta e abra "
-            + "Ajustes > Backup e downloads > Segurança da "
+            + "Ajustes > Você > Conta > Segurança da "
             + "nuvem > Receber chave de outro aparelho.\n\n"
             + "Aponte a câmera deste celular para o código "
             + "que aparecer lá, confira o código curto nas "

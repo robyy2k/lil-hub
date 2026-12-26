@@ -40,6 +40,15 @@ final class SmartDownloadCore {
     static final long MAX_FILE_BYTES = 64L * 1024 * 1024;
     /** Ranking guardado (candidatas alem do topo p/ rotacao). */
     static final int RANK_KEEP = 120;
+    /** Gatilho direto (pedido dele): ouviu a mesma musica
+     *  mais de 4 vezes neste perfil, ela baixa sozinha --
+     *  mesmo fora do topo do ranking. Contagem e de plays
+     *  reais registrados; semente do historico (max 3)
+     *  nunca dispara sozinha. */
+    static final int TRIGGER_PLAYS = 5;
+    static boolean triggerReached(int playCount) {
+        return playCount >= TRIGGER_PLAYS;
+    }
 
     // ---------- chaves locais por perfil ----------
     // Prefixo catcache_: cache local deste aparelho. Fora do
@@ -200,6 +209,62 @@ final class SmartDownloadCore {
         return blockReason(enabled, powerSave, memoryBlocked,
             weakNet, meteredNet, hasNetwork, userBusy,
             loginRequired, connectFollower) == BLOCK_NONE;
+    }
+
+    /** Fila do gatilho >4: quem ja passou de 4 plays e
+     *  ainda nao esta offline entra antes do ranking, mais
+     *  ouvida primeiro (desempate recencia/id). Quem chama
+     *  filtra indexada/manual/infantil/mute/cooldown. */
+    static List<RankEntry> triggerOrder(List<RankEntry> in) {
+        List<RankEntry> out = new ArrayList<>();
+        if (in != null) for (RankEntry e : in)
+            if (e != null && !e.id.isEmpty()
+                    && triggerReached(e.count)) out.add(e);
+        Collections.sort(out, new Comparator<RankEntry>() {
+            public int compare(RankEntry a, RankEntry b) {
+                if (b.count != a.count)
+                    return b.count > a.count ? 1 : -1;
+                if (b.lastPlayAt != a.lastPlayAt)
+                    return b.lastPlayAt > a.lastPlayAt ? 1 : -1;
+                return a.id.compareTo(b.id);
+            }});
+        return out;
+    }
+
+    // ---------- qualidade eficiente (leveza estilo Spotify)
+    /** Alvo do automatico segue a Qualidade do audio:
+     *  Economica 128k, Alta 320k, Automatica 160k (Opus:
+     *  som cheio com metade do peso de 320k). Rede fraca/
+     *  medida nem baixa, entao nao ha alvo de emergencia. */
+    static int targetKbps(int audioPref) {
+        if (audioPref == 1) return 128;
+        if (audioPref == 2) return 320;
+        return 160;
+    }
+    /** Ordem de preferencia da fonte: perto do alvo por
+     *  baixo primeiro, depois o menor acima do alvo, e
+     *  fonte fraca (<96k) por ultimo. Menor = melhor.
+     *  Qualidade desconhecida (0) conta como 128k. */
+    static int qualityRank(int kbps, int targetKbps) {
+        int k = kbps <= 0 ? 128 : kbps;
+        int t = targetKbps <= 0 ? 160 : targetKbps;
+        if (k < 96) return 2000 + (96 - k);
+        if (k <= t) return t - k;
+        return 1000 + (k - t);
+    }
+    /** Estimativa de peso pra abrir espaco no teto antes de
+     *  baixar, pelo alvo (nao pela maior fonte possivel). */
+    static long estimateBytes(int durationSec,
+            int targetKbps) {
+        if (durationSec <= 0) return 8L * 1024 * 1024;
+        long bytes = (long) durationSec
+            * Math.max(64, targetKbps) * 1000L / 8L;
+        bytes = bytes * 11 / 10;
+        if (bytes < 2L * 1024 * 1024)
+            bytes = 2L * 1024 * 1024;
+        if (bytes > 48L * 1024 * 1024)
+            bytes = 48L * 1024 * 1024;
+        return bytes;
     }
 
     // ---------- cooldown de falha ----------

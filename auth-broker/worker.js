@@ -389,6 +389,12 @@ async function traktPoll(req, env, ip) {
   if (r.status === 400
       && r.body.error === 'authorization_pending')
     return json({ status: 'pending' }, 200, head);
+  if (r.body.error === 'slow_down')
+    return json({ status: 'slow_down' }, 200, head);
+  if (r.body.error === 'access_denied')
+    return json({ status: 'denied' }, 200, head);
+  if (r.body.error === 'expired_token')
+    return json({ status: 'expired' }, 200, head);
   if (r.status === 429)
     return json({ status: 'slow_down',
       retryAfter: Math.min(120, Math.max(5, r.retryAfter)) },

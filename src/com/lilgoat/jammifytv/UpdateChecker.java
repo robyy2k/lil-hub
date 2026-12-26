@@ -153,7 +153,7 @@ class UpdateChecker {
         }}, 4000);
     }
 
-    /** Botao "Procurar atualizacao" (Ajustes -> Sobre). */
+    /** Botao "Procurar atualizacao" (Ajustes -> Sobre e atualizacao). */
     void checkManual() {
         if (downloading) {
             updatePanelDismissed = false;
@@ -537,7 +537,7 @@ class UpdateChecker {
                     if (updatePanelDismissed
                             && !progressOpen) {
                         a.toast("Não consegui baixar a atualização. "
-                            + "Abra Ajustes, Sobre, para tentar "
+                            + "Abra Ajustes, Sobre e atualização, para tentar "
                             + "novamente.");
                         return;
                     }
@@ -578,14 +578,14 @@ class UpdateChecker {
                     .apply();
                 // Aparece na tela para instalar, sem interromper
                 // filme/canal nem outra janela: nesse caso avisa e
-                // fica em Ajustes > Sobre.
+                // fica em Ajustes > Sobre e atualizacao.
                 if (progressOpen
                         || (!a.cinePlayerOpen
                             && a.overlayHost.getVisibility() != View.VISIBLE)) {
                     showInstallReady();
                 } else {
                     a.toast("Atualização baixada. Para instalar, abra "
-                        + "Ajustes, Sobre, Procurar atualização.");
+                        + "Ajustes, Sobre e atualização, Procurar atualização.");
                 }
             }});
         }});

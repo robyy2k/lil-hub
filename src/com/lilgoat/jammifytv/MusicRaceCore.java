@@ -429,6 +429,11 @@ final class MusicRaceCore {
                 boolean allDone) {
             if (finished) return true;
             if (allDone) return true;
+            // Sem vencedor no prazo duro: encerra e entrega o
+            // melhor esforco ja, em vez de segurar o play por
+            // mais 8s esperando perdedor que nao vai tocar.
+            if (!hasWinner())
+                return now - startedAt >= hardDeadlineMs;
             if (targetReached()) return true;
             if (hasWinner() && !wantUpgrade
                     && now - winnerAt >= 1500) return true;

@@ -29,7 +29,12 @@ final class YtmPlaylistCore {
 
     static final long HOME_CACHE_TTL_MS = 6L * 60 * 60 * 1000;
     static final long SEARCH_CACHE_TTL_MS = 10L * 60 * 1000;
-    static final int HOME_MAX = 14;
+    // Home equilibrada: uma fileira curta de playlists
+    // depois das faixas, nunca dominando a primeira tela.
+    static final int HOME_MAX = 8;
+    static final int HOME_SONG_ROW_MAX = 12;
+    static final int HOME_COLLECTION_ROW_MAX = 8;
+    static final int HOME_PLAYLIST_AFTER_SONG_ROWS = 2;
     static final int SEARCH_MAX = 16;
     static final int SAVE_MAX = 200;
 

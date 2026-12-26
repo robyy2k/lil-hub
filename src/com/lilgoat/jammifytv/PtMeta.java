@@ -284,6 +284,27 @@ class PtMeta {
             {"kimi tachi wa dou ikiru ka", "O Menino e a Garça"},
             {"look back", "Look Back"},
             {"chainsaw man the movie reze arc", "Chainsaw Man: O Filme - Arco da Reze"},
+            // Famosos vistos em ingles no video dele (26/12):
+            // titulo oficial de distribuicao no Brasil.
+            {"iron man", "Homem de Ferro"},
+            {"iron man 2", "Homem de Ferro 2"},
+            {"iron man 3", "Homem de Ferro 3"},
+            {"avengers doomsday", "Vingadores: Doutor Destino"},
+            {"avengers endgame", "Vingadores: Ultimato"},
+            {"avengers infinity war", "Vingadores: Guerra Infinita"},
+            {"spider man brand new day", "Homem-Aranha: Um Novo Dia"},
+            {"spider man no way home", "Homem-Aranha: Sem Volta para Casa"},
+            {"spider man far from home", "Homem-Aranha: Longe de Casa"},
+            {"spider man homecoming", "Homem-Aranha: De Volta ao Lar"},
+            {"home alone", "Esqueceram de Mim"},
+            {"home alone 2 lost in new york", "Esqueceram de Mim 2: Perdido em Nova York"},
+            {"dexter resurrection", "Dexter: Ressurreição"},
+            {"emily in paris", "Emily em Paris"},
+            {"teen titans", "Os Jovens Titãs"},
+            {"cyberpunk edgerunners", "Cyberpunk: Mercenários"},
+            {"invincible", "Invencível"},
+            {"the boys", "The Boys"},
+            {"stranger things", "Stranger Things"},
 
         };
         for (String[] p : pairs) KNOWN.put(p[0], p[1]);
@@ -685,7 +706,12 @@ class PtMeta {
                         else if (Math.abs(y - wantYear) == 1) sc += 10;
                         else sc -= 30;
                     }
-                    if (looksPortuguese(m.optString("description"))) sc += 5;
+                    if (looksPortuguese(m.optString("description"))) {
+                        sc += 5;
+                        if (!norm(name).equals(norm(want))
+                                && !name.trim().isEmpty())
+                            sc += 15;
+                    }
                     if (sc > bestScore) { bestScore = sc; best = m; }
                 }
                 if (best == null || bestScore < 20) continue;
@@ -970,9 +996,11 @@ class PtMeta {
         if (tmdb == null) tmdb = tmdbSearch(h, it);
         if (tmdb == null) return null;
         info = merge(info, tmdb, it.origTitle);
-        info.titleOk = info.titleSameOriginal
-            || (!info.title.isEmpty()
-                && !norm(info.title).equals(norm(it.origTitle)));
+        if (info.titleSameOriginal)
+            info = merge(info, wikidata(h, it), it.origTitle);
+        info.titleOk = !info.titleSameOriginal
+            && !info.title.isEmpty()
+            && !norm(info.title).equals(norm(it.origTitle));
         return info;
     }
     static Info merge(Info a, Info b) {

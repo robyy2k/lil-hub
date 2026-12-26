@@ -101,10 +101,10 @@ public class OrbSeekBar extends SeekBar {
             : 0f;
         float x = left + (right - left) * fraction;
 
-        track.setColor(background);
-        track.setStrokeWidth(Math.max(2f, 1.9f * density));
-        c.drawLine(left, cy, right, cy, track);
         if (!"wave".equals(progressMode)) {
+            track.setColor(background);
+            track.setStrokeWidth(Math.max(2f, 1.9f * density));
+            c.drawLine(left, cy, right, cy, track);
             // Editorial/Vinil fina, Deck/Split reta, AMOLED
             // hairline de 2dp. Onda so no classico/legado.
             boolean hairline = "hairline".equals(progressMode);
@@ -130,7 +130,7 @@ public class OrbSeekBar extends SeekBar {
             long now = System.currentTimeMillis();
             if (lastFrame > 0L) {
                 float dt = Math.min(80L, now - lastFrame) / 1000f;
-                phase += dt * 5.2f;
+                phase += dt * 2.1f;
             }
             lastFrame = now;
             postInvalidateDelayed(33L);
@@ -138,31 +138,59 @@ public class OrbSeekBar extends SeekBar {
             lastFrame = 0L;
         }
 
+        // Onda na barra INTEIRA (previa F): restante apagado
+        // ondulando atras, trecho ouvido em branco por cima.
+        // Onda baixa e larga, como na referencia: a
+        // anterior (amplitude/frequencia altas) virava
+        // rabisco no print dele.
+        float amp = Math.min(h * 0.17f, 3.1f * density);
+        float wavelength = Math.max(64f, 44f * density);
+        wave.setStrokeWidth(Math.max(3f, 2.6f * density));
+        drawWave(c, left, right, left, cy, amp, wavelength,
+            background);
+        if (x - left >= 2f)
+            drawWave(c, left, x, left, cy, amp, wavelength,
+                foreground);
         wave.setColor(foreground);
-        wave.setStrokeWidth(Math.max(3.5f, 3.1f * density));
-        float amp = Math.min(h * 0.30f, 5.6f * density);
-        float wavelength = Math.max(22f, 16f * density);
+        // Bolinha EXATAMENTE sobre a curva da onda neste
+        // frame: mesma funcao/fase do desenho (a onda anda
+        // enquanto toca e a bolinha sobe/desce com ela).
+        // Antes ela ficava no centro fixo e flutuava fora
+        // da linha (print dele 25/12 21:53).
+        Paint dot = new Paint(Paint.ANTI_ALIAS_FLAG);
+        dot.setColor(foreground);
+        dot.setStyle(Paint.Style.FILL);
+        c.drawCircle(x, waveY(x, left, cy, amp, wavelength),
+            Math.max(5f, 4.2f * density), dot);
+    }
+
+    /** Altura da onda em px: unica fonte da curva, usada
+     *  pelo desenho e pela bolinha do progresso. */
+    private float waveY(float px, float origin, float cy,
+            float amp, float wavelength) {
+        float envelope = Math.min(1f,
+            (px - origin) / Math.max(8f, wavelength * 0.55f));
+        return cy + (float) Math.sin(
+            ((px - origin) / wavelength)
+                * Math.PI * 2.0 + phase)
+            * amp * Math.max(0.35f, Math.min(1f, envelope));
+    }
+
+    private void drawWave(Canvas c, float from, float to,
+            float origin, float cy, float amp,
+            float wavelength, int color) {
+        if (to - from < 2f) return;
+        wave.setColor(color);
         path.reset();
-        if (x - left < 2f) {
-            c.drawCircle(left, cy, Math.max(3f, 2.4f * density), wave);
-            return;
-        }
-        int steps = Math.max(8, (int) ((x - left) / Math.max(2f, density)));
+        int steps = Math.max(8,
+            (int) ((to - from) / Math.max(2f,
+                getResources().getDisplayMetrics().density)));
         for (int i = 0; i <= steps; i++) {
-            float px = left + (x - left) * i / (float) steps;
-            float envelope = Math.min(1f,
-                Math.min(px - left, x - px) / Math.max(8f, wavelength * 0.55f));
-            float py = cy + (float) Math.sin(
-                ((px - left) / wavelength) * Math.PI * 2.0 + phase)
-                * amp * Math.max(0.18f, envelope);
+            float px = from + (to - from) * i / (float) steps;
+            float py = waveY(px, origin, cy, amp, wavelength);
             if (i == 0) path.moveTo(px, py);
             else path.lineTo(px, py);
         }
         c.drawPath(path, wave);
-        // Ponta arredondada maior, como o marcador da referencia.
-        Paint dot = new Paint(Paint.ANTI_ALIAS_FLAG);
-        dot.setColor(foreground);
-        dot.setStyle(Paint.Style.FILL);
-        c.drawCircle(x, cy, Math.max(4f, 3.4f * density), dot);
     }
 }

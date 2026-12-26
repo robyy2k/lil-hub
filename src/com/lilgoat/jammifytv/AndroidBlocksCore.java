@@ -79,21 +79,20 @@ final class AndroidBlocksCore {
             && !clipActive && !pipActive;
     }
 
-    /** Quantas proximas pre-carregar (lookahead). Pressao de
-     *  memoria ou economia de bateria cortam antes da rede:
-     *  no Galaxy A17 e melhor a atual inteira do que tres
-     *  comecos disputando RAM/CPU com o servico. */
+    /** Quantas proximas pre-carregar (lookahead). A atual
+     *  inteira vem primeiro e as proximas baixam em sequencia
+     *  (nunca em paralelo disputando a rede dela): rede normal
+     *  prepara as 5 seguintes por inteiro. Pressao de memoria,
+     *  economia, segundo plano, rede fraca ou medida reduzem
+     *  pra proxima imediata; pressao alta nao pre-carrega. */
     static int lookaheadCount(boolean metered, boolean weakNet,
             int pressure, boolean powerSave, boolean bgMusic) {
         if (pressure >= PRESSURE_HIGH) return 0;
         if (powerSave) return bgMusic ? 1 : 0;
         if (pressure >= PRESSURE_MODERATE) return 1;
-        // Segundo plano so com musica: so a proxima. Tres
-        // pre-cargas disputando rede/RAM com o servico era
-        // justamente o que derrubava o celular fraco.
         if (bgMusic) return 1;
-        if (weakNet) return 1;
-        return metered ? 1 : 3;
+        if (weakNet || metered) return 1;
+        return 5;
     }
 
     /** Pre-carga de videoclipe e so visual: em segundo plano
