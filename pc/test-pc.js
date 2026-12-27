@@ -107,6 +107,97 @@ assert.ok(!exp.fb_uid && !exp.movie_downloads
   && !exp.spotify_token);
 assert.ok(deviceKey('pc_volume') && !deviceKey('set_karaoke'));
 assert.ok(!deviceKey('taste_profile'));
+// Trakt vinculado e na conta/perfil: chaves sincronizam,
+// cache e copia local pc_* ficam neste aparelho
+{
+  const tp = { trakt_client_id_perfil1: S('cid'),
+    trakt_token_perfil1: S('tok'),
+    trakt_refresh_perfil1: S('ref'),
+    trakt_expires_perfil1: L(123),
+    trakt_use_perfil1: { t: 'b', v: true },
+    trakt_cache_perfil1: S('{}'),
+    pc_trakt_perfil1: S('{}') };
+  const texp = exportData(tp, true, true);
+  assert.ok(texp.trakt_token_perfil1
+    && texp.trakt_refresh_perfil1
+    && texp.trakt_use_perfil1);
+  assert.ok(!texp.trakt_cache_perfil1
+    && !texp.pc_trakt_perfil1);
+  assert.ok(!deviceKey('trakt_token_perfil1')
+    && deviceKey('trakt_cache_perfil1'));
+  const noSecrets = exportData(tp, false, false);
+  assert.ok(!noSecrets.trakt_token_perfil1
+    && noSecrets.trakt_use_perfil1);
+  // PC recem-atualizado publica vazio com carimbo novo
+  // (toggle ligado sem credencial): token da conta fica
+  m = mergeData(
+    { trakt_client_id_perfil1: S(''),
+      trakt_token_perfil1: S(''),
+      trakt_refresh_perfil1: S(''),
+      trakt_use_perfil1: { t: 'b', v: true },
+      lilhub_key_at: S({ trakt_token_perfil1: 900,
+        trakt_use_perfil1: 900 }) },
+    Object.assign({}, tp,
+      { lilhub_key_at: S({ trakt_token_perfil1: 100,
+          trakt_use_perfil1: 100 }) }),
+    false);
+  assert.strictEqual(m.trakt_token_perfil1.v, 'tok');
+  assert.strictEqual(m.trakt_client_id_perfil1.v, 'cid');
+  assert.strictEqual(m.trakt_refresh_perfil1.v, 'ref');
+  assert.strictEqual(m.trakt_use_perfil1.v, true);
+  // desconectar de verdade (vazio + use=false, carimbo
+  // novo) continua propagando pros outros aparelhos
+  m = mergeData(
+    { trakt_client_id_perfil1: S(''),
+      trakt_token_perfil1: S(''),
+      trakt_refresh_perfil1: S(''),
+      trakt_expires_perfil1: L(0),
+      trakt_use_perfil1: { t: 'b', v: false },
+      lilhub_key_at: S({ trakt_token_perfil1: 900,
+        trakt_use_perfil1: 900 }) },
+    Object.assign({}, tp,
+      { lilhub_key_at: S({ trakt_token_perfil1: 100,
+          trakt_use_perfil1: 100 }) }),
+    false);
+  assert.strictEqual(m.trakt_token_perfil1.v, '');
+  assert.strictEqual(m.trakt_use_perfil1.v, false);
+  // e o inverso: desconexao na conta apaga o token local
+  m = mergeData(
+    Object.assign({}, tp,
+      { lilhub_key_at: S({ trakt_token_perfil1: 100,
+          trakt_use_perfil1: 100 }) }),
+    { trakt_token_perfil1: S(''),
+      trakt_use_perfil1: { t: 'b', v: false },
+      lilhub_key_at: S({ trakt_token_perfil1: 900,
+        trakt_use_perfil1: 900 }) },
+    true);
+  assert.strictEqual(m.trakt_token_perfil1.v, '');
+  assert.strictEqual(m.trakt_use_perfil1.v, false);
+  // reconectar depois da desconexao: token novo vence
+  m = mergeData(
+    Object.assign({}, tp,
+      { lilhub_key_at: S({ trakt_token_perfil1: 1000,
+          trakt_use_perfil1: 1000 }) }),
+    { trakt_token_perfil1: S(''),
+      trakt_use_perfil1: { t: 'b', v: false },
+      lilhub_key_at: S({ trakt_token_perfil1: 900,
+        trakt_use_perfil1: 900 }) },
+    true);
+  assert.strictEqual(m.trakt_token_perfil1.v, 'tok');
+  assert.strictEqual(m.trakt_use_perfil1.v, true);
+  // fiacao no app: vazio so no desconectar explicito e
+  // restauracao ao abrir/quando o pacote da conta pousa
+  const appTraktSync = require('fs')
+    .readFileSync(__dirname + '/app.js', 'utf8');
+  assert.ok(appTraktSync.includes(
+    'opts && opts.explicitDisconnect'));
+  assert.ok(appTraktSync.includes(
+    '{ explicitDisconnect: true }'));
+  assert.ok(appTraktSync.includes(
+    'function traktRestoreFromAccount()'));
+  assert.ok((appTraktSync.match(
+    /traktRestoreFromAccount\(\)/g) || []).length >= 4);
+}
 // addons: uniao entre aparelhos, recente vence, lapide remove,
 // reinstalar depois da lapide volta
 m = mergeData(
@@ -229,6 +320,77 @@ assert.ok(JSON.parse(m.skip_segments_v2.v).series['tt1|S1']);
 assert.ok(JSON.parse(m.skip_segments_v2.v).series['tt2|S2']);
 assert.ok(deviceKey('skip_cache_tt1_1_2'));
 assert.ok(!deviceKey('skip_segments_v2'));
+
+// ultima fonte sincronizada: uniao por entrada, recente
+// vence, url/headers de fora nunca entram, perfil apagado
+// sai pela lapide, chave nao e deviceKey (sincroniza)
+assert.ok(!deviceKey('cine_last_source_v2'));
+{
+  const entry = (over) => Object.assign({
+    profile: 'p1', id: 'tt9', type: 'series', season: 1,
+    episode: 2, mode: 'dub', origin: 'King Cine',
+    name: 'King Cine · 1080p Dublado',
+    title: 'Black Clover S01E02\narquivo.mkv',
+    infoHash: '', fileIdx: -1, quality: '1080p',
+    updatedAt: 100 }, over || {});
+  m = mergeData(
+    { cine_last_source_v2: S([entry(),
+        entry({ episode: 3, updatedAt: 300 })]) },
+    { cine_last_source_v2: S([
+        entry({ origin: 'Outro', updatedAt: 200,
+          url: 'https://exemplo.invalid/x?token=segredo',
+          headers: { Authorization: 'Bearer segredo' } }),
+        entry({ profile: 'p2', updatedAt: 400 })]),
+      taste_profiles_deleted: S({ p2: 500 }) }, true);
+  const merged = JSON.parse(m.cine_last_source_v2.v);
+  assert.strictEqual(merged.length, 2);
+  assert.strictEqual(merged.find(e => e.episode === 2).origin,
+    'Outro');
+  assert.ok(!JSON.stringify(merged).includes('segredo'));
+  assert.ok(!JSON.stringify(merged).includes('http'));
+  // preferencia: episodio exato (origem+nome+titulo) na
+  // frente; proximo episodio usa a origem do titulo
+  const sources = [
+    { origin: 'Rapido', name: '1080p', title: 'x',
+      label: '1080p', url: 'u1', dubbed: true },
+    { origin: 'King Cine', name: '720p Dublado',
+      title: 'y', label: '720p', url: 'u2', dubbed: true },
+    { origin: 'King Cine', name: '1080p Dublado',
+      title: 'Black Clover S01E02\narquivo.mkv',
+      label: '1080p', url: 'u3', dubbed: true },
+  ];
+  const entries = F.upsertLastSource([], [
+    entry({ updatedAt: 100 }),
+    entry({ season: -1, episode: -1, name: '', title: '',
+      updatedAt: 100 })]);
+  let ordered = F.preferLastSource(sources, entries, {
+    profile: 'p1', id: 'tt9', season: 1, episode: 2,
+    mode: 'dub' });
+  assert.strictEqual(ordered[0].url, 'u3');
+  ordered = F.preferLastSource(sources, entries, {
+    profile: 'p1', id: 'tt9', season: 1, episode: 3,
+    mode: 'dub' });
+  assert.strictEqual(ordered[0].origin, 'King Cine');
+  assert.strictEqual(ordered[0].url, 'u3');
+  // outro perfil/modo nao herda a preferencia
+  ordered = F.preferLastSource(sources, entries, {
+    profile: 'p2', id: 'tt9', season: 1, episode: 2,
+    mode: 'dub' });
+  assert.strictEqual(ordered[0].url, 'u1');
+  ordered = F.preferLastSource(sources, entries, {
+    profile: 'p1', id: 'tt9', season: 1, episode: 2,
+    mode: 'leg' });
+  assert.strictEqual(ordered[0].url, 'u1');
+  // infoHash casa mesmo com rotulo diferente; Torrentio/RD
+  // (PC) e Torrentio (Android) sao a mesma origem
+  assert.strictEqual(F.sourceMatchRank(
+    { origin: 'Torrentio', name: 'a', title: 'b',
+      infoHash: 'a'.repeat(40) },
+    { origin: 'Torrentio/RD', name: 'c', title: 'd',
+      infoHash: 'A'.repeat(40) }), 3);
+  assert.strictEqual(F.scrubSourceField(
+    'veja https://exemplo.invalid/?token=x', 160), '');
+}
 
 // sugestoes: gosto no formato Android, ranking sem repetir
 let taste = R.recordVideo(null,
@@ -2343,6 +2505,13 @@ assert.deepStrictEqual(restored.map(s => s.id),
     ['downloadPause', 'downloadResume', 'downloadCancel']
       .forEach(needle => assert.ok(preB3.includes(needle),
         'preload liga ' + needle));
+    /* Preload com sandbox: require de modulo Node (os, fs)
+       derruba a ponte e o app abre em tela preta. */
+    assert.ok(!/require\(['"](os|fs|path|child_process)['"]\)/
+      .test(preB3), 'preload sem modulo Node (sandbox)');
+    assert.ok(preB3.includes('device-name-sync')
+      && mainB3.includes('device-name-sync'),
+      'hostname vem do main por IPC');
     assert.ok(htmlB3.includes('id="kids-badge"'));
     assert.ok(cssB3.includes('html[data-kids="1"]'));
     assert.ok(!cssB3.includes('backdrop-filter'),
@@ -5193,7 +5362,7 @@ assert.deepStrictEqual(restored.map(s => s.id),
   assert.ok(F.shortUpdateSummary(
     ['x'.repeat(300)])[0].length <= 64);
   const PN = require('./patch-notes');
-  assert.strictEqual(PN.PATCH_NOTES.version, '2.0.80');
+  assert.strictEqual(PN.PATCH_NOTES.version, '2.0.86');
   const appTrakt = require('fs').readFileSync(__dirname + '/app.js', 'utf8');
   const cssTrakt = require('fs').readFileSync(__dirname + '/style.css', 'utf8');
   assert.ok(appTrakt.includes('{ locked: true }'), 'modal Trakt travado');
@@ -5284,7 +5453,7 @@ assert.deepStrictEqual(restored.map(s => s.id),
   assert.ok(idxPN.includes('patch-notes.js')
     && pkgPN.includes('"patch-notes.js"'),
     'patch-notes entra no pacote PC');
-  assert.ok(JSON.parse(pkgPN).version === '2.0.80',
+  assert.ok(JSON.parse(pkgPN).version === '2.0.86',
     'versao PC casa com patch notes');
   ['openCustomPicker', 'startCustomGroup',
    'customGroupSources', 'customFailMessage',
@@ -6418,3 +6587,1230 @@ assert.deepStrictEqual(restored.map(s => s.id),
   assert.ok(appA.includes('suggestSeq++;'),
     'enviar invalida sugestao pendente');
 }
+
+/* Trava de entrada do carregamento central: com as 7
+   barras na tela, clique/toque/tecla nao causa acao atras
+   dela no PC nem no Android (TV/celular/Segura, mesmo
+   MainActivity); Voltar/Escape e volume seguem seguros. */
+{
+  const fsL = require('fs');
+  const appL = fsL.readFileSync(__dirname + '/app.js', 'utf8');
+  const htmlL = fsL.readFileSync(
+    __dirname + '/index.html', 'utf8');
+  const mainL = fsL.readFileSync(__dirname
+    + '/../src/com/lilgoat/jammifytv/MainActivity.java',
+    'utf8');
+  /* PC: guarda em captura registrada antes das outras,
+     Escape/volume liberados, teto anti-trava de 35s. */
+  assert.ok(appL.includes('function bindCentralLoadingGuard()'),
+    'PC tem guarda do carregamento central');
+  assert.ok(appL.indexOf('bindCentralLoadingGuard();')
+      < appL.indexOf("bindViewScrollGuard($('#view'))"),
+    'guarda do carregamento registra primeiro no bindEvents');
+  assert.ok(appL.includes("{ capture: true, passive: false }"),
+    'pointer/touch/wheel barrados em captura');
+  assert.ok(appL.includes("e.key === 'Escape'")
+      && appL.includes("'AudioVolumeUp'"),
+    'Escape e volume liberados no PC');
+  assert.ok(appL.includes('CENTRAL_LOADING_MAX_MS = 35000'),
+    'teto anti-trava de 35s no PC');
+  assert.ok(appL.includes('musicShown = true')
+      && appL.includes('bufferingShown = !!on'),
+    'estado dos dois loaders centrais alimenta a trava');
+  /* music-loading fora do #player, senao nunca aparece
+     (nem trava) com o player de video fechado. */
+  assert.ok(htmlL.indexOf('id="music-loading"')
+      > htmlL.indexOf('id="nowplaying"'),
+    'music-loading fora do player escondido');
+  /* Android: dispatch barra toque/tecla/movimento, Voltar
+     e volume liberados, host consome toque sem foco. */
+  assert.ok(mainL.includes('if (loadingSwallowTouch(e)) return true;'),
+    'Android barra gesto no dispatchTouchEvent');
+  assert.ok(mainL.includes('if (loadingSwallowKey(e)) return true;'),
+    'Android barra tecla no dispatchKeyEvent');
+  assert.ok(mainL.includes('if (loadingBlocksInput()) return true;'),
+    'Android barra rolagem/hover no dispatchGenericMotionEvent');
+  assert.ok(mainL.includes('KeyEvent.KEYCODE_BACK')
+      && mainL.includes('KeyEvent.KEYCODE_VOLUME_MUTE'),
+    'Voltar e volume liberados no Android');
+  assert.ok(mainL.includes('loadingHost.setClickable(true)'),
+    'host do carregamento consome toque como 2a barreira');
+  assert.ok(mainL.includes('loadingInputTurnedOn();'),
+    'gesto/tecla ja apertado entra na trava ao aparecer');
+}
+
+/* Modo TV do PC (tv-mode.js): foco espacial entre cards/
+   menus/player, Enter/OK, Voltar de controle, midia e
+   gamepad, sem quebrar mouse/digitacao. Logica pura em
+   Node + fiacao (script depois do app.js, foco visivel
+   so com body.tv-mode). */
+{
+  const TV = require('./tv-mode');
+  const fsTv = require('fs');
+  const R = (left, top, w, h) => ({ left, top,
+    right: left + w, bottom: top + h });
+  /* Grade 3x3 de cards: seta anda na fileira/coluna. */
+  const grid = [];
+  for (let y = 0; y < 3; y++)
+    for (let x = 0; x < 3; x++)
+      grid.push(R(300 + x * 180, 100 + y * 260, 158, 240));
+  assert.strictEqual(TV.pickNext(grid, grid[0], 'right', 0),
+    1, 'TV: direita anda na fileira');
+  assert.strictEqual(TV.pickNext(grid, grid[0], 'down', 0),
+    3, 'TV: baixo desce na mesma coluna');
+  assert.strictEqual(TV.pickNext(grid, grid[4], 'up', 4),
+    1, 'TV: cima sobe na mesma coluna');
+  assert.strictEqual(TV.pickNext(grid, grid[4], 'left', 4),
+    3, 'TV: esquerda anda na fileira');
+  assert.strictEqual(TV.pickNext(grid, grid[2], 'right', 2),
+    -1, 'TV: borda direita nao da a volta');
+  assert.strictEqual(TV.pickNext(grid, grid[6], 'down', 6),
+    -1, 'TV: borda de baixo nao da a volta');
+  /* Sidebar -> conteudo: direita sai do menu pro card
+     alinhado, nao pro botao do topo. */
+  const nav = R(14, 300, 190, 46);
+  const mixed = [nav, R(1150, 10, 40, 40),
+    R(300, 280, 158, 240), R(300, 560, 158, 240)];
+  assert.strictEqual(TV.pickNext(mixed, nav, 'right', 0),
+    2, 'TV: menu pra direita cai no card alinhado');
+  assert.strictEqual(
+    TV.pickNext(mixed, mixed[2], 'left', 2), 0,
+    'TV: card pra esquerda volta pro menu');
+  /* Player: fileira de controles, cima vai pro seek,
+     baixo volta pro controle alinhado. */
+  const seek = R(90, 760, 1000, 24);
+  const ctls = [seek, R(90, 800, 64, 44), R(164, 800, 64, 44),
+    R(238, 800, 64, 44), R(1100, 800, 64, 44)];
+  assert.strictEqual(TV.pickNext(ctls, ctls[2], 'up', 2),
+    0, 'TV: controle pra cima cai no seek');
+  /* Seek largo: pelo centro cai no controle mais perto
+     dele; voltar pro play de onde subiu e a memoria de
+     retorno do move() (seta contraria). */
+  assert.strictEqual(TV.pickNext(ctls, seek, 'down', 0),
+    3, 'TV: seek pra baixo cai perto do centro dele');
+  assert.strictEqual(TV.pickNext(ctls, ctls[3], 'right', 3),
+    4, 'TV: direita atravessa o espaco do player');
+  /* Teclas: setas, OK, Voltar de controle, midia, F9. */
+  assert.strictEqual(TV.keyAction('ArrowDown'), 'down');
+  assert.strictEqual(TV.keyAction('Enter'), 'ok');
+  assert.strictEqual(TV.keyAction('Escape'), 'back');
+  assert.strictEqual(TV.keyAction('BrowserBack'), 'backSoft');
+  assert.strictEqual(TV.keyAction('Backspace'), 'backSoft');
+  assert.strictEqual(TV.keyAction('MediaPlayPause'),
+    'playpause');
+  assert.strictEqual(TV.keyAction('MediaTrackNext'), 'next');
+  assert.strictEqual(TV.keyAction('F9'), 'toggle');
+  assert.strictEqual(TV.keyAction('a'), null,
+    'TV: letra nao e comando');
+  assert.strictEqual(TV.keyAction('AudioVolumeUp'), null,
+    'TV: volume e do sistema');
+  /* Gamepad padrao + analogico com zona morta. */
+  assert.strictEqual(TV.PAD_BUTTONS[0], 'okSoft');
+  assert.strictEqual(TV.PAD_BUTTONS[1], 'backSoft');
+  assert.strictEqual(TV.PAD_BUTTONS[12], 'up');
+  assert.strictEqual(TV.PAD_BUTTONS[15], 'right');
+  assert.strictEqual(TV.stickAction(0.9, 0.1), 'right');
+  assert.strictEqual(TV.stickAction(0.1, -0.9), 'up');
+  assert.strictEqual(TV.stickAction(0.2, 0.2), null,
+    'TV: analogico parado nao navega');
+  /* Preferencia: auto liga na seta, off so no F9, midia
+     e Voltar nao ligam o modo sozinhos. */
+  assert.strictEqual(TV.cleanPref('on'), 'on');
+  assert.strictEqual(TV.cleanPref('lixo'), 'auto');
+  assert.ok(TV.autoActivates('auto', 'down'));
+  assert.ok(!TV.autoActivates('off', 'down'));
+  assert.ok(!TV.autoActivates('auto', 'playpause'));
+  assert.ok(!TV.autoActivates('auto', 'backSoft'));
+  /* Fiacao: modulo depois do app.js (ganha do seek por
+     seta em captura, perde da guarda de carregamento),
+     foco forte so no modo TV, cursor some parado. */
+  const idxTv = fsTv.readFileSync(
+    __dirname + '/index.html', 'utf8');
+  assert.ok(idxTv.indexOf('src="tv-mode.js"')
+      > idxTv.indexOf('src="app.js"'),
+    'TV: tv-mode.js carrega depois do app.js');
+  const cssTv = fsTv.readFileSync(
+    __dirname + '/style.css', 'utf8');
+  assert.ok(cssTv.includes('body.tv-mode :focus'),
+    'TV: foco visivel forte no modo TV');
+  assert.ok(cssTv.includes('body.tv-mode.tv-cursor-hidden'),
+    'TV: cursor some com o controle parado');
+  assert.ok(cssTv.includes(
+    'body.tv-mode .card:focus .poster-wrap'),
+    'TV: card focado destaca a capa');
+  const srcTv = fsTv.readFileSync(
+    __dirname + '/tv-mode.js', 'utf8');
+  assert.ok(srcTv.includes("addEventListener('keydown'")
+      && srcTv.includes('}, true);'),
+    'TV: teclas em captura');
+  assert.ok(srcTv.includes('gamepadconnected'),
+    'TV: gamepad ouvido ao conectar');
+  assert.ok(srcTv.includes('lilhub_tv_mode_pref'),
+    'TV: preferencia gravada');
+  assert.ok(srcTv.includes('OPPOSITE[dir] === lastDir'),
+    'TV: seta contraria volta pro elemento anterior');
+}
+
+// Watch Party: transporte Loopback + adapter HTTP (mock).
+// Sem rede: hub em memoria e fetch injetado.
+(async () => {
+  const WPT = require('./watch-party-transport');
+  const hub = WPT.createLoopbackHub();
+  const host = WPT.createLoopbackTransport(hub);
+  const guest = WPT.createLoopbackTransport(hub);
+  const seen = { states: [], chats: [], closed: [] };
+  guest.onState(s => seen.states.push(s));
+  guest.onChat(m => seen.chats.push(m));
+  guest.onClosed(c => seen.closed.push(c));
+  const dirty = { descriptor: { kind: 'movie',
+      mediaId: 'tt123', title: 'Filme', season: 9,
+      episode: 9, posterUrl: 'https://img.exemplo/c.jpg?token=x',
+      url: 'https://stream.exemplo/x', token: 'segredo' },
+    positionMs: 1000, playing: true, revision: 1,
+    generation: 1, updatedAtMs: Date.now(),
+    email: 'alguem@exemplo.com' };
+  const created = await host.createRoom(
+    { nickname: 'Host', state: dirty });
+  assert.ok(created.code.length === 6, 'WP: codigo de 6');
+  assert.strictEqual(created.state.descriptor.season, 0,
+    'WP: filme zera temporada');
+  assert.ok(!JSON.stringify(created).includes('segredo')
+      && !JSON.stringify(created).includes('@exemplo'),
+    'WP: token/e-mail nao atravessam');
+  const joined = await guest.joinRoom(
+    created.code.toLowerCase(), { nickname: 'Guest' });
+  assert.strictEqual(joined.role, 'GUEST');
+  assert.strictEqual(joined.participants.length, 2);
+  assert.strictEqual(await host.sendState(
+    Object.assign({}, dirty, { revision: 1,
+      positionMs: 9000 })), false,
+    'WP: revision velha nao atravessa (anti-eco)');
+  assert.strictEqual(await host.sendState(
+    Object.assign({}, dirty, { revision: 2,
+      positionMs: 5000, playing: false })), true);
+  await assert.rejects(
+    guest.sendState(Object.assign({}, dirty,
+      { revision: 3 })),
+    e => e.code === 'not-host',
+    'WP: convidado nao publica estado');
+  await guest.sendChat('Bora');
+  await assert.rejects(guest.sendChat('ve https://x'),
+    e => e.code === 'invalid-chat',
+    'WP: chat com URL nao atravessa');
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(seen.states.length, 1);
+  assert.strictEqual(seen.states[0].positionMs, 5000);
+  assert.deepStrictEqual(seen.chats.map(m => m.text),
+    ['Bora']);
+  await host.leave();
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(seen.closed.length, 1,
+    'WP: host saiu, sala fecha pro convidado');
+  assert.strictEqual(guest.code(), '');
+  // Adapter HTTP pronto (mock): chave da sala so no
+  // cabecalho, nunca na URL; sem baseUrl valida, Loopback.
+  const calls = [];
+  const http = WPT.createHttpTransport({
+    baseUrl: 'https://salas.exemplo.com',
+    pollMs: 500,
+    fetchFn: async (url, opts) => {
+      calls.push({ url, headers: opts.headers });
+      const data = url.endsWith('/v1/rooms')
+        ? { code: 'ABC234', role: 'HOST',
+            participantKey: 'chave-da-sala',
+            state: dirty,
+            participants: [{ nickname: 'Host',
+              role: 'HOST' }],
+            serverNowMs: Date.now() }
+        : { ok: true, serverNowMs: Date.now() };
+      return { ok: true, status: 200,
+        json: async () => data };
+    } });
+  await http.createRoom({ nickname: 'Host', state: dirty });
+  await http.sendState(Object.assign({}, dirty,
+    { revision: 2 }));
+  await http.leave();
+  assert.ok(calls.every(c => !c.url.includes('chave-da-sala')),
+    'WP HTTP: chave nunca na URL');
+  assert.ok(calls.slice(1).every(c =>
+    c.headers['x-party-participant'] === 'chave-da-sala'),
+    'WP HTTP: chave so no cabecalho');
+  assert.strictEqual(WPT.createTransport({}).kind,
+    'loopback', 'WP: sem endpoint, Loopback local');
+  assert.strictEqual(WPT.validBaseUrl('http://exemplo.com'),
+    '', 'WP: endpoint publico exige https');
+  const idxWp = require('fs').readFileSync(
+    __dirname + '/index.html', 'utf8');
+  assert.ok(idxWp.indexOf('src="watch-party.js"')
+      < idxWp.indexOf('src="watch-party-transport.js"')
+    && idxWp.indexOf('src="watch-party-transport.js"')
+      < idxWp.indexOf('src="app.js"'),
+    'WP: nucleo e transporte carregam antes do app.js');
+})().catch(e => { console.error(e); process.exit(1); });
+
+// Watch Party: cliente WebSocket (mock, sem rede),
+// alinhado ao backend real (workers/watch-party/):
+// POST /api/wp/rooms {allowGuestPause, media, playback}
+// -> {code, hostToken, hostPeerId, wsPath, revision,
+// serverNowMs}; socket com join (hostToken so do host,
+// so em memoria), snapshot media/playback/participants,
+// sync/setMedia/setAllowGuestPause/lock/kick, chat com
+// seq, ping/pong, kicked/closed/error, reconexao com
+// backoff limitado e saida limpa.
+(async () => {
+  const WPWS = require('./watch-party-ws');
+  const WPT2 = require('./watch-party-transport');
+  const tick = ms => new Promise(r => setTimeout(r, ms));
+  class FakeWs {
+    constructor(url) {
+      this.url = url;
+      this.listeners = {};
+      this.sent = [];
+      this.readyState = 0;
+      FakeWs.instances.push(this);
+    }
+    addEventListener(name, fn) {
+      (this.listeners[name] = this.listeners[name] || [])
+        .push(fn);
+    }
+    emit(name, ev) {
+      (this.listeners[name] || []).slice()
+        .forEach(fn => fn(ev || {}));
+    }
+    open() { this.readyState = 1; this.emit('open'); }
+    message(obj) {
+      this.emit('message', { data: JSON.stringify(obj) });
+    }
+    send(data) { this.sent.push(JSON.parse(data)); }
+    close(code) {
+      this.readyState = 3;
+      this.closedWith = code || 1000;
+      this.emit('close', { code: code || 1000 });
+    }
+  }
+  FakeWs.instances = [];
+  const dirtyWs = { descriptor: { kind: 'movie',
+      mediaId: 'tt123', title: 'Filme', season: 9,
+      episode: 9, posterUrl: 'https://img.exemplo/c.jpg',
+      url: 'https://stream.exemplo/x', token: 'segredo' },
+    positionMs: 1000, playing: true, revision: 1,
+    generation: 1, updatedAtMs: Date.now(),
+    email: 'alguem@exemplo.com' };
+  const mediaWs = { kind: 'movie', mediaId: 'tt123',
+    title: 'Filme', posterUrl: 'https://img.exemplo/c.jpg',
+    season: 0, episode: 0 };
+  const snapshot = (revision, over) => Object.assign({
+    code: 'ABC234', revision, hostPeerId: 'p_host1',
+    hostOnline: true, allowGuestPause: false,
+    locked: false, media: Object.assign({}, mediaWs),
+    playback: { playing: true,
+      positionMs: revision * 1000,
+      updatedAtMs: Date.now() + 5000 },
+    participants: [
+      { peerId: 'p_host1', displayName: 'Host',
+        role: 'host' },
+      { peerId: 'p_guest1', displayName: 'Guest',
+        role: 'guest' }],
+    serverNowMs: Date.now() + 5000,
+  }, over || {});
+  const wsOpts = { baseUrl: 'https://salas.exemplo.com',
+    WebSocketCtor: FakeWs, pingMs: 60000,
+    welcomeTimeoutMs: 1000, reconnectBaseMs: 50,
+    reconnectMaxMs: 100, randomFn: () => 0 };
+  // Endpoint limpo: sem credencial/query, wss vira https,
+  // http publico nao, localhost sim, sufixo nao duplica.
+  assert.strictEqual(WPWS.validEndpoint(
+    'https://user:pass@salas.exemplo.com'), '');
+  assert.strictEqual(WPWS.validEndpoint(
+    'https://salas.exemplo.com/?token=abc'), '');
+  assert.strictEqual(WPWS.validEndpoint(
+    'wss://salas.exemplo.com'), 'https://salas.exemplo.com');
+  assert.strictEqual(WPWS.validEndpoint(
+    'http://salas.exemplo.com'), '');
+  assert.strictEqual(WPWS.validEndpoint(
+    'http://127.0.0.1:8787'), 'http://127.0.0.1:8787');
+  assert.strictEqual(WPWS.validEndpoint(
+    'https://salas.exemplo.com/api/wp/rooms'),
+    'https://salas.exemplo.com');
+  // Selecao: endpoint limpo = WebSocket, sem = Loopback,
+  // http/loopback explicitos preservados.
+  assert.strictEqual(WPT2.createTransport(
+    Object.assign({}, wsOpts,
+      { fetchFn: async () => ({}) })).kind, 'websocket');
+  assert.strictEqual(WPT2.createTransport(
+    Object.assign({}, wsOpts, { transport: 'loopback' })
+    ).kind, 'loopback');
+  assert.strictEqual(WPT2.createTransport(
+    { baseUrl: 'https://salas.exemplo.com',
+      transport: 'http' }).kind, 'http');
+  assert.strictEqual(WPT2.createTransport({}).kind,
+    'loopback', 'WP WS: sem endpoint, Loopback local');
+  // Host: POST no formato real, join com hostToken so no
+  // corpo, nunca na URL nem no retorno pra UI.
+  const posts = [];
+  const hostWs = WPWS.createWebSocketTransport(
+    Object.assign({}, wsOpts, {
+      fetchFn: async (url, opts) => {
+        posts.push({ url, body: JSON.parse(opts.body) });
+        return { ok: true, status: 201,
+          json: async () => ({ code: 'ABC234',
+            hostToken: 'token-do-host-123456',
+            hostPeerId: 'p_host1',
+            wsPath: '/api/wp/rooms/ABC234/ws',
+            revision: 1,
+            serverNowMs: Date.now() + 5000 }) };
+      } }));
+  const creating = hostWs.createRoom(
+    { nickname: 'Host', state: dirtyWs });
+  await tick(5);
+  assert.strictEqual(posts.length, 1);
+  assert.ok(posts[0].url.endsWith('/api/wp/rooms'));
+  assert.deepStrictEqual(Object.keys(posts[0].body).sort(),
+    ['allowGuestPause', 'media', 'playback'],
+    'WP WS: POST so com campos do backend');
+  assert.strictEqual(posts[0].body.media.mediaId, 'tt123');
+  assert.strictEqual(posts[0].body.media.season, 0);
+  assert.deepStrictEqual(posts[0].body.playback,
+    { playing: true, intentPlaying: true,
+      positionMs: 1000 });
+  assert.ok(!JSON.stringify(posts[0].body)
+      .includes('segredo')
+    && !JSON.stringify(posts[0].body).includes('@exemplo')
+    && !JSON.stringify(posts[0].body)
+      .includes('stream.exemplo'),
+    'WP WS: payload POST canonico sem segredo');
+  const hostSock = FakeWs.instances[0];
+  assert.strictEqual(hostSock.url,
+    'wss://salas.exemplo.com/api/wp/rooms/ABC234/ws');
+  assert.ok(!hostSock.url.includes('token-do-host'),
+    'WP WS: hostToken nunca na URL do socket');
+  hostSock.open();
+  assert.deepStrictEqual(hostSock.sent[0],
+    { type: 'join', displayName: 'Host',
+      hostToken: 'token-do-host-123456' },
+    'WP WS: join e a primeira mensagem, com hostToken');
+  assert.strictEqual(hostSock.sent.length, 1,
+    'WP WS: nada atravessa antes do joined');
+  hostSock.message(Object.assign(
+    { type: 'joined', peerId: 'p_host1', role: 'host',
+      chat: [] }, snapshot(2)));
+  const createdWs = await creating;
+  assert.strictEqual(createdWs.code, 'ABC234');
+  assert.strictEqual(createdWs.role, 'HOST');
+  assert.ok(!JSON.stringify(createdWs)
+      .includes('token-do-host'),
+    'WP WS: hostToken nao volta pra UI');
+  const ping = hostSock.sent.find(m => m.type === 'ping');
+  assert.ok(ping && ping.clientNowMs > 0,
+    'WP WS: ping apos o joined');
+  hostSock.message({ type: 'pong',
+    serverNowMs: Date.now() + 5000,
+    clientNowMs: ping.clientNowMs });
+  assert.ok(Math.abs(hostWs.clockOffsetMs() - 5000) < 1000,
+    'WP WS: offset do ping/pong');
+  // Host publica: mesmo conteudo vira sync; revision
+  // repetida nao atravessa (anti-eco local).
+  assert.strictEqual(await hostWs.sendState(
+    Object.assign({}, dirtyWs, { revision: 2,
+      positionMs: 5000, playing: false })), true);
+  let frame = hostSock.sent[hostSock.sent.length - 1];
+  assert.deepStrictEqual(frame,
+    { type: 'sync', playing: false,
+      intentPlaying: false, positionMs: 5000 },
+    'WP WS: sendState do host vira sync');
+  assert.strictEqual(await hostWs.sendState(
+    Object.assign({}, dirtyWs, { revision: 2 })), false,
+    'WP WS: revision repetida nao atravessa');
+  // Troca de conteudo + regra de pausa do convidado.
+  assert.strictEqual(await hostWs.sendState(
+    { descriptor: { kind: 'series', mediaId: 'tt999',
+        season: 1, episode: 2, title: 'Serie',
+        posterUrl: '' },
+      positionMs: 0, playing: true, revision: 3,
+      generation: 1, updatedAtMs: Date.now(),
+      allowGuestPause: true }), true);
+  assert.deepStrictEqual(hostSock.sent.slice(-2), [
+    { type: 'setAllowGuestPause', value: true },
+    { type: 'setMedia',
+      media: { kind: 'series', mediaId: 'tt999',
+        title: 'Serie', posterUrl: '', season: 1,
+        episode: 2 },
+      playback: { playing: true, intentPlaying: true,
+        positionMs: 0 } }],
+    'WP WS: setAllowGuestPause + setMedia');
+  assert.strictEqual(hostWs.allowGuestPause(), true);
+  // Lock/kick do host (transporte pronto, UI nao expoe).
+  await hostWs.setLocked(true);
+  await hostWs.kickParticipant('p_guest1');
+  assert.deepStrictEqual(hostSock.sent.slice(-2), [
+    { type: 'lock', locked: true },
+    { type: 'kick', peerId: 'p_guest1' }]);
+  await hostWs.setLocked(false);
+  // Poster http comum nao derruba a media no backend:
+  // sai vazio no fio e nao vira setMedia repetido.
+  assert.strictEqual(await hostWs.sendState(
+    { descriptor: { kind: 'series', mediaId: 'tt888',
+        season: 1, episode: 2, title: 'Serie',
+        posterUrl: 'http://img.exemplo/x.jpg' },
+      positionMs: 100, playing: true, revision: 4,
+      generation: 1, updatedAtMs: Date.now(),
+      allowGuestPause: true }), true);
+  frame = hostSock.sent[hostSock.sent.length - 1];
+  assert.strictEqual(frame.type, 'setMedia');
+  assert.strictEqual(frame.media.posterUrl, '',
+    'WP WS: poster http fora da allowlist sai vazio');
+  assert.strictEqual(await hostWs.sendState(
+    { descriptor: { kind: 'series', mediaId: 'tt888',
+        season: 1, episode: 2, title: 'Serie',
+        posterUrl: 'http://img.exemplo/x.jpg' },
+      positionMs: 200, playing: true, revision: 5,
+      generation: 1, updatedAtMs: Date.now(),
+      allowGuestPause: true }), true);
+  assert.strictEqual(
+    hostSock.sent[hostSock.sent.length - 1].type, 'sync',
+    'WP WS: media igual no fio vira sync');
+  // Convidado: join sem token, joined traz snapshot e
+  // buffer de chat; state repetido/velho e descartado.
+  const guestWs = WPWS.createWebSocketTransport(
+    Object.assign({}, wsOpts, {
+      fetchFn: async () => { throw new Error('sem POST'); } }));
+  const seenWs = { states: [], chats: [], errors: [],
+    closed: [] };
+  guestWs.onState(s => seenWs.states.push(s));
+  guestWs.onChat(m => seenWs.chats.push(m));
+  guestWs.onError(e => seenWs.errors.push(e));
+  guestWs.onClosed(c => seenWs.closed.push(c));
+  const joining = guestWs.joinRoom('abc234',
+    { nickname: 'Guest' });
+  await tick(5);
+  let guestSock = FakeWs.instances[1];
+  guestSock.open();
+  assert.deepStrictEqual(guestSock.sent[0],
+    { type: 'join', displayName: 'Guest' },
+    'WP WS: convidado entra sem hostToken');
+  guestSock.message(Object.assign(
+    { type: 'joined', peerId: 'p_guest1', role: 'guest',
+      chat: [{ type: 'chat', seq: 1, peerId: 'p_host1',
+        displayName: 'Host', text: 'Bora',
+        atMs: Date.now() + 5000,
+        serverNowMs: Date.now() + 5000 }] },
+    snapshot(5, { allowGuestPause: true })));
+  const joinedWs = await joining;
+  assert.strictEqual(joinedWs.role, 'GUEST');
+  assert.strictEqual(joinedWs.participants.length, 2);
+  assert.strictEqual(joinedWs.participants[0].nickname,
+    'Host');
+  assert.strictEqual(joinedWs.state.revision, 5);
+  assert.strictEqual(joinedWs.state.generation, 1);
+  assert.strictEqual(joinedWs.state.descriptor.mediaId,
+    'tt123');
+  assert.deepStrictEqual(joinedWs.chat.map(m => m.text),
+    ['Bora'], 'WP WS: buffer de chat no joined');
+  guestSock.message(Object.assign(
+    { type: 'state', action: 'sync',
+      actorPeerId: 'p_host1' },
+    snapshot(5, { allowGuestPause: true })));
+  guestSock.message(Object.assign(
+    { type: 'state', action: 'pause',
+      actorPeerId: 'p_host1' },
+    snapshot(6, { allowGuestPause: true,
+      playback: { playing: false, positionMs: 6000,
+        updatedAtMs: Date.now() + 5000 } })));
+  guestSock.message(Object.assign(
+    { type: 'state', action: 'sync',
+      actorPeerId: 'p_host1' },
+    snapshot(6, { allowGuestPause: true })));
+  assert.deepStrictEqual(
+    seenWs.states.map(s => s.revision), [5, 6],
+    'WP WS: revision do servidor, stale fora');
+  assert.strictEqual(seenWs.states[1].playing, false);
+  // Chat: seq dedupe, URL nao atravessa, envio so texto.
+  guestSock.message({ type: 'chat', seq: 1,
+    peerId: 'p_host1', displayName: 'Host', text: 'Bora',
+    atMs: Date.now() + 5000 });
+  guestSock.message({ type: 'chat', seq: 2,
+    peerId: 'p_host1', displayName: 'Host',
+    text: 've https://x', atMs: Date.now() + 5000 });
+  guestSock.message({ type: 'chat', seq: 3,
+    peerId: 'p_host1', displayName: 'Host', text: 'Ja',
+    atMs: Date.now() + 5000 });
+  assert.deepStrictEqual(seenWs.chats.map(m => m.text),
+    ['Bora', 'Ja'], 'WP WS: chat dedupe + URL fora');
+  await guestWs.sendChat('Oi');
+  assert.deepStrictEqual(
+    guestSock.sent[guestSock.sent.length - 1],
+    { type: 'chat', text: 'Oi' });
+  await assert.rejects(guestWs.sendChat('ve https://x'),
+    e => e.code === 'invalid-chat');
+  // Convidado com regra ligada manda play/pause; trocar
+  // de conteudo continua proibido.
+  assert.strictEqual(await guestWs.sendState(
+    Object.assign({}, dirtyWs, { revision: 1,
+      generation: 1, playing: false,
+      positionMs: 6000 })), true);
+  assert.deepStrictEqual(
+    guestSock.sent[guestSock.sent.length - 1],
+    { type: 'pause', playing: false,
+      intentPlaying: false, positionMs: 6000 },
+    'WP WS: convidado liberado manda pause');
+  await assert.rejects(guestWs.sendState(
+    { descriptor: { kind: 'movie', mediaId: 'tt999',
+        title: 'Outro', posterUrl: '' },
+      positionMs: 0, playing: true, revision: 2,
+      generation: 1, updatedAtMs: Date.now() }),
+    e => e.code === 'not-host',
+    'WP WS: convidado nao troca conteudo');
+  // Erro pontual nao derruba; queda reconecta com join
+  // de novo (sem token) e retoma o snapshot.
+  guestSock.message({ type: 'error', code: 'not-host',
+    message: 'So quem criou a sala pode fazer isso.',
+    serverNowMs: Date.now() + 5000 });
+  assert.ok(seenWs.errors.some(e => e.code === 'not-host'));
+  guestSock.close(1006);
+  assert.ok(seenWs.errors.some(
+    e => e.code === 'reconnecting'));
+  await tick(90);
+  assert.strictEqual(FakeWs.instances.length, 3,
+    'WP WS: reconectou sozinho');
+  guestSock = FakeWs.instances[2];
+  guestSock.open();
+  assert.deepStrictEqual(guestSock.sent[0],
+    { type: 'join', displayName: 'Guest' },
+    'WP WS: reconexao do convidado sem token');
+  guestSock.message(Object.assign(
+    { type: 'joined', peerId: 'p_guest2', role: 'guest',
+      chat: [{ type: 'chat', seq: 3, peerId: 'p_host1',
+        displayName: 'Host', text: 'Ja',
+        atMs: Date.now() + 5000 }] },
+    snapshot(7, { allowGuestPause: true })));
+  await tick(5);
+  assert.strictEqual(
+    seenWs.states[seenWs.states.length - 1].revision, 7);
+  assert.deepStrictEqual(seenWs.chats.map(m => m.text),
+    ['Bora', 'Ja'],
+    'WP WS: buffer repetido nao duplica chat');
+  // Expulso: closed kicked, sem reconectar.
+  guestSock.message({ type: 'kicked',
+    serverNowMs: Date.now() + 5000 });
+  await tick(5);
+  assert.deepStrictEqual(seenWs.closed,
+    [{ reason: 'kicked' }]);
+  await tick(120);
+  assert.strictEqual(FakeWs.instances.length, 3,
+    'WP WS: kicked nao reconecta');
+  // Saida limpa do host: leave + close 1000.
+  await hostWs.leave();
+  assert.ok(hostSock.sent.some(m => m.type === 'leave'));
+  assert.strictEqual(hostSock.closedWith, 1000);
+  // Falha graciosa: POST fora do ar vira o aviso
+  // combinado; sala trancada/cheia vem como error do
+  // join; socket que cai antes do joined e indisponivel.
+  const downWs = WPWS.createWebSocketTransport(
+    Object.assign({}, wsOpts, {
+      fetchFn: async () => { throw new Error('offline'); } }));
+  await assert.rejects(
+    downWs.createRoom({ nickname: 'Host', state: dirtyWs }),
+    e => e.message
+      === 'Sala online indisponível no momento');
+  const lockedWs = WPWS.createWebSocketTransport(
+    Object.assign({}, wsOpts, {
+      fetchFn: async () => ({}) }));
+  const lockedJoin = lockedWs.joinRoom('ABC234',
+    { nickname: 'Guest' });
+  await tick(5);
+  FakeWs.instances[3].open();
+  FakeWs.instances[3].message({ type: 'error',
+    code: 'room-locked', message: 'A sala esta trancada.',
+    serverNowMs: Date.now() });
+  await assert.rejects(lockedJoin,
+    e => e.code === 'room-locked');
+  const lostWs = WPWS.createWebSocketTransport(
+    Object.assign({}, wsOpts, {
+      fetchFn: async () => ({}) }));
+  const lostJoin = lostWs.joinRoom('ABC234',
+    { nickname: 'Guest' });
+  await tick(5);
+  FakeWs.instances[4].close(1006);
+  await assert.rejects(lostJoin,
+    e => e.message
+      === 'Sala online indisponível no momento');
+  const idxWs = require('fs').readFileSync(
+    __dirname + '/index.html', 'utf8');
+  assert.ok(idxWs.indexOf('src="watch-party-transport.js"')
+      < idxWs.indexOf('src="watch-party-ws.js"')
+    && idxWs.indexOf('src="watch-party-ws.js"')
+      < idxWs.indexOf('src="app.js"'),
+    'WP WS: cliente carrega antes do app.js');
+  assert.ok(idxWs.includes('wss:'),
+    'WP WS: CSP permite wss');
+})().catch(e => { console.error(e); process.exit(1); });
+
+// Watch Party: espera/autoplay e publicacao confiavel.
+// Sala nasce pausada; primeiro estado tocando chega ao
+// convidado (autoplay dele); setMedia recusado pelo
+// servidor e reenviado (nao vira sync com midia velha);
+// reconexao com a mesma revision ressincroniza o
+// convidado e o flush do host reenvia a troca pendente.
+(async () => {
+  const WPT3 = require('./watch-party-transport');
+  const tick3 = ms => new Promise(r => setTimeout(r, ms));
+  const hub3 = WPT3.createLoopbackHub();
+  const host3 = WPT3.createLoopbackTransport(hub3);
+  const guest3 = WPT3.createLoopbackTransport(hub3);
+  const seen3 = [];
+  guest3.onState(s => seen3.push(s));
+  const mediaA = { kind: 'movie', mediaId: 'ttA',
+    title: 'Filme A', posterUrl: '', season: 0,
+    episode: 0 };
+  const created3 = await host3.createRoom({
+    nickname: 'Host',
+    state: { descriptor: mediaA, positionMs: 5000,
+      playing: false, revision: 1, generation: 1,
+      updatedAtMs: Date.now() } });
+  const joined3 = await guest3.joinRoom(created3.code,
+    { nickname: 'Guest' });
+  assert.strictEqual(joined3.state.playing, false,
+    'WP espera: joined nasce pausado');
+  assert.strictEqual(joined3.state.positionMs, 5000,
+    'WP espera: posicao segurada no joined');
+  await host3.sendState({ descriptor: mediaA,
+    positionMs: 5000, playing: true, intentPlaying: true,
+    revision: 2, generation: 1,
+    updatedAtMs: Date.now() });
+  await tick3(10);
+  assert.strictEqual(seen3.length, 1);
+  assert.strictEqual(seen3[0].intentPlaying, true,
+    'WP gate: intent do host chega ao convidado');
+  assert.strictEqual(seen3[0].playing, false,
+    'WP gate: sem ready nos dois nao toca');
+  assert.strictEqual(seen3[0].waitingReady, true);
+  await host3.sendReady({ ready: true,
+    mediaKey: 'movie|ttA|0|0' });
+  await guest3.sendReady({ ready: true,
+    mediaKey: 'movie|ttA|0|0' });
+  await tick3(900);
+  const started3 = seen3[seen3.length - 1];
+  assert.strictEqual(started3.allReady, true);
+  assert.strictEqual(started3.playing, true,
+    'WP gate: largada depois do startAtMs');
+  assert.ok(started3.startAtMs > 0);
+  await host3.sendState({
+    descriptor: Object.assign({}, mediaA,
+      { mediaId: 'ttB', title: 'Filme B' }),
+    positionMs: 0, playing: true, revision: 3,
+    generation: 1, updatedAtMs: Date.now() });
+  await tick3(10);
+  assert.strictEqual(
+    seen3[seen3.length - 1].descriptor.mediaId, 'ttB',
+    'WP autoplay: troca de midia chega ao convidado');
+  assert.strictEqual(
+    seen3[seen3.length - 1].waitingReady, true,
+    'WP gate: troca de filme segura ate carregar');
+  await host3.leave();
+  await guest3.leave();
+
+  const WPWS3 = require('./watch-party-ws');
+  class FakeWs3 {
+    constructor(url) {
+      this.url = url;
+      this.listeners = {};
+      this.sent = [];
+      FakeWs3.instances.push(this);
+    }
+    addEventListener(name, fn) {
+      (this.listeners[name] = this.listeners[name] || [])
+        .push(fn);
+    }
+    emit(name, ev) {
+      (this.listeners[name] || []).slice()
+        .forEach(fn => fn(ev || {}));
+    }
+    open() { this.emit('open'); }
+    message(obj) {
+      this.emit('message', { data: JSON.stringify(obj) });
+    }
+    send(data) { this.sent.push(JSON.parse(data)); }
+    close(code) {
+      this.closedWith = code || 1000;
+      this.emit('close', { code: code || 1000 });
+    }
+  }
+  FakeWs3.instances = [];
+  const opts3 = { baseUrl: 'https://salas.exemplo.com',
+    WebSocketCtor: FakeWs3, pingMs: 60000,
+    welcomeTimeoutMs: 1000, reconnectBaseMs: 50,
+    reconnectMaxMs: 100, randomFn: () => 0 };
+  const snap3 = (revision, mediaId, playing) => ({
+    code: 'ABC234', revision, hostPeerId: 'p_host1',
+    hostOnline: true, allowGuestPause: false,
+    locked: false,
+    media: { kind: 'movie', mediaId, title: 'Filme',
+      posterUrl: '', season: 0, episode: 0 },
+    playback: { playing, positionMs: 5000,
+      updatedAtMs: Date.now() },
+    participants: [
+      { peerId: 'p_host1', displayName: 'Host',
+        role: 'host' },
+      { peerId: 'p_guest1', displayName: 'Guest',
+        role: 'guest' }],
+    serverNowMs: Date.now(),
+  });
+  const state3 = (mediaId, revision) => ({
+    descriptor: { kind: 'movie', mediaId, title: 'Filme',
+      posterUrl: '', season: 0, episode: 0 },
+    positionMs: 5000, playing: true, revision,
+    generation: 1, updatedAtMs: Date.now() });
+  const hostWs3 = WPWS3.createWebSocketTransport(
+    Object.assign({}, opts3, {
+      fetchFn: async () => ({ ok: true, status: 201,
+        json: async () => ({ code: 'ABC234',
+          hostToken: 'token-do-host-123456',
+          hostPeerId: 'p_host1', revision: 1,
+          serverNowMs: Date.now() }) }) }));
+  const creating3 = hostWs3.createRoom({
+    nickname: 'Host',
+    state: Object.assign(state3('ttA', 1),
+      { playing: false }) });
+  await tick3(5);
+  const hostSock3 = FakeWs3.instances[0];
+  hostSock3.open();
+  hostSock3.message(Object.assign(
+    { type: 'joined', peerId: 'p_host1', role: 'host',
+      chat: [] }, snap3(2, 'ttA', false)));
+  await creating3;
+  await hostWs3.sendState(state3('ttB', 2));
+  assert.strictEqual(
+    hostSock3.sent[hostSock3.sent.length - 1].type,
+    'setMedia', 'WP WS: troca de filme vira setMedia');
+  hostSock3.message({ type: 'error',
+    code: 'invalid-media', message: 'midia invalida',
+    serverNowMs: Date.now() });
+  await hostWs3.sendState(state3('ttB', 3));
+  assert.strictEqual(
+    hostSock3.sent[hostSock3.sent.length - 1].type,
+    'setMedia',
+    'WP WS: setMedia recusado e reenviado, nao vira sync');
+  hostSock3.message(Object.assign(
+    { type: 'state', action: 'setMedia',
+      actorPeerId: 'p_host1' }, snap3(3, 'ttB', true)));
+  await hostWs3.sendState(state3('ttB', 4));
+  assert.strictEqual(
+    hostSock3.sent[hostSock3.sent.length - 1].type,
+    'sync', 'WP WS: midia confirmada vira sync');
+  // Queda + troca pendente: flush da reconexao reenvia
+  // setMedia porque o snapshot ainda tem a midia velha.
+  hostSock3.close(1006);
+  await hostWs3.sendState(state3('ttC', 5));
+  await tick3(120);
+  const hostSock3b = FakeWs3.instances[1];
+  assert.ok(hostSock3b, 'WP WS: host reconectou');
+  hostSock3b.open();
+  hostSock3b.message(Object.assign(
+    { type: 'joined', peerId: 'p_host1', role: 'host',
+      chat: [] }, snap3(6, 'ttB', true)));
+  await tick3(5);
+  const flushed = hostSock3b.sent
+    .filter(m => m.type === 'setMedia');
+  assert.strictEqual(flushed.length, 1,
+    'WP WS: flush reenvia setMedia pendente');
+  assert.strictEqual(flushed[0].media.mediaId, 'ttC');
+  await hostWs3.leave();
+  // Convidado: reconexao com a mesma revision volta pra
+  // UI ressincronizar/reabrir o player.
+  const guestWs3 = WPWS3.createWebSocketTransport(
+    Object.assign({}, opts3, {
+      fetchFn: async () => { throw new Error('sem POST'); } }));
+  const seenWs3 = [];
+  guestWs3.onState(s => seenWs3.push(s.revision));
+  const joining3 = guestWs3.joinRoom('ABC234',
+    { nickname: 'Guest' });
+  await tick3(5);
+  let guestSock3 = FakeWs3.instances[2];
+  guestSock3.open();
+  guestSock3.message(Object.assign(
+    { type: 'joined', peerId: 'p_guest1', role: 'guest',
+      chat: [] }, snap3(5, 'ttB', true)));
+  await joining3;
+  guestSock3.close(1006);
+  await tick3(120);
+  guestSock3 = FakeWs3.instances[3];
+  assert.ok(guestSock3, 'WP WS: convidado reconectou');
+  guestSock3.open();
+  guestSock3.message(Object.assign(
+    { type: 'joined', peerId: 'p_guest1', role: 'guest',
+      chat: [] }, snap3(5, 'ttB', true)));
+  await tick3(5);
+  assert.deepStrictEqual(seenWs3, [5, 5],
+    'WP WS: joined de reconexao ressincroniza');
+  await guestWs3.leave();
+  // UI (fonte): espera, tela do convidado, hooks de
+  // publicacao e escopo do modo TV.
+  const fs3 = require('fs');
+  const app3 = fs3.readFileSync(
+    __dirname + '/app.js', 'utf8');
+  const tv3 = fs3.readFileSync(
+    __dirname + '/tv-mode.js', 'utf8');
+  assert.ok(app3.includes('Aguardando convidado entrar…'),
+    'WP UI: espera do host nomeada');
+  assert.ok(app3.includes('Convidado entrou. '
+      + 'Carregando nos dois…'),
+    'WP UI: primeiro convidado liga o gate');
+  assert.ok(app3.includes("el.id = 'wp-guest'"),
+    'WP UI: tela exclusiva do convidado');
+  assert.ok(app3.includes('Você está na sala de '),
+    'WP UI: tela do convidado diz de quem e a sala');
+  assert.ok(app3.split("wpHostMediaOpened('video')")
+      .length >= 3,
+    'WP UI: abrir titulo publica setMedia');
+  assert.ok(app3.includes("wpHostMediaOpened('music')"),
+    'WP UI: trocar faixa publica setMedia');
+  assert.ok(app3.includes("wpSendHostState(true, "
+      + "'guest-joined')"),
+    'WP UI: convidado entrando republica o estado');
+  const wpInit3 = app3.slice(app3.indexOf('function wpInit'),
+    app3.indexOf('wpInit();'));
+  assert.ok(!wpInit3.includes('backdrop-filter'),
+    'WP UI: sem blur novo');
+  assert.ok(tv3.includes("'wpguest'")
+      && tv3.includes("'wp-guest'"),
+    'WP UI: modo TV alcanca a tela do convidado');
+})().catch(e => { console.error(e); process.exit(1); });
+
+// Watch Party gate/caps/mesma fonte/closeMedia:
+// nucleo puro + Loopback espelhando o backend + cliente
+// WS com os campos/mensagens novos. So hash atravessa:
+// nome/link/base de addon nunca aparecem no payload.
+(async () => {
+  const WP4 = require('./watch-party');
+  const WPT4 = require('./watch-party-transport');
+  const tick4 = ms => new Promise(r => setTimeout(r, ms));
+  // Nucleo: cap deterministico, mediaKey, drift novo.
+  assert.strictEqual(WP4.sha256Hex('abc'),
+    'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb'
+    + '410ff61f20015ad');
+  const capKing = WP4.capForAddon('King Cine');
+  const capHd = WP4.capForAddon('HdHub');
+  assert.ok(/^[0-9a-f]{32}$/.test(capKing));
+  assert.strictEqual(capKing,
+    WP4.capForAddon(' king  cine '),
+    'WP cap: normalizacao casa nome com espacos');
+  assert.notStrictEqual(capKing, capHd);
+  assert.strictEqual(WP4.mediaKeyOf({ kind: 'series',
+    mediaId: 'tt9', season: 2, episode: 3 }),
+    'series|tt9|2|3');
+  assert.strictEqual(WP4.cleanMediaKey(
+    'movie|https://x|0|0'), '',
+    'WP cap: mediaKey com URL nao passa');
+  assert.strictEqual(WP4.DRIFT_IGNORE_MS, 250);
+  assert.strictEqual(WP4.DRIFT_SMOOTH_MS, 1200);
+  assert.strictEqual(WP4.driftAction(0, 250), 'IGNORE');
+  assert.strictEqual(WP4.driftAction(0, 251), 'SMOOTH');
+  assert.strictEqual(WP4.driftAction(0, 1201), 'SEEK');
+  // Gate puro + projecao com largada.
+  const pb4 = { intentPlaying: true, waitingReady: true,
+    allReady: false, startAtMs: 0, positionMs: 5000,
+    updatedAtMs: 1000 };
+  assert.ok(WP4.gateHeld(pb4, 2000));
+  assert.strictEqual(WP4.gateProjectedMs(pb4, 9000),
+    5000, 'WP gate: segurado nao anda');
+  const pbStart = { intentPlaying: true,
+    waitingReady: false, allReady: true,
+    startAtMs: 10000, positionMs: 5000,
+    updatedAtMs: 9000 };
+  assert.ok(WP4.gateHeld(pbStart, 9500),
+    'WP gate: startAt futuro segura');
+  assert.strictEqual(WP4.gateProjectedMs(pbStart, 11500),
+    6500, 'WP gate: anda a partir do startAt');
+  // Ready local.
+  assert.ok(WP4.readyDecision({ matches: true,
+    readyState: 3, bufferedAheadSec: 3.2,
+    durationSec: 3600, currentTimeSec: 10,
+    kind: 'movie' }));
+  assert.ok(!WP4.readyDecision({ matches: true,
+    readyState: 3, bufferedAheadSec: 1,
+    durationSec: 3600, currentTimeSec: 10,
+    kind: 'movie' }));
+  assert.ok(WP4.readyDecision({ matches: true,
+    readyState: 3, bufferedAheadSec: 1.6,
+    durationSec: 200, currentTimeSec: 10,
+    kind: 'music' }), 'WP ready: musica com 1,5s');
+  assert.ok(!WP4.readyDecision({ matches: false,
+    readyState: 4, bufferedAheadSec: 30,
+    durationSec: 3600, currentTimeSec: 10,
+    kind: 'movie' }));
+  // Mesma fonte > comum > outra > falhada; offline 1o.
+  const srcs4 = [
+    { origin: 'Outra', cap: WP4.capForAddon('Outra') },
+    { origin: 'Comum', cap: capHd },
+    { origin: 'Mesma', cap: capKing },
+    { origin: 'Falhada', cap: WP4.capForAddon('Falhada') },
+    { origin: 'Download offline', cap: '' },
+  ];
+  const ordered4 = WP4.orderSourcesByCaps(srcs4, {
+    capOf: s => s.cap,
+    offlineOf: s => s.origin === 'Download offline',
+    sourceCap: capKing, commonCaps: [capHd, capKing],
+    failedCaps: [WP4.capForAddon('Falhada')],
+  }).map(s => s.origin);
+  assert.deepStrictEqual(ordered4,
+    ['Download offline', 'Mesma', 'Comum', 'Outra',
+      'Falhada'],
+    'WP fonte: mesma origem do host primeiro');
+
+  // Loopback: gate completo com caps/sourceCap.
+  const hub4 = WPT4.createLoopbackHub();
+  const host4 = WPT4.createLoopbackTransport(hub4);
+  const guest4 = WPT4.createLoopbackTransport(hub4);
+  const seenG4 = [], seenH4 = [], failed4 = [];
+  guest4.onState(s => seenG4.push(s));
+  host4.onState(s => seenH4.push(s));
+  host4.onSourceFailed(x => failed4.push(x));
+  const media4 = { kind: 'movie', mediaId: 'tt4',
+    title: 'Filme', posterUrl: '', season: 0,
+    episode: 0 };
+  const state4 = (rev, intent, pos) => ({
+    descriptor: media4, positionMs: pos || 1000,
+    playing: intent, intentPlaying: intent,
+    sourceCap: capKing, revision: rev, generation: 1,
+    updatedAtMs: Date.now() });
+  const created4 = await host4.createRoom({
+    nickname: 'Host', state: state4(1, false),
+    caps: [capKing, capHd] });
+  assert.deepStrictEqual(created4.state.commonCaps,
+    [capKing, capHd].sort((a, b) =>
+      created4.state.commonCaps.indexOf(a)
+      - created4.state.commonCaps.indexOf(b)));
+  const joined4 = await guest4.joinRoom(created4.code,
+    { nickname: 'Guest', caps: [capKing] });
+  assert.deepStrictEqual(joined4.state.commonCaps,
+    [capKing], 'WP caps: comum e a intersecao');
+  assert.strictEqual(joined4.state.sourceCap, capKing,
+    'WP fonte: sourceCap do host no snapshot');
+  assert.ok(!JSON.stringify(joined4).includes('King'),
+    'WP caps: nome do addon nao atravessa');
+  await host4.sendState(state4(2, true));
+  await tick4(10);
+  let last4 = seenG4[seenG4.length - 1];
+  assert.strictEqual(last4.waitingReady, true);
+  assert.strictEqual(last4.readyCount, 0);
+  assert.strictEqual(last4.participantCount, 2);
+  await host4.sendReady({ ready: true,
+    mediaKey: 'movie|tt4|0|0' });
+  await tick4(10);
+  last4 = seenG4[seenG4.length - 1];
+  assert.strictEqual(last4.readyCount, 1);
+  assert.strictEqual(last4.playing, false,
+    'WP gate: host pronto sozinho nao toca');
+  assert.ok(seenH4.length > 0,
+    'WP gate: host recebe snapshot do gate');
+  await guest4.sendReady({ ready: true,
+    mediaKey: 'movie|tt4|0|0' });
+  await tick4(10);
+  last4 = seenG4[seenG4.length - 1];
+  assert.strictEqual(last4.allReady, true);
+  assert.ok(last4.startAtMs > Date.now() - 1000,
+    'WP gate: largada agendada');
+  await tick4(900);
+  last4 = seenG4[seenG4.length - 1];
+  assert.strictEqual(last4.playing, true);
+  // Rebuffer do convidado pausa todos e congela.
+  await guest4.sendReady({ ready: false,
+    mediaKey: 'movie|tt4|0|0' });
+  await tick4(10);
+  last4 = seenG4[seenG4.length - 1];
+  assert.strictEqual(last4.waitingReady, true);
+  assert.strictEqual(last4.playing, false,
+    'WP gate: rebuffer de um pausa o outro');
+  const frozen4 = last4.positionMs;
+  assert.ok(frozen4 >= 1000);
+  // sourceFailed marca a origem e avisa o host.
+  await guest4.sendSourceFailed({ cap: capKing,
+    mediaKey: 'movie|tt4|0|0' });
+  await tick4(10);
+  assert.deepStrictEqual(failed4,
+    [{ cap: capKing, mediaKey: 'movie|tt4|0|0' }]);
+  last4 = seenG4[seenG4.length - 1];
+  assert.deepStrictEqual(last4.failedCaps, [capKing]);
+  assert.strictEqual(last4.action, 'sourceFailed');
+  // Capabilities mudam no meio: comum recalcula.
+  await guest4.sendCapabilities([capKing, capHd]);
+  await tick4(10);
+  last4 = seenG4[seenG4.length - 1];
+  assert.strictEqual(last4.commonCaps.length, 2);
+  // closeMedia: sem descriptor, sala segue viva.
+  await host4.closeMedia();
+  await tick4(10);
+  last4 = seenG4[seenG4.length - 1];
+  assert.strictEqual(last4.descriptor, null);
+  assert.strictEqual(last4.action, 'closeMedia');
+  assert.strictEqual(last4.intentPlaying, false);
+  assert.strictEqual(guest4.code(), created4.code,
+    'WP closeMedia: convidado segue na sala');
+  // Host abre outro: mediaGeneration avanca, gate volta.
+  await host4.sendState(Object.assign(state4(4, true, 0),
+    { descriptor: Object.assign({}, media4,
+        { mediaId: 'tt5' }) }));
+  await tick4(10);
+  last4 = seenG4[seenG4.length - 1];
+  assert.strictEqual(last4.descriptor.mediaId, 'tt5');
+  assert.strictEqual(last4.waitingReady, true);
+  assert.ok(last4.mediaGeneration
+    > joined4.state.mediaGeneration);
+  assert.deepStrictEqual(last4.failedCaps, [],
+    'WP gate: midia nova limpa falhadas');
+  await host4.leave();
+  await guest4.leave();
+
+  // WS: mensagens e snapshot do gate.
+  const WPWS4 = require('./watch-party-ws');
+  class FakeWs4 {
+    constructor(url) {
+      this.url = url; this.listeners = {}; this.sent = [];
+      FakeWs4.instances.push(this);
+    }
+    addEventListener(n, fn) {
+      (this.listeners[n] = this.listeners[n] || [])
+        .push(fn);
+    }
+    emit(n, ev) {
+      (this.listeners[n] || []).slice()
+        .forEach(fn => fn(ev || {}));
+    }
+    open() { this.emit('open'); }
+    message(o) {
+      this.emit('message', { data: JSON.stringify(o) });
+    }
+    send(d) { this.sent.push(JSON.parse(d)); }
+    close(c) { this.emit('close', { code: c || 1000 }); }
+  }
+  FakeWs4.instances = [];
+  const opts4 = { baseUrl: 'https://salas.exemplo.com',
+    WebSocketCtor: FakeWs4, pingMs: 60000,
+    welcomeTimeoutMs: 1000, reconnectBaseMs: 50,
+    reconnectMaxMs: 100, randomFn: () => 0 };
+  const snap4 = (revision, over) => Object.assign({
+    code: 'ABC234', revision, hostPeerId: 'p_host1',
+    hostOnline: true, allowGuestPause: false,
+    locked: false, action: 'sync',
+    media: media4,
+    playback: { playing: false, intentPlaying: true,
+      waitingReady: true, allReady: false,
+      readyCount: 1, participantCount: 2,
+      startAtMs: 0, mediaGeneration: 3,
+      sourceCap: capKing, positionMs: 1000,
+      updatedAtMs: Date.now() },
+    commonCaps: [capKing], failedCaps: [],
+    participants: [
+      { peerId: 'p_host1', displayName: 'Host',
+        role: 'host', ready: true, buffering: false,
+        caps: [capKing, capHd] },
+      { peerId: 'p_guest1', displayName: 'Guest',
+        role: 'guest', ready: false, buffering: true,
+        caps: [capKing] }],
+    serverNowMs: Date.now(),
+  }, over || {});
+  const guestWs4 = WPWS4.createWebSocketTransport(
+    Object.assign({}, opts4, {
+      fetchFn: async () => { throw new Error('sem POST'); } }));
+  const seenWs4 = [];
+  guestWs4.onState(s => seenWs4.push(s));
+  const joining4 = guestWs4.joinRoom('ABC234',
+    { nickname: 'Guest', caps: [capKing, 'lixo'] });
+  await tick4(5);
+  const sock4 = FakeWs4.instances[0];
+  sock4.open();
+  assert.deepStrictEqual(sock4.sent[0].caps, [capKing],
+    'WP WS caps: join leva so hash valido');
+  sock4.message(Object.assign(
+    { type: 'joined', peerId: 'p_guest1',
+      role: 'guest', chat: [] }, snap4(5)));
+  const joinedWs4 = await joining4;
+  assert.strictEqual(joinedWs4.state.waitingReady, true);
+  assert.strictEqual(joinedWs4.state.readyCount, 1);
+  assert.strictEqual(joinedWs4.state.sourceCap, capKing);
+  assert.deepStrictEqual(joinedWs4.state.commonCaps,
+    [capKing]);
+  assert.strictEqual(
+    joinedWs4.participants[1].buffering, true);
+  assert.ok(sock4.sent.some(m =>
+    m.type === 'capabilities'
+    && m.caps.length === 1 && m.caps[0] === capKing),
+    'WP WS caps: capabilities apos joined');
+  await guestWs4.sendReady({ ready: true,
+    mediaKey: 'movie|tt4|0|0' });
+  assert.deepStrictEqual(sock4.sent[sock4.sent.length - 1],
+    { type: 'ready', ready: true,
+      mediaKey: 'movie|tt4|0|0' });
+  await guestWs4.sendSourceFailed({ cap: capKing,
+    mediaKey: 'movie|tt4|0|0' });
+  assert.deepStrictEqual(sock4.sent[sock4.sent.length - 1],
+    { type: 'sourceFailed', cap: capKing,
+      mediaKey: 'movie|tt4|0|0' });
+  assert.strictEqual(await guestWs4.sendSourceFailed(
+    { cap: 'King Cine', mediaKey: 'movie|tt4|0|0' }),
+    false, 'WP WS: sourceFailed sem hash nao sai');
+  // Snapshot closeMedia chega sem descriptor.
+  sock4.message(Object.assign({ type: 'state' },
+    snap4(6, { media: null,
+    action: 'closeMedia',
+    playback: { playing: false, intentPlaying: false,
+      waitingReady: false, allReady: false,
+      readyCount: 0, participantCount: 2,
+      startAtMs: 0, mediaGeneration: 4,
+      positionMs: 1000, updatedAtMs: Date.now() } })));
+  const closed4 = seenWs4[seenWs4.length - 1];
+  assert.strictEqual(closed4.descriptor, null);
+  assert.strictEqual(closed4.action, 'closeMedia');
+  await guestWs4.leave();
+  // Host WS: closeMedia e sourceCap no sync.
+  const hostWs4 = WPWS4.createWebSocketTransport(
+    Object.assign({}, opts4, {
+      fetchFn: async () => ({ ok: true, status: 201,
+        json: async () => ({ code: 'ABC234',
+          hostToken: 'token-do-host-123456',
+          hostPeerId: 'p_host1', revision: 1,
+          serverNowMs: Date.now() }) }) }));
+  const creating4 = hostWs4.createRoom({
+    nickname: 'Host', caps: [capKing, capHd],
+    state: state4(1, false) });
+  await tick4(5);
+  const hostSock4 = FakeWs4.instances[1];
+  hostSock4.open();
+  assert.deepStrictEqual(hostSock4.sent[0].caps,
+    [capKing, capHd]);
+  hostSock4.message(Object.assign(
+    { type: 'joined', peerId: 'p_host1', role: 'host',
+      chat: [] }, snap4(2)));
+  await creating4;
+  await hostWs4.sendState(state4(2, true));
+  const sync4 = hostSock4.sent[hostSock4.sent.length - 1];
+  assert.strictEqual(sync4.type, 'sync');
+  assert.strictEqual(sync4.intentPlaying, true);
+  assert.strictEqual(sync4.sourceCap, capKing,
+    'WP WS fonte: sourceCap no sync do host');
+  await hostWs4.closeMedia();
+  assert.deepStrictEqual(
+    hostSock4.sent[hostSock4.sent.length - 1],
+    { type: 'closeMedia' });
+  await hostWs4.leave();
+  // UI (fonte): gate, watchdog, mesma fonte, fechar.
+  const app4 = require('fs').readFileSync(
+    __dirname + '/app.js', 'utf8');
+  assert.ok(app4.includes('Carregando nos dois… '),
+    'WP UI: status do gate com contagem');
+  assert.ok(app4.includes('function wpGateHeld'),
+    'WP UI: gate no cliente');
+  assert.ok(app4.includes('}, 18000);'),
+    'WP UI: watchdog de 18s');
+  assert.ok(app4.includes('wpOrderVideoSources'),
+    'WP UI: mesma fonte/comum na resolucao');
+  assert.ok(app4.includes('transport.closeMedia'),
+    'WP UI: host fechar manda closeMedia');
+  assert.ok(app4.includes('wpGuestCloseMedia'),
+    'WP UI: convidado fecha junto');
+  const wpBlock4 = app4.slice(
+    app4.indexOf('function wpCapForName'),
+    app4.indexOf('wpInit();'));
+  assert.ok(!wpBlock4.includes('backdrop-filter'),
+    'WP UI: sem blur novo no gate');
+})().catch(e => { console.error(e); process.exit(1); });

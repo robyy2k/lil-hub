@@ -2014,6 +2014,12 @@ function registerIpc() {
   handle('open-external', url =>
     openExternalHttps(strArg(url, 4096) || ''));
   handle('app-version', () => app.getVersion());
+  /* Hostname pro preload (sandbox nao deixa modulo os
+     la; sem isso a ponte morre e o app abre preto). */
+  ipcMain.on('device-name-sync', e => {
+    e.returnValue = isMainSender(e)
+      ? String(os.hostname() || '').slice(0, 48) : '';
+  });
   /* Diagnostico (Ajustes): so estado e numeros. Nunca
      e-mail, UID, token, URL do broker ou caminho pessoal. */
 

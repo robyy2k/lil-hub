@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <!-- CSP: script so local (sem inline/eval); midia/conexao
      largos porque as fontes vivem em muitos dominios. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' http: https: data: blob: file:; media-src 'self' http: https: data: blob: lhmedia: file:; connect-src 'self' http: https: data: blob: lhmedia: file:; font-src 'self' data:; object-src 'none'; base-uri 'none'; frame-src 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' http: https: data: blob: file:; media-src 'self' http: https: data: blob: lhmedia: file:; connect-src 'self' http: https: ws: wss: data: blob: lhmedia: file:; font-src 'self' data:; object-src 'none'; base-uri 'none'; frame-src 'none'; form-action 'none'">
 <title>Lil Hub</title>
 <link rel="stylesheet" href="style.css">
 </head>
@@ -23,7 +23,7 @@
       <button data-view="settings" class="nav" data-icon="gear">Ajustes</button>
     </nav>
     <div class="side-foot">
-      <div class="ver">PC · <span id="ver">v2.0.26</span><br>Windows e Linux</div>
+      <div class="ver">PC · <span id="ver"></span><br>Windows e Linux</div>
     </div>
   </aside>
   <main id="main">
@@ -67,7 +67,6 @@
   <div id="player-saver" class="hidden" aria-hidden="true"></div>
   <div id="player-msg"></div>
   <div id="player-buffering" class="hidden" role="status" aria-label="Carregando"><span class="lil-loader" aria-hidden="true"><span class="lil-bars"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span></span></div>
-  <div id="music-loading" class="hidden" role="status" aria-label="Carregando"><span class="lil-loader" aria-hidden="true"><span class="lil-bars"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span></span></div>
   <button id="skip-intro" class="hidden">Pular abertura</button>
   <div id="next-ep" class="hidden"></div>
   <div id="player-bottom">
@@ -81,6 +80,11 @@
 </div>
 
 <div id="nowplaying" class="overlay hidden"></div>
+
+<!-- Fora do #player: carregamento da musica aparece no
+     centro em qualquer tela (fixed, z 80 no style.css);
+     dentro do player escondido ele nunca aparecia. -->
+<div id="music-loading" class="hidden" role="status" aria-label="Carregando"><span class="lil-loader" aria-hidden="true"><span class="lil-bars"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span></span></div>
 
 <footer id="musicbar" class="hidden">
   <img id="mb-cover" decoding="async" alt="">
@@ -117,6 +121,10 @@
 <script src="personalization.js"></script>
 <script src="tv-player.js"></script>
 <script src="patch-notes.js"></script>
+<script src="watch-party.js"></script>
+<script src="watch-party-transport.js"></script>
+<script src="watch-party-ws.js"></script>
 <script src="app.js"></script>
+<script src="tv-mode.js"></script>
 </body>
 </html>

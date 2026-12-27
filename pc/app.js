@@ -42,6 +42,11 @@ const CA = window.LilCoverAnim;
 const PZ = window.LilPersonalization;
 const TVP = window.LilTvPlayer;
 const PN = window.LilPatchNotes;
+/* Watch Party: nucleo puro + transporte desacoplado
+   (watch-party.js / watch-party-transport.js). Sem eles,
+   os botoes avisam e nada quebra. */
+const WP = window.LilWatchParty || null;
+const WPT = window.LilWatchPartyTransport || null;
 
 /* ---------- Bloco 1: diagnostico, infantil, legenda ----------
    Logica pura em features.js; aqui so a ligacao com a tela.
@@ -1047,6 +1052,8 @@ const ICONS = {
   shield: '<path d="M12 3l7 2.6v6.2c0 4.4-2.9 7.4-7 9.2-4.1-1.8-7-4.8-7-9.2V5.6z"/><path d="M9.2 11.8l2 2 3.6-4"/>',
   devices: '<rect x="2.8" y="4.8" width="12.4" height="9.6" rx="2"/><path d="M6.4 18.6h5.6M9.2 14.4v4.2"/><rect x="16.6" y="9.2" width="4.8" height="9.6" rx="1.5"/><path d="M18.4 16.4h1.2"/>',
   cast: '<rect x="3" y="5" width="18" height="12.5" rx="2.5"/><path d="M6.2 14.8a3.4 3.4 0 0 1 3.4 3.4M6.2 11.4a6.8 6.8 0 0 1 6.8 6.8"/><circle class="fill" cx="6.4" cy="18" r="1.3"/>',
+  users: '<circle cx="9" cy="8.4" r="3.4"/><path d="M2.8 19.6c.7-3.2 3.1-4.8 6.2-4.8s5.5 1.6 6.2 4.8"/><path d="M15.8 5.6a3.4 3.4 0 0 1 0 5.8M18.4 15c1.5.7 2.5 2.1 2.9 4.2"/>',
+  chat: '<path d="M4 5.5A2.5 2.5 0 0 1 6.5 3h11A2.5 2.5 0 0 1 20 5.5v8a2.5 2.5 0 0 1-2.5 2.5H9l-5 4z"/><path d="M7.5 8.5h9M7.5 12h6"/>',
 };
 const icon = name => '<svg class="icon" viewBox="0 0 24 24">'
   + (ICONS[name] || '') + '</svg>';
@@ -6155,7 +6162,14 @@ async function openDetail(it, autoplay) {
       + icon('share') + '</button>'
       + '<button class="round-btn" id="d-collection" '
       + 'title="Adicionar a coleção">' + icon('layers')
-      + '</button></div>'
+      + '</button>'
+      + '<button class="btn wp-btn" id="d-party">'
+      + icon('users')
+      + (typeof wpRoom !== 'undefined' && wpRoom
+          ? 'Sala ' + esc(wpRoom.code) : 'Assistir juntos')
+      + '</button>'
+      + '<button class="btn wp-btn" id="d-party-join">'
+      + 'Entrar com código</button></div>'
       + (it.type === 'movie' ? '<div id="d-sources"></div>' : '')
       + '<div id="d-eps"></div></div></div>';
     $('#d-close').onclick = closeDetail;
@@ -6172,6 +6186,22 @@ async function openDetail(it, autoplay) {
         genres: it.genres || [], year: it.year || '',
         ageRating: it.ageRating || '',
         imdbId: it.imdbId || '' });
+    $('#d-party').onclick = () => {
+      const season = it.type === 'movie' ? 0
+        : (cont ? cont.season
+          : (detailEps.length ? detailEps[0].season : 1));
+      const episode = it.type === 'movie' ? 0
+        : (cont ? cont.episode
+          : (detailEps.length ? detailEps[0].episode : 1));
+      const resume = continueResumeSec(cont,
+        season, episode);
+      wpPartyMenu('video',
+        wpDescriptorVideo(it, season, episode),
+        () => playTitle(it, season, episode, 'dubbed',
+          null, undefined, resume),
+        Math.round((resume || 0) * 1000), true);
+    };
+    $('#d-party-join').onclick = () => wpJoinModal();
     $('#d-play').onclick = () => {
       /* Continuar do detalhe carrega a posicao salva junto
          (filme e serie); Assistir sem progresso segue 0 e o
@@ -6514,7 +6544,8 @@ function sourceInfo(st, addon) {
   if (lang.dubbed) s += lang.dubProbable ? 65 : 100;
   const org = norm(addon.name || '');
   if (org.includes('king')) s += 30;
-  else if (org.includes('animesfhd')) s += 28;
+  else if (org.includes('animesfhd') || org.includes('goyabu')
+    || org.includes('betteranime')) s += 28;
   if (/2160|4k/.test(label)) s += 12;
   else if (/1080/.test(label)) s += 16;
   else if (/720/.test(label)) s += 8;
@@ -6555,6 +6586,12 @@ function streamToSource(st, addon) {
   const kind = url ? F.streamKind(url,
     (st.name || '') + ' ' + (st.title || ''), filename) : '';
   return { url, origin: addon.name, kind,
+    /* name/title separados do label da tela: e a identidade
+       da fonte no descritor sincronizado (ultima fonte),
+       no mesmo formato que o Android guarda. */
+    name: String(st.name || '').replace(/\n/g, ' · '),
+    title: String(st.title || st.description || '')
+      + (filename ? '\n' + filename : ''),
     infoHash: st.infoHash || '', fileIdx: st.fileIdx,
     sources: st.sources || [],
     label: String(st.name || addon.name).replace(/\n/g, ' ')
@@ -6845,14 +6882,19 @@ async function fetchSourcesOnce(it, season, episode, mode) {
     const seen = new Set();
     /* Mesma URL com headers diferentes e fonte diferente
        (um CDN aceita, outro exige Referer). */
+    /* Ultima fonte na frente ANTES do corte de 40: fonte
+       boa de nota baixa nao pode ser cortada da lista. */
+    all = preferLastSourceFor(all, it, season, episode, mode);
     const deduped = all.filter(s => {
       const k = s.url + '|' + JSON.stringify(s.headers || {});
       return !seen.has(k) && seen.add(k);
     }).slice(0, 40);
     /* Internet fraca: leve conhecida primeiro, sem fingir
-       qualidade de fonte sem rotulo. */
-    return weakNetOn() ? F.weakSourceOrder(deduped)
-      : deduped;
+       qualidade de fonte sem rotulo. A ultima fonte continua
+       primeira: ela ja provou que toca neste titulo. */
+    return preferLastSourceFor(
+      weakNetOn() ? F.weakSourceOrder(deduped) : deduped,
+      it, season, episode, mode);
   };
   return new Promise(resolve => {
     const done = () => { const r = finish(); if (r) resolve(r); };
@@ -6869,7 +6911,9 @@ async function fetchSourcesOnce(it, season, episode, mode) {
           || s.score >= 120);
       if (good.length && trusted
           && (answered >= 3
-            || elapsed >= (weakNetOn() ? 4000 : 2500))) {
+            || elapsed >= (weakNetOn() ? 4000 : 2500))
+          && !(elapsed < 6000 && lastSourceOriginPending(
+            collected, it, season, episode, mode))) {
         clearTimeout(deadline);
         done();
       }
@@ -6924,9 +6968,149 @@ let tvPlayGen = 0;
    erro fatal do HLS chamavam nextSource direto, mesmo no
    meio do seek (o watchdog ja ignorava v.seeking). */
 let seekGuard = null, seekGuardTimer = 0;
+/* Trava de entrada do carregamento central: com as 7
+   barras na tela (buffering do video ou carregamento da
+   musica), nenhum clique/toque/arrastar/rolar nem tecla
+   de navegacao/atalho/digitacao causa acao atras dela --
+   captura no document, antes de qualquer handler da
+   tela. Gesto/tecla que cruza a animacao morre inteiro:
+   soltar depois que ela some nao vira clique/Espaco.
+   Excecoes seguras: Escape segue o Voltar em camadas de
+   sempre (fecha busca/modal/detalhe/nowplaying/player,
+   nunca sai do app) e volume do sistema continua.
+   Linhas .loading dentro de lista e a pill de download
+   nao sao a animacao central e nao travam a tela.
+   Teto de 35s por exibicao (igual Android): stall eterno
+   esconde o icone e solta a entrada em vez de prender a
+   pessoa; novo waiting/seeking mostra de novo. */
+const CENTRAL_LOADING_MAX_MS = 35000;
+let bufferingShown = false, bufferingGen = 0;
+let bufferingSafetyTimer = 0;
+let musicShown = false, musicSafetyTimer = 0;
+let loadingPointerSwallow = false;
+let pointerDownDelivered = false;
+const loadingKeySwallow = new Set();
+const keyDownDelivered = new Set();
+function centralLoadingOn() {
+  return bufferingShown || musicShown;
+}
+/* Animacao acabou de aparecer: dedo/tecla ja apertados
+   entram na trava, pra soltar depois nao agir. */
+function centralLoadingTurnedOn() {
+  keyDownDelivered.forEach(k => {
+    if (k !== 'Escape') loadingKeySwallow.add(k);
+  });
+  if (pointerDownDelivered) loadingPointerSwallow = true;
+}
+function bindCentralLoadingGuard() {
+  if (bindCentralLoadingGuard.done) return;
+  bindCentralLoadingGuard.done = true;
+  const block = e => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.stopImmediatePropagation)
+      e.stopImmediatePropagation();
+  };
+  const downTypes = ['pointerdown', 'mousedown',
+    'touchstart'];
+  const moveTypes = ['pointermove', 'mousemove',
+    'touchmove'];
+  const pointerTypes = downTypes.concat(moveTypes, [
+    'pointerup', 'pointercancel', 'mouseup', 'touchend',
+    'touchcancel', 'click', 'dblclick', 'contextmenu',
+    'wheel', 'dragstart', 'drag', 'dragover', 'drop',
+    'dragend', 'selectstart', 'beforeinput',
+    'compositionstart', 'paste', 'cut']);
+  pointerTypes.forEach(type => {
+    document.addEventListener(type, e => {
+      const on = centralLoadingOn();
+      if (!on && !loadingPointerSwallow) {
+        if (downTypes.includes(type))
+          pointerDownDelivered = true;
+        if (type === 'pointerup'
+            || type === 'pointercancel'
+            || type === 'touchend'
+            || type === 'touchcancel')
+          pointerDownDelivered = false;
+        return;
+      }
+      if (!on) {
+        /* So a trava do gesto cruzado restou: gesto novo
+           ou mouse solto comeca limpo; o resto do gesto
+           velho (soltar/clicar) morre aqui. */
+        if (downTypes.includes(type)
+            || (moveTypes.includes(type)
+              && type !== 'touchmove' && !e.buttons)) {
+          loadingPointerSwallow = false;
+          pointerDownDelivered =
+            downTypes.includes(type);
+          return;
+        }
+        block(e);
+        if (type === 'click' || type === 'dblclick'
+            || type === 'contextmenu')
+          loadingPointerSwallow = false;
+        return;
+      }
+      if (downTypes.includes(type)
+          || type === 'touchmove'
+          || (moveTypes.includes(type) && e.buttons))
+        loadingPointerSwallow = true;
+      block(e);
+    }, { capture: true, passive: false });
+  });
+  const keyId = e => e.code || e.key;
+  const keyAllowed = e => e.key === 'Escape'
+    || e.key === 'AudioVolumeUp'
+    || e.key === 'AudioVolumeDown'
+    || e.key === 'AudioVolumeMute';
+  document.addEventListener('keydown', e => {
+    if (keyAllowed(e)) return;
+    if (centralLoadingOn()) {
+      loadingKeySwallow.add(keyId(e));
+      block(e);
+      return;
+    }
+    if (loadingKeySwallow.has(keyId(e))) {
+      if (!e.repeat) {
+        /* Aperto novo apos keyup perdido: limpa e vale. */
+        loadingKeySwallow.delete(keyId(e));
+        keyDownDelivered.add(keyId(e));
+        return;
+      }
+      block(e);
+      return;
+    }
+    keyDownDelivered.add(keyId(e));
+  }, true);
+  document.addEventListener('keyup', e => {
+    if (keyAllowed(e)) return;
+    keyDownDelivered.delete(keyId(e));
+    if (centralLoadingOn()
+        || loadingKeySwallow.has(keyId(e))) {
+      loadingKeySwallow.delete(keyId(e));
+      block(e);
+    }
+  }, true);
+}
 function showBuffering(on) {
   const el = $('#player-buffering');
+  const was = bufferingShown;
+  bufferingShown = !!on;
   if (el) el.classList.toggle('hidden', !on);
+  if (on && !was) {
+    centralLoadingTurnedOn();
+    const gen = ++bufferingGen;
+    clearTimeout(bufferingSafetyTimer);
+    bufferingSafetyTimer = setTimeout(() => {
+      if (gen === bufferingGen && bufferingShown)
+        showBuffering(false);
+    }, CENTRAL_LOADING_MAX_MS);
+  } else if (!on) {
+    bufferingGen++;
+    clearTimeout(bufferingSafetyTimer);
+    bufferingSafetyTimer = 0;
+  }
 }
 function clearSeekGuard(settled) {
   const g = seekGuard;
@@ -7496,20 +7680,28 @@ function saverArm() {
 function stopVideo() {
   const v = $('#video');
   videoGen++;
-  clearSeekGuard();
-  clearInterval(saveTimer);
-  clearInterval(nextEpTimer);
-  clearInterval(videoWatchdog);
-  if (hls) { hls.destroy(); hls = null; }
-  v.onerror = null;
-  v.onloadedmetadata = null;
-  v.ondurationchange = null;
-  v.onwaiting = null;
-  v.onseeking = null;
-  v.onplaying = null;
-  v.oncanplay = null;
-  v.onseeked = null;
-  v.pause(); v.removeAttribute('src'); v.load();
+  /* Audio para NA HORA, antes de qualquer limpeza: se algo
+     abaixo falhar (hls.destroy, timer, handler), nada segue
+     tocando atras com o player fechado (vazamento 27/12). */
+  try { v.pause(); } catch (e) {}
+  try {
+    clearSeekGuard();
+    clearInterval(saveTimer);
+    clearInterval(nextEpTimer);
+    clearInterval(videoWatchdog);
+    if (hls) { try { hls.destroy(); } catch (e) {} hls = null; }
+    v.onerror = null;
+    v.onloadedmetadata = null;
+    v.ondurationchange = null;
+    v.onwaiting = null;
+    v.onseeking = null;
+    v.onplaying = null;
+    v.oncanplay = null;
+    v.onseeked = null;
+  } finally {
+    v.removeAttribute('src');
+    try { v.load(); } catch (e) {}
+  }
 }
 function drawPlayerControls() {
   const v = $('#video');
@@ -7532,6 +7724,9 @@ function drawPlayerControls() {
     + 'title="Mostrar na TV: enviar ou espelhar" '
     + 'aria-label="Mostrar na TV: enviar ou espelhar">'
     + icon('cast') + '</button>'
+    + '<button class="ctl" id="vc-party" '
+    + 'title="Assistir juntos" aria-label="Assistir juntos">'
+    + icon('users') + '</button>'
     + '<button class="ctl" id="vc-subs" title="Legenda">'
     + icon('subs') + '</button>'
     + '<button class="ctl" id="vc-speed" title="Velocidade">'
@@ -7552,6 +7747,16 @@ function drawPlayerControls() {
   const nx = $('#vc-next');
   if (nx) nx.onclick = () => playNextEpisode();
   $('#vc-cast').onclick = () => { openCastChoiceModal(); };
+  $('#vc-party').onclick = () => {
+    if (!playCtx || !playCtx.it) {
+      toast('TV ao vivo não entra na sala. '
+        + 'Abra um filme ou série.');
+      return;
+    }
+    wpPartyMenu('video', wpDescriptorVideo(playCtx.it,
+      playCtx.season, playCtx.episode), null,
+      Math.round((v.currentTime || 0) * 1000), !v.paused);
+  };
   $('#vc-subs').onclick = toggleSubPanel;
   $('#vc-speed').onclick = () => {
     const opts = [0.75, 1, 1.25, 1.5, 2];
@@ -7580,9 +7785,26 @@ function drawPlayerControls() {
   if (focusKey) restoreFocusKey(c, focusKey, 'vc-play');
 }
 function toggleVideoPlay() {
+  if (wpGuestBlocked()) { wpGuestToast(); return; }
   const v = $('#video');
-  if (v.paused) v.play().catch(() => {});
-  else v.pause();
+  /* Gate da sala: intent ja e tocar e so esta segurado
+     carregando nos dois; apertar play nao fura o gate
+     nem vira pause. */
+  if (wpIsHost() && v.paused && wpRoom.intentPlaying
+      && wpGateHeld(wpRoom)) {
+    wpPublishHostSoon('toggle-video');
+    wpDrawHud();
+    pokePlayerUi();
+    return;
+  }
+  /* Play manual do host solta a espera da sala. */
+  if (v.paused) wpHostManualPlay('video');
+  if (wpIsHost()) wpRoom.intentPlaying = v.paused;
+  if (v.paused) {
+    if (!(wpIsHost() && wpGateHeld(wpRoom)))
+      v.play().catch(() => {});
+  } else v.pause();
+  wpPublishHostSoon('toggle-video');
   pokePlayerUi();
 }
 /* Fareja fonte sem extensao pelo proxy (headers aplicados,
@@ -7604,6 +7826,11 @@ async function probeSourceKind(s) {
 function playSourceAt(at, opts) {
   if (!playCtx || !playCtx.sources[at]) return;
   playCtx.at = at;
+  /* Sala: fonte atual vira sourceCap (hash) e o ready
+     recomeca; watchdog da sala cobre o stall pausado
+     no gate, que o watchdog do player nao ve. */
+  if (typeof wpNoteVideoSource === 'function')
+    wpNoteVideoSource(at);
   const s = playCtx.sources[at];
   const v = $('#video');
   const resume = playCtx.resume || 0;
@@ -7782,6 +8009,12 @@ function playSourceAt(at, opts) {
        o comeco. No alvo, limpa guarda e pendencia. */
     if (applyPendingResume()) return;
     clearSeekGuard(true);
+    /* Tocou de verdade: esta vira a ultima fonte do titulo
+       (sincronizada), igual ao cineCheckAudio do Android.
+       Fonte que falhou nunca e gravada. */
+    if (playCtx && playCtx.it
+        && playCtx.sources[playCtx.at] === s)
+      rememberLastSource(s);
   };
   v.oncanplay = () => {
     if (gen !== videoGen) return;
@@ -8087,16 +8320,23 @@ function finalizeBurst() {
   saveSkipLearn(kind, start, target, true);
 }
 function videoSeekTo(sec) {
+  if (wpGuestBlocked()) { wpGuestToast(); return; }
   const v = $('#video');
   if (!v.duration) {
     markSeek(Math.max(0, sec));
     v.currentTime = Math.max(0, sec);
+    wpPublishHostSoon('seek-video');
     return;
   }
   const target = Math.max(0, Math.min(sec, v.duration - 5));
   learnSkipFromSeek(target);
   markSeek(target);
   v.currentTime = target;
+  /* Seek do host (inclusive na espera/gate) vai pra
+     sala como posicao segurada. */
+  if (wpHostWaiting(wpRoom) || wpGateHeld(wpRoom))
+    wpRoom.heldPositionMs = Math.round(target * 1000);
+  wpPublishHostSoon('seek-video');
   pokePlayerUi();
 }
 function doSkipIntro() {
@@ -8239,8 +8479,88 @@ function playNextEpisode() {
 }
 /* startAt: fonte escolhida na lista do detalhe do filme;
    abre direto nela, com a lista inteira pra failover. */
+/* Ultima fonte que tocou, sincronizada na conta/perfil
+   (cine_last_source_v2, descritor sem url/headers): ao
+   abrir o titulo/episodio em qualquer aparelho ela entra
+   primeiro e as outras so entram se ela falhar (failover
+   de sempre). Convidado guarda no namespace dele, sem
+   sincronizar; outro perfil nao ve nem sobrescreve.
+   Fonte explicita clicada (startAt/firstIndex) nunca e
+   atropelada pela preferencia. */
+function lastSourceEntries() {
+  const raw = P.getJson('cine_last_source_v2', []);
+  return Array.isArray(raw) ? raw : [];
+}
+function preferLastSourceFor(sources, it, season, episode,
+    mode) {
+  if (!it || !Array.isArray(sources) || sources.length < 2)
+    return sources;
+  return F.preferLastSource(sources, lastSourceEntries(), {
+    profile: activeProfileId(), id: it.id,
+    season: numOr0(season), episode: numOr0(episode),
+    mode: mode === 'subbed' || mode === 'leg' ? 'leg' : 'dub',
+  });
+}
+/* A busca nao fecha cedo sem a origem da ultima fonte:
+   addon lento que tocou no celular era cortado pela saida
+   antecipada e o PC ficava so com fonte que nao toca. */
+function lastSourceOriginPending(collected, it, season,
+    episode, mode) {
+  if (!it) return false;
+  const modes = mode === 'custom' ? ['dub', 'leg']
+    : [mode === 'subbed' ? 'leg' : 'dub'];
+  const entries = lastSourceEntries()
+    .map(e => F.lastSourceEntry(e)).filter(e => e
+      && e.profile === activeProfileId()
+      && e.id === String(it.id) && modes.includes(e.mode)
+      && (e.season < 0
+        || (e.season === numOr0(season)
+          && e.episode === numOr0(episode))));
+  if (!entries.length) return false;
+  return entries.some(e => !(collected || []).some(s =>
+    F.sourceMatchRank(e, s) >= 0));
+}
+function rememberLastSource(s) {
+  if (!playCtx || !playCtx.it || !s || !s.origin) return;
+  const it = playCtx.it;
+  if (it.kind2 === 'archive'
+      || String(it.kind2 || '').startsWith('pluto-')
+      || s.origin === 'Pluto TV'
+      || s.origin === 'Download offline') return;
+  const mode = playCtx.mode === 'subbed' ? 'leg'
+    : playCtx.mode === 'custom'
+      ? (s.dubbed ? 'dub' : 'leg') : 'dub';
+  const base = {
+    profile: activeProfileId(), id: it.id,
+    type: normType(it.type), mode,
+    origin: s.origin,
+    name: s.name || s.label || '',
+    title: s.title || '',
+    infoHash: s.infoHash || '',
+    fileIdx: Number.isInteger(s.fileIdx) ? s.fileIdx : -1,
+    quality: F.qualityBucket(s),
+    updatedAt: Date.now(),
+  };
+  const entries = [
+    { ...base, season: numOr0(playCtx.season),
+      episode: numOr0(playCtx.episode) },
+    /* Origem do titulo inteiro: proximo episodio tenta o
+       mesmo addon primeiro, mesmo sem a fonte exata. */
+    { ...base, season: -1, episode: -1 },
+  ];
+  const before = lastSourceEntries();
+  const after = F.upsertLastSource(before, entries);
+  /* onplaying repete apos buffering: so grava (e agenda
+     sync) quando a identidade da fonte mudou de verdade. */
+  const strip = list => JSON.stringify(list.map(e => ({
+    ...e, updatedAt: 0 })));
+  if (strip(before.map(e => F.lastSourceEntry(e))
+      .filter(Boolean)) === strip(after)) return;
+  P.set('cine_last_source_v2', after);
+}
 async function playTitle(it, season, episode, mode, preSources,
     startAt, resumeSec, customPick) {
+  if (wpGuestBlocked()) { wpGuestToast(); return; }
   if (!kidsAllowedItem(it)) { kidsBlock(); return; }
   tvPlayGen++;
   mode = mode || 'dubbed';
@@ -8252,6 +8572,10 @@ async function playTitle(it, season, episode, mode, preSources,
     mode, resume: resumeSec > 0 ? resumeSec
       : savedProgress(it, season, episode),
     resumeExact: resumeSec > 0 };
+  /* Sala do host: titulo/episodio novo vai pra sala na
+     hora (setMedia com intencao), mesmo com a fonte
+     ainda resolvendo ou sala criada em musica. */
+  wpHostMediaOpened('video');
   recordVideoTaste(it, 1);
   nextEpCancelled = '';
   skipShownFor = '';
@@ -8278,6 +8602,7 @@ async function playTitle(it, season, episode, mode, preSources,
       + it.title);
     $('#player-msg').textContent = 'Nenhuma fonte encontrada '
       + 'agora. Tenta de novo em instantes.';
+    wpHostMediaFailed();
     return;
   }
   const direct = Number.isInteger(startAt)
@@ -8315,9 +8640,22 @@ async function playTitle(it, season, episode, mode, preSources,
         + '. Escolhe outra qualidade na lista.');
       return;
     }
+    /* Personalizado aguardando escolha: sala fica
+       pausada neste titulo ate a fonte ser escolhida. */
+    wpHostMediaOpened('video', { intentPlaying: false });
     openCustomPicker();
     return;
   }
+  /* Ultima fonte que tocou (deste ou de outro aparelho da
+     conta) primeiro; clique explicito numa fonte manda. */
+  if (!direct)
+    sources = preferLastSourceFor(sources, it, season,
+      episode, mode);
+  /* Na sala: mesma origem do host, depois origem comum
+     a todos, falhada por ultimo (clique explicito manda
+     e nao e reordenado). */
+  if (!direct && typeof wpOrderVideoSources === 'function')
+    sources = wpOrderVideoSources(sources);
   playCtx.sources = sources;
   fillPlayerSrc(sources);
   playSourceAt(direct ? startAt : 0);
@@ -8338,8 +8676,17 @@ function fillPlayerSrc(sources) {
    clicada primeiro, failover so dentro do grupo. */
 function startCustomGroup(lang, quality, firstIndex) {
   if (!playCtx || !playCtx.custom) return;
-  const group = F.customGroupSources(
+  let group = F.customGroupSources(
     playCtx.custom.allSources, lang, quality, firstIndex);
+  /* Sem fonte clicada: dentro do grupo escolhido, a
+     ultima que tocou entra primeiro (failover no grupo). */
+  if (firstIndex == null) {
+    group = preferLastSourceFor(group, playCtx.it,
+      playCtx.season, playCtx.episode,
+      lang === 'subbed' ? 'subbed' : 'dubbed');
+    if (typeof wpOrderVideoSources === 'function')
+      group = wpOrderVideoSources(group);
+  }
   if (!group.length) {
     openCustomPicker(F.customFailMessage(lang, quality));
     return;
@@ -8354,6 +8701,7 @@ function startCustomGroup(lang, quality, firstIndex) {
   playCtx.at = 0;
   fillPlayerSrc(group);
   closeModal();
+  wpHostMediaOpened('video');
   playSourceAt(0);
 }
 /* Seletor do Personalizado: Dublado PT-BR e Legendado
@@ -8423,21 +8771,37 @@ function openCustomPicker(notice) {
 }
 function closePlayer() {
   tvPlayGen++;
-  extSubClear();
-  saverHide();
-  saverPausedAt = 0;
-  clearInterval(saverTimer);
-  saveVideoProgress();
-  stopVideo();
-  playCtx = null;
-  $('#player').classList.add('hidden');
-  if (document.fullscreenElement) document.exitFullscreen();
+  /* Sala: host fechando publica pausado explicito;
+     convidado fechando ve a tela da sala de novo. */
+  wpHostMediaClosed('video');
+  /* Progresso salva antes de parar, mas salvar/limpar a UI
+     nunca pode impedir o encerramento: o finally para o
+     video, sai do PiP/tela cheia e esconde o player mesmo
+     se algo acima lancar excecao (audio nao vaza atras). */
+  try {
+    extSubClear();
+    saverHide();
+    saverPausedAt = 0;
+    clearInterval(saverTimer);
+    saveVideoProgress();
+  } finally {
+    stopVideo();
+    playCtx = null;
+    $('#player').classList.add('hidden');
+    if (document.pictureInPictureElement)
+      document.exitPictureInPicture().catch(() => {});
+    if (document.fullscreenElement) {
+      const fs = document.exitFullscreen();
+      if (fs && fs.catch) fs.catch(() => {});
+    }
+  }
   /* Sem setView: voltar do player mantem a tela e a rolagem
      onde estavam (categoria continua aberta). A fileira do
      Continuar, porem, atualiza na hora com o progresso que
      acabou de salvar -- inclusive nascendo se estava vazia
      e sumindo se o filme terminou. */
   refreshContinueHome();
+  if (wpIsGuest(wpRoom)) wpDrawGuestScreen();
 }
 
 /* ---------- TV ao vivo (desktop) ----------
@@ -9459,6 +9823,9 @@ function musicLoadingWant(on) {
     musicLoadingGen++;
     clearTimeout(musicLoadingTimer);
     musicLoadingTimer = 0;
+    clearTimeout(musicSafetyTimer);
+    musicSafetyTimer = 0;
+    musicShown = false;
     el.classList.add('hidden');
     return;
   }
@@ -9476,6 +9843,14 @@ function musicLoadingWant(on) {
     if (cur && !cur.paused && cur.readyState >= 3
         && !cur.seeking) return;
     el.classList.remove('hidden');
+    musicShown = true;
+    centralLoadingTurnedOn();
+    /* Teto anti-trava igual ao buffering/Android. */
+    clearTimeout(musicSafetyTimer);
+    musicSafetyTimer = setTimeout(() => {
+      if (gen === musicLoadingGen && musicShown)
+        musicLoadingWant(false);
+    }, CENTRAL_LOADING_MAX_MS);
   }, 450);
 }
 function bindAudioHandlers(el) {
@@ -11134,16 +11509,23 @@ function traktSyncAllowed() {
   return !kidsActive();
 }
 /* Publica a conexao nas chaves sincronizadas da conta
-   (mesmas do Android). Vazio/false = desconectado, com
-   carimbo do P.set: desconectar aqui reflete nos outros
-   e conexao velha nao ressuscita. */
-function traktPublishSynced(cfg) {
+   (mesmas do Android): vinculado e na conta/perfil, nao
+   neste PC, entao atualizar/reinstalar e entrar na conta
+   traz a conexao de volta. Credencial vazia so publica
+   no desconectar explicito: aparelho recem-atualizado,
+   com namespace local zerado e download da conta ainda
+   nao chegado, nao apaga o token guardado na conta so
+   por ligar o toggle ou salvar sem credencial. */
+function traktPublishSynced(cfg, opts) {
   if (!traktSyncAllowed()) return;
   const k = traktSyncKeys(activeProfileId());
-  P.set(k.client, cfg.clientId || '');
-  P.set(k.token, cfg.accessToken || '');
-  P.set(k.refresh, cfg.refreshToken || '');
-  P.set(k.expires, Math.round(cfg.expiresAt || 0));
+  const hasCreds = !!(cfg.clientId && cfg.accessToken);
+  if (hasCreds || (opts && opts.explicitDisconnect)) {
+    P.set(k.client, cfg.clientId || '');
+    P.set(k.token, cfg.accessToken || '');
+    P.set(k.refresh, cfg.refreshToken || '');
+    P.set(k.expires, Math.round(cfg.expiresAt || 0));
+  }
   P.set(k.use, cfg.enabled === true);
 }
 function traktConfig() {
@@ -11156,6 +11538,19 @@ function traktConfig() {
   const hasSynced = [k.client, k.token, k.use]
     .some(key => key in all);
   if (hasSynced) {
+    /* Wipe acidental ja gravado (vazio sem desconectar:
+       use nao e false) nao esconde a conexao que ainda
+       existe neste PC: republica na conta e usa ela.
+       Desconexao de verdade (use=false) continua valendo,
+       mesmo com credencial velha na copia local. */
+    if (!P.get(k.token, '') && P.get(k.use, null) !== false
+        && local.clientId && local.accessToken) {
+      const healed = F.cleanTraktConfig(Object.assign({},
+        local, { enabled: P.get(k.use, local.enabled)
+          === true, profileId: pid }), pid);
+      traktPublishSynced(healed);
+      return healed;
+    }
     /* Conta manda: conexao feita no celular/projetor (ou
        desconexao feita la) vale aqui. */
     return F.cleanTraktConfig(Object.assign({}, local, {
@@ -11193,6 +11588,31 @@ function saveTraktCache(cache) {
 }
 function traktReadyNow() {
   return F.traktReady(traktConfig(), activeProfileSafe());
+}
+/* Assinatura em memoria (nunca log/tela/disco) pra saber
+   quando a conexao mudou por fora: download da conta
+   depois de atualizar/logar, rotacao de token em outro
+   aparelho ou desconexao la. Mudou e esta pronto:
+   sincroniza o Trakt (refresh/cache) sem esperar a
+   pessoa abrir a pagina dele. */
+let traktSigSeen = null;
+function traktStateSignature() {
+  try {
+    const cfg = traktConfig();
+    return activeProfileId() + '|' + (cfg.enabled ? 1 : 0)
+      + '|' + (traktReadyNow() ? 1 : 0)
+      + '|' + Math.round(cfg.expiresAt || 0)
+      + '|' + (cfg.accessToken
+        ? hashStr(cfg.accessToken) : '');
+  } catch (e) { return ''; }
+}
+function traktRestoreFromAccount() {
+  const sig = traktStateSignature();
+  if (sig === traktSigSeen) return false;
+  traktSigSeen = sig;
+  if (traktReadyNow())
+    traktSyncNow({}).catch(() => {});
+  return true;
 }
 async function traktFetch(action, opts, body) {
   const profileId = activeProfileId();
@@ -12021,7 +12441,8 @@ function bindTraktSettings(el, rerender) {
         traktBumpEpoch();
         traktLoginGen++;
         traktPublishSynced({ enabled: false, clientId: '',
-          accessToken: '', refreshToken: '', expiresAt: 0 });
+          accessToken: '', refreshToken: '', expiresAt: 0 },
+          { explicitDisconnect: true });
         P.del(traktKey());
         P.del(traktCacheKey());
         P.del(traktPendingKey());
@@ -14746,6 +15167,7 @@ function setVolumeUi(level) {
   publishMpris(false);
 }
 function seekMusicTo(sec) {
+  if (wpGuestBlocked()) { wpGuestToast(); return; }
   const s = currentSong();
   if (!s) return;
   const dur = audio().duration || s.duration || s.dur || 0;
@@ -14770,6 +15192,9 @@ function seekMusicTo(sec) {
     return;
   }
   seekLocalTo(target, true);
+  if (wpHostWaiting(wpRoom) || wpGateHeld(wpRoom))
+    wpRoom.heldPositionMs = Math.round(target * 1000);
+  wpPublishHostSoon('seek-music');
   publishMpris(true);
   updateLyricsUi(true);
 }
@@ -15912,6 +16337,7 @@ function cnResetConnect() {
    contextQueue pra sobreviver a restauracao e virar a
    semente do autoplay quando o contexto acabar. */
 function playQueue(songs, at, mode) {
+  if (wpGuestBlocked()) { wpGuestToast(); return; }
   const list = (songs || []).filter(s => s && s.id);
   if (!list.length) return;
   if (cnIsFollower()) {
@@ -15957,6 +16383,8 @@ function playQueue(songs, at, mode) {
   npSideWanted = true;
   // Clicou numa musica: do comeco, sem minuto guardado.
   playSong({ fresh: true });
+  /* Sala do host: faixa nova vai pra sala na hora. */
+  wpHostMediaOpened('music');
 }
 const proxyUrl = cand => 'lhmedia://s/?u='
   + encodeURIComponent(cand.url)
@@ -16338,6 +16766,9 @@ async function playSong(opts) {
   else if (queueResumeSongId !== s.id) clearMusicResume();
   musicWantPlay = true;
   musicLoadingWant(true);
+  /* Sala do host: avanco/troca de faixa (auto, proxima,
+     anterior) publica setMedia com a intencao. */
+  wpHostMediaOpened('music');
   /* Pre-carregada no ocioso: toca nele, mas o anterior sofre
      teardown ANTES (era aqui que os dois tocavam juntos). */
   const preloaded = !opts.intoOther
@@ -16379,6 +16810,11 @@ async function playSong(opts) {
   if (weakNetOn() && res && res.audio)
     res = Object.assign({}, res,
       { audio: F.weakAudioOrder(res.audio) });
+  /* Na sala: mesma origem do host/comum primeiro. */
+  if (res && res.audio
+      && typeof wpOrderMusicCandidates === 'function')
+    res = Object.assign({}, res,
+      { audio: wpOrderMusicCandidates(res.audio) });
   if (playback.stale(gen)) return;
   if (res.meta) console.log('[lilhub-stream] winner='
     + (res.meta.winnerSource || 'none') + ' ms='
@@ -16489,6 +16925,8 @@ async function playSong(opts) {
     if (out && out.swapped) {
       upgradeDone = true;
       currentCand = better;
+      if (typeof wpNoteMusicSource === 'function')
+        wpNoteMusicSource(better);
       candSeq++;
       a.onerror = midTrackFail;
       reportStreamOutcome(better, true, out.ms, '', true);
@@ -16548,6 +16986,8 @@ async function playSong(opts) {
     let advanced = false;
     const candT0 = performance.now();
     currentCand = cand;
+    if (typeof wpNoteMusicSource === 'function')
+      wpNoteMusicSource(cand);
     candStarted = false;
     const fail = kind => {
       // onerror + play() rejeitado disparam juntos: avancar uma
@@ -16663,8 +17103,19 @@ function pauseMusic() {
   updateMusicUi();
 }
 async function toggleMusicPlay() {
+  if (wpGuestBlocked()) { wpGuestToast(); return; }
   const a = audio();
   if (!currentSong()) return;
+  if (wpIsHost() && a.paused && wpRoom.intentPlaying
+      && wpGateHeld(wpRoom)) {
+    wpPublishHostSoon('toggle-music');
+    wpDrawHud();
+    return;
+  }
+  /* Play manual do host solta a espera da sala. */
+  if (a.paused) wpHostManualPlay('music');
+  if (wpIsHost()) wpRoom.intentPlaying = a.paused;
+  wpPublishHostSoon('toggle-music');
   if (cnIsFollower()) {
     const playing = cnEffectivePlaying();
     cnFollowerCommand(playing ? 'pause' : 'play', {},
@@ -16700,6 +17151,13 @@ async function toggleMusicPlay() {
   updateMusicUi();
 }
 async function nextSong(auto, opts) {
+  /* Convidado da sala: quem avanca e o host (o estado
+     novo abre a faixa aqui). Sleep timer continua local. */
+  if (wpGuestBlocked()
+      && !(sleepEndOfTrack && auto)) {
+    if (!auto) wpGuestToast();
+    return;
+  }
   opts = opts || {};
   if (sleepEndOfTrack && auto) { sleepFire(); return; }
   if (auto && cnFollowerPlaying()) return;
@@ -16758,7 +17216,14 @@ async function nextSong(auto, opts) {
     }
     if (queueAt + 1 >= queue.length) {
       if (repeatMode === 1) at = 0;
-      else { pauseMusic(); cnPublishSession({ force: true }); return; }
+      else {
+        pauseMusic();
+        cnPublishSession({ force: true });
+        /* Fila acabou no host: convidado fecha junto. */
+        if (typeof wpHostMediaClosed === 'function')
+          wpHostMediaClosed('music');
+        return;
+      }
     } else at = queueAt + 1;
   }
   queueAt = at;
@@ -16768,6 +17233,7 @@ async function nextSong(auto, opts) {
   }, 600);
 }
 function prevSong() {
+  if (wpGuestBlocked()) { wpGuestToast(); return; }
   const a = audio();
   if (cnIsFollower()) {
     const restart = cnFollowerPosMs() > 4000;
@@ -17811,6 +18277,2560 @@ function sleepTick() {
   }
 }
 
+
+/* ---------- Watch Party (Assistir/Ouvir juntos) ----------
+   Sala sincronizada entre pessoas: so conteudo, play/
+   pause e timeline sincronizam. Audio, legenda,
+   qualidade/fonte e volume continuam de cada aparelho.
+   Nucleo puro em watch-party.js (codigo, descriptor,
+   drift, permissoes, sessao anti-eco); transporte em
+   watch-party-transport.js (Loopback local enquanto nao
+   ha endpoint de sala configurado em pc_party_endpoint;
+   com endpoint limpo, cliente WebSocket de
+   watch-party-ws.js). Payload so leva
+   descriptor sanitizado + posicao/playing/revision/
+   generation + apelido: nada de conta, e-mail ou fonte.
+   Isolamento: a sala captura conta+perfil ao abrir e
+   fecha sozinha se a identidade/perfil trocar; perfil
+   infantil so entra com PIN local verificado e, sem PIN
+   neste PC, nao entra (um adulto troca de perfil). O
+   conteudo recebido ainda passa pelos filtros infantil
+   de sempre (playTitle/kidsMusicAllowed), sem excecao.
+   Fluxo: sala nasce PAUSADA em espera (filme/musica
+   segurados, codigo na tela); o primeiro convidado que
+   entra liga a intencao de tocar, mas o GATE segura
+   pausado nos dois ate todos carregarem (ready por
+   aparelho, buffer a frente) e a largada agendada
+   (startAtMs do servidor) comeca junto. Rebuffer de um
+   pausa o outro via servidor; host nao fura o gate com
+   convidado presente. Addons participantes juntam so
+   como hash (capabilities/sourceCap/failedCaps): mesma
+   origem do host primeiro, depois origem comum a
+   todos, sem nome/link/base no payload, log ou UI.
+   Host fechando o player manda closeMedia e o
+   convidado fecha junto, voltando pra tela exclusiva
+   aguardando (minimizar nao fecha). Host publica por
+   evento e heartbeat de 1s; publicacao so marca
+   snapshot como enviado depois que o transporte
+   aceita; falha agenda retry. Convidado tem tela
+   exclusiva enquanto aguarda/pausado/carregando e o
+   player abre sozinho quando o host toca. */
+let wpRoom = null;
+let wpGuestToastAt = 0;
+function wpAvailable() { return !!(WP && WPT); }
+function wpGuestBlocked() {
+  return !!(wpRoom && WP && wpRoom.role === WP.Role.GUEST
+    && !wpRoom.applying);
+}
+function wpGuestToast() {
+  const now = Date.now();
+  if (now - wpGuestToastAt < 3000) return;
+  wpGuestToastAt = now;
+  toast('Quem criou a sala controla a reprodução. '
+    + 'Volume, legenda e qualidade seguem seus.');
+}
+function wpNickname() {
+  const p = activeProfileSafe();
+  return WPT ? WPT.cleanNickname(p && p.name) : 'Pessoa';
+}
+function wpIsHost(room) {
+  const r = room || wpRoom;
+  return !!(r && WP && r.role === WP.Role.HOST);
+}
+function wpIsGuest(room) {
+  const r = room || wpRoom;
+  return !!(r && WP && r.role === WP.Role.GUEST);
+}
+/* Espera inicial do host: sala criada, ninguem entrou
+   ainda, reproducao segurada pausada. So o primeiro
+   convidado (ou o host apertando play na mao) solta. */
+function wpHostWaiting(room) {
+  const r = room || wpRoom;
+  return !!(wpIsHost(r) && r.waiting);
+}
+function wpHostName(room) {
+  const r = room || wpRoom;
+  const host = r && (r.participants || [])
+    .find(p => p.role === 'HOST');
+  return host ? host.nickname : 'quem criou a sala';
+}
+/* ----- gate, caps e ready (cliente PC) ----- */
+const wpCapCache = new Map();
+function wpCapForName(name) {
+  const key = String(name || '');
+  if (!wpCapCache.has(key))
+    wpCapCache.set(key, WP ? WP.capForAddon(key) : '');
+  return wpCapCache.get(key);
+}
+/* Origem sem identidade compartilhada nao vira cap:
+   offline e local, generico ('Addon extra') pode ser
+   link pessoal diferente em cada aparelho. */
+function wpOriginCap(origin) {
+  const name = String(origin || '').trim();
+  if (!name || /^(download offline|addon|addon extra( \d+)?)$/i
+      .test(name))
+    return '';
+  return wpCapForName(name);
+}
+function wpMusicCap(cand) {
+  if (!cand || cand.offline || cand.precache
+      || cand.label === 'offline')
+    return '';
+  const src = typeof SR !== 'undefined' && SR.sourceOf
+    ? SR.sourceOf(cand) : '';
+  if (!src || src === 'OFFLINE' || src === 'UNKNOWN')
+    return '';
+  return wpCapForName('music-' + src.toLowerCase());
+}
+/* Capabilities locais: addons habilitados (addonList ja
+   inclui os builtin ligados) + acervo livre ligado +
+   origens de musica. So hash sai daqui. */
+function wpLocalCaps() {
+  const caps = [];
+  const add = cap => {
+    if (cap && !caps.includes(cap)) caps.push(cap);
+  };
+  try {
+    addonList().forEach(a => add(wpOriginCap(a.name)));
+  } catch (e) {}
+  try {
+    if (commonsOn() && !kidsActive())
+      add(wpCapForName('Wikimedia Commons'));
+    if (archiveOn() && !kidsActive())
+      add(wpCapForName('Archive.org'));
+  } catch (e) {}
+  ['visionos', 'invidious', 'ios', 'android']
+    .forEach(x => add(wpCapForName('music-' + x)));
+  return caps;
+}
+function wpSendCapabilities(room) {
+  const r = room || wpRoom;
+  if (!r || !r.transport.sendCapabilities) return;
+  const caps = wpLocalCaps();
+  const key = caps.join(',');
+  if (r.capsKey === key) return;
+  r.capsKey = key;
+  r.caps = caps;
+  Promise.resolve(r.transport.sendCapabilities(caps))
+    .catch(() => { r.capsKey = ''; });
+}
+function wpInitRoomFields(room) {
+  room.gate = { intentPlaying: false,
+    waitingReady: false, allReady: true, readyCount: 0,
+    participantCount: 0, startAtMs: 0,
+    mediaGeneration: 0, commonCaps: [], failedCaps: [],
+    sourceCap: '', action: '' };
+  room.localReady = false;
+  room.localReadyKey = '';
+  room.readyFalseTimer = 0;
+  room.caps = [];
+  room.capsKey = '';
+  room.currentSourceCap = '';
+  room.musicSourceCap = wpLastMusicCap || '';
+  room.failedLocalCaps = new Set();
+  room.watchdogTimer = 0;
+  room.watchdogAt = 0;
+  room.sourceAttempts = 0;
+  room.startTimer = 0;
+  room.gatePausingUntil = 0;
+  room.closedMedia = false;
+  room.mediaOpenedAt = 0;
+  room.sourceSwitchAt = 0;
+  return room;
+}
+function wpServerNow(room) {
+  const r = room || wpRoom;
+  return Date.now() + (r && r.transport
+    ? r.transport.clockOffsetMs() : 0);
+}
+function wpIntentPlaying(room) {
+  const r = room || wpRoom;
+  if (!r) return false;
+  if (wpIsHost(r)) return !!r.intentPlaying;
+  return !!(r.gate && r.gate.intentPlaying);
+}
+/* Gate segurado: intencao de tocar, mas alguem ainda
+   nao carregou ou a largada ainda nao chegou. Host
+   sozinho (sem convidado) nao e segurado pelo gate:
+   vale a espera inicial/manual de sempre. */
+function wpGateHeld(room) {
+  const r = room || wpRoom;
+  if (!r || !WP || r.closedMedia) return false;
+  if (!wpIntentPlaying(r)) return false;
+  const g = r.gate || {};
+  const count = g.participantCount
+    || (r.participants || []).length || 0;
+  if (wpIsHost(r) && count <= 1) return false;
+  /* Host: intent/midia novos ainda sem snapshot do
+     servidor seguram otimista, senao ele toca antes
+     do convidado carregar (era o bug da troca). */
+  if (wpIsHost(r) && count > 1) {
+    if (g.intentPlaying !== true) return true;
+    const key = wpCurrentMediaKey(r);
+    if (key && g.mediaKey && key !== g.mediaKey)
+      return true;
+    if (key && !g.mediaKey && r.mediaOpenedAt
+        && Date.now() - r.mediaOpenedAt < 3000)
+      return true;
+  }
+  return WP.gateHeld({
+    intentPlaying: true,
+    waitingReady: g.waitingReady,
+    allReady: g.allReady,
+    startAtMs: g.startAtMs,
+  }, wpServerNow(r));
+}
+function wpGateCounts(room) {
+  const r = room || wpRoom;
+  const g = (r && r.gate) || {};
+  const total = g.participantCount
+    || (r && r.participants.length) || 1;
+  const ready = Math.min(total,
+    Math.max(0, g.readyCount || 0));
+  return { ready, total };
+}
+function wpCurrentDescriptor(room) {
+  const r = room || wpRoom;
+  if (!r || r.closedMedia) return null;
+  if (wpIsGuest(r))
+    return r.remoteState && r.remoteState.descriptor;
+  /* Direto do player, sem wpHostSnapshot: snapshot
+     consulta o gate e gate consulta a midia atual. */
+  const videoOpen = !!(playCtx && playCtx.it
+    && !$('#player').classList.contains('hidden'));
+  const song = currentSong();
+  const prefer = r.lastActiveKind || r.kind;
+  if (videoOpen && (prefer === 'video' || !song))
+    return wpDescriptorVideo(playCtx.it,
+      playCtx.season, playCtx.episode) || r.descriptor;
+  if (song)
+    return wpDescriptorMusic(song) || r.descriptor;
+  return r.descriptor;
+}
+function wpCurrentMediaKey(room) {
+  const d = wpCurrentDescriptor(room);
+  return d && WP ? WP.mediaKeyOf(d) : '';
+}
+function wpBufferedAhead(el) {
+  if (!el || !el.buffered) return 0;
+  const pos = el.currentTime || 0;
+  let ahead = 0;
+  try {
+    for (let i = 0; i < el.buffered.length; i++) {
+      const start = el.buffered.start(i);
+      const end = el.buffered.end(i);
+      if (start <= pos + 0.25 && end > pos)
+        ahead = Math.max(ahead, end - pos);
+    }
+  } catch (e) {}
+  return ahead;
+}
+function wpComputeReady(room) {
+  const r = room || wpRoom;
+  if (!r || r.closedMedia) return false;
+  const d = wpCurrentDescriptor(r);
+  if (!d || !wpGuestLocalOpen(d)) return false;
+  if (d.kind === 'music' && loadedSongId !== d.mediaId)
+    return false;
+  const el = d.kind === 'music' ? audio() : $('#video');
+  if (!el || !el.src) return false;
+  return WP.readyDecision({
+    matches: true, seeking: !!el.seeking,
+    ended: !!el.ended, readyState: el.readyState,
+    bufferedAheadSec: wpBufferedAhead(el),
+    durationSec: el.duration, currentTimeSec: el.currentTime,
+    kind: d.kind,
+  });
+}
+/* Ready local pro servidor: true na hora que carrega;
+   false com debounce de ~700ms (waiting/stalled curto
+   nao derruba a sala). Troca de midia/fonte manda
+   false na hora pra chave nova. */
+function wpRefreshReady(room, forceFalse) {
+  const r = room || wpRoom;
+  if (!r || !r.transport.sendReady) return;
+  const key = wpCurrentMediaKey(r);
+  if (!key) return;
+  const ready = !forceFalse && wpComputeReady(r);
+  const send = value => {
+    if (r.localReady === value && r.localReadyKey === key)
+      return;
+    r.localReady = value;
+    r.localReadyKey = key;
+    Promise.resolve(r.transport.sendReady(
+      { ready: value, mediaKey: key })).catch(() => {});
+  };
+  if (ready) {
+    clearTimeout(r.readyFalseTimer);
+    r.readyFalseTimer = 0;
+    send(true);
+    wpArmWatchdog(r);
+    return;
+  }
+  if (forceFalse || r.localReadyKey !== key) {
+    clearTimeout(r.readyFalseTimer);
+    r.readyFalseTimer = 0;
+    send(false);
+  } else if (r.localReady && !r.readyFalseTimer) {
+    r.readyFalseTimer = setTimeout(() => {
+      r.readyFalseTimer = 0;
+      if (wpRoom === r && !wpComputeReady(r)) send(false);
+    }, 700);
+  }
+  wpArmWatchdog(r);
+}
+/* Segura/pausa o elemento local conforme o gate, sem
+   apagar a intencao. MusicWantPlay continua sendo a
+   intencao; so o elemento pausa. */
+function wpEnforceGate(room) {
+  const r = room || wpRoom;
+  if (!r) return;
+  clearTimeout(r.startTimer);
+  r.startTimer = 0;
+  if (!wpGateHeld(r)) {
+    if (wpIntentPlaying(r) && !r.closedMedia)
+      wpStartGatePlayback(r);
+    return;
+  }
+  r.gatePausingUntil = Date.now() + 1200;
+  const kind = r.lastActiveKind || r.kind;
+  if (kind === 'music') {
+    audios().forEach(a => {
+      if (a && !a.paused) { try { a.pause(); } catch (e) {} }
+    });
+    const clip = $('#np-clip');
+    if (clip && !clip.paused) clip.pause();
+  } else {
+    const v = $('#video');
+    if (v && !v.paused) v.pause();
+  }
+  /* Largada agendada: acorda no startAtMs mesmo sem
+     snapshot novo, buscando a posicao e tocando junto. */
+  const g = r.gate || {};
+  if (g.allReady && g.startAtMs > wpServerNow(r)) {
+    const delay = Math.max(0,
+      g.startAtMs - wpServerNow(r));
+    r.startTimer = setTimeout(() => {
+      r.startTimer = 0;
+      if (wpRoom === r) wpEnforceGate(r);
+    }, delay + 10);
+  }
+  wpDrawHud();
+  wpDrawGuestScreen();
+}
+/* Todos prontos e largada chegou: seek na posicao
+   projetada (se o drift passa do limiar) + play. */
+function wpStartGatePlayback(room) {
+  const r = room || wpRoom;
+  if (!r || r.closedMedia || !wpIntentPlaying(r)) return;
+  if (wpHostWaiting(r)) return;
+  const d = wpCurrentDescriptor(r);
+  if (!d || !wpGuestLocalOpen(d)) return;
+  const state = wpIsGuest(r) ? r.remoteState : null;
+  const projected = state
+    ? wpProjectedMs(state) : null;
+  r.applying = true;
+  try {
+    if (d.kind === 'music') {
+      const a = audio();
+      if (projected != null
+          && Math.abs((a.currentTime || 0) * 1000
+            - projected) > WP.DRIFT_IGNORE_MS)
+        seekLocalTo(projected / 1000, false);
+      musicWantPlay = true;
+      if (a.paused && a.src
+          && loadedSongId === d.mediaId)
+        a.play().catch(() => {});
+      updateMusicUi();
+    } else {
+      const v = $('#video');
+      if (projected != null && v.duration > 0
+          && Math.abs((v.currentTime || 0) * 1000
+            - projected) > WP.DRIFT_IGNORE_MS)
+        videoSeekTo(projected / 1000);
+      if (v.paused) v.play().catch(() => {});
+    }
+  } finally {
+    r.applying = false;
+  }
+  wpRefreshReady(r);
+  wpDrawHud();
+  wpDrawGuestScreen();
+}
+function wpProjectedMs(state) {
+  const room = wpRoom;
+  if (!state) return 0;
+  return WP.gateProjectedMs({
+    positionMs: state.positionMs,
+    intentPlaying: state.intentPlaying,
+    waitingReady: state.waitingReady,
+    allReady: state.allReady,
+    startAtMs: state.startAtMs,
+    updatedAtMs: state.updatedAtMs,
+  }, wpServerNow(room));
+}
+/* Ordem de fontes na sala: mesma origem do host,
+   comum a todos, outra, falhada por ultimo. Offline
+   local fica primeiro (nao da pra compartilhar). */
+function wpOrderVideoSources(sources) {
+  const room = wpRoom;
+  if (!room || !WP || !Array.isArray(sources))
+    return sources;
+  const failed = new Set([
+    ...(room.gate.failedCaps || []),
+    ...room.failedLocalCaps]);
+  return WP.orderSourcesByCaps(sources, {
+    capOf: s => wpOriginCap(s && s.origin),
+    offlineOf: s => !!(s
+      && s.origin === 'Download offline'),
+    sourceCap: wpIsGuest(room)
+      ? room.gate.sourceCap : '',
+    commonCaps: room.gate.commonCaps,
+    failedCaps: [...failed],
+  });
+}
+function wpOrderMusicCandidates(cands) {
+  const room = wpRoom;
+  if (!room || !WP || !Array.isArray(cands)) return cands;
+  const failed = new Set([
+    ...(room.gate.failedCaps || []),
+    ...room.failedLocalCaps]);
+  return WP.orderSourcesByCaps(cands, {
+    capOf: c => wpMusicCap(c),
+    offlineOf: c => !!(c && (c.offline || c.precache
+      || c.label === 'offline')),
+    sourceCap: wpIsGuest(room)
+      ? room.gate.sourceCap : '',
+    commonCaps: room.gate.commonCaps,
+    failedCaps: [...failed],
+  });
+}
+function wpNoteVideoSource(at) {
+  const room = wpRoom;
+  if (!room || !playCtx || !playCtx.sources[at]) return;
+  const cap = wpOriginCap(playCtx.sources[at].origin);
+  const changed = cap !== room.currentSourceCap;
+  room.currentSourceCap = cap;
+  room.sourceSwitchAt = Date.now();
+  clearTimeout(room.watchdogTimer);
+  room.watchdogTimer = 0;
+  wpRefreshReady(room, true);
+  if (wpIsHost(room) && changed)
+    wpPublishHostSoon('source-cap');
+  wpEnforceGate(room);
+}
+let wpLastMusicCap = '';
+function wpNoteMusicSource(cand) {
+  const cap = wpMusicCap(cand);
+  wpLastMusicCap = cap;
+  const room = wpRoom;
+  if (!room) return;
+  const changed = cap !== room.musicSourceCap;
+  room.musicSourceCap = cap;
+  room.currentSourceCap = cap;
+  room.sourceSwitchAt = Date.now();
+  clearTimeout(room.watchdogTimer);
+  room.watchdogTimer = 0;
+  wpRefreshReady(room, true);
+  if (wpIsHost(room) && changed)
+    wpPublishHostSoon('source-cap');
+  wpEnforceGate(room);
+}
+function wpScopeKey() {
+  try {
+    return window.Account.scope() + '|' + activeProfileId();
+  } catch (e) { return ''; }
+}
+function wpEndpoint() {
+  try { return String(P.get('pc_party_endpoint', 'https://lil-hub-watch-party.robinhoraymond09.workers.dev') || 'https://lil-hub-watch-party.robinhoraymond09.workers.dev'); }
+  catch (e) { return ''; }
+}
+function wpIsOnlineMode() {
+  if (!WPT) return false;
+  const ws = window.LilWatchPartyWs;
+  return !!(ws && ws.validEndpoint
+    ? ws.validEndpoint(wpEndpoint())
+    : WPT.validBaseUrl(wpEndpoint()));
+}
+function wpGuard(title, cb) {
+  if (!wpAvailable()) {
+    toast('Assistir juntos não está disponível nesta versão.');
+    return;
+  }
+  const p = activeProfileSafe();
+  const kids = !!(p && p.kids);
+  if (WP.canJoin(kids, false)) { cb(); return; }
+  if (p && pinRecord(p.id)) {
+    askKidsPin(p, title || 'Assistir juntos', () => {
+      if (WP.canJoin(kidsActive(), true)) cb();
+    });
+    return;
+  }
+  openModal('<h1 style="text-align:left;font-size:22px">'
+    + esc(title || 'Assistir juntos') + '</h1>'
+    + '<p class="sub" style="text-align:left">Perfil '
+    + 'infantil ativo e sem PIN neste PC. Um adulto '
+    + 'precisa trocar pra um perfil de adulto pra usar '
+    + 'a sala.</p>'
+    + '<button class="btn green js-close-modal">'
+    + 'Entendi</button>');
+}
+function wpDescriptorVideo(it, season, episode) {
+  if (!WP || !it) return null;
+  return WP.sanitizeDescriptor(
+    it.type === 'series' ? 'series' : 'movie',
+    it.id || it.imdbId || '', season || 0, episode || 0,
+    it.title || '',
+    F.castSafeImage(it.poster || it.image || ''));
+}
+function wpDescriptorMusic(song) {
+  if (!WP || !song) return null;
+  return WP.sanitizeDescriptor('music', song.id || '',
+    0, 0, song.title || '',
+    F.castSafeImage(songImage(song, 300) || ''));
+}
+function wpDescriptorKey(d) {
+  return d ? [d.kind, d.mediaId, d.season, d.episode]
+    .join('|') : '';
+}
+/* Snapshot do host SEM depender do tipo da criacao da
+   sala: vale a midia aberta agora (ultima que o host
+   abriu/tocou). Era aqui que filme aberto depois de
+   sala criada em musica (ou o contrario) nunca era
+   publicado e o convidado ficava sem comecar. Durante
+   a resolucao da fonte o elemento esta pausado em 0:
+   vale a intencao (posicao de retomada + autoplay, ou
+   a espera segurada), nunca um pausado@0 transitorio
+   por cima do estado real. Descriptor impossivel de
+   sanitizar volta como {blocked} pra UI avisar uma vez
+   em vez de publicar a midia velha como se fosse a nova. */
+function wpHostSnapshot() {
+  const room = wpRoom;
+  if (!room || room.closedMedia) return null;
+  const videoOpen = !!(playCtx && playCtx.it
+    && !$('#player').classList.contains('hidden'));
+  const song = currentSong();
+  const prefer = room.lastActiveKind || room.kind;
+  const useVideo = videoOpen
+    && (prefer === 'video' || !song);
+  /* Intent e a vontade do host; elemento pausado pelo
+     gate/carregando nao apaga a intencao. Na espera
+     inicial intent fica falso ate o convidado entrar. */
+  const intentPlaying = room.waiting
+    ? false : !!room.intentPlaying;
+  if (useVideo) {
+    const d = wpDescriptorVideo(playCtx.it,
+      playCtx.season, playCtx.episode);
+    if (!d) return { blocked: 'video|'
+      + String(playCtx.it.id || '') };
+    const v = $('#video');
+    const ready = v.duration > 0 && v.readyState >= 1;
+    let positionMs = ready || v.currentTime > 0
+      ? Math.round((v.currentTime || 0) * 1000)
+      : Math.round(room.intentPositionMs || 0);
+    if (room.waiting || wpGateHeld(room)) {
+      /* Segurado: posicao e a da espera/gate (seek
+         manual do host adota a nova). */
+      if (ready
+          && Math.abs(positionMs - room.heldPositionMs)
+            > 2000)
+        room.heldPositionMs = positionMs;
+      if (room.heldPositionMs || room.waiting)
+        positionMs = room.heldPositionMs;
+    }
+    const src = playCtx.sources
+      && playCtx.sources[playCtx.at];
+    return { descriptor: d, positionMs,
+      playing: intentPlaying, intentPlaying,
+      sourceCap: src ? wpOriginCap(src.origin)
+        : room.currentSourceCap || '',
+      kind: 'video' };
+  }
+  if (song) {
+    const d = wpDescriptorMusic(song);
+    if (!d) return { blocked: 'music|' + String(song.id) };
+    const a = audio();
+    const loaded = loadedSongId === song.id && !!a.src;
+    let positionMs = loaded
+      ? Math.round((a.currentTime || 0) * 1000)
+      : Math.round(room.intentPositionMs || 0);
+    if (room.waiting || wpGateHeld(room)) {
+      if (loaded
+          && Math.abs(positionMs - room.heldPositionMs)
+            > 2000)
+        room.heldPositionMs = positionMs;
+      if (room.heldPositionMs || room.waiting)
+        positionMs = room.heldPositionMs;
+    }
+    return { descriptor: d, positionMs,
+      playing: intentPlaying, intentPlaying,
+      sourceCap: room.musicSourceCap || '',
+      kind: 'music' };
+  }
+  return null;
+}
+function wpNewTransport() {
+  /* Endpoint limpo = sala online WebSocket; sem ele,
+     Loopback local assumido na tela. Falha online nao
+     vira sala local disfarcada: o transporte avisa
+     'Sala online indisponível no momento'. */
+  return WPT.createTransport({ baseUrl: wpEndpoint(),
+    transport: wpIsOnlineMode() ? 'websocket'
+      : 'loopback' });
+}
+function wpBindTransport(room) {
+  const t = room.transport;
+  t.onParticipants(list => {
+    if (wpRoom !== room) return;
+    const before = room.participants.length;
+    room.participants = list;
+    room.session.participantCount = list.length;
+    if (room.gate) room.gate.participantCount
+      = list.length;
+    if (wpIsHost(room) && list.length > before) {
+      if (room.waiting && list.length > 1) {
+        /* Primeiro convidado: liga a intencao; o gate
+           segura ate carregar nos dois e largar junto. */
+        wpReleaseWaiting(room, true);
+      } else if (list.length > 1) {
+        /* Convidado entrou depois: republica midia +
+           playing + posicao atuais na hora, sem esperar
+           heartbeat (o joined dele ja leva o snapshot,
+           isto garante que o snapshot esta fresco). */
+        wpSendHostState(true, 'guest-joined');
+      }
+    }
+    if (wpIsHost(room) && list.length <= 1
+        && !room.waiting)
+      wpEnforceGate(room);
+    wpRefreshRoomModal();
+    wpDrawHud();
+    wpDrawGuestScreen();
+  });
+  t.onState(state => {
+    if (wpRoom !== room) return;
+    if (wpIsHost(room)) wpOnHostSnapshot(state);
+    else wpOnRemoteState(state);
+  });
+  if (t.onSourceFailed) t.onSourceFailed(info => {
+    if (wpRoom !== room) return;
+    wpOnSourceFailed(info);
+  });
+  t.onChat(msg => {
+    if (wpRoom !== room) return;
+    room.messages.push(msg);
+    if (room.messages.length > 50)
+      room.messages.splice(0, room.messages.length - 50);
+    if (!room.chatOpen && !wpGuestScreenShown())
+      room.unread++;
+    wpDrawHud();
+    wpDrawGuestScreen();
+  });
+  t.onClosed(info => {
+    if (wpRoom !== room) return;
+    const reason = info && info.reason;
+    wpTeardownRoom();
+    toast(reason === 'expired'
+      ? 'A sala expirou por inatividade.'
+      : reason === 'disconnected'
+        ? 'Sala online indisponível no momento.'
+        : reason === 'kicked'
+          ? 'Você foi removido da sala.'
+          : 'A sala foi encerrada por quem criou.');
+  });
+  t.onError(err => {
+    if (wpRoom !== room) return;
+    room.status = (err && err.message)
+      || 'Sem conexão com a sala';
+    /* Recusa/queda pode ter derrubado um setMedia: o
+       transporte ja limpou o pendente, republicar (com
+       teto de tentativas por midia) reenvia de verdade. */
+    if (wpIsHost(room)) wpScheduleHostRetry(room);
+    wpDrawHud();
+    wpDrawGuestScreen();
+    const now = Date.now();
+    if (now - room.lastErrorToastAt > 15000) {
+      room.lastErrorToastAt = now;
+      toast(room.status);
+    }
+  });
+}
+function wpTeardownRoom() {
+  if (!wpRoom) return;
+  clearInterval(wpRoom.timer);
+  clearTimeout(wpRoom.publishTimer);
+  clearTimeout(wpRoom.retryTimer);
+  clearTimeout(wpRoom.readyFalseTimer);
+  clearTimeout(wpRoom.watchdogTimer);
+  clearTimeout(wpRoom.startTimer);
+  wpRestoreRate();
+  try { wpRoom.session.disconnect(); } catch (e) {}
+  wpRoom = null;
+  wpDrawHud();
+  wpDrawGuestScreen();
+}
+async function wpLeaveRoom(showToast) {
+  const room = wpRoom;
+  if (!room) return;
+  wpTeardownRoom();
+  try { await room.transport.leave(); } catch (e) {}
+  if (showToast) toast('Você saiu da sala.');
+}
+function wpStartRoomTimer(room) {
+  clearInterval(room.timer);
+  room.timer = setInterval(() => wpTick(room), 1000);
+}
+/* Segura a reproducao local do host na espera. O guarda
+   nos eventos play/playing (wpInit) pega o autoplay que
+   chega depois (fonte resolve, HLS comeca); isto pega o
+   que ja estava tocando na criacao da sala. */
+function wpHoldLocalPlayback(room) {
+  if (!room) return;
+  if (room.waiting) room.intentPlaying = false;
+  room.gatePausingUntil = Date.now() + 1200;
+  if ((room.lastActiveKind || room.kind) === 'music') {
+    if (room.waiting) musicWantPlay = false;
+    audios().forEach(a => { try { a.pause(); } catch (e) {} });
+    updateMusicUi();
+  } else {
+    const v = $('#video');
+    if (v && !v.paused) v.pause();
+  }
+}
+function wpResumeLocalPlayback(room) {
+  if (!room) return;
+  room.intentPlaying = true;
+  if ((room.lastActiveKind || room.kind) === 'music') {
+    const s = currentSong();
+    const a = audio();
+    if (s && a.src && loadedSongId === s.id) {
+      musicWantPlay = true;
+      a.play().catch(() => {});
+      updateMusicUi();
+    } else if (s) {
+      toggleMusicPlay();
+    }
+  } else {
+    const v = $('#video');
+    if (v) v.play().catch(() => {});
+  }
+}
+/* Solta a espera: primeiro convidado entrou (fromGuest)
+   ou host apertou play na mao. Liga a intencao e
+   publica; quem solta o play de verdade e o gate,
+   quando carregar nos dois (largada agendada). */
+function wpReleaseWaiting(room, fromGuest) {
+  if (!room || !room.waiting) return;
+  room.waiting = false;
+  room.everGuest = room.everGuest || !!fromGuest;
+  room.intentPlaying = true;
+  if (room.modalId && modalState
+      && modalState.id === room.modalId) {
+    room.modalId = 0;
+    closeModal();
+  }
+  wpSendHostState(true, 'release-waiting');
+  wpRefreshReady(room);
+  wpEnforceGate(room);
+  wpDrawHud();
+  if (fromGuest)
+    toast('Convidado entrou. Carregando nos dois…');
+}
+/* Host apertou play durante a espera: vontade dele
+   manda, a espera acaba (quem entrar depois pega o
+   snapshot tocando, projetado). */
+function wpHostManualPlay(kind) {
+  const room = wpRoom;
+  if (!wpHostWaiting(room)) return;
+  room.lastActiveKind = kind || room.lastActiveKind;
+  room.waiting = false;
+  room.intentPlaying = true;
+  wpRefreshReady(room);
+  if (room.modalId && modalState
+      && modalState.id === room.modalId) {
+    room.modalId = 0;
+    closeModal();
+  }
+  wpDrawHud();
+}
+async function wpCreateRoom(kind, descriptor, startPlayback,
+    positionMs, playing) {
+  if (!descriptor) {
+    toast('Este conteúdo não pode entrar na sala.');
+    return;
+  }
+  const transport = wpNewTransport();
+  const session = WP.createSession();
+  /* startHosting incrementa a generation: o estado
+     inicial ja nasce com a generation da sala. */
+  const generation = session.generation + 1;
+  const heldPositionMs = Math.max(0,
+    Math.round(positionMs || 0));
+  const room = {
+    transport, session, code: '', role: WP.Role.HOST,
+    kind, descriptor, participants: [], messages: [],
+    chatOpen: false, unread: 0, applying: false,
+    revision: 1, lastSnap: null, lastSentAt: 0,
+    lastHostSeenMs: Date.now(), lastErrorToastAt: 0,
+    openedKey: wpDescriptorKey(descriptor),
+    pendingSync: null, remoteState: null, status: '',
+    scopeKey: wpScopeKey(), timer: 0,
+    nickname: wpNickname(),
+    /* Espera inicial: nasce pausada e segurada ate o
+       primeiro convidado entrar, mesmo se ja estava
+       tocando ou se o titulo abre agora. */
+    waiting: true, everGuest: false,
+    heldPositionMs, intentPlaying: false,
+    intentPositionMs: heldPositionMs,
+    lastActiveKind: kind, lastExplicit: null,
+    sending: false, publishQueued: false,
+    publishTimer: 0, retryTimer: 0,
+    mediaBlockedKey: '', mediaRetry: 0, modalId: 0,
+    lastFailedAt: 0,
+    guestScreenDismissed: false, syncFailed: false,
+  };
+  wpInitRoomFields(room);
+  wpBindTransport(room);
+  /* Ja estava tocando: pausa ja, antes da sala existir,
+     pra nao andar enquanto o codigo nao aparece. Se a
+     criacao falhar, retoma de onde estava. */
+  const wasPlaying = playing !== false && !startPlayback;
+  if (wasPlaying) {
+    wpRoom = room;
+    wpHoldLocalPlayback(room);
+    wpRoom = null;
+  }
+  const state = {
+    descriptor, positionMs: heldPositionMs,
+    playing: false, intentPlaying: false,
+    sourceCap: kind === 'music' ? room.musicSourceCap
+      : room.currentSourceCap,
+    revision: 1, generation,
+    updatedAtMs: Date.now(), nickname: room.nickname,
+  };
+  let result;
+  try {
+    result = await transport.createRoom(
+      { nickname: room.nickname, state,
+        caps: wpLocalCaps() });
+  } catch (e) {
+    if (wasPlaying) wpResumeLocalPlayback(room);
+    toast(e.message || 'Não consegui criar a sala.');
+    return;
+  }
+  room.code = result.code;
+  room.participants = result.participants || [];
+  session.startHosting(result.code);
+  session.participantCount = room.participants.length;
+  wpRoom = room;
+  wpStartRoomTimer(room);
+  wpSendCapabilities(room);
+  if (result.state) wpOnHostSnapshot(result.state);
+  if (startPlayback) {
+    /* Abre o titulo ja, mas segurado pausado na espera:
+       fonte carrega, filme nao anda sem convidado. */
+    try { startPlayback(); } catch (e) {}
+    wpHoldLocalPlayback(room);
+  }
+  wpRefreshReady(room);
+  wpDrawHud();
+  wpRoomModal();
+  /* Estado da espera (pausado na posicao segurada) logo
+     apos abrir: quem entrar pega exatamente isto. */
+  wpSendHostState(true, 'create-waiting');
+  setTimeout(() => {
+    if (wpRoom === room)
+      wpSendHostState(true, 'create-waiting');
+  }, 600);
+}
+async function wpJoinRoom(code, nickname) {
+  const transport = wpNewTransport();
+  const session = WP.createSession();
+  session.startJoining(code);
+  const room = {
+    transport, session, code: WP.normalizeCode(code),
+    role: WP.Role.GUEST, kind: 'video', descriptor: null,
+    participants: [], messages: [], chatOpen: false,
+    unread: 0, applying: false, revision: 0,
+    lastSnap: null, lastSentAt: 0,
+    lastHostSeenMs: Date.now(), lastErrorToastAt: 0,
+    openedKey: '', pendingSync: null, remoteState: null,
+    status: 'Entrando na sala', scopeKey: wpScopeKey(),
+    timer: 0,
+    nickname: WPT.cleanNickname(nickname || wpNickname()),
+    waiting: false, everGuest: true, heldPositionMs: 0,
+    intentPlaying: false, intentPositionMs: 0,
+    lastActiveKind: 'video', lastExplicit: null,
+    sending: false, publishQueued: false,
+    publishTimer: 0, retryTimer: 0,
+    mediaBlockedKey: '', mediaRetry: 0, modalId: 0,
+    lastFailedAt: 0,
+    guestScreenDismissed: false, syncFailed: false,
+  };
+  wpInitRoomFields(room);
+  wpBindTransport(room);
+  let result;
+  try {
+    result = await transport.joinRoom(code,
+      { nickname: room.nickname, caps: wpLocalCaps() });
+  } catch (e) {
+    toast(e.message || 'Não consegui entrar na sala.');
+    return false;
+  }
+  room.code = result.code;
+  room.participants = result.participants || [];
+  /* Historico curto de chat que veio no joined. */
+  room.messages = Array.isArray(result.chat)
+    ? result.chat.slice(-50) : [];
+  session.participantCount = room.participants.length;
+  room.status = '';
+  wpRoom = room;
+  wpStartRoomTimer(room);
+  wpSendCapabilities(room);
+  /* Snapshot do joined (midia + playing + posicao) ja
+     decide: tocando abre o player sozinho; pausado ou
+     sem midia mostra a tela exclusiva da sala. */
+  if (result.state) wpOnRemoteState(result.state);
+  wpDrawHud();
+  wpDrawGuestScreen();
+  return true;
+}
+/* Host publica play/pause/seek/troca de conteudo.
+   Chamado por evento (abrir/trocar midia, play, pause,
+   seek, convidado entrando, soltar a espera) e pelo
+   tick de 1s como rede de seguranca + heartbeat de 1s.
+   Envio serializado: transicao que chega no meio de um
+   envio entra na fila e sai logo depois com o snapshot
+   mais novo. lastSnap/lastSentAt so avancam quando o
+   transporte aceita: recusa/erro agenda retry e o tick
+   nao considera a transicao entregue (antes o snapshot
+   era marcado antes do envio e a troca se perdia). */
+function wpSendHostState(force, reason) {
+  const room = wpRoom;
+  if (!wpIsHost(room) || room.closedMedia) return;
+  if (!room.session.shouldBroadcast(Date.now())) return;
+  if (room.sending) {
+    room.publishQueued = room.publishQueued || !!force;
+    return;
+  }
+  /* Falha recente: tick nao martela o servidor; retry
+     forcado (1,2s, teto) e depois heartbeat de 4s. */
+  if (!force && room.lastFailedAt
+      && Date.now() - room.lastFailedAt < 4000)
+    return;
+  let snap = wpHostSnapshot();
+  if (snap && snap.blocked) {
+    if (room.mediaBlockedKey !== snap.blocked) {
+      room.mediaBlockedKey = snap.blocked;
+      toast('Este conteúdo não pode entrar na sala. '
+        + 'Quem está na sala fica pausado no anterior.');
+    }
+    /* Convidado nao fica tocando a midia velha achando
+       que e a nova: pausa explicita nela, uma vez. */
+    snap = room.descriptor && room.lastSnap
+        && room.lastSnap.playing
+      ? { descriptor: room.descriptor,
+          positionMs: room.lastSnap.positionMs,
+          playing: false, intentPlaying: false,
+          sourceCap: room.currentSourceCap || '',
+          kind: room.kind }
+      : null;
+    if (!snap) return;
+  } else if (snap) {
+    room.mediaBlockedKey = '';
+    room.lastExplicit = null;
+  } else if (room.lastExplicit) {
+    /* Host fechou a midia: heartbeat mantem o pausado
+       explicito fresco pra quem entrar depois. */
+    snap = room.lastExplicit;
+  }
+  if (!snap) return;
+  const now = Date.now();
+  const key = wpDescriptorKey(snap.descriptor);
+  const last = room.lastSnap;
+  let changed = !!force || !last || last.key !== key
+    || last.playing !== snap.playing
+    || last.intentPlaying !== snap.intentPlaying
+    || last.sourceCap !== (snap.sourceCap || '')
+    || now - room.lastSentAt >= 1000;
+  if (!changed && last) {
+    const expected = last.positionMs
+      + (last.playing ? now - last.atMs : 0);
+    if (Math.abs(snap.positionMs - expected) > 1800)
+      changed = true;
+  }
+  if (!changed) return;
+  room.revision++;
+  room.session.revision = room.revision;
+  room.descriptor = snap.descriptor;
+  room.kind = snap.kind || room.kind;
+  room.openedKey = key;
+  const sentSnap = { key, playing: snap.playing,
+    intentPlaying: snap.intentPlaying,
+    sourceCap: snap.sourceCap || '',
+    positionMs: snap.positionMs, atMs: now };
+  room.sending = true;
+  room.transport.sendState({
+    descriptor: snap.descriptor,
+    positionMs: snap.positionMs, playing: snap.playing,
+    intentPlaying: snap.intentPlaying,
+    sourceCap: snap.sourceCap || '',
+    revision: room.revision,
+    generation: room.session.generation,
+    updatedAtMs: now, nickname: room.nickname,
+  }).then(ok => {
+    if (wpRoom !== room) return;
+    if (ok === false) throw new Error('stale');
+    room.lastSnap = sentSnap;
+    room.lastSentAt = Date.now();
+    room.mediaRetry = 0;
+    room.lastFailedAt = 0;
+    if (room.status === 'Sem conexão com a sala')
+      room.status = '';
+  }).catch(e => {
+    if (wpRoom !== room) return;
+    /* Nao entregue: lastSnap fica velho de proposito e
+       o retry/heartbeat republica a transicao inteira. */
+    room.lastSnap = null;
+    room.lastFailedAt = Date.now();
+    room.status = 'Sem conexão com a sala';
+    wpScheduleHostRetry(room);
+    wpDrawHud();
+    if (Date.now() - room.lastErrorToastAt > 15000) {
+      room.lastErrorToastAt = Date.now();
+      toast((e && e.message && e.message !== 'stale')
+        ? e.message : 'Sem conexão com a sala.');
+    }
+  }).finally(() => {
+    room.sending = false;
+    if (wpRoom === room && room.publishQueued) {
+      room.publishQueued = false;
+      wpSendHostState(true, 'queued');
+    }
+  });
+}
+/* Coalesce de eventos proximos (play+seek+playing da
+   mesma abertura viram um envio com o estado final). */
+function wpPublishHostSoon(reason) {
+  const room = wpRoom;
+  if (!wpIsHost(room)) return;
+  clearTimeout(room.publishTimer);
+  room.publishTimer = setTimeout(() => {
+    if (wpRoom === room)
+      wpSendHostState(true, reason || 'event');
+  }, 120);
+}
+/* Retry com teto por midia: erro de rede/recusa nao
+   vira loop, e o heartbeat continua tentando depois. */
+function wpScheduleHostRetry(room) {
+  if (!room || room.retryTimer) return;
+  if (room.mediaRetry >= 3) return;
+  room.mediaRetry++;
+  room.retryTimer = setTimeout(() => {
+    room.retryTimer = 0;
+    if (wpRoom === room)
+      wpSendHostState(true, 'retry');
+  }, 1200);
+}
+/* Host abriu/trocou titulo, episodio ou faixa (hooks em
+   playTitle/playQueue/playSong/startCustomGroup):
+   publica setMedia na hora com a intencao, mesmo com a
+   fonte ainda resolvendo e mesmo se a sala nasceu de
+   outro tipo de midia. Na espera, abre segurado. */
+function wpHostMediaOpened(kind, opts) {
+  const room = wpRoom;
+  if (!wpIsHost(room) || room.applying) return;
+  const wasClosed = room.closedMedia;
+  room.closedMedia = false;
+  room.lastActiveKind = kind;
+  room.kind = kind;
+  room.mediaRetry = 0;
+  room.lastExplicit = null;
+  room.mediaOpenedAt = Date.now();
+  room.sourceAttempts = 0;
+  room.failedLocalCaps = new Set();
+  room.localReady = false;
+  room.localReadyKey = '';
+  if (kind === 'video' && playCtx) {
+    room.intentPositionMs = Math.round(
+      F.resumeTargetSec(playCtx.resume || 0,
+        playCtx.resumeExact) * 1000);
+  } else if (kind === 'music') {
+    const s = currentSong();
+    room.intentPositionMs = s && loadedSongId === s.id
+      ? Math.round((audio().currentTime || 0) * 1000)
+      : 0;
+  }
+  room.intentPlaying = room.waiting ? false
+    : !(opts && opts.intentPlaying === false);
+  room.heldPositionMs = room.intentPositionMs;
+  if (room.waiting) wpHoldLocalPlayback(room);
+  /* Troca de filme com convidado: publica ja e o gate
+     segura os dois ate carregar na midia nova. */
+  wpPublishHostSoon(wasClosed
+    ? 'media-reopened' : 'media-opened');
+  wpRefreshReady(room, true);
+  wpEnforceGate(room);
+  wpDrawHud();
+}
+function wpHostMediaFailed() {
+  const room = wpRoom;
+  if (!wpIsHost(room)) return;
+  room.intentPlaying = false;
+  wpRefreshReady(room, true);
+  wpPublishHostSoon('media-failed');
+}
+/* Host fechou o player (filme ou musica): closeMedia
+   pro convidado fechar junto e voltar pra tela da
+   sala aguardando. Minimizar (closeNowPlaying/PiP)
+   nao passa por aqui. Sem closeMedia no transporte,
+   cai pro pausado explicito de antes. */
+function wpHostMediaClosed(kind) {
+  const room = wpRoom;
+  if (!wpIsHost(room) || room.applying
+      || room.closedMedia) return;
+  if ((room.lastActiveKind || room.kind) !== kind)
+    return;
+  const snap = wpHostSnapshot();
+  room.intentPlaying = false;
+  room.lastExplicit = null;
+  room.closedMedia = true;
+  /* closeMedia consome uma revision da sala: o proximo
+     setMedia do host nasce depois dela. */
+  room.revision++;
+  room.descriptor = null;
+  room.localReady = false;
+  room.localReadyKey = '';
+  clearTimeout(room.watchdogTimer);
+  room.watchdogTimer = 0;
+  const fallback = () => {
+    if (wpRoom !== room || !snap || !snap.descriptor)
+      return;
+    room.closedMedia = false;
+    room.descriptor = snap.descriptor;
+    room.lastExplicit = { descriptor: snap.descriptor,
+      positionMs: snap.positionMs, playing: false,
+      intentPlaying: false,
+      sourceCap: snap.sourceCap || '',
+      kind: snap.kind || kind };
+    wpSendHostState(true, 'media-closed');
+  };
+  if (room.transport.closeMedia) {
+    Promise.resolve(room.transport.closeMedia())
+      .then(ok => { if (ok === false) fallback(); })
+      .catch(fallback);
+  } else fallback();
+  wpDrawHud();
+}
+/* Evento do elemento do host: ready/gate primeiro;
+   play/pause de verdade (fora de troca de fonte e do
+   pause do gate) viram intencao e publicam. */
+function wpHostElementEvent(kind, el, ev) {
+  const room = wpRoom;
+  if (!wpIsHost(room) || room.applying) return;
+  if (kind === 'video') {
+    if (!playCtx || !playCtx.it) return;
+    room.lastActiveKind = 'video';
+  } else {
+    const s = currentSong();
+    if (!s) return;
+    if (el && el.dataset && el.dataset.songId
+        && el.dataset.songId !== s.id) return;
+    room.lastActiveKind = 'music';
+  }
+  wpRefreshReady(room);
+  const settling = Date.now() - room.mediaOpenedAt < 1500
+    || Date.now() - room.sourceSwitchAt < 1500;
+  if (!settling && !room.waiting
+      && Date.now() > room.gatePausingUntil) {
+    if (ev === 'play' && !wpGateHeld(room))
+      room.intentPlaying = true;
+    else if (ev === 'pause' && el && el.readyState >= 3
+        && !el.ended)
+      room.intentPlaying = false;
+    else if (ev === 'ended')
+      room.intentPlaying = false;
+  }
+  if (['play', 'pause', 'seeked', 'ended'].includes(ev))
+    wpPublishHostSoon('element-' + kind);
+  wpEnforceGate(room);
+}
+function wpTick(room) {
+  if (wpRoom !== room) return;
+  /* Troca de conta/perfil/convidado fecha a sala: nada
+     da identidade anterior segue tocando nem aparece. */
+  if (wpScopeKey() !== room.scopeKey) {
+    wpLeaveRoom(false);
+    return;
+  }
+  wpPlaceHud(wpEnsureHud());
+  /* Addon instalado/removido no meio da sala: caps
+     novas sobem (so hash), commonCaps recalcula. */
+  wpSendCapabilities(room);
+  wpRefreshReady(room);
+  if (wpIsHost(room)) {
+    if (room.waiting) {
+      const v = $('#video');
+      const a = audio();
+      if ((room.lastActiveKind === 'video' && v
+            && !v.paused)
+          || (room.lastActiveKind === 'music' && a
+            && !a.paused))
+        wpHoldLocalPlayback(room);
+    } else {
+      wpEnforceGate(room);
+    }
+    wpSendHostState(false, 'tick');
+    wpDrawHud();
+    return;
+  }
+  if (room.pendingSync) wpApplyPendingSync();
+  else if (room.remoteState && !room.closedMedia
+      && wpGuestLocalOpen(room.remoteState.descriptor)) {
+    /* Drift a cada 1s, nao so quando chega snapshot. */
+    wpSyncLocal(room.remoteState.descriptor,
+      wpProjectedMs(room.remoteState),
+      wpIntentPlaying(room) && !wpGateHeld(room));
+  }
+  wpEnforceGate(room);
+  if (room.session.hostTimedOut(room.lastHostSeenMs,
+      Date.now())) {
+    if (room.status !== 'Aguardando quem criou a sala') {
+      room.status = 'Aguardando quem criou a sala';
+      wpDrawHud();
+      wpDrawGuestScreen();
+    }
+  } else if (room.status
+      && room.status === 'Aguardando quem criou a sala') {
+    room.status = '';
+    wpDrawHud();
+    wpDrawGuestScreen();
+  }
+}
+/* Correcao suave de drift (250-1200ms): empurra a
+   velocidade proporcional ao desvio e devolve a
+   velocidade da pessoa depois. Seek direto so acima
+   de 1200ms. */
+let wpRateRestore = null;
+function wpRestoreRate() {
+  if (!wpRateRestore) return;
+  try {
+    wpRateRestore.el.playbackRate = wpRateRestore.rate;
+  } catch (e) {}
+  wpRateRestore = null;
+}
+function wpSmoothRate(el, localMs, projectedMs) {
+  if (!el) return;
+  if (!wpRateRestore || wpRateRestore.el !== el)
+    wpRateRestore = { el, rate: el.playbackRate || 1 };
+  const base = wpRateRestore.rate;
+  const diff = Math.abs(projectedMs - localMs);
+  const push = Math.min(0.08, Math.max(0.02,
+    diff / 10000));
+  el.playbackRate = base
+    * (localMs < projectedMs ? 1 + push : 1 - push);
+  clearTimeout(wpSmoothRate.timer);
+  wpSmoothRate.timer = setTimeout(wpRestoreRate, 3000);
+}
+/* Midia do host ja aberta neste aparelho? */
+function wpGuestLocalOpen(d) {
+  if (!d) return false;
+  if (d.kind === 'music') {
+    const s = currentSong();
+    return !!(s && String(s.id) === String(d.mediaId));
+  }
+  return !!(playCtx && playCtx.it
+    && String(playCtx.it.id) === String(d.mediaId)
+    && (playCtx.season || 0) === (d.season || 0)
+    && (playCtx.episode || 0) === (d.episode || 0)
+    && !$('#player').classList.contains('hidden'));
+}
+/* Snapshot do servidor pro host: so gate/caps/contagem.
+   Nunca republica eco nem troca a midia local. */
+function wpOnHostSnapshot(state) {
+  const room = wpRoom;
+  if (!wpIsHost(room) || !state) return;
+  room.gate = {
+    intentPlaying: state.intentPlaying,
+    waitingReady: state.waitingReady,
+    allReady: state.allReady,
+    readyCount: state.readyCount,
+    participantCount: state.participantCount
+      || room.participants.length,
+    startAtMs: state.startAtMs,
+    mediaGeneration: state.mediaGeneration,
+    commonCaps: state.commonCaps || [],
+    failedCaps: state.failedCaps || [],
+    sourceCap: state.sourceCap || '',
+    action: state.action || '',
+    mediaKey: state.descriptor && WP
+      ? WP.mediaKeyOf(state.descriptor) : '',
+  };
+  (state.failedCaps || []).forEach(cap =>
+    room.failedLocalCaps.add(cap));
+  if (state.action === 'closeMedia'
+      || !state.descriptor) {
+    if (!room.closedMedia) room.closedMedia = true;
+    wpDrawHud();
+    return;
+  }
+  if (room.closedMedia
+      && state.descriptor
+      && wpDescriptorKey(state.descriptor)
+        === wpDescriptorKey(room.descriptor || {}))
+    return;
+  room.lastHostSeenMs = Date.now();
+  if (room.status === 'Sem conexão com a sala')
+    room.status = '';
+  /* Caps comuns chegaram com a fonte ainda carregando
+     numa origem que o convidado nao tem: troca pra
+     comum pra os dois usarem a mesma origem. */
+  if (!wpComputeReady(room)
+      && (room.lastActiveKind || room.kind) === 'video'
+      && playCtx && Array.isArray(playCtx.sources)
+      && room.gate.commonCaps.length) {
+    const curCap = wpCurrentCap(room);
+    const common = new Set(room.gate.commonCaps);
+    if (curCap && !common.has(curCap)) {
+      const ordered = wpOrderVideoSources(
+        playCtx.sources.slice());
+      const next = ordered.find(src => {
+        const cap = wpOriginCap(src.origin);
+        return cap && common.has(cap)
+          && !room.failedLocalCaps.has(cap);
+      });
+      if (next
+          && next !== playCtx.sources[playCtx.at]) {
+        capturePlayPosition();
+        room.applying = true;
+        try {
+          playSourceAt(playCtx.sources.indexOf(next));
+        } finally { room.applying = false; }
+      }
+    }
+  }
+  wpRefreshReady(room);
+  wpEnforceGate(room);
+  wpDrawHud();
+  wpRefreshRoomModal();
+}
+/* Watchdog da sala: ~18s sem ready na fonte atual
+   (elemento pausado no gate nao dispara o watchdog do
+   player) marca a origem como falhada e tenta a
+   proxima. Teto de tentativas; host continua segurado
+   pelo gate enquanto o convidado troca. */
+function wpArmWatchdog(room) {
+  const r = room || wpRoom;
+  if (!r || r.closedMedia) return;
+  if (!wpIntentPlaying(r) && !wpHostWaiting(r)) {
+    clearTimeout(r.watchdogTimer);
+    r.watchdogTimer = 0;
+    return;
+  }
+  if (wpComputeReady(r)) {
+    clearTimeout(r.watchdogTimer);
+    r.watchdogTimer = 0;
+    r.sourceAttempts = 0;
+    return;
+  }
+  if (r.watchdogTimer) return;
+  r.watchdogAt = Date.now();
+  r.watchdogTimer = setTimeout(() => {
+    r.watchdogTimer = 0;
+    if (wpRoom !== r || r.closedMedia) return;
+    if (wpComputeReady(r)) return;
+    wpSourceStalled(r);
+  }, 18000);
+}
+function wpCurrentCap(room) {
+  const r = room || wpRoom;
+  if (!r) return '';
+  const kind = r.lastActiveKind || r.kind;
+  if (kind === 'music') return r.musicSourceCap || '';
+  const src = playCtx && playCtx.sources
+    && playCtx.sources[playCtx.at];
+  return src ? wpOriginCap(src.origin)
+    : r.currentSourceCap || '';
+}
+function wpSourceStalled(room) {
+  const r = room || wpRoom;
+  if (!r || r.closedMedia) return;
+  const key = wpCurrentMediaKey(r);
+  const cap = wpCurrentCap(r);
+  if (cap) r.failedLocalCaps.add(cap);
+  if (cap && key && r.transport.sendSourceFailed)
+    Promise.resolve(r.transport.sendSourceFailed(
+      { cap, mediaKey: key })).catch(() => {});
+  r.sourceAttempts++;
+  const swapped = wpSwapToNextSource(r);
+  if (!swapped) {
+    r.syncFailed = true;
+    r.status = 'Não consegui carregar aqui. '
+      + 'Tentando outra fonte…';
+    wpRefreshReady(r, true);
+    wpDrawHud();
+    wpDrawGuestScreen();
+    /* Retry espacado, sem loop apertado. */
+    r.watchdogTimer = setTimeout(() => {
+      r.watchdogTimer = 0;
+      if (wpRoom === r && !wpComputeReady(r))
+        wpRetrySource(r);
+    }, 8000);
+    return;
+  }
+  r.status = '';
+  wpDrawHud();
+  wpDrawGuestScreen();
+}
+/* Proxima fonte local: mesma origem do host/comum
+   primeiro, falhada fora. Filme/serie troca no player;
+   musica re-resolve candidatos ja ordenados. */
+function wpSwapToNextSource(room) {
+  const r = room || wpRoom;
+  if (!r || r.sourceAttempts > 6) return false;
+  const kind = r.lastActiveKind || r.kind;
+  if (kind === 'music') {
+    const song = currentSong();
+    if (!song) return false;
+    const a = audio();
+    if (loadedSongId === song.id && a.currentTime > 0.7)
+      setMusicResume(a.currentTime, song.id);
+    r.applying = true;
+    try { playSong({ bypassGate: true }); }
+    finally { r.applying = false; }
+    wpArmWatchdog(r);
+    return true;
+  }
+  if (!playCtx || !playCtx.it
+      || !Array.isArray(playCtx.sources)
+      || !playCtx.sources.length)
+    return false;
+  const ordered = wpOrderVideoSources(
+    playCtx.sources.slice());
+  const failed = new Set([
+    ...(r.gate.failedCaps || []),
+    ...r.failedLocalCaps]);
+  const next = ordered.find(src => {
+    const cap = wpOriginCap(src.origin);
+    return src !== playCtx.sources[playCtx.at]
+      && !(cap && failed.has(cap));
+  }) || ordered.find(src =>
+    src !== playCtx.sources[playCtx.at]);
+  if (!next) return false;
+  const at = playCtx.sources.indexOf(next);
+  if (at < 0) return false;
+  capturePlayPosition();
+  r.applying = true;
+  try { playSourceAt(at); }
+  finally { r.applying = false; }
+  wpArmWatchdog(r);
+  return true;
+}
+function wpRetrySource(room) {
+  const r = room || wpRoom;
+  if (!r || r.closedMedia) return;
+  r.syncFailed = false;
+  r.status = '';
+  r.sourceAttempts = 0;
+  if (!wpSwapToNextSource(r)) {
+    /* Lista esgotada: reabre o descriptor do zero. */
+    if (wpIsGuest(r) && r.remoteState) {
+      r.openedKey = '';
+      wpOpenDescriptor(r.remoteState.descriptor,
+        wpProjectedMs(r.remoteState),
+        wpIntentPlaying(r));
+    } else if (wpIsHost(r)) {
+      wpPublishHostSoon('retry-source');
+    }
+  }
+  wpArmWatchdog(r);
+  wpDrawHud();
+  wpDrawGuestScreen();
+}
+/* Origem falhou em alguem: marca e, no host, troca
+   pra proxima fonte comum/nao falhada se houver e
+   republica (sourceCap novo pro convidado seguir a
+   mesma origem). Convidado que nao foi quem falhou so
+   evita a origem na proxima troca. */
+function wpOnSourceFailed(info) {
+  const room = wpRoom;
+  if (!room || !info || !info.cap) return;
+  if (info.mediaKey
+      && info.mediaKey !== wpCurrentMediaKey(room))
+    return;
+  room.failedLocalCaps.add(info.cap);
+  if (!wpIsHost(room)) {
+    wpDrawHud();
+    return;
+  }
+  const kind = room.lastActiveKind || room.kind;
+  let swapped = false;
+  if (kind === 'video' && playCtx
+      && Array.isArray(playCtx.sources)) {
+    const common = new Set(room.gate.commonCaps || []);
+    const ordered = wpOrderVideoSources(
+      playCtx.sources.slice());
+    const next = ordered.find(src => {
+      const cap = wpOriginCap(src.origin);
+      return cap && cap !== info.cap
+        && !room.failedLocalCaps.has(cap)
+        && (common.has(cap)
+          || cap === wpCurrentCap(room));
+    }) || ordered.find(src => {
+      const cap = wpOriginCap(src.origin);
+      return cap && cap !== info.cap
+        && !room.failedLocalCaps.has(cap)
+        && common.has(cap);
+    });
+    if (next && next !== playCtx.sources[playCtx.at]) {
+      capturePlayPosition();
+      room.applying = true;
+      try {
+        playSourceAt(playCtx.sources.indexOf(next));
+      } finally { room.applying = false; }
+      swapped = true;
+    }
+  } else if (kind === 'music'
+      && info.cap === room.musicSourceCap) {
+    swapped = wpSwapToNextSource(room);
+  }
+  if (swapped) {
+    room.sourceAttempts = 0;
+    wpRefreshReady(room, true);
+  }
+  wpPublishHostSoon('source-failed');
+  wpEnforceGate(room);
+  wpDrawHud();
+}
+function wpOnRemoteState(state) {
+  const room = wpRoom;
+  if (!wpIsGuest(room) || !state) return;
+  const accepted = room.session.acceptPacket(
+    state.revision, state.generation);
+  /* Reconexao com a mesma revision: ressincroniza
+     (reabre se o player fechou) em vez de descartar. */
+  const resync = !accepted
+    && state.revision === room.session.revision
+    && state.generation === room.session.generation
+    && room.session.revision > 0;
+  if (!accepted && !resync) return;
+  room.lastHostSeenMs = Date.now();
+  if (!room.status
+      || room.status === 'Aguardando quem criou a sala'
+      || room.status === 'Entrando na sala')
+    room.status = '';
+  room.gate = {
+    intentPlaying: state.intentPlaying,
+    waitingReady: state.waitingReady,
+    allReady: state.allReady,
+    readyCount: state.readyCount,
+    participantCount: state.participantCount
+      || room.participants.length,
+    startAtMs: state.startAtMs,
+    mediaGeneration: state.mediaGeneration,
+    commonCaps: state.commonCaps || [],
+    failedCaps: state.failedCaps || [],
+    sourceCap: state.sourceCap || '',
+    action: state.action || '',
+    mediaKey: state.descriptor && WP
+      ? WP.mediaKeyOf(state.descriptor) : '',
+  };
+  (state.failedCaps || []).forEach(cap =>
+    room.failedLocalCaps.add(cap));
+  room.session.markSynced();
+  room.session.suppressBroadcast(Date.now(), 1500);
+  /* Host fechou o player: fecha junto (progresso
+     salvo), volta pra tela exclusiva aguardando e
+     segue na sala. */
+  if (state.action === 'closeMedia'
+      || !state.descriptor) {
+    wpGuestCloseMedia(room);
+    wpDrawHud();
+    wpDrawGuestScreen();
+    return;
+  }
+  const wasClosed = room.closedMedia;
+  room.closedMedia = false;
+  const key = wpDescriptorKey(state.descriptor);
+  const mediaChanged = wasClosed
+    || !room.remoteState
+    || wpDescriptorKey(room.remoteState.descriptor)
+      !== key;
+  room.remoteState = state;
+  room.descriptor = state.descriptor;
+  room.kind = state.descriptor.kind === 'music'
+    ? 'music' : 'video';
+  room.lastActiveKind = room.kind;
+  if (mediaChanged) {
+    room.sourceAttempts = 0;
+    room.syncFailed = false;
+    room.localReady = false;
+    room.localReadyKey = '';
+    room.failedLocalCaps = new Set(
+      state.failedCaps || []);
+  }
+  const projected = wpProjectedMs(state);
+  const intent = state.intentPlaying === true;
+  const held = wpGateHeld(room);
+  if (intent) {
+    /* Intent de tocar abre/carrega ja, mesmo segurado
+       no gate: carregar nos dois e o que solta. */
+    room.guestScreenDismissed = false;
+    if (key !== room.openedKey
+        || !wpGuestLocalOpen(state.descriptor)) {
+      wpOpenDescriptor(state.descriptor, projected,
+        !held);
+    } else {
+      /* Mesma origem do host chegou depois: se ainda
+         nao carregou e a fonte atual e de outra
+         origem, troca pra mesma origem se ela existe
+         na lista local. */
+      wpGuestAlignSource(room, state);
+      wpSyncLocal(state.descriptor, projected, !held);
+    }
+  } else if (key === room.openedKey
+      && wpGuestLocalOpen(state.descriptor)) {
+    room.pendingSync = null;
+    wpSyncLocal(state.descriptor, projected, false);
+  } else {
+    /* Pausado e ainda nao aberto aqui: nao abre player
+       a toa; tela exclusiva aguarda o host tocar. */
+    room.pendingSync = null;
+    if (key !== room.openedKey) room.openedKey = '';
+    const v = $('#video');
+    if (v && !v.paused) v.pause();
+    if (currentSong() && !audio().paused) pauseMusic();
+  }
+  wpRefreshReady(room);
+  wpEnforceGate(room);
+  wpDrawHud();
+  wpDrawGuestScreen();
+}
+function wpGuestCloseMedia(room) {
+  const r = room || wpRoom;
+  if (!r) return;
+  r.closedMedia = true;
+  r.remoteState = null;
+  r.descriptor = null;
+  r.openedKey = '';
+  r.pendingSync = null;
+  r.syncFailed = false;
+  r.localReady = false;
+  r.localReadyKey = '';
+  r.guestScreenDismissed = false;
+  clearTimeout(r.watchdogTimer);
+  r.watchdogTimer = 0;
+  r.applying = true;
+  try {
+    if (playCtx && playCtx.it
+        && !$('#player').classList.contains('hidden')) {
+      saveVideoProgress();
+      closePlayer();
+    }
+    const song = currentSong();
+    if (song) {
+      const a = audio();
+      if (loadedSongId === song.id
+          && a.currentTime > 0.7)
+        setMusicResume(a.currentTime, song.id);
+      saveQueueState();
+      pauseMusic();
+      if (!$('#nowplaying').classList.contains('hidden'))
+        closeNowPlaying();
+    }
+  } finally {
+    r.applying = false;
+  }
+}
+/* Alinha a fonte local a origem do host (sourceCap)
+   enquanto ainda carrega/segurado. Tocando bem em
+   outra origem nao troca no meio. */
+function wpGuestAlignSource(room, state) {
+  const r = room || wpRoom;
+  if (!r || !state || !state.sourceCap) return;
+  if (wpComputeReady(r) && !wpGateHeld(r)) return;
+  const kind = r.lastActiveKind || r.kind;
+  if (kind !== 'video' || !playCtx
+      || !Array.isArray(playCtx.sources)) return;
+  const cur = playCtx.sources[playCtx.at];
+  if (cur && wpOriginCap(cur.origin) === state.sourceCap)
+    return;
+  const at = playCtx.sources.findIndex(src =>
+    wpOriginCap(src.origin) === state.sourceCap
+    && !r.failedLocalCaps.has(state.sourceCap));
+  if (at < 0 || at === playCtx.at) return;
+  capturePlayPosition();
+  r.applying = true;
+  try { playSourceAt(at); }
+  finally { r.applying = false; }
+}
+/* Botao da tela do convidado: tentar de novo (outra
+   fonte primeiro; lista esgotada reabre do zero). */
+function wpGuestRetryOpen() {
+  const room = wpRoom;
+  if (!wpIsGuest(room)) return;
+  if (room.closedMedia || !room.remoteState) {
+    wpDrawGuestScreen();
+    return;
+  }
+  room.syncFailed = false;
+  room.status = '';
+  wpRetrySource(room);
+  wpDrawGuestScreen();
+}
+function wpOpenDescriptor(d, projectedMs, playing) {
+  const room = wpRoom;
+  if (!room || !d) return;
+  room.pendingSync = { projectedMs, playing,
+    atMs: Date.now() };
+  room.syncFailed = false;
+  room.mediaOpenedAt = Date.now();
+  room.applying = true;
+  try {
+    if (d.kind === 'music') {
+      room.kind = 'music';
+      room.lastActiveKind = 'music';
+      const song = { id: d.mediaId, title: d.title,
+        artist: '', album: '', image: d.posterUrl };
+      if (kidsActive() && !F.kidsMusicAllowed(song,
+          activeProfileSafe())) {
+        toast('Esta música não entra no perfil infantil. '
+          + 'Você saiu da sala.');
+        wpLeaveRoom(false);
+        return;
+      }
+      if (cnIsFollower()) {
+        room.syncFailed = true;
+        toast('Outro aparelho está tocando neste perfil. '
+          + 'Pause lá pra ouvir junto aqui.');
+        return;
+      }
+      room.openedKey = wpDescriptorKey(d);
+      const v = $('#video');
+      if (v && !v.paused) v.pause();
+      playQueue([song], 0, 'radio');
+      /* Posicao segurada do host, nao o comeco. */
+      if (projectedMs > 700)
+        setMusicResume(projectedMs / 1000, d.mediaId);
+    } else {
+      room.kind = 'video';
+      room.lastActiveKind = 'video';
+      const item = { id: d.mediaId,
+        type: d.kind === 'movie' ? 'movie' : 'series',
+        title: d.title, poster: d.posterUrl,
+        backdrop: d.posterUrl, syn: '', genres: [],
+        ageRating: '', imdbId: '' };
+      if (!kidsAllowedItem(item)) {
+        toast('Este título não entra no perfil infantil. '
+          + 'Você saiu da sala.');
+        wpLeaveRoom(false);
+        return;
+      }
+      room.openedKey = wpDescriptorKey(d);
+      playTitle(item, d.season || 0, d.episode || 0,
+        'dubbed', null, undefined,
+        Math.max(0, projectedMs / 1000));
+    }
+  } finally {
+    room.applying = false;
+  }
+  wpRefreshReady(room, true);
+  wpApplyPendingSync();
+  wpEnforceGate(room);
+  wpDrawGuestScreen();
+}
+function wpApplyPendingSync() {
+  const room = wpRoom;
+  if (!room || !room.pendingSync || !room.remoteState)
+    return;
+  const state = room.remoteState;
+  const projected = wpProjectedMs(state);
+  const ready = room.kind === 'music'
+    ? !!(currentSong()
+        && currentSong().id === state.descriptor.mediaId
+        && audio().src)
+    : !!(playCtx && playCtx.it
+        && String(playCtx.it.id)
+          === String(state.descriptor.mediaId)
+        && $('#video').duration > 0);
+  if (!ready) {
+    if (Date.now() - room.pendingSync.atMs > 30000
+        && !room.watchdogTimer) {
+      room.pendingSync = null;
+      room.syncFailed = true;
+      wpDrawHud();
+      wpDrawGuestScreen();
+    }
+    return;
+  }
+  room.pendingSync = null;
+  room.syncFailed = false;
+  wpSyncLocal(state.descriptor, projected,
+    wpIntentPlaying(room) && !wpGateHeld(room));
+  wpRefreshReady(room);
+  wpDrawGuestScreen();
+}
+function wpSyncLocal(d, projectedMs, playing) {
+  const room = wpRoom;
+  if (!room || !d || room.closedMedia) return;
+  room.applying = true;
+  try {
+    if (d.kind === 'music') {
+      const a = audio();
+      if (!a.src || loadedSongId !== d.mediaId) return;
+      const localMs = Math.round((a.currentTime || 0) * 1000);
+      const action = WP.driftAction(localMs, projectedMs);
+      if (action === WP.DriftAction.SEEK)
+        seekLocalTo(projectedMs / 1000, false);
+      else if (action === WP.DriftAction.SMOOTH && playing)
+        wpSmoothRate(a, localMs, projectedMs);
+      else wpRestoreRate();
+      if (playing && a.paused) {
+        musicWantPlay = true;
+        a.play().catch(() => {});
+        updateMusicUi();
+      } else if (!playing && !a.paused) {
+        room.gatePausingUntil = Date.now() + 1200;
+        musicWantPlay = wpIntentPlaying(room);
+        a.pause();
+        updateMusicUi();
+      }
+    } else {
+      const v = $('#video');
+      if (!v.duration) return;
+      const localMs = Math.round((v.currentTime || 0) * 1000);
+      const action = WP.driftAction(localMs, projectedMs);
+      if (action === WP.DriftAction.SEEK)
+        videoSeekTo(projectedMs / 1000);
+      else if (action === WP.DriftAction.SMOOTH && playing)
+        wpSmoothRate(v, localMs, projectedMs);
+      else wpRestoreRate();
+      if (playing && v.paused) v.play().catch(() => {});
+      else if (!playing && !v.paused) {
+        room.gatePausingUntil = Date.now() + 1200;
+        v.pause();
+      }
+    }
+  } finally {
+    room.applying = false;
+  }
+}
+async function wpCopyCode() {
+  if (!wpRoom) return;
+  const code = wpRoom.code;
+  try {
+    await navigator.clipboard.writeText(code);
+    toast('Código ' + code + ' copiado.');
+    return;
+  } catch (e) {}
+  const ta = document.createElement('textarea');
+  ta.value = code;
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  try {
+    document.execCommand('copy');
+    toast('Código ' + code + ' copiado.');
+  } catch (e) {
+    toast('Código da sala: ' + code);
+  }
+  ta.remove();
+}
+function wpStatusText() {
+  if (!wpRoom) return '';
+  if (wpRoom.status) return wpRoom.status;
+  if (wpHostWaiting(wpRoom))
+    return 'Aguardando convidado entrar…';
+  if (wpGateHeld(wpRoom)) {
+    const c = wpGateCounts(wpRoom);
+    return 'Carregando nos dois… ' + c.ready + '/'
+      + c.total + ' prontos';
+  }
+  if (wpRoom.closedMedia)
+    return wpIsGuest(wpRoom)
+      ? 'Aguardando quem criou a sala escolher'
+      : 'Nenhum conteúdo aberto';
+  if (wpIsGuest(wpRoom)) {
+    if (wpRoom.syncFailed)
+      return 'Não consegui abrir aqui';
+    if (!wpRoom.remoteState)
+      return 'Aguardando quem criou a sala';
+    if (!wpIntentPlaying(wpRoom))
+      return 'Pausado por quem criou a sala';
+    if (wpRoom.pendingSync) return 'Sincronizando…';
+    return 'Sincronizado';
+  }
+  const base = 'Você controla';
+  return base + (wpRoom.transport.isLocal
+    ? ' · sala local neste aparelho' : ' · online');
+}
+function wpEnsureHud() {
+  let hud = $('#wp-hud');
+  if (hud) return hud;
+  hud = document.createElement('div');
+  hud.id = 'wp-hud';
+  hud.className = 'hidden';
+  hud.setAttribute('aria-label', 'Sala assistir juntos');
+  hud.innerHTML =
+    '<div class="wp-hud-bar">'
+    + '<span class="wp-hud-dot" aria-hidden="true"></span>'
+    + '<button type="button" class="wp-hud-code" '
+    + 'id="wp-hud-code" title="Copiar código da sala">'
+    + '</button>'
+    + '<span class="wp-hud-meta" id="wp-hud-meta"></span>'
+    + '<button type="button" class="wp-hud-btn" '
+    + 'id="wp-hud-room" title="Ver a sala" '
+    + 'aria-label="Ver a sala">' + icon('users')
+    + '</button>'
+    + '<button type="button" class="wp-hud-btn" '
+    + 'id="wp-hud-chat" title="Chat da sala" '
+    + 'aria-label="Chat da sala">' + icon('chat')
+    + '<span class="wp-hud-badge hidden" '
+    + 'id="wp-hud-badge"></span></button>'
+    + '<button type="button" class="wp-hud-btn" '
+    + 'id="wp-hud-leave" title="Sair da sala" '
+    + 'aria-label="Sair da sala">' + icon('x') + '</button>'
+    + '</div>'
+    + '<div class="wp-chat hidden" id="wp-chat">'
+    + '<div class="wp-chat-people" '
+    + 'id="wp-chat-people"></div>'
+    + '<div class="wp-chat-list" id="wp-chat-list" '
+    + 'aria-live="polite"></div>'
+    + '<div class="wp-quick" id="wp-quick"></div>'
+    + '<div class="wp-chat-send">'
+    + '<input type="text" id="wp-chat-input" '
+    + 'maxlength="120" autocomplete="off" '
+    + 'placeholder="Mensagem curta">'
+    + '<button type="button" class="wp-send" '
+    + 'id="wp-chat-send">Enviar</button>'
+    + '</div></div>';
+  document.body.appendChild(hud);
+  $('#wp-hud-code').onclick = wpCopyCode;
+  $('#wp-hud-room').onclick = () => wpRoomModal();
+  $('#wp-hud-leave').onclick = () => wpLeaveRoom(true);
+  $('#wp-hud-chat').onclick = () => {
+    if (!wpRoom) return;
+    wpRoom.chatOpen = !wpRoom.chatOpen;
+    if (wpRoom.chatOpen) wpRoom.unread = 0;
+    wpDrawHud();
+    if (wpRoom.chatOpen) {
+      const input = $('#wp-chat-input');
+      if (input) input.focus();
+    }
+  };
+  const send = async () => {
+    const input = $('#wp-chat-input');
+    const text = input ? input.value : '';
+    if (await wpSendChat(text)) input.value = '';
+  };
+  $('#wp-chat-send').onclick = send;
+  $('#wp-chat-input').onkeydown = e => {
+    if (e.key === 'Enter') send();
+    e.stopPropagation();
+  };
+  const quick = $('#wp-quick');
+  (WP ? WP.QUICK_REPLIES : []).forEach(reply => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'wp-quick-btn';
+    b.textContent = reply;
+    b.onclick = () => wpSendChat(reply);
+    quick.appendChild(b);
+  });
+  return hud;
+}
+async function wpSendChat(text) {
+  if (!wpRoom || !String(text || '').trim()) return false;
+  try {
+    await wpRoom.transport.sendChat(text);
+    return true;
+  } catch (e) {
+    toast(e.message || 'Mensagem não permitida.');
+    return false;
+  }
+}
+function wpChatListHtml(room) {
+  return room.messages.length
+    ? room.messages.map(m =>
+        '<div class="wp-msg"><b>' + esc(m.nickname)
+        + '</b><span>' + esc(m.text) + '</span></div>')
+        .join('')
+    : '<div class="wp-msg wp-msg-empty">'
+      + 'Nenhuma mensagem ainda.</div>';
+}
+/* HUD mora na superficie da frente (detalhe/nowplaying/
+   player/app, mesma ordem do Voltar em camadas): e assim
+   que o foco espacial do modo TV alcanca os botoes dele
+   sem tocar em tv-mode.js. Modal fica de fora: com modal
+   aberto, a seta e do modal. */
+function wpPlaceHud(hud) {
+  const shown = sel => {
+    const el = $(sel);
+    return el && !el.classList.contains('hidden')
+      ? el : null;
+  };
+  const target = shown('#detail') || shown('#nowplaying')
+    || shown('#player') || $('#app') || document.body;
+  if (hud.parentElement !== target
+      && !hud.contains(document.activeElement))
+    target.appendChild(hud);
+}
+function wpDrawHud() {
+  const hud = wpEnsureHud();
+  wpPlaceHud(hud);
+  wpDrawTopButton();
+  if (!wpRoom || wpGuestScreenShown()) {
+    /* Tela exclusiva do convidado ja mostra codigo,
+       pessoas e chat: HUD some pra nao duplicar. */
+    hud.classList.add('hidden');
+    return;
+  }
+  hud.classList.remove('hidden');
+  $('#wp-hud-code').textContent = wpRoom.code;
+  const n = wpRoom.participants.length || 1;
+  $('#wp-hud-meta').textContent =
+    (n === 1 ? '1 pessoa' : n + ' pessoas')
+    + ' · ' + wpStatusText();
+  $('#wp-hud-meta').title = wpRoom.participants
+    .map(p => p.nickname
+      + (p.role === 'HOST' ? ' (criou a sala)' : ''))
+    .join(', ');
+  const badge = $('#wp-hud-badge');
+  badge.textContent = wpRoom.unread > 9
+    ? '9+' : String(wpRoom.unread || '');
+  badge.classList.toggle('hidden', !wpRoom.unread);
+  $('#wp-chat').classList.toggle('hidden',
+    !wpRoom.chatOpen);
+  if (wpRoom.chatOpen) {
+    $('#wp-chat-people').textContent = wpRoom.participants
+      .map(p => p.nickname).join(' · ');
+    const list = $('#wp-chat-list');
+    list.innerHTML = wpChatListHtml(wpRoom);
+    list.scrollTop = list.scrollHeight;
+  }
+}
+/* Botao do topo: entrada facil sem poluir. Fora de
+   sala entra com codigo; dentro, mostra a sala. */
+function wpDrawTopButton() {
+  const b = $('#wp-top-join');
+  if (!b) return;
+  b.textContent = wpRoom
+    ? 'Sala ' + wpRoom.code : 'Entrar com código';
+  b.title = wpRoom
+    ? 'Ver a sala assistir/ouvir juntos'
+    : 'Entrar numa sala assistir/ouvir juntos';
+}
+/* ---------- tela exclusiva do convidado ----------
+   Quem entrou na sala de outra pessoa fica nesta tela
+   enquanto aguarda o host, esta pausado ou sincroniza:
+   codigo, participantes, midia do host com capa, chat
+   e sair. Host tocou: player abre sozinho e a tela
+   some. Esc minimiza pra HUD (Voltar em camadas). */
+function wpEnsureGuestScreen() {
+  let el = $('#wp-guest');
+  if (el) return el;
+  el = document.createElement('div');
+  el.id = 'wp-guest';
+  el.className = 'hidden';
+  el.setAttribute('role', 'dialog');
+  el.setAttribute('aria-label', 'Sala assistir juntos');
+  el.innerHTML =
+    '<div class="wp-guest-card">'
+    + '<div class="wp-guest-main">'
+    + '<p class="wp-guest-kicker" id="wp-guest-kicker">'
+    + '</p>'
+    + '<div class="wp-guest-media">'
+    + '<img id="wp-guest-poster" alt="">'
+    + '<div class="wp-guest-media-text">'
+    + '<h1 id="wp-guest-title"></h1>'
+    + '<p id="wp-guest-sub"></p>'
+    + '<p class="wp-guest-status" id="wp-guest-status" '
+    + 'aria-live="polite"></p>'
+    + '</div></div>'
+    + '<div class="wp-code-row">'
+    + '<span class="wp-code-big" id="wp-guest-code">'
+    + '</span>'
+    + '<button type="button" class="btn wp-btn" '
+    + 'id="wp-guest-copy">Copiar código</button></div>'
+    + '<ul class="wp-people" id="wp-guest-people"></ul>'
+    + '<div class="wp-guest-actions">'
+    + '<button type="button" class="btn green hidden" '
+    + 'id="wp-guest-retry">Voltar pra reprodução</button>'
+    + '<button type="button" class="btn wp-btn" '
+    + 'id="wp-guest-leave">Sair da sala</button>'
+    + '</div>'
+    + '<p class="muted">Quem criou a sala controla '
+    + 'play, pause e timeline. Áudio, legenda, '
+    + 'qualidade e volume são seus.</p>'
+    + '</div>'
+    + '<div class="wp-guest-chat">'
+    + '<div class="wp-chat-list wp-guest-chat-list" '
+    + 'id="wp-guest-chat-list" aria-live="polite"></div>'
+    + '<div class="wp-quick" id="wp-guest-quick"></div>'
+    + '<div class="wp-chat-send">'
+    + '<input type="text" id="wp-guest-chat-input" '
+    + 'maxlength="120" autocomplete="off" '
+    + 'placeholder="Mensagem curta">'
+    + '<button type="button" class="wp-send" '
+    + 'id="wp-guest-chat-send">Enviar</button>'
+    + '</div></div></div>';
+  document.body.appendChild(el);
+  $('#wp-guest-copy').onclick = wpCopyCode;
+  $('#wp-guest-leave').onclick = () => wpLeaveRoom(true);
+  $('#wp-guest-retry').onclick = wpGuestRetryOpen;
+  const send = async () => {
+    const input = $('#wp-guest-chat-input');
+    if (await wpSendChat(input.value)) input.value = '';
+  };
+  $('#wp-guest-chat-send').onclick = send;
+  $('#wp-guest-chat-input').onkeydown = e => {
+    if (e.key === 'Enter') send();
+    e.stopPropagation();
+  };
+  const quick = $('#wp-guest-quick');
+  (WP ? WP.QUICK_REPLIES : []).forEach(reply => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'wp-quick-btn';
+    b.textContent = reply;
+    b.onclick = () => wpSendChat(reply);
+    quick.appendChild(b);
+  });
+  return el;
+}
+function wpGuestScreenShown() {
+  const el = $('#wp-guest');
+  return !!(el && !el.classList.contains('hidden'));
+}
+function wpGuestScreenWanted() {
+  const room = wpRoom;
+  if (!wpIsGuest(room) || room.guestScreenDismissed)
+    return false;
+  if (room.syncFailed) return true;
+  if (room.closedMedia || !room.remoteState) return true;
+  if (!wpIntentPlaying(room)) return true;
+  return room.openedKey
+      !== wpDescriptorKey(room.remoteState.descriptor)
+    || !wpGuestLocalOpen(room.remoteState.descriptor);
+}
+function wpDrawGuestScreen() {
+  const el = wpEnsureGuestScreen();
+  const room = wpRoom;
+  const wanted = wpGuestScreenWanted();
+  const wasShown = wpGuestScreenShown();
+  el.classList.toggle('hidden', !wanted);
+  if (!wanted) {
+    if (wasShown) wpDrawHud();
+    return;
+  }
+  room.unread = 0;
+  const d = room.descriptor;
+  $('#wp-guest-kicker').textContent =
+    'Você está na sala de ' + wpHostName(room);
+  $('#wp-guest-code').textContent = room.code;
+  const poster = $('#wp-guest-poster');
+  if (d && d.posterUrl) {
+    if (poster.getAttribute('src') !== d.posterUrl)
+      poster.src = d.posterUrl;
+    poster.classList.remove('hidden');
+  } else {
+    poster.removeAttribute('src');
+    poster.classList.add('hidden');
+  }
+  $('#wp-guest-title').textContent = d && d.title
+    ? d.title : 'Aguardando o conteúdo';
+  $('#wp-guest-sub').textContent = d
+    ? (d.kind === 'music' ? 'Música'
+        : d.kind === 'movie' ? 'Filme'
+        : 'Temporada ' + (d.season || 0)
+          + ' · Episódio ' + (d.episode || 0))
+    : 'Quem criou a sala ainda não escolheu o conteúdo.';
+  $('#wp-guest-status').textContent = wpStatusText()
+    + (room.closedMedia
+        ? '. Começa sozinho aqui quando abrir lá.'
+        : room.remoteState && !wpIntentPlaying(room)
+            && !room.syncFailed
+          ? '. Começa sozinho aqui quando tocar lá.'
+          : '');
+  $('#wp-guest-people').innerHTML = room.participants
+    .map(p => '<li>' + esc(p.nickname)
+      + (p.role === 'HOST' ? ' · criou a sala' : '')
+      + '</li>').join('');
+  const retry = $('#wp-guest-retry');
+  retry.classList.toggle('hidden',
+    !(room.remoteState && wpIntentPlaying(room)));
+  retry.textContent = room.syncFailed
+    ? 'Tentar abrir de novo' : 'Voltar pra reprodução';
+  const list = $('#wp-guest-chat-list');
+  list.innerHTML = wpChatListHtml(room);
+  list.scrollTop = list.scrollHeight;
+  if (!wasShown) {
+    wpDrawHud();
+    /* Foco pousa na tela nova (modo TV navega daqui);
+       quem esta digitando no chat nao perde o foco. */
+    const ae = document.activeElement;
+    if (!ae || ae === document.body
+        || ae.closest('#modal'))
+      $('#wp-guest-leave').focus({ preventScroll: true });
+  }
+}
+function wpRoomModal() {
+  if (!wpRoom) return;
+  if (wpIsGuest(wpRoom)) {
+    /* Convidado: a tela exclusiva e o painel da sala. */
+    wpRoom.guestScreenDismissed = false;
+    wpDrawGuestScreen();
+    if (!wpGuestScreenShown()) {
+      /* Tocando e sincronizado: HUD ja mostra a sala;
+         nao cobre o filme com painel. */
+      toast('Sala ' + wpRoom.code + ' · '
+        + wpStatusText());
+    }
+    return;
+  }
+  const people = wpRoom.participants.map(p =>
+    '<li>' + esc(p.nickname)
+    + (p.role === 'HOST' ? ' · criou a sala' : '')
+    + '</li>').join('');
+  wpRoom.modalId = openModal('<div class="wp-modal">'
+    + '<h1 style="text-align:left;font-size:22px">'
+    + (wpRoom.kind === 'music'
+        ? 'Ouvir juntos' : 'Assistir juntos') + '</h1>'
+    + '<p class="sub" style="text-align:left" '
+    + 'id="wp-modal-status">'
+    + esc(wpStatusText()) + '. '
+    + (wpHostWaiting(wpRoom)
+        ? 'O conteúdo está pausado; quando a primeira '
+          + 'pessoa entrar, carrega nos dois e começa '
+          + 'junto. '
+        : '')
+    + (wpRoom.transport.isLocal
+        ? 'Sem servidor de salas configurado, esta sala '
+          + 'fica local neste aparelho (teste): o código '
+          + 'ainda não entra de outro aparelho.'
+        : 'Quem tiver o código entra na sala.')
+    + '</p>'
+    + '<div class="wp-code-row">'
+    + '<span class="wp-code-big">' + esc(wpRoom.code)
+    + '</span>'
+    + '<button class="btn wp-btn" id="wp-copy">'
+    + 'Copiar código</button></div>'
+    + (wpRoom.descriptor && wpRoom.descriptor.title
+        ? '<p class="muted">' + esc(wpRoom.descriptor.title)
+          + '</p>' : '')
+    + '<ul class="wp-people" id="wp-people-list">'
+    + people + '</ul>'
+    + '<p class="muted">Só conteúdo, play/pause e '
+    + 'timeline sincronizam. Áudio, legenda, qualidade '
+    + 'e volume são de cada aparelho.</p>'
+    + '<button class="btn green js-close-modal">'
+    + 'Voltar</button>'
+    + '<button class="link" id="wp-leave">'
+    + 'Sair da sala</button></div>');
+  $('#wp-copy').onclick = wpCopyCode;
+  $('#wp-leave').onclick = () => {
+    closeModal();
+    wpLeaveRoom(true);
+  };
+}
+/* Painel do host aberto atualiza pessoas/status no
+   lugar, sem roubar foco nem fechar na cara dele. */
+function wpRefreshRoomModal() {
+  const room = wpRoom;
+  if (!wpIsHost(room) || !room.modalId || !modalState
+      || modalState.id !== room.modalId) return;
+  const list = $('#wp-people-list');
+  if (list) list.innerHTML = room.participants.map(p =>
+    '<li>' + esc(p.nickname)
+    + (p.role === 'HOST' ? ' · criou a sala' : '')
+    + '</li>').join('');
+  const status = $('#wp-modal-status');
+  if (status) status.textContent = wpStatusText() + '. '
+    + (wpHostWaiting(room)
+      ? 'O conteúdo está pausado; quando a primeira '
+        + 'pessoa entrar, carrega nos dois e começa '
+        + 'junto. '
+      : '')
+    + 'Quem tiver o código entra na sala.';
+}
+function wpPartyMenu(kind, descriptor, startPlayback,
+    positionMs, playing) {
+  wpGuard(kind === 'music'
+    ? 'Ouvir juntos' : 'Assistir juntos', () => {
+    if (wpRoom) { wpRoomModal(); return; }
+    if (!descriptor) {
+      toast('Este conteúdo não pode entrar na sala.');
+      return;
+    }
+    const label = kind === 'music'
+      ? 'Ouvir juntos' : 'Assistir juntos';
+    openModal('<div class="wp-modal">'
+      + '<h1 style="text-align:left;font-size:22px">'
+      + label + '</h1>'
+      + '<p class="sub" style="text-align:left">'
+      + esc(descriptor.title || '')
+      + '</p><div class="choice-list">'
+      + '<button class="choice" id="wp-create">'
+      + icon('users') + '<span>Criar sala<small>'
+      + 'Fica pausado esperando; carrega nos dois e '
+      + 'começa junto'
+      + '</small></span></button>'
+      + '<button class="choice" id="wp-join">'
+      + icon('key') + '<span>Entrar com código<small>'
+      + 'Entrar numa sala que já existe'
+      + '</small></span></button></div>'
+      + '<p class="muted">'
+      + (wpIsOnlineMode()
+          ? 'Quem tiver o código entra na sala.'
+          : 'Sem servidor de salas configurado, a sala '
+            + 'fica local neste aparelho (teste).')
+      + ' Áudio, legenda, qualidade e volume seguem '
+      + 'de cada aparelho.</p>'
+      + '<button class="link js-close-modal">Voltar</button>'
+      + '</div>');
+    $('#wp-create').onclick = () => {
+      closeModal();
+      wpCreateRoom(kind, descriptor, startPlayback,
+        positionMs, playing);
+    };
+    $('#wp-join').onclick = () => wpJoinModal();
+  });
+}
+function wpJoinModal() {
+  wpGuard('Entrar com código', () => {
+    if (wpRoom) { wpRoomModal(); return; }
+    openModal('<div class="wp-modal">'
+      + '<h1 style="text-align:left;font-size:22px">'
+      + 'Entrar com código</h1>'
+      + '<p class="sub" style="text-align:left">Digite o '
+      + 'código de 6 letras/números da sala.</p>'
+      + '<label for="wp-code-input">Código da sala</label>'
+      + '<input type="text" id="wp-code-input" '
+      + 'maxlength="8" autocomplete="off" '
+      + 'autocapitalize="characters" spellcheck="false" '
+      + 'placeholder="ABC234">'
+      + '<label for="wp-nick-input">Seu apelido na sala</label>'
+      + '<input type="text" id="wp-nick-input" '
+      + 'maxlength="24" autocomplete="off" value="'
+      + esc(wpNickname()) + '">'
+      + '<p class="muted" id="wp-join-err"></p>'
+      + '<button class="btn green" id="wp-join-ok">'
+      + 'Entrar</button>'
+      + '<button class="link js-close-modal">Voltar</button>'
+      + '</div>');
+    const codeInput = $('#wp-code-input');
+    const nickInput = $('#wp-nick-input');
+    const err = $('#wp-join-err');
+    codeInput.focus();
+    const done = async () => {
+      const code = WP.normalizeCode(codeInput.value);
+      if (!WP.isValidCode(code)) {
+        err.textContent = 'Código inválido: são 6 '
+          + 'letras/números, sem 0, O, 1 ou I.';
+        codeInput.focus();
+        return;
+      }
+      const okBtn = $('#wp-join-ok');
+      okBtn.disabled = true;
+      const joined = await wpJoinRoom(code,
+        nickInput.value);
+      if (joined) closeModal();
+      else okBtn.disabled = false;
+    };
+    $('#wp-join-ok').onclick = done;
+    codeInput.onkeydown = e => {
+      if (e.key === 'Enter') done();
+    };
+    nickInput.onkeydown = e => {
+      if (e.key === 'Enter') done();
+    };
+  });
+}
+function wpInit() {
+  if (!wpAvailable()) return;
+  const style = document.createElement('style');
+  style.id = 'wp-style';
+  style.textContent = [
+    '.wp-btn{border:1px solid #8B5CF6;color:#F4F4F6;',
+    'background:#1B1926}',
+    '.wp-btn:hover{border-color:#8B5CF6;background:#1B1926}',
+    '.wp-top-btn{border:1px solid #8B5CF6;background:#1B1926;',
+    'color:#F4F4F6;border-radius:999px;padding:7px 13px;',
+    'font:inherit;font-size:13px;font-weight:650;cursor:pointer}',
+    '.wp-top-btn:focus-visible,.wp-btn:focus-visible,',
+    '#wp-hud button:focus-visible,#wp-hud input:focus-visible,',
+    '#wp-guest button:focus-visible,',
+    '#wp-guest input:focus-visible{',
+    'outline:2px solid #8B5CF6;outline-offset:2px}',
+    '#wp-guest{position:fixed;inset:0;z-index:70;',
+    'background:#0A0A0C;color:#F4F4F6;overflow:auto;',
+    'display:flex;align-items:center;justify-content:center;',
+    'padding:24px;box-sizing:border-box}',
+    '#wp-guest.hidden{display:none}',
+    '.wp-guest-card{display:flex;gap:28px;width:min(980px,100%);',
+    'background:#111018;border:1px solid rgba(139,92,246,.45);',
+    'border-radius:18px;padding:28px;box-sizing:border-box;',
+    'box-shadow:0 18px 50px rgba(0,0,0,.55)}',
+    '.wp-guest-main{flex:1;min-width:0}',
+    '.wp-guest-kicker{color:#A7A7B3;font-size:13px;',
+    'font-weight:700;letter-spacing:.4px;text-transform:uppercase;',
+    'margin:0 0 18px}',
+    '.wp-guest-media{display:flex;gap:18px;align-items:center}',
+    '#wp-guest-poster{width:104px;height:156px;object-fit:cover;',
+    'border-radius:12px;background:#1B1926;flex:0 0 auto}',
+    '#wp-guest-poster.hidden{display:none}',
+    '.wp-guest-media-text{min-width:0}',
+    '#wp-guest-title{font-size:30px;line-height:1.15;margin:0 0 8px}',
+    '#wp-guest-sub{color:#A7A7B3;margin:0 0 12px}',
+    '.wp-guest-status{color:#C4B5FD;font-weight:700;margin:0}',
+    '.wp-guest-actions{display:flex;flex-wrap:wrap;gap:10px;',
+    'margin:16px 0}',
+    '.wp-guest-chat{width:300px;flex:0 0 auto;display:flex;',
+    'flex-direction:column;border-left:1px solid ',
+    'rgba(139,92,246,.3);padding-left:22px}',
+    '.wp-guest-chat-list{flex:1;max-height:none;min-height:180px}',
+    '@media (max-width:820px){.wp-guest-card{flex-direction:column}',
+    '.wp-guest-chat{width:auto;border-left:0;padding-left:0;',
+    'border-top:1px solid rgba(139,92,246,.3);padding-top:16px}}',
+    '#wp-hud{position:fixed;right:18px;bottom:96px;z-index:75;',
+    'width:min(330px,calc(100vw - 36px));background:#111018;',
+    'border:1px solid rgba(139,92,246,.45);border-radius:14px;',
+    'color:#F4F4F6;box-shadow:0 12px 34px rgba(0,0,0,.5);',
+    'overflow:hidden}',
+    '.wp-hud-bar{display:flex;align-items:center;gap:8px;',
+    'padding:8px 10px;background:#1B1926}',
+    '.wp-hud-dot{width:8px;height:8px;border-radius:50%;',
+    'background:#8B5CF6;flex:0 0 auto}',
+    '.wp-hud-code{border:0;background:transparent;color:#F4F4F6;',
+    'font:inherit;font-weight:800;letter-spacing:1.5px;',
+    'cursor:pointer;padding:4px 2px}',
+    '.wp-hud-meta{flex:1;min-width:0;color:#A7A7B3;',
+    'font-size:12px;white-space:nowrap;overflow:hidden;',
+    'text-overflow:ellipsis}',
+    '.wp-hud-btn{position:relative;border:0;background:transparent;',
+    'color:#F4F4F6;cursor:pointer;padding:6px;border-radius:8px;',
+    'display:inline-flex}',
+    '.wp-hud-btn .icon{width:19px;height:19px}',
+    '.wp-hud-badge{position:absolute;top:0;right:0;min-width:16px;',
+    'height:16px;border-radius:999px;background:#8B5CF6;',
+    'color:#111018;font-size:10px;font-weight:800;',
+    'display:inline-flex;align-items:center;',
+    'justify-content:center;padding:0 4px}',
+    '.wp-chat{border-top:1px solid rgba(139,92,246,.3);',
+    'padding:10px;background:#111018}',
+    '.wp-chat-people{color:#A7A7B3;font-size:12px;',
+    'margin-bottom:8px;white-space:nowrap;overflow:hidden;',
+    'text-overflow:ellipsis}',
+    '.wp-chat-list{max-height:180px;overflow:auto;',
+    'display:flex;flex-direction:column;gap:7px}',
+    '.wp-msg{display:flex;gap:7px;font-size:13px;',
+    'line-height:1.35;overflow-wrap:anywhere}',
+    '.wp-msg b{color:#8B5CF6;flex:0 0 auto}',
+    '.wp-msg-empty{color:#A7A7B3}',
+    '.wp-quick{display:flex;flex-wrap:wrap;gap:6px;',
+    'margin:10px 0}',
+    '.wp-quick-btn{border:1px solid rgba(139,92,246,.55);',
+    'background:#1B1926;color:#F4F4F6;border-radius:999px;',
+    'padding:6px 10px;font:inherit;font-size:12px;',
+    'cursor:pointer}',
+    '.wp-chat-send{display:flex;gap:7px}',
+    '.wp-chat-send input{flex:1;min-width:0;background:#1B1926;',
+    'border:1px solid rgba(139,92,246,.4);border-radius:9px;',
+    'color:#F4F4F6;padding:9px 10px;font:inherit}',
+    '.wp-send{border:0;border-radius:9px;background:#8B5CF6;',
+    'color:#111018;font:inherit;font-weight:750;',
+    'padding:0 14px;cursor:pointer}',
+    '.wp-code-row{display:flex;align-items:center;gap:14px;',
+    'margin:14px 0}',
+    '.wp-code-big{font-size:34px;font-weight:850;',
+    'letter-spacing:4px;color:#F4F4F6}',
+    '.wp-people{margin:10px 0;padding-left:18px;',
+    'color:#F4F4F6}',
+    '.wp-modal label{display:block;margin:12px 0 5px;',
+    'color:#A7A7B3;font-size:13px}',
+    '.wp-modal input{width:100%;box-sizing:border-box}',
+    '#wp-code-input{text-transform:uppercase;',
+    'letter-spacing:3px;font-weight:800}',
+  ].join('');
+  document.head.appendChild(style);
+  const top = $('#top');
+  if (top && !$('#wp-top-join')) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.id = 'wp-top-join';
+    b.className = 'wp-top-btn';
+    b.textContent = 'Entrar com código';
+    b.title = 'Entrar numa sala assistir/ouvir juntos';
+    b.onclick = () => {
+      if (wpRoom) wpRoomModal();
+      else wpJoinModal();
+    };
+    const sync = $('#sync-state');
+    if (sync) top.insertBefore(b, sync);
+    else top.appendChild(b);
+  }
+  wpEnsureHud();
+  wpEnsureGuestScreen();
+  /* Transicoes do elemento: ready/gate nos dois lados
+     e publicacao do host. Autoplay que chega com a
+     fonte e segurado pausado na espera e no gate
+     (carregando nos dois), sem apagar a intencao. */
+  const wpEvents = ['play', 'pause', 'seeked',
+    'playing', 'ended', 'canplay', 'waiting',
+    'stalled', 'seeking', 'loadeddata', 'error'];
+  const v = $('#video');
+  if (v) wpEvents.forEach(ev =>
+    v.addEventListener(ev, () => {
+      if (!wpRoom) return;
+      if ((wpHostWaiting(wpRoom) || wpGateHeld(wpRoom))
+          && (ev === 'play' || ev === 'playing')) {
+        wpRoom.gatePausingUntil = Date.now() + 1200;
+        if (!v.paused) v.pause();
+        wpRefreshReady(wpRoom);
+        wpDrawHud();
+        if (wpIsGuest(wpRoom)) wpDrawGuestScreen();
+        return;
+      }
+      if (wpIsHost(wpRoom))
+        wpHostElementEvent('video', v, ev);
+      else {
+        wpRefreshReady(wpRoom);
+        wpEnforceGate(wpRoom);
+        wpDrawGuestScreen();
+      }
+    }));
+  audios().forEach(a => {
+    if (!a) return;
+    wpEvents.forEach(ev =>
+      a.addEventListener(ev, () => {
+        if (!wpRoom) return;
+        if ((wpHostWaiting(wpRoom)
+              || wpGateHeld(wpRoom))
+            && (ev === 'play' || ev === 'playing')) {
+          wpRoom.gatePausingUntil = Date.now() + 1200;
+          if (wpHostWaiting(wpRoom))
+            musicWantPlay = false;
+          if (!a.paused) a.pause();
+          updateMusicUi();
+          wpRefreshReady(wpRoom);
+          wpDrawHud();
+          if (wpIsGuest(wpRoom)) wpDrawGuestScreen();
+          return;
+        }
+        if (wpIsHost(wpRoom))
+          wpHostElementEvent('music', a, ev);
+        else {
+          wpRefreshReady(wpRoom);
+          wpEnforceGate(wpRoom);
+          wpDrawGuestScreen();
+        }
+      }));
+  });
+}
+wpInit();
+
+
 /* ---------- modais ----------
    Um modal por vez (#modal), com estado proprio: token
    (quem abriu so fecha o seu, nunca o modal seguinte),
@@ -18752,7 +21772,10 @@ function backupImportModal(envelope, captured, apply) {
 
 /* ---------- perfil + conta (avatar do topo) ---------- */
 /* Foto do perfil sincronizada: "preset:goat" (foto pronta do
-   app, pasta avatars/) ou data URI jpeg (foto da pessoa).
+   app, pasta avatars/), data URI jpeg (foto da pessoa) ou
+   "tmdbimg:<url image.tmdb.org>|<rotulo>" (personagem do
+   catalogo remoto escolhido no celular/TV; o PC so renderiza,
+   com a mesma allowlist estrita de host do Android).
    Sem foto, inicial colorida como antes. */
 const AVATAR_PRESETS = ['goat', 'astro', 'robot', 'cat',
   'samurai', 'lion'];
@@ -18762,6 +21785,11 @@ function avatarSrc(p) {
     const n = a.slice(7);
     return AVATAR_PRESETS.includes(n)
       ? 'avatars/preset-' + n + '.jpg' : '';
+  }
+  if (a.startsWith('tmdbimg:')) {
+    const url = a.slice(8).split('|')[0];
+    return /^https:\/\/image\.tmdb\.org\/t\/p\/(w185|w342|w500|w780|original)\/[A-Za-z0-9._-]+\.(jpg|jpeg|png|webp)$/
+      .test(url) ? url : '';
   }
   return a.startsWith('data:image/') ? a : '';
 }
@@ -19832,6 +22860,7 @@ function accountModal() {
       drawAccountChip(window.Account.state());
       startAppServices();
       setView('cine');
+      traktRestoreFromAccount();
     };
     $('#ac-go').onclick = go;
     $('#ac-pass').onkeydown = e => { if (e.key === 'Enter') go(); };
@@ -19881,6 +22910,7 @@ function accountModal() {
       drawAccountChip(window.Account.state());
       startAppServices();
       setView('cine');
+      traktRestoreFromAccount();
     };
   };
   draw();
@@ -20177,6 +23207,10 @@ function openNpMoreMenu(song, anchor) {
     ['layers', 'Trocar player',
       PZ.PRESET_LABELS[playerPreset()] || '', 'np-player'],
     ['devices', 'Aparelhos', cnRemoteLabel() || 'Onde ouvir', 'np-devices'],
+    ['users', 'Ouvir juntos',
+      (wpRoom)
+        ? 'Sala ' + wpRoom.code : 'Criar ou entrar numa sala',
+      'np-party'],
     ['shuffle', 'Aleatório', shuffleOn ? 'Ligado' : 'Desligado', 'np-shuffle'],
     ['repeat', 'Repetir', repeatMode === 2 ? 'Esta música'
       : repeatMode === 1 ? 'A fila' : 'Desligado', 'np-repeat'],
@@ -20211,6 +23245,12 @@ function openNpMoreMenu(song, anchor) {
       }
       if (b.dataset.npMore === 'np-devices') {
         openDevicesModal('picker', npSubmenuOpts(s));
+        return;
+      }
+      if (b.dataset.npMore === 'np-party') {
+        wpPartyMenu('music', wpDescriptorMusic(s), null,
+          Math.round((audio().currentTime || 0) * 1000),
+          !audio().paused);
         return;
       }
       if (b.dataset.npMore === 'np-sound') {
@@ -22964,6 +26004,9 @@ function startUiTick() {
   }, 250);
 }
 function bindEvents() {
+  /* Primeiro de todos: captura antes do descanso, dos
+     atalhos globais e de qualquer handler de tela. */
+  bindCentralLoadingGuard();
   bindViewScrollGuard($('#view'));
   document.querySelectorAll('.nav').forEach(b => {
     b.onclick = () => setView(b.dataset.view);
@@ -23096,6 +26139,8 @@ function bindEvents() {
     if (sec !== lastVideoSec) { lastVideoSec = sec; videoTick(); }
   };
   v.onended = () => {
+    /* Convidado espera o host mandar o proximo conteudo. */
+    if (wpGuestBlocked()) return;
     if (!playCtx || !playCtx.it || playCtx.it.type !== 'series') {
       closePlayer(); return;
     }
@@ -23317,6 +26362,12 @@ function bindEvents() {
       else if (shown('#modal')) {
         if (googleWaiting) window.lilhub.googleCancel();
         dismissModal();
+      } else if (shown('#wp-guest')) {
+        /* Esc minimiza a tela exclusiva do convidado
+           pra HUD; sair da sala e botao proprio. */
+        if (wpRoom) wpRoom.guestScreenDismissed = true;
+        wpDrawGuestScreen();
+        wpDrawHud();
       } else if (shown('#detail'))
         closeDetail();
       else if (shown('#player')
@@ -23337,7 +26388,7 @@ function bindEvents() {
        global nao age atras dele. Player/nowplaying sao a
        superficie da vez, salvo modal/detalhe por cima. */
     const overlay = shown('#modal') || shown('#detail')
-      || shown('#search-pop');
+      || shown('#search-pop') || shown('#wp-guest');
     if ((e.ctrlKey || e.metaKey)
         && (e.key === 'k' || e.key === 'K')) {
       if (overlay || shown('#player')
@@ -23402,6 +26453,17 @@ function onRemoteApplied() {
       && window.Account.identity().kind !== 'anon')
     restoreQueueState();
   updateMusicUi();
+  /* Trakt vinculado na conta: se a conexao chegou/mudou
+     neste download (atualizou o PC, logou, outro aparelho
+     conectou/renovou/desconectou), restaura na hora e
+     redesenha so as telas que mostram o Trakt, com a
+     rolagem preservada. Sem mudanca, nada acontece. */
+  if (appStarted
+      && window.Account.identity().kind !== 'anon'
+      && traktRestoreFromAccount()
+      && ['trakt', 'settings', 'library', 'cine']
+        .includes(view))
+    setView(view, { preserve: true });
   /* Nao re-renderiza a tela atual: o sync roda a cada 2 min e
      setView jogava a rolagem pro topo e fechava a categoria
      aberta. Dados novos aparecem na proxima navegacao; skin,
@@ -23411,6 +26473,12 @@ function onRemoteApplied() {
 }
 async function init() {
   DATA = window.LILHUB_DATA || DATA;
+  /* Versao real logo no comeco: se algo travar depois, o
+     rodape nao mostra numero velho do index.html. */
+  if (window.lilhub && window.lilhub.version)
+    window.lilhub.version().then(v => {
+      if (v) $('#ver').textContent = 'v' + v;
+    }).catch(() => {});
   bindEvents();
   /* Identidade primeiro: nada de perfil/fila da conta
      anterior renderiza antes de conferir a sessao. */
@@ -23432,5 +26500,25 @@ async function init() {
   if (showLoginGate()) return;
   startAppServices();
   setView('cine');
+  /* Conexao Trakt da conta/perfil ja presente neste PC:
+     renova token perto de vencer e atualiza o cache na
+     abertura. Se ela so chegar no download da conta
+     (PC atualizado/reinstalado), onRemoteApplied
+     restaura quando o pacote pousar. */
+  traktRestoreFromAccount();
 }
-init();
+/* Nunca tela preta muda: se a abertura falhar, mostra o
+   problema e um jeito de tentar de novo. */
+init().catch(() => {
+  const el = $('#view');
+  if (!el || el.innerHTML) return;
+  el.innerHTML = '<div class="mempty">'
+    + '<b>Não abriu agora</b>'
+    + '<p>Algo travou na abertura do app. '
+    + 'Fecha e abre de novo; sua conta e seus dados '
+    + 'continuam salvos.</p>'
+    + '<button class="btn green" id="boot-retry">'
+    + 'Tentar de novo</button></div>';
+  const b = $('#boot-retry');
+  if (b) b.onclick = () => location.reload();
+});

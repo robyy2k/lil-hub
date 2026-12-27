@@ -3790,3 +3790,91 @@ html[data-kids="1"] #sub-panel {
 #nowplaying .lyr-line.static{color:var(--lyr-near);text-shadow:var(--lyr-shadow)}
 #nowplaying .lyr-plain-tag{color:var(--lyr-dim)}
 #nowplaying .lyr-state small{color:var(--lyr-dim)}
+
+/* ---------- modo TV (tv-mode.js) ----------
+   Foco grande e inconfundivel a distancia: anel de 3px
+   com respiro, card focado cresce a capa (igual hover),
+   linha focada ganha fundo. So vale com body.tv-mode;
+   fora dele o foco de teclado segue o de sempre. */
+body.tv-mode.tv-cursor-hidden,
+body.tv-mode.tv-cursor-hidden * { cursor: none !important; }
+body.tv-mode :focus {
+  outline: 3px solid var(--green);
+  outline-offset: 3px;
+}
+body.tv-mode button:focus, body.tv-mode a:focus,
+body.tv-mode [role="button"]:focus,
+body.tv-mode [role="tab"]:focus {
+  opacity: 1;
+  box-shadow: 0 0 0 5px
+    color-mix(in srgb, var(--green) 30%, transparent);
+}
+body.tv-mode input:focus, body.tv-mode select:focus,
+body.tv-mode textarea:focus {
+  outline: 3px solid var(--green);
+  outline-offset: 2px;
+  border-color: var(--green);
+}
+body.tv-mode input[type="range"]:focus {
+  outline-offset: 5px; border-radius: 999px;
+}
+/* Card: o anel vai na capa (o card inteiro inclui
+   titulo/sinopse e o anel nele cortava nas fileiras). */
+body.tv-mode .card:focus {
+  outline: none;
+}
+body.tv-mode .card:focus .poster-wrap {
+  outline: 3px solid var(--green);
+  outline-offset: 3px;
+  box-shadow: 0 10px 28px rgba(0,0,0,.5);
+}
+body.tv-mode .card:focus .poster-wrap img {
+  transform: scale(1.05);
+}
+body.tv-mode .card:focus .t { color: var(--green); }
+body.tv-mode .mcard:focus { background: var(--card2); }
+body.tv-mode .song:focus, body.tv-mode .ep:focus,
+body.tv-mode .hist-row:focus, body.tv-mode .src-row:focus,
+body.tv-mode #suggest > div:focus,
+body.tv-mode #music-suggest > div:focus {
+  outline-offset: -3px;
+  background: var(--card2);
+}
+body.tv-mode .chan:focus, body.tv-mode .chip:focus,
+body.tv-mode .nav:focus {
+  background: var(--card2); color: var(--txt);
+  border-color: var(--green);
+}
+/* Player: controle focado nunca fica atras do fade do
+   idle (o app ja acorda a UI na tecla; isto e a rede). */
+body.tv-mode #player:focus-within.idle #player-top,
+body.tv-mode #player:focus-within.idle #player-bottom {
+  opacity: 1; pointer-events: auto;
+}
+body.tv-mode #player .ctl:focus,
+body.tv-mode #player-close:focus,
+body.tv-mode #skip-intro:focus {
+  background: color-mix(in srgb, var(--green) 26%,
+    transparent);
+}
+/* Aviso curto ao ligar/desligar o modo (some sozinho). */
+#tv-mode-badge {
+  position: fixed; left: 50%; bottom: 34px;
+  transform: translate(-50%, 16px);
+  z-index: 96; max-width: min(92vw, 640px);
+  padding: 12px 20px; border-radius: 999px;
+  background: rgba(18,18,26,.94); color: var(--txt);
+  border: 1px solid var(--line);
+  font-size: 15px; font-weight: 650; text-align: center;
+  opacity: 0; pointer-events: none;
+  transition: opacity .22s ease, transform .22s ease;
+}
+#tv-mode-badge.on {
+  opacity: 1; transform: translate(-50%, 0);
+}
+@media (prefers-reduced-motion: reduce) {
+  #tv-mode-badge { transition: none; }
+  body.tv-mode .card:focus .poster-wrap img {
+    transform: none;
+  }
+}

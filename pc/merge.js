@@ -452,6 +452,82 @@
     out.profiles = profiles;
     return out;
   }
+  /* Ultima fonte que tocou (cine_last_source_v2): lista de
+     descritores por perfil/obra/episodio/modo, SEM url nem
+     headers -- whitelist na entrada, entao pacote de fora
+     nao injeta link/credencial aqui. Uniao entrada a
+     entrada (mais recente vence), perfil apagado sai pela
+     lapide, teto por perfil/total igual Android/features. */
+  function cleanLastSourceEntry(e) {
+    if (!e || typeof e !== 'object' || Array.isArray(e))
+      return null;
+    const field = (v, cap) => {
+      const x = String(v == null ? '' : v)
+        .replace(/\s+/g, ' ').trim();
+      const low = x.toLowerCase();
+      if (!x || low.includes('http://')
+          || low.includes('https://')
+          || low.includes('stremio://')
+          || low.includes('magnet:')
+          || low.includes('token=') || low.includes('api_key')
+          || low.includes('password')
+          || low.includes('bearer ')) return '';
+      return x.length > cap ? x.slice(0, cap).trim() : x;
+    };
+    const profile = field(e.profile, 80);
+    const id = field(e.id, 120);
+    const origin = field(e.origin, 80);
+    if (!profile || !id || !origin
+        || BAD_KEYS.has(profile)) return null;
+    const season = Number(e.season);
+    const titleScope = season < 0;
+    const hash = String(e.infoHash || '').trim().toLowerCase();
+    return {
+      profile, id,
+      type: e.type === 'series' ? 'series' : 'movie',
+      season: titleScope ? -1
+        : Math.max(0, Number.isFinite(season) ? season : 0),
+      episode: titleScope ? -1
+        : Math.max(0, Number(e.episode) || 0),
+      mode: e.mode === 'leg' ? 'leg' : 'dub',
+      origin,
+      name: titleScope ? '' : field(e.name, 160),
+      title: titleScope ? '' : field(e.title, 240),
+      infoHash: !titleScope
+        && /^(?:[0-9a-f]{40}|[a-z2-7]{32})$/.test(hash)
+        ? hash : '',
+      fileIdx: !titleScope && Number.isInteger(e.fileIdx)
+        ? e.fileIdx : -1,
+      quality: ['4K', '1080p', '720p', '480p'].includes(e.quality)
+        ? e.quality : 'other',
+      updatedAt: Math.max(0, Number(e.updatedAt) || 0),
+    };
+  }
+  function mergeCineLastSource(local, remote, profTomb) {
+    const la = entryJson(local, 'cine_last_source_v2', null);
+    const ra = entryJson(remote, 'cine_last_source_v2', null);
+    if (!Array.isArray(la) && !Array.isArray(ra)) return null;
+    const byKey = new Map();
+    [la, ra].forEach(arr => (arr || []).forEach(raw => {
+      const e = cleanLastSourceEntry(raw);
+      if (!e) return;
+      if (profTomb
+          && (Number(profTomb[e.profile]) || 0) > e.updatedAt)
+        return;
+      const k = [e.profile, e.id, e.season, e.episode,
+        e.mode].join('|');
+      const cur = byKey.get(k);
+      if (!cur || e.updatedAt >= cur.updatedAt)
+        byKey.set(k, e);
+    }));
+    const all = [...byKey.values()]
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+    const perProfile = {};
+    return all.filter(e => {
+      perProfile[e.profile] = (perProfile[e.profile] || 0) + 1;
+      return perProfile[e.profile] <= 80;
+    }).slice(0, 240);
+  }
   function mergeData(local, remote, remoteNewer) {
     local = local || {}; remote = remote || {};
     const out = {};
@@ -478,6 +554,48 @@
         if (winner[k]) out[k] = winner[k];
         else delete out[k];
       });
+    /* Trakt vinculado e na conta: credencial vazia NAO apaga
+       token guardado so por ter carimbo mais novo. Aparelho
+       recem-atualizado/instalado (namespace local zerado,
+       download da conta ainda nao chegou) que publica
+       client/token vazios nao desconecta a conta inteira.
+       Desconectar de verdade escreve vazio + trakt_use=false
+       com carimbo >= o do token: so esse vazio vence. */
+    {
+      const credPrefixes = ['trakt_client_id_', 'trakt_token_',
+        'trakt_refresh_'];
+      const pids = new Set();
+      [local, remote].forEach(side => Object.keys(side)
+        .forEach(k => credPrefixes.forEach(p => {
+          if (k.startsWith(p) && k.length > p.length)
+            pids.add(k.slice(p.length));
+        })));
+      const strVal = (side, k) => {
+        const e = side && side[k];
+        return e && typeof e.v === 'string' ? e.v : null;
+      };
+      pids.forEach(pid => {
+        const tokenKey = 'trakt_token_' + pid;
+        const lt = strVal(local, tokenKey);
+        const rt = strVal(remote, tokenKey);
+        if (!lt === !rt) return; /* ambos cheios ou vazios */
+        const full = lt ? local : remote;
+        const empty = lt ? remote : local;
+        const emptyKeyAt = lt ? keyAtR : keyAtL;
+        const fullKeyAt = lt ? keyAtL : keyAtR;
+        const useEntry = empty['trakt_use_' + pid];
+        const disconnectIntent = useEntry
+          && useEntry.v === false
+          && (Number(emptyKeyAt['trakt_use_' + pid]) || 0)
+            >= (Number(fullKeyAt[tokenKey]) || 0);
+        if (disconnectIntent) return;
+        credPrefixes.concat('trakt_expires_').forEach(p => {
+          const k = p + pid;
+          if (full[k]) out[k] = full[k];
+          else delete out[k];
+        });
+      });
+    }
     const keyAt = mergeKeyAt(local, remote);
     if (keyAt) out.lilhub_key_at = strEntry(keyAt);
     const tomb = mergeStampMap(local, remote, 'lilhub_tombstones');
@@ -554,6 +672,9 @@
     if (cont) out.jam_continue = strEntry(cont);
     const hero = mergeHeroSeen(local, remote);
     if (hero) out.hero_seen = strEntry(hero);
+    const lastSrc = mergeCineLastSource(local, remote,
+      profTomb);
+    if (lastSrc) out.cine_last_source_v2 = strEntry(lastSrc);
     // Aprendizado de abertura: amostras unem, correcao recente vence.
     const SS = root.SkipSegments
       || (typeof require !== 'undefined' ? require('./skip') : null);
@@ -583,7 +704,8 @@
     deviceKey, mergeData, exportData, itemKey, entryJson,
     addonKey, mergeHeroSeen, fnv1a, sanitizeEntries,
     dedupeContinue, sameContinueWork, continueIdKey,
-    normTitleKey };
+    normTitleKey, mergeCineLastSource,
+    cleanLastSourceEntry };
   if (typeof module !== 'undefined' && module.exports)
     module.exports = api;
   root.LilMerge = api;

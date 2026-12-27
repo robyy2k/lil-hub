@@ -396,6 +396,12 @@
     delete prefs['pc_weak_net_' + id];
     delete prefs['pc_cover_style_' + id];
     delete prefs['pc_tv_history_' + id];
+    /* Ultima fonte do perfil apagado sai junto (o merge
+       tambem poda pela lapide nos outros aparelhos). */
+    const lastSrc = getJson('cine_last_source_v2', []);
+    if (Array.isArray(lastSrc))
+      prefs.cine_last_source_v2 = { t: 's', v: JSON.stringify(
+        lastSrc.filter(e => e && e.profile !== id)) };
     persist();
     saveProfiles(list.filter(p => p.id !== id));
     if (get('taste_profile', '') === id)

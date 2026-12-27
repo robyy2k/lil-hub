@@ -1,13 +1,23 @@
 'use strict';
 /* Ponte minima e tipada entre interface e processo principal. */
 const { contextBridge, ipcRenderer } = require('electron');
-const os = require('os');
+
+/* Preload roda com sandbox ligado: so pode usar electron
+   (contextBridge/ipcRenderer). modulo os aqui derruba
+   a ponte inteira e o app abre em tela preta, entao o
+   hostname vem do processo principal por IPC sincrono. */
+let deviceName = '';
+try {
+  deviceName = String(
+    ipcRenderer.sendSync('device-name-sync') || '')
+    .slice(0, 48);
+} catch (_) { deviceName = ''; }
 
 contextBridge.exposeInMainWorld('lilhub', {
   platform: process.platform,
   // Nome real do computador pra lista de Aparelhos nao
   // confundir varios PCs/TVs. So o hostname, limitado.
-  deviceName: String(os.hostname() || '').slice(0, 48),
+  deviceName,
   deviceModel: (process.platform === 'win32' ? 'Windows'
     : process.platform === 'darwin' ? 'macOS' : 'Linux')
     + ' · ' + process.arch,

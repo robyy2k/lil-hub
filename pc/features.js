@@ -1041,6 +1041,150 @@
     if (!picked || !group.includes(picked)) return group;
     return [picked].concat(group.filter(s => s !== picked));
   }
+  /* ---------- ultima fonte que tocou (sincronizada) ----------
+     Descritor SEM url e SEM headers (cine_last_source_v2):
+     o link expira/pode carregar credencial e fica no
+     aparelho; viaja a identidade da fonte (origem do addon
+     + nome/titulo do rotulo + infoHash) pra o outro
+     aparelho reconhecer a mesma fonte na lista fresca dele
+     e tentar ela primeiro. Mesma regra do Android
+     (CineSourceCore). Campo com cara de URL/credencial sai. */
+  function scrubSourceField(v, cap) {
+    const x = String(v == null ? '' : v)
+      .replace(/\s+/g, ' ').trim();
+    const low = x.toLowerCase();
+    if (low.includes('http://') || low.includes('https://')
+        || low.includes('stremio://') || low.includes('magnet:')
+        || low.includes('token=') || low.includes('api_key')
+        || low.includes('password') || low.includes('bearer '))
+      return '';
+    const c = Math.max(10, Number(cap) || 160);
+    return x.length > c ? x.slice(0, c).trim() : x;
+  }
+  const normOrigin = origin => {
+    let x = normWord(origin).replace(/[^a-z0-9]+/g, ' ')
+      .replace(/ +/g, ' ').trim();
+    if (x.endsWith(' rd')) x = x.slice(0, -3).trim();
+    return x;
+  };
+  function bareSourceName(origin, name) {
+    let n = String(name == null ? '' : name).trim();
+    const o = String(origin == null ? '' : origin).trim();
+    if (o && n.toLowerCase().startsWith(o.toLowerCase()))
+      n = n.slice(o.length).replace(/^\s*[·\-:]\s*/, '');
+    return n.replace(/\s*·\s*português \(provável\)\s*$/i, '')
+      .replace(/\s*·\s*portugues \(provavel\)\s*$/i, '')
+      .trim();
+  }
+  const normSourceText = v => normWord(v)
+    .replace(/[^a-z0-9]+/g, ' ').replace(/ +/g, ' ').trim();
+  const validInfoHash = h =>
+    /^(?:[0-9a-f]{40}|[a-z2-7]{32})$/i.test(String(h || '').trim());
+  /* 3=mesmo infoHash, 2=origem+nome+titulo, 1=origem+nome,
+     0=so mesma origem (addon), -1=outra origem. */
+  function sourceMatchRank(saved, cand) {
+    if (!saved || !cand) return -1;
+    const sh = String(saved.infoHash || '').trim().toLowerCase();
+    const ch = String(cand.infoHash || '').trim().toLowerCase();
+    if (validInfoHash(sh) && sh === ch) return 3;
+    const so = normOrigin(saved.origin);
+    if (!so || so !== normOrigin(cand.origin)) return -1;
+    const sn = normSourceText(
+      bareSourceName(saved.origin, saved.name));
+    const cn = normSourceText(
+      bareSourceName(cand.origin, cand.name));
+    if (!sn || sn !== cn) return 0;
+    const st = normSourceText(saved.title);
+    const ct = normSourceText(cand.title);
+    return st && st === ct ? 2 : 1;
+  }
+  /* Entrada do descritor (episodio exato ou, com season=-1,
+     a origem do titulo inteiro pro proximo episodio). */
+  function lastSourceEntry(input) {
+    if (!input || !input.id || !input.profile) return null;
+    const origin = scrubSourceField(input.origin, 80);
+    if (!origin) return null;
+    const titleScope = Number(input.season) < 0;
+    return {
+      profile: String(input.profile),
+      id: String(input.id).slice(0, 120),
+      type: input.type === 'series' ? 'series' : 'movie',
+      season: titleScope ? -1 : Math.max(0, num(input.season)),
+      episode: titleScope ? -1 : Math.max(0, num(input.episode)),
+      mode: input.mode === 'leg' ? 'leg' : 'dub',
+      origin,
+      name: titleScope ? ''
+        : scrubSourceField(input.name, 160),
+      title: titleScope ? ''
+        : scrubSourceField(input.title, 240),
+      infoHash: !titleScope && validInfoHash(input.infoHash)
+        ? String(input.infoHash).trim().toLowerCase() : '',
+      fileIdx: !titleScope && Number.isInteger(input.fileIdx)
+        ? input.fileIdx : -1,
+      quality: ['4K', '1080p', '720p', '480p'].includes(
+        input.quality) ? input.quality : 'other',
+      updatedAt: Math.max(0, num(input.updatedAt)) || Date.now(),
+    };
+  }
+  const lastSourceKey = e => [e.profile, e.id, e.season,
+    e.episode, e.mode].join('|');
+  /* Grava episodio + titulo, teto por perfil e no total,
+     sem mexer nas entradas dos outros perfis. Devolve a
+     lista nova (quem chama compara e so grava se mudou). */
+  function upsertLastSource(list, entries) {
+    const byKey = new Map();
+    (Array.isArray(list) ? list : []).forEach(raw => {
+      const e = lastSourceEntry(raw);
+      if (e) byKey.set(lastSourceKey(e), e);
+    });
+    (Array.isArray(entries) ? entries : [entries])
+      .forEach(raw => {
+        const e = lastSourceEntry(raw);
+        if (e) byKey.set(lastSourceKey(e), e);
+      });
+    const all = [...byKey.values()]
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+    const perProfile = {};
+    return all.filter(e => {
+      perProfile[e.profile] = (perProfile[e.profile] || 0) + 1;
+      return perProfile[e.profile] <= 80;
+    }).slice(0, 240);
+  }
+  /* Poe a ultima fonte na frente: episodio exato primeiro
+     (rank maior, qualidade salva desempata), senao a
+     primeira da mesma origem do titulo (qualidade salva
+     primeiro dentro da origem). Lista/modo ja filtrados
+     por quem chama; devolve copia, sem mutar a original. */
+  function preferLastSource(sources, entries, want) {
+    const list = (Array.isArray(sources) ? sources : []).slice();
+    if (list.length < 2 || !want) return list;
+    const mine = (Array.isArray(entries) ? entries : [])
+      .map(lastSourceEntry).filter(e => e
+        && e.profile === String(want.profile)
+        && e.id === String(want.id)
+        && e.mode === (want.mode === 'leg' ? 'leg' : 'dub'));
+    const exact = mine.find(e => e.season === num(want.season)
+      && e.episode === num(want.episode));
+    const titleEntry = mine.find(e => e.season < 0);
+    const pickFrom = (entry, minRank) => {
+      if (!entry) return -1;
+      let best = -1, bestScore = -1;
+      list.forEach((s, i) => {
+        const rank = sourceMatchRank(entry, s);
+        if (rank < minRank) return;
+        const score = rank * 10
+          + (entry.quality !== 'other'
+            && qualityBucket(s) === entry.quality ? 1 : 0);
+        if (score > bestScore) { bestScore = score; best = i; }
+      });
+      return best;
+    };
+    let at = pickFrom(exact, 1);
+    if (at < 0) at = pickFrom(titleEntry, 0);
+    if (at <= 0) return list;
+    const [hit] = list.splice(at, 1);
+    return [hit].concat(list);
+  }
   function customFailMessage(lang, quality) {
     const q = QUALITY_LABELS[quality] || 'escolhida';
     const l = lang === 'dubbed'
@@ -5436,6 +5580,9 @@
     QUALITY_BUCKETS, QUALITY_LABELS, qualityBucket,
     sourceLangBucket, groupCustomSources,
     customGroupSources, customFailMessage,
+    scrubSourceField, normOrigin, bareSourceName,
+    sourceMatchRank, lastSourceEntry, upsertLastSource,
+    preferLastSource,
     shouldShowPatchNotes, shortUpdateSummary,
     sourceLang, cleanAddonBase, cleanStreamHeaders,
     streamHeadersOf, resolveStreamUrl, streamKind,
