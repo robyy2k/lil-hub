@@ -1,0 +1,34 @@
+# Watch Party do Lil Hub: Worker + Durable Object de salas
+# efemeras. Sem segredo nenhum aqui (o servico nao tem
+# conta nem chave): hostToken e gerado por sala em tempo de
+# execucao e so o hash fica, em memoria, no objeto da sala.
+# Nada neste arquivo entra no ar sozinho: so um
+# `wrangler deploy` aprovado depois publica (ver README).
+name = "lil-hub-watch-party"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+
+# Uma sala = um objeto WatchPartyRoom, enderecado pelo
+# codigo da sala (idFromName). Estado so em memoria, sem
+# banco: new_sqlite_classes e o formato de migracao que o
+# plano gratis aceita; o codigo nao usa storage nenhum.
+[[durable_objects.bindings]]
+name = "WATCH_PARTY_ROOMS"
+class_name = "WatchPartyRoom"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["WatchPartyRoom"]
+
+# Rate limit oficial da Cloudflare pra criacao de sala
+# (10/min por IP, igual ao contador em memoria de reserva
+# no src/index.js). Se a conta ja usar o namespace_id
+# abaixo em outro Worker, troque por um inteiro livre
+# antes do deploy, senao os contadores se misturam.
+[[ratelimits]]
+name = "CREATE_LIMITER"
+namespace_id = "62001"
+
+  [ratelimits.simple]
+  limit = 10
+  period = 60

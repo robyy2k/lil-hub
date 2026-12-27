@@ -1,0 +1,1 @@
+{"description":"Backend Watch Party do Lil Hub: Cloudflare Worker + Durable Object WatchPartyRoom, estado efemero em memoria.","name":"lil-hub-watch-party","private":true,"scripts":{"check":"node --check src/index.js && node --check src/room.js && node --check src/sanitize.js","deploy":"wrangler deploy","dev":"wrangler dev"},"type":"module"}
