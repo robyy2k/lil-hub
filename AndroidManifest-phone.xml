@@ -3,8 +3,8 @@
      Package .phone pra instalar no celular sem conflito com a versao TV. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.lilgoat.jammifytv.phone"
-    android:versionCode="210"
-    android:versionName="2.37.98">
+    android:versionCode="224"
+    android:versionName="2.37.112">
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- Sem isto o WifiLock do WAKE_MODE_NETWORK nunca e adquirido -->
@@ -76,6 +76,7 @@
             android:launchMode="singleTop"
             android:exported="true"
             android:supportsPictureInPicture="true"
+            android:windowSoftInputMode="adjustResize|stateHidden"
             android:configChanges="keyboardHidden|keyboard|orientation|screenSize|smallestScreenSize|screenLayout">
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />

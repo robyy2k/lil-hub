@@ -92,7 +92,6 @@ class HubFeatures {
     Equalizer equalizer;
     BassBoost bassBoost;
     int eqSession = -1;
-    String fadeSongId = "";
     long lastReminderCheck = 0;
     volatile boolean fbSyncing = false;
     // Fila/coalescencia do sync: pedido durante um sync em
@@ -614,7 +613,11 @@ class HubFeatures {
     void tick() {
         try { musicSyncTick(); } catch (Exception ignored) {}
         try { sleepTick(); } catch (Exception ignored) {}
-        try { crossfadeTick(); } catch (Exception ignored) {}
+        // Sem fade legado aqui: o crossfade de verdade (dois
+        // players, MainActivity) e o unico dono do volume
+        // interno. O fade antigo de um player so brigava com
+        // ele e deixava volume preso baixo (repeat/clipe/skip
+        // na mesma faixa nunca restaurava).
         try { applyEqualizer(); } catch (Exception ignored) {}
         long now = System.currentTimeMillis();
         // Logado: sincroniza nos dois sentidos sozinho a cada
@@ -4451,7 +4454,8 @@ class HubFeatures {
     static final Map<String, String> APPLY_ALLOW = new HashMap<>();
     static {
         String[][] rows = {
-            {"s", "addons_deleted addons_v2 epg_reminders "
+            {"s", "addons_deleted addons_v2 cine_last_source_v2 "
+                + "epg_reminders "
                 + "epg_url extra_manifests fastcine_manifest "
                 + "followed_artists frost_manifest hero_seen history "
                 + "jam_continue jam_favorites jam_mylist jelly_key "
@@ -4471,7 +4475,11 @@ class HubFeatures {
                 + "set_clip_only set_karaoke set_music_cover_bg "
                 + "set_player_v240 set_skip_intro set_tv_hide_dead "
                 + "set_tv_lyrics taste_enabled wol_auto"},
-            {"i", "crossfade_secs eq_bass eq_preset jam_aspect "
+            // crossfade_secs/eq_preset fora: sao os controles
+            // legados migrados na abertura; se o sync os
+            // reaplicasse depois, o fade/EQ antigos voltavam
+            // escondidos brigando com os atuais.
+            {"i", "eq_bass jam_aspect "
                 + "queue_index queue_repeat set_accent "
                 + "set_audio_quality set_buffer set_clip_quality "
                 + "set_crossfade_sec set_ctrl_hide set_decoder "
@@ -5161,6 +5169,63 @@ class HubFeatures {
                 }
                 out.put(k, src.opt(k));
             }
+            // Trakt vinculado e na conta: credencial vazia nao
+            // apaga token guardado so por carimbo mais novo
+            // (PC recem-atualizado com namespace zerado nao
+            // desconecta a conta inteira). Desconectar de
+            // verdade escreve vazio + trakt_use=false com
+            // carimbo >= o do token: so esse vazio vence.
+            // Espelho da guarda do merge.js do PC.
+            {
+                String[] credPrefixes = {"trakt_client_id_",
+                    "trakt_token_", "trakt_refresh_"};
+                Set<String> pids = new HashSet<>();
+                for (JSONObject side
+                        : new JSONObject[]{local, remote}) {
+                    if (side == null) continue;
+                    Iterator<String> kit = side.keys();
+                    while (kit.hasNext()) {
+                        String kk = kit.next();
+                        for (String p : credPrefixes)
+                            if (kk.startsWith(p)
+                                    && kk.length() > p.length())
+                                pids.add(kk.substring(p.length()));
+                    }
+                }
+                for (String pid : pids) {
+                    String tokenKey = "trakt_token_" + pid;
+                    String lt = entryStr(local, tokenKey);
+                    String rt = entryStr(remote, tokenKey);
+                    if (lt.isEmpty() == rt.isEmpty()) continue;
+                    JSONObject full = !lt.isEmpty()
+                        ? local : remote;
+                    JSONObject empty = !lt.isEmpty()
+                        ? remote : local;
+                    JSONObject emptyKeyAt = !lt.isEmpty()
+                        ? rKeyAt : lKeyAt;
+                    JSONObject fullKeyAt = !lt.isEmpty()
+                        ? lKeyAt : rKeyAt;
+                    JSONObject useEntry = empty == null ? null
+                        : empty.optJSONObject(
+                            "trakt_use_" + pid);
+                    boolean disconnectIntent = useEntry != null
+                        && !useEntry.optBoolean("v", true)
+                        && (emptyKeyAt == null ? 0
+                            : emptyKeyAt.optLong(
+                                "trakt_use_" + pid, 0))
+                            >= (fullKeyAt == null ? 0
+                                : fullKeyAt.optLong(tokenKey, 0));
+                    if (disconnectIntent) continue;
+                    for (String p : new String[]{
+                            "trakt_client_id_", "trakt_token_",
+                            "trakt_refresh_", "trakt_expires_"}) {
+                        String k = p + pid;
+                        if (full != null && full.has(k))
+                            out.put(k, full.opt(k));
+                        else out.remove(k);
+                    }
+                }
+            }
             JSONObject keyAt = mergeFlatStamps(local, remote,
                 "lilhub_key_at");
             if (keyAt != null) {
@@ -5337,6 +5402,15 @@ class HubFeatures {
                 JSONObject o = new JSONObject();
                 o.put("t", "s"); o.put("v", hero.toString());
                 out.put("hero_seen", o);
+            }
+            // Ultima fonte: uniao entrada a entrada (perfil/
+            // obra/episodio/modo), nao LWW na lista inteira.
+            JSONArray lastSrc = mergeCineLastSource(local,
+                remote, profTomb);
+            if (lastSrc != null) {
+                JSONObject o = new JSONObject();
+                o.put("t", "s"); o.put("v", lastSrc.toString());
+                out.put("cine_last_source_v2", o);
             }
         } catch (Exception ignored) {}
         return out;
@@ -5526,6 +5600,13 @@ class HubFeatures {
             }
             return out;
         } catch (Exception e) { return null; }
+    }
+    String entryStr(JSONObject data, String key) {
+        try {
+            JSONObject o = data == null ? null
+                : data.optJSONObject(key);
+            return o == null ? "" : o.optString("v", "");
+        } catch (Exception e) { return ""; }
     }
     long stampLong(JSONObject data, String key) {
         try {
@@ -5812,6 +5893,105 @@ class HubFeatures {
                             > best.optLong("updatedAt", 0)) best = o;
                 }
                 if (best != null) out.put(best);
+            }
+            return out;
+        } catch (Exception e) { return null; }
+    }
+    // Descritor da ultima fonte (cine_last_source_v2), mesma
+    // regra do PC (merge.js): whitelist de campos, SEM url
+    // nem headers -- pacote de fora nao injeta link nem
+    // credencial aqui. Perfil apagado sai pela lapide.
+    JSONObject cleanLastSourceEntry(JSONObject e) {
+        try {
+            if (e == null) return null;
+            String profile = CineSourceCore.scrubSourceField(
+                e.optString("profile"), 80);
+            String id = CineSourceCore.scrubSourceField(
+                e.optString("id"), 120);
+            String origin = CineSourceCore.scrubSourceField(
+                e.optString("origin"), 80);
+            if (profile.isEmpty() || id.isEmpty()
+                    || origin.isEmpty()) return null;
+            boolean titleScope = e.optInt("season") < 0;
+            String hash = e.optString("infoHash").trim()
+                .toLowerCase(Locale.ROOT);
+            JSONObject o = new JSONObject();
+            o.put("profile", profile);
+            o.put("id", id);
+            o.put("type", "series".equals(e.optString("type"))
+                ? "series" : "movie");
+            o.put("season", titleScope ? -1
+                : Math.max(0, e.optInt("season")));
+            o.put("episode", titleScope ? -1
+                : Math.max(0, e.optInt("episode")));
+            o.put("mode", "leg".equals(e.optString("mode"))
+                ? "leg" : "dub");
+            o.put("origin", origin);
+            o.put("name", titleScope ? ""
+                : CineSourceCore.scrubSourceField(
+                    e.optString("name"), 160));
+            o.put("title", titleScope ? ""
+                : CineSourceCore.scrubSourceField(
+                    e.optString("title"), 240));
+            o.put("infoHash", !titleScope
+                    && CineSourceCore.validInfoHash(hash)
+                ? hash : "");
+            o.put("fileIdx", titleScope ? -1
+                : e.optInt("fileIdx", -1));
+            String q = e.optString("quality");
+            o.put("quality", q.equals("4K") || q.equals("1080p")
+                    || q.equals("720p") || q.equals("480p")
+                ? q : "other");
+            o.put("updatedAt",
+                Math.max(0, e.optLong("updatedAt")));
+            return o;
+        } catch (Exception ex) { return null; }
+    }
+    JSONArray mergeCineLastSource(JSONObject local,
+            JSONObject remote, JSONObject profTomb) {
+        JSONArray la = songArray(local, "cine_last_source_v2");
+        JSONArray ra = songArray(remote, "cine_last_source_v2");
+        if (la == null && ra == null) return null;
+        try {
+            java.util.Map<String, JSONObject> byKey =
+                new java.util.LinkedHashMap<>();
+            for (JSONArray arr : new JSONArray[]{la, ra}) {
+                if (arr == null) continue;
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject e = cleanLastSourceEntry(
+                        arr.optJSONObject(i));
+                    if (e == null) continue;
+                    if (profTomb != null && profTomb.optLong(
+                            e.optString("profile"), 0)
+                            > e.optLong("updatedAt")) continue;
+                    String k = e.optString("profile") + "|"
+                        + e.optString("id") + "|"
+                        + e.optInt("season") + "|"
+                        + e.optInt("episode") + "|"
+                        + e.optString("mode");
+                    JSONObject cur = byKey.get(k);
+                    if (cur == null || e.optLong("updatedAt")
+                            >= cur.optLong("updatedAt"))
+                        byKey.put(k, e);
+                }
+            }
+            List<JSONObject> all =
+                new ArrayList<>(byKey.values());
+            Collections.sort(all, new Comparator<JSONObject>() {
+                public int compare(JSONObject a, JSONObject b) {
+                    long d = b.optLong("updatedAt")
+                        - a.optLong("updatedAt");
+                    return d > 0 ? 1 : d < 0 ? -1 : 0;
+                } });
+            JSONArray out = new JSONArray();
+            java.util.Map<String, Integer> perProfile =
+                new HashMap<>();
+            for (JSONObject e : all) {
+                String p = e.optString("profile");
+                int n = perProfile.containsKey(p)
+                    ? perProfile.get(p) + 1 : 1;
+                perProfile.put(p, n);
+                if (n <= 80 && out.length() < 240) out.put(e);
             }
             return out;
         } catch (Exception e) { return null; }
@@ -9530,10 +9710,12 @@ class HubFeatures {
         long dl = a.prefs.getLong("sleep_deadline", 0);
         if (dl > 0 && System.currentTimeMillis() >= dl) {
             a.prefs.edit().remove("sleep_deadline").putInt("sleep_minutes", 0).apply();
-            try { a.player.pause(); } catch (Exception ignored) {}
-            a.hideLoading();
-            a.refreshPlayerBar();
-      toast("Sleep timer: reprodução pausada. Boa noite");
+            // Mesmo disparo do sleep do player: cancela o
+            // crossfade (o fadePlayer seguiria tocando),
+            // limpa a intencao de tocar e devolve o volume
+            // interno pra 1. Pausar so o player principal
+            // deixava a proxima faixa muda ou tocando sozinha.
+            a.sleepFire();
         }
     }
     void applyEqualizer() {
@@ -9593,37 +9775,6 @@ class HubFeatures {
         applyEqualizer();
         toast("Equalizador: " + eqPresetName());
     }
-    void crossfadeTick() {
-        int secs = a.prefs.getInt("crossfade_secs", 0);
-        if (secs <= 0 || a.player == null) return;
-        if (!"music".equals(a.nowKind)) return;
-        MainActivity.Song cur = a.currentSong();
-        String id = cur == null ? "" : cur.id;
-        long dur = a.player.getDuration();
-        long pos = a.player.getCurrentPosition();
-        if (!id.equals(fadeSongId)) {
-            fadeSongId = id;
-            // Comeco da faixa: sobe o volume suavemente.
-            fadeVolume(0.25f, 1f, Math.min(secs, 6) * 1000L);
-            return;
-        }
-        if (dur > 0 && pos > 0 && dur - pos <= secs * 1000L && a.player.isPlaying()) {
-            float frac = Math.max(0.15f, (dur - pos) / (float) (secs * 1000L));
-            a.player.setVolume(frac);
-        }
-    }
-    void fadeVolume(final float from, final float to, final long ms) {
-        if (a.player == null) return;
-        final long start = System.currentTimeMillis();
-        a.player.setVolume(from);
-        a.ui.postDelayed(new Runnable() { public void run() {
-            if (a.player == null) return;
-            float f = Math.min(1f, (System.currentTimeMillis() - start) / (float) ms);
-            a.player.setVolume(from + (to - from) * f);
-            if (f < 1f) a.ui.postDelayed(this, 120);
-        }}, 120);
-    }
-
     // ---------- download de filme offline ----------
     File movieDir() {
         File dir = new File(a.getExternalFilesDir(null), "filmes");

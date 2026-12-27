@@ -24,6 +24,17 @@ package com.lilgoat.jammifytv;
  *    preservando a posicao pedida; so erro fatal, tentativas
  *    esgotadas ou travamento alem da graca caem pro failover
  *    normal (fonte morta continua trocando).
+ *
+ * 3. Watchdog do volume interno da musica: fora do crossfade
+ *    e fora da janela de fade do sleep timer, o volume do
+ *    player tem que ser 1 -- quem manda no volume que a
+ *    pessoa ouve e o volume do aparelho (teclas/Connect).
+ *    Volume interno abaixo de 1 nesses momentos e resto de
+ *    fade cancelado/legado preso (musica "sem som do nada")
+ *    e volta pra 1. O duck de foco de audio do Media3 e um
+ *    multiplicador interno separado: getVolume() nao o
+ *    reflete e setVolume(1) nao o desfaz, entao o watchdog
+ *    nunca briga com ligacao/aviso curto.
  */
 final class PlayerGuardCore {
     private PlayerGuardCore() {}
@@ -148,5 +159,33 @@ final class PlayerGuardCore {
             if (qualityDue) return QUALITY;
             return WAIT;
         }
+    }
+
+    // ---------- watchdog do volume interno da musica ----------
+
+    // Janela final do sleep timer em que o volume desce de
+    // proposito (checkSleep): dentro dela ninguem restaura.
+    static final long SLEEP_FADE_MS = 30000;
+
+    /** Sleep armado E ja na janela de fade (ultimos 30s). */
+    static boolean sleepFadeActive(long sleepAtMs, long now) {
+        return sleepAtMs > 0 && sleepAtMs - now < SLEEP_FADE_MS;
+    }
+
+    /**
+     * Volume interno preso abaixo de 1 fora de qualquer fade
+     * legitimo: restaura pra 1. Sleep apenas armado (longe
+     * da janela) NAO segura volume baixo -- era o bug: fade
+     * cancelado com sleep armado deixava a proxima faixa
+     * quase muda ate o sleep disparar. So musica querendo
+     * tocar; filme/TV/radio e o volume do aparelho (Connect)
+     * nao sao tocados aqui.
+     */
+    static boolean shouldRestoreVolume(float volume,
+            boolean music, boolean wantPlay,
+            boolean crossfading, long sleepAtMs, long now) {
+        if (!music || !wantPlay || crossfading) return false;
+        if (sleepFadeActive(sleepAtMs, now)) return false;
+        return !(volume >= 0.99f);
     }
 }

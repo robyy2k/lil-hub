@@ -34,6 +34,7 @@ import java.util.List;
  * criar/editar continua sem trocar o ativo.
  *
  * D-pad previsivel: nome -> grade (4x2, trava nas bordas) ->
+ * catalogo de personagens (AvatarPicker, manifest TMDB) ->
  * cores -> infantil/PIN -> botoes, com nextFocus explicito.
  * Foco e anel branco (focusable); selecionado e anel verde +
  * selo de check, pra nao confundir "onde estou" com "o que
@@ -63,6 +64,8 @@ class ProfileEditor {
     TextView saveBtn;
     TextView cancelBtn;
     TextView deleteBtn;
+    TextView moreAvatarsBtn;
+    AvatarPicker avatarPicker;
     LinearLayout kidsPanel;
     TextView kidsStatePill;
     TextView kidsPinState;
@@ -120,6 +123,10 @@ class ProfileEditor {
                 && "1".equals(prof[4]));
         returnFocusTag = returnTag;
         wasSettingsDetail = a.settingsDetailOpen;
+        // Artes do catalogo baixando em paralelo enquanto a
+        // pessoa edita: abrir o picker ja encontra tudo no
+        // disco/memoria, sem espera por celula.
+        AvatarPicker.prefetchAll(a, true);
         build();
     }
 
@@ -131,6 +138,17 @@ class ProfileEditor {
     boolean isOpen() {
         return draft != null
             && "profileEditor".equals(a.overlayKind);
+    }
+
+    AvatarPicker avatarPicker() {
+        if (avatarPicker == null)
+            avatarPicker = new AvatarPicker(a, this);
+        return avatarPicker;
+    }
+
+    /** Voltar do catalogo: editor de volta, rascunho intacto. */
+    void closeAvatarPicker() {
+        avatarPicker().close();
     }
 
     /** Voltar/toque fora/Cancelar: descarta o rascunho. */
@@ -344,6 +362,27 @@ class ProfileEditor {
             avatarSelLabel.getLayoutParams()).weight = 1;
         form.addView(avatarHead, a.lpM(-1, -2, 0, 0, 0, 10));
         form.addView(avatarGrid());
+        // Catalogo de personagens (192, categorias e
+        // busca): abre por cima sem perder o rascunho; escolher
+        // la volta pra ca com a previa atualizada. Rotulo sai
+        // no refresh() (infantil ve so animacao e familia).
+        moreAvatarsBtn = a.tv("", 15, MainActivity.TXT, true);
+        moreAvatarsBtn.setId(View.generateViewId());
+        moreAvatarsBtn.setGravity(Gravity.CENTER);
+        moreAvatarsBtn.setMaxLines(1);
+        moreAvatarsBtn.setEllipsize(
+            android.text.TextUtils.TruncateAt.END);
+        a.pad(moreAvatarsBtn, 28, 16, 28, 16);
+        moreAvatarsBtn.setBackground(a.roundStroke(
+            MainActivity.CARD2, 40, MainActivity.GREEN, 2));
+        a.focusable(moreAvatarsBtn, MainActivity.CARD2, 40);
+        moreAvatarsBtn.setOnClickListener(
+            new View.OnClickListener() {
+                public void onClick(View v) {
+                    avatarPicker().open();
+                }});
+        form.addView(moreAvatarsBtn,
+            a.lpM(-1, -2, 0, a.PHONE ? 18 : 14, 0, 0));
 
         LinearLayout colorHead = a.row();
         colorHead.setGravity(Gravity.CENTER_VERTICAL);
@@ -404,6 +443,17 @@ class ProfileEditor {
             public void onClick(View v) {
                 if (draft == null) return;
                 draft.kids = !draft.kids;
+                // Ligou o infantil com personagem de outra
+                // categoria: volta pra inicial (catalogo
+                // infantil so tem animacao e familia).
+                if (draft.kids
+                        && AvatarCatalogCore.isStored(draft.avatar)
+                        && !AvatarCatalogCore
+                            .isKidsSafeAvatar(draft.avatar)) {
+                    draft.selectInitial();
+                    a.toast("Avatar voltou pra inicial: perfil "
+                        + "infantil usa animação e família.");
+                }
                 refresh();
             }});
         if (a.PHONE)
@@ -752,6 +802,17 @@ class ProfileEditor {
         previewSub.setText(avatarName + " · "
             + Taste.PROFILE_COLOR_NAMES[draft.colorIdx]);
         avatarSelLabel.setText(avatarName);
+        if (moreAvatarsBtn != null) {
+            boolean remote = AvatarCatalogCore.isStored(draft.avatar);
+            moreAvatarsBtn.setText(draft.kids
+                ? "Personagens de animação e família"
+                : "Personagens de filmes e séries ("
+                    + AvatarCatalogCore.total() + "+)"
+                    + (remote ? " · " + avatarName : ""));
+            moreAvatarsBtn.setContentDescription(
+                "Abrir o catálogo de avatares de personagem"
+                + (remote ? ". Atual: " + avatarName : ""));
+        }
         colorSelLabel.setText(
             Taste.PROFILE_COLOR_NAMES[draft.colorIdx]);
 
@@ -922,17 +983,23 @@ class ProfileEditor {
             cell.setNextFocusUpId(up < 0
                 ? nameField.getId() : gridCells.get(up).getId());
             cell.setNextFocusDownId(down < 0
-                ? colorCells.get((i % cols) * 2).getId()
+                ? moreAvatarsBtn.getId()
                 : gridCells.get(down).getId());
         }
+        // Grade -> catalogo de personagens -> cores, sem pular.
+        moreAvatarsBtn.setNextFocusUpId(
+            gridCells.get(selectedGridIndex()).getId());
+        moreAvatarsBtn.setNextFocusDownId(
+            colorCells.get(0).getId());
+        moreAvatarsBtn.setNextFocusLeftId(moreAvatarsBtn.getId());
+        moreAvatarsBtn.setNextFocusRightId(moreAvatarsBtn.getId());
         for (int j = 0; j < colorCells.size(); j++) {
             View cell = colorCells.get(j);
             cell.setNextFocusLeftId(
                 colorCells.get(Math.max(0, j - 1)).getId());
             cell.setNextFocusRightId(colorCells.get(
                 Math.min(colorCells.size() - 1, j + 1)).getId());
-            cell.setNextFocusUpId(
-                gridCells.get(cols + j / 2).getId());
+            cell.setNextFocusUpId(moreAvatarsBtn.getId());
             cell.setNextFocusDownId(kidsBtn.getId());
         }
         // Infantil -> PIN (se visivel) -> botoes, sem pular zona.

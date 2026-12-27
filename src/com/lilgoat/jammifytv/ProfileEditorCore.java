@@ -38,13 +38,17 @@ final class ProfileEditorCore {
     }
 
     /**
-     * Avatar guardavel: "" (inicial), "preset:<id conhecido>" ou
-     * data URI de foto. Qualquer outro valor (sync/backup de outra
-     * versao) volta pra inicial em vez de virar caminho estranho.
+     * Avatar guardavel: "" (inicial), "preset:<id conhecido>",
+     * data URI de foto ou "tmdbimg:<url image.tmdb.org>|<rotulo>"
+     * do catalogo de personagens (AvatarCatalogCore, allowlist
+     * estrita de host). Qualquer outro valor (sync/backup de
+     * outra versao) volta pra inicial em vez de virar caminho
+     * ou URL estranha.
      */
     static String normalizeAvatar(String avatar, String[] presetIds) {
         if (avatar == null || avatar.isEmpty()) return "";
         if (avatar.startsWith("data:image")) return avatar;
+        if (AvatarCatalogCore.isStored(avatar)) return avatar;
         if (avatar.startsWith("preset:") && presetIds != null) {
             String id = avatar.substring(7);
             for (String known : presetIds)
@@ -165,6 +169,16 @@ final class ProfileEditorCore {
         /** Foto da galeria entra no rascunho; so grava ao Salvar. */
         void selectGalleryPhoto(String dataUri) {
             if (isGalleryPhoto(dataUri)) avatar = dataUri;
+        }
+
+        /**
+         * Personagem do catalogo remoto: so entra URL TMDB que
+         * passa na allowlist; rotulo viaja junto pra previa e
+         * lista mostrarem quem e sem nova busca.
+         */
+        void selectRemote(String url, String label) {
+            String value = AvatarCatalogCore.encode(url, label);
+            if (!value.isEmpty()) avatar = value;
         }
 
         void selectColor(int idx, int colorCount) {

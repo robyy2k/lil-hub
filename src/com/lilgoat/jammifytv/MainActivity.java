@@ -163,11 +163,20 @@ public class MainActivity extends Activity {
     // redesenham na skin nova; as outras telas nascem nela.
     void applySkinLive() {
         loadSkin();
-        if (root != null) root.setBackgroundColor(BG);
-        if (mainLayout != null)
-            mainLayout.setBackground(PHONE ? auroraBg()
-                : grad(SKIN == 1 ? 0xFF000000 : BG2, BG, 0));
-        if (bottomNav != null) bottomNav.setBackground(glassDark(46));
+        if (root != null) root.setBackgroundColor(
+            PHONE && SKIN == 0 ? OBS_BG : BG);
+        if (mainLayout != null) {
+            // Ajustes/Perfil no celular: fundo obsidian solido
+            // (sem brilho roxo do aurora), mesmo trocando a
+            // skin com a tela aberta. Infantil mantem a dele.
+            if (PHONE && "settings".equals(screen)
+                    && !kidsActive())
+                mainLayout.setBackground(obsSettingsBg());
+            else
+                mainLayout.setBackground(PHONE ? auroraBg()
+                    : grad(SKIN == 1 ? 0xFF000000 : BG2, BG, 0));
+        }
+        if (bottomNav != null) bottomNav.setBackground(obsGlass(999));
         if (!PHONE && headerRoot != null)
             headerRoot.setBackgroundColor(SKIN == 1
                 ? 0xFF000000 : BG2);
@@ -217,6 +226,10 @@ public class MainActivity extends Activity {
     // 85% frames janky), nao crash Java/OOM.
     boolean WEAK = false;
     FrameLayout phoneMiniHost;
+    // Inner rolavel da home de Ajustes (celular): o padding
+    // inferior acompanha mini presente/ausente sem remontar
+    // a tela quando a musica comeca/para nos Ajustes.
+    LinearLayout settingsHomeInner;
     TextView headerAvatar;
     FrameLayout headerAvatarWrap;
     // Topo remontavel na troca de perfil: selo Infantil, cor
@@ -232,6 +245,12 @@ public class MainActivity extends Activity {
     TextView headerKidsBadge;
     TextView headerDot;
     LinearLayout bottomNav;
+    // Teclado do celular aberto (detectado pelo frame
+    // visivel): dock/mini somem com ele e a altura real
+    // e restaurada ao fechar (bug 26/12: tela presa na
+    // metade com preto gigante embaixo).
+    boolean imeOpen = false;
+    int imeRestoreGen = 0;
     final java.util.List<View> bottomNavItems = new ArrayList<>();
 
     final Handler ui = new Handler(Looper.getMainLooper());
@@ -361,6 +380,13 @@ public class MainActivity extends Activity {
     FrameLayout loadingHost; PremiumLoader loadingIcon;
     ImageView loadingBlur; Bitmap loadingBlurArt;
     int loadingGen = 0;
+    // Trava de entrada do carregamento central visivel:
+    // gesto/tecla que cruza a animacao morre inteiro (o
+    // soltar depois que ela some nao vira clique/OK).
+    boolean loadingTouchSwallow = false;
+    boolean touchDownDelivered = false;
+    final Set<Integer> loadingKeySwallow = new HashSet<>();
+    final Set<Integer> keyDownDelivered = new HashSet<>();
     FrameLayout downloadHost; TextView downloadIcon, downloadLabel;
     View downloadFill; android.animation.ObjectAnimator downloadAnim;
     int downloadGen = 0;
@@ -642,6 +668,15 @@ public class MainActivity extends Activity {
         // "PG-13"...), "" quando a fonte nao informa. So o
         // perfil infantil usa; nunca inventada.
         String ageRating = "";
+        // Elenco/direcao (nomes, ", ") vindos do meta TMDB/
+        // Cinemeta via PtMeta; "" quando a fonte nao informa.
+        // So o detalhe do celular mostra; nunca inventado.
+        // castPhotos: URLs "|" alinhadas por posicao com cast
+        // (slot "" = sem foto, inicial e o fallback);
+        // castPhotosFor: o cast exato a que as fotos pertencem
+        // (elenco trocou depois = foto velha nao reaproveita).
+        String cast = "", directors = "";
+        String castPhotos = "", castPhotosFor = "";
         java.util.Map<String,String> headers; // Referer/UA do canal/fonte
         String epgJson = ""; // programas do addon (cache da grade)
         // Canal de addon: streams ja embutidas no catalogo/meta
@@ -827,6 +862,9 @@ public class MainActivity extends Activity {
                 cineVerifyPendingSeek(true);
                 cineCheckAudio();
             }
+            // Watch Party: ready real/gate reagem ao estado
+            // do player (buffering segura os dois lados).
+            wpOnPlaybackStateChanged(st);
             refreshPlayerBar();
         }
         public void onIsPlayingChanged(boolean p) {
@@ -891,6 +929,11 @@ public class MainActivity extends Activity {
             }
             refreshPlayerBar();
             updatePipParams();
+            // Watch Party: play/pause local publica/pede;
+            // fonte que comeca a tocar com o gate segurando
+            // pausa na hora (so toca se carregar nos dois).
+            wpOnLocalPlayState(p);
+            if (p) wpApplyGate(System.currentTimeMillis());
             // Audio primeiro: tocando estavel re-dispara a
             // pre-carga de clipe (a porta confere folga/local);
             // pausou/bufferizou, a porta fecha e os writers
@@ -905,6 +948,15 @@ public class MainActivity extends Activity {
                 }
             }
         }
+        public void onPlayWhenReadyChanged(boolean playWhenReady,
+                int reason) {
+            // Estado real manda na UI (nunca so a intencao):
+            // pausa/supressao/retomada repintam na hora e o
+            // vigia de silencio recomeca a linha de base.
+            silentPosMs = -1; silentSince = 0;
+            silentStage = 0;
+            refreshPlayerBar();
+        }
         public void onPositionDiscontinuity(
                 Player.PositionInfo oldPosition,
                 Player.PositionInfo newPosition, int reason) {
@@ -912,9 +964,13 @@ public class MainActivity extends Activity {
             // sessao/notificacao republicam a posicao nova em
             // vez de extrapolar da antiga ate o heartbeat.
             if (nowKind.equals("music")) {
+                // Seek nao e congelamento: nova linha de base.
+                silentPosMs = -1; silentSince = 0;
                 lastSvcKey = "";
                 updateMusicService();
             }
+            // Watch Party: seek do anfitriao republica.
+            wpOnLocalSeek();
         }
         public void onMetadata(androidx.media3.common.Metadata md) {
             cineOnMetadata(md);
@@ -1234,6 +1290,9 @@ public class MainActivity extends Activity {
                 public void onStop() { ui.post(new Runnable() {
                     public void run() { svcStoppedByUser = true;
                         musicWantPlay = false;
+                        // Parar de verdade (nao minimizar):
+                        // anfitriao fecha a midia da sala.
+                        wpOnLocalPlayerClosed("music");
                         lastSvcKey = ""; player.pause(); hideLoading();
                         refreshPlayerBar(); } }); }
                 public void onShuffle() { ui.post(new Runnable() {
@@ -1263,7 +1322,11 @@ public class MainActivity extends Activity {
         }
         player.addListener(playerListener);
         root = new FrameLayout(this);
-        root.setBackgroundColor(BG);
+        root.setBackgroundColor(
+            PHONE && SKIN == 0 ? OBS_BG : BG);
+        // Celular: a antiga tela Inicio nao e mais destino;
+        // o app abre no Lil Cine (apos login/perfil).
+        if (PHONE) screen = "lilcine";
         // Reformulacao aprovada (grade editorial): cabecalho LIL HUB +
         // relogio/data + navegacao em pilulas no topo, em todas as telas.
         mainLayout = new LinearLayout(this);
@@ -1324,14 +1387,23 @@ public class MainActivity extends Activity {
         tvStage.addView(content, new LinearLayout.LayoutParams(-1, 0, 1));
         if (PHONE) {
             // Mini player embaixo (padrao mobile), acima da navegacao.
+            // Mini player flutuando acima da pilula, nesta
+            // ordem no fluxo: nunca cobre o conteudo e o
+            // espacamento e o mesmo em todas as abas
+            // (geometria unica em PHONE_MINI_*/PHONE_PILL_*).
             phoneMiniHost = new FrameLayout(this);
             phoneMiniHost.setVisibility(View.GONE);
-            mainLayout.addView(phoneMiniHost, new LinearLayout.LayoutParams(-1, s(150)));
+            mainLayout.addView(phoneMiniHost,
+                new LinearLayout.LayoutParams(-1,
+                    s(PHONE_MINI_H)));
             bottomNav = buildBottomNav();
-            // Navegacao em pilula de vidro flutuante (Aurora Glass).
+            // Navegacao em pilula de vidro flutuante (Obsidian).
             LinearLayout.LayoutParams navLp =
-                new LinearLayout.LayoutParams(-1, s(138));
-            navLp.setMargins(s(26), s(4), s(26), s(22));
+                new LinearLayout.LayoutParams(-1,
+                    s(PHONE_PILL_H));
+            navLp.setMargins(s(PHONE_PILL_SIDE),
+                s(PHONE_PILL_TOP), s(PHONE_PILL_SIDE),
+                s(PHONE_PILL_BOTTOM));
             mainLayout.addView(bottomNav, navLp);
             root.setFitsSystemWindows(true);
         }
@@ -1353,6 +1425,10 @@ public class MainActivity extends Activity {
         root.addView(overlayHost, new FrameLayout.LayoutParams(-1, -1));
         buildLoadingHost();
         setContentView(root);
+        // Botao flutuante da sala (celular) nasce com a
+        // tela principal; visibilidade segue a navegacao.
+        wpRefreshFab();
+        if (PHONE) installImeWatcher();
         root.getViewTreeObserver().addOnGlobalFocusChangeListener(
             new android.view.ViewTreeObserver.OnGlobalFocusChangeListener() {
                 public void onGlobalFocusChanged(View oldF, View newF) {
@@ -1430,7 +1506,20 @@ public class MainActivity extends Activity {
         // configuracao do login libera (trava de seguranca).
         hub = new HubFeatures(this);
         boolean loginGate = hub.loginRequired();
-        if (!loginGate) showHome();
+        if (!loginGate) {
+            if (PHONE) showLilCine(); else showHome();
+        }
+        if (!loginGate) {
+            // Avatares de personagem prontos antes do primeiro
+            // picker: prefetch ocioso das artes do manifest
+            // (disco; ~5 MB so na primeira vez), atrasado pra
+            // nao disputar com a home. Internet fraca pula aqui
+            // e so baixa ao abrir o editor/picker.
+            final MainActivity self = this;
+            ui.postDelayed(new Runnable() { public void run() {
+                AvatarPicker.prefetchAll(self, false);
+            }}, 25000);
+        }
         if (queueRestored) refreshPlayerBar();
         // Processo morto em segundo plano (v2.37.10): o servico
         // sticky relanca o app com auto_resume e a musica volta
@@ -1615,23 +1704,58 @@ public class MainActivity extends Activity {
         // Saiu da tela so com musica tocando: servico/sessao
         // seguram o audio, o resto libera memoria.
         enterBgMusicOnly();
-        // Fechou a janela PiP no X: o sistema chama onStop sem
-        // voltar pra tela cheia. Pausa o video/canal e guarda a
-        // posicao em vez de deixar o audio vazando sem interface.
+        // Video sem PiP nao toca em segundo plano (27/12:
+        // fechou o anime, minimizou e o audio seguiu tocando).
         // Musica NAO pausa aqui: segundo plano e o servico dela.
-        if (pipActive && !(PHONE
-                && android.os.Build.VERSION.SDK_INT >= 26
-                && isInPictureInPictureMode())) {
-            pipActive = false;
-            pipKind = "";
-            unregisterPipReceiver();
-            if (cinePlayerOpen) cineSaveProgress(true);
-            if (player != null && (nowKind.equals("cine")
-                    || nowKind.equals("tv"))) player.pause();
-            refreshPlayerBar();
+        boolean inPip = PHONE
+            && android.os.Build.VERSION.SDK_INT >= 26
+            && isInPictureInPictureMode();
+        if (!inPip && player != null
+                && (nowKind.equals("cine")
+                    || nowKind.equals("tv"))) {
+            if (pipActive) {
+                // Fechou a janela PiP no X: o sistema chama
+                // onStop sem voltar pra tela cheia, ou seja,
+                // fechar o player. Salva o progresso, encerra
+                // a reproducao de vez e volta pra tela de tras
+                // em vez de deixar o audio vazando sem interface.
+                if (cinePlayerOpen) {
+                    cineFlushSeekIntent();
+                    cineSaveProgress(true);
+                    cinePlayerOpen = false;
+                }
+                // Fechou a janela PiP = fechou o player
+                // (minimizar com PiP aberto nao passa aqui).
+                wpOnLocalPlayerClosed("cine");
+                stopVideoPlayback();
+                closeOverlay();
+            } else if (cinePlayerOpen
+                    || "tvPlayer".equals(overlayKind)) {
+                // Minimizou com o player aberto e sem PiP
+                // (indisponivel/negado, Home na TV/projetor):
+                // pausa e salva; ao voltar, retoma do ponto.
+                if (player.getPlayWhenReady()) {
+                    if (cinePlayerOpen) {
+                        cineFlushSeekIntent();
+                        cineSaveProgress(true);
+                    }
+                    player.pause();
+                    refreshPlayerBar();
+                }
+            } else if (player.getPlayWhenReady()
+                    || player.isPlaying()) {
+                // Player ja fechado e ainda tocando atras:
+                // estado vazado, encerra na hora. Pausado nao
+                // entra (ex.: player externo tocando fora do
+                // app, tela de fontes) -- nada pra calar aqui.
+                if (nowKind.equals("cine"))
+                    cineSaveProgress(true);
+                stopVideoPlayback();
+            }
         }
     }
     @Override protected void onDestroy() {
+        wpLeaveRoom();
         // Ultima chance: posicao do filme gravada antes de
         // soltar o player (sair/fechar nao volta do comeco).
         try { if (nowKind.equals("cine")) cineSaveProgress(true); }
@@ -1837,9 +1961,27 @@ public class MainActivity extends Activity {
             clipStallSince = 0; clipStallBuffered = -1;
             readyStuckSince = 0; idleStuckSince = 0;
             resolvingStuckSince = 0;
+            silentPosMs = -1; silentSince = 0;
+            silentStage = 0; silentSongId = "";
             return;
         }
         long now = System.currentTimeMillis();
+        // Volume interno preso baixo (fade cancelado/legado):
+        // fora do crossfade e da janela de fade do sleep, o
+        // volume do player e 1 e quem manda e o aparelho.
+        // Duck de foco do Media3 e multiplicador separado,
+        // nao aparece em getVolume() nem e desfeito aqui.
+        try {
+            float vol = player.getVolume();
+            if (PlayerGuardCore.shouldRestoreVolume(vol,
+                    nowKind.equals("music"), musicWantPlay,
+                    crossfading, sleepAtMs, now)) {
+                android.util.Log.i("LilHub",
+                    "volume interno preso em " + vol
+                    + ", restaurando pra 1");
+                player.setVolume(1f);
+            }
+        } catch (Exception ignored) {}
         int st = player.getPlaybackState();
         boolean buffering = st == Player.STATE_BUFFERING
             && player.getPlayWhenReady();
@@ -1938,6 +2080,70 @@ public class MainActivity extends Activity {
                 }
             } else readyStuckSince = 0;
         } else readyStuckSince = 0;
+        // Posicao congelada tocando (o bug do silencio com
+        // Pause na tela): os vigias acima so cobrem
+        // buffering/idle/ready-sem-tocar; READY+isPlaying
+        // com currentTime parado nao disparava nada e so
+        // voltava pulando de faixa. Tick de 1s confere o
+        // avanco real; 4s parado = recuperacao.
+        boolean frozenCandidate = st == Player.STATE_READY
+            && player.getPlayWhenReady() && player.isPlaying()
+            && !resolving && !clipResolving && !crossfading
+            && !pendingAdvance
+            && player.getPlaybackSuppressionReason()
+                == Player.PLAYBACK_SUPPRESSION_REASON_NONE;
+        if (!frozenCandidate) {
+            silentPosMs = -1; silentSince = 0;
+            silentStage = 0; silentSongId = "";
+            return;
+        }
+        long pos = Math.max(0, player.getCurrentPosition());
+        long dur = player.getDuration();
+        // Perto do fim quem manda e o STATE_ENDED/fila.
+        if (dur > 0 && pos >= dur - 1500) {
+            silentPosMs = pos; silentSince = now;
+            return;
+        }
+        if (!x.id.equals(silentSongId) || silentPosMs < 0
+                || pos < silentPosMs - 1000) {
+            // Faixa nova ou seek pra tras: linha de base nova.
+            silentSongId = x.id;
+            silentPosMs = pos; silentSince = now;
+            silentStage = 0;
+            return;
+        }
+        if (pos >= silentPosMs + 250) {
+            // Andou de verdade: recuperacao deu certo (ou
+            // nunca travou); zera estagio e relogio.
+            silentPosMs = pos; silentSince = now;
+            silentStage = 0;
+            return;
+        }
+        if (now - silentSince < 4000) return;
+        if (silentStage == 0) {
+            silentStage = 1;
+            silentSince = now; silentPosMs = pos;
+            android.util.Log.i("LilHub",
+                "posicao congelada tocando, seek+play pos="
+                + pos);
+            showLoading();
+            try {
+                player.seekTo(pos);
+                player.play();
+            } catch (Exception ignored) {}
+            refreshPlayerBar();
+            return;
+        }
+        // Seek nao destravou: stream caiu/expirou sem erro.
+        // onStreamFailed troca de candidata e, esgotando,
+        // re-resolve URL nova retomando nesta posicao; se
+        // persistir, onAllSourcesFailed avisa/avanca em vez
+        // de fingir que toca.
+        silentStage = 0; silentSince = 0; silentPosMs = -1;
+        android.util.Log.i("LilHub",
+            "silencio persistiu apos seek, trocando fonte pos="
+            + pos);
+        onStreamFailed();
     }
 
     final Runnable tick = new Runnable() { public void run() {
@@ -2218,10 +2424,327 @@ public class MainActivity extends Activity {
         g.setStroke(s(2), SKIN == 0 ? 0x2EFFFFFF : skinAlpha(TXT, 0x2E));
         return g;
     }
+    // Obsidian Glass (referencias 26/12, so celular):
+    // vidro fosco escuro rgba(255,255,255,.07) + borda
+    // translucida .12 sobre fundo #0A0A0C. Sem blur real
+    // (custo no aparelho fraco): translucidez + gradiente
+    // dao o mesmo leitura visual.
+    static final int OBS_BG = 0xFF0A0A0C;
+    static final int OBS_GOLD = 0xFFF5C518;
+    static final int OBS_MUT = 0xA6FFFFFF;
+    GradientDrawable obsGlass(float r) {
+        GradientDrawable g = new GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            new int[]{0x1FFFFFFF, 0x12FFFFFF});
+        g.setCornerRadius(s(r));
+        g.setStroke(Math.max(1, s(1.5f)), 0x1FFFFFFF);
+        return g;
+    }
+    GradientDrawable obsGlassStrong(float r) {
+        GradientDrawable g = new GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            new int[]{0xE61C1C20, 0xE60E0E11});
+        g.setCornerRadius(s(r));
+        g.setStroke(Math.max(1, s(1.5f)), 0x2EFFFFFF);
+        return g;
+    }
+    // Barra fixa do detalhe (celular): sem blur real, vidro
+    // translucido (E6 = 90%) deixava o conteudo rolado vazar
+    // por tras (Elenco legivel atravessando a barra). Aqui o
+    // gradiente e opaco: leitura de vidro fosco escuro pelo
+    // degrade + borda, sem vazamento por cima nem por baixo.
+    GradientDrawable obsStickyGlass() {
+        GradientDrawable g = new GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            new int[]{0xFF1C1C20, 0xFF0A0A0C});
+        g.setStroke(Math.max(1, s(1.5f)), 0x1FFFFFFF);
+        return g;
+    }
+    // Pilha flutuante do celular (mini player acima da
+    // pilula): geometria unica, em unidades de desenho,
+    // pra espacamento consistente em todas as abas --
+    // inclusive Ajustes/Perfil. A pilula em si (visibilidade
+    // por tela) continua no updateBottomNav existente; aqui
+    // so a medida dela e do mini, sem duplicar navegacao.
+    // Mini: host de 150 com a barra a 8 do topo/base do host
+    // e laterais alinhadas com a pilula (26). Com pilula, o
+    // vao barra->pilula e 8 + margem superior dela (4) = 12;
+    // sem pilula, a base da barra fica a 22 da area segura,
+    // igual a base da pilula (applyPhoneMiniSpacing).
+    static final float PHONE_PILL_H = 138f;
+    static final float PHONE_PILL_SIDE = 26f;
+    static final float PHONE_PILL_TOP = 4f;
+    static final float PHONE_PILL_BOTTOM = 22f;
+    static final float PHONE_MINI_H = 150f;
+    static final float PHONE_MINI_BAR_INSET = 8f;
+    // Mini presente no celular: mesma condicao do
+    // refreshPlayerBar (algo tocando/carregado, sem player
+    // expandido nem player do Cine por cima).
+    boolean phoneMiniWanted() {
+        return PHONE && nowKind != null && !nowKind.isEmpty()
+            && !expandedOpen && !cinePlayerOpen;
+    }
+    // Padding inferior do scroll de Ajustes (celular): os
+    // ultimos cards rolam ate acima da pilha mini+pilula,
+    // nunca cobertos por ela. Reserva a pilula sempre (ela
+    // mora no Perfil/Ajustes) e o mini so quando presente,
+    // mais respiro final. Sem mini, sem vao fantasma dele.
+    float phoneSettingsBottomPad() {
+        float pad = 28f + PHONE_PILL_TOP + PHONE_PILL_H
+            + PHONE_PILL_BOTTOM;
+        if (phoneMiniWanted()) pad += PHONE_MINI_H;
+        return pad;
+    }
+    // Busca de musica (celular): mesma reserva mini+dock
+    // pros ultimos resultados/generos rolarem acima da
+    // pilha flutuante, nunca cobertos por ela.
+    float phoneMusicSearchBottomPad() {
+        return phoneSettingsBottomPad();
+    }
+    // Playlist/Album/Artista no celular (previas Obsidian
+    // 26/12): identidade unica, dock+miniplayer fixos com
+    // Musica ativa. Infantil mantem layout/paleta proprios;
+    // TV/projetor nunca passa por aqui.
+    LinearLayout obsMusicPageInner;
+    boolean obsMusicDetail() {
+        return PHONE && !kidsActive();
+    }
+    boolean obsMusicScreen(String scr) {
+        return scr != null && (scr.equals("album")
+            || scr.equals("playlist") || scr.equals("artist")
+            || scr.equals("localplaylist")
+            || scr.equals("liked"));
+    }
+    // Botao circular de vidro (voltar/.../salvar/baixar).
+    View obsCircleBtn(String icon, String desc,
+            final Runnable act) {
+        FrameLayout b = new FrameLayout(this);
+        b.setBackground(obsGlass(999));
+        focusable(b, CARD, 999);
+        b.setContentDescription(desc);
+        PlayerIcon ic = new PlayerIcon(this, icon, TXT);
+        FrameLayout.LayoutParams ilp =
+            new FrameLayout.LayoutParams(s(46), s(46));
+        ilp.gravity = Gravity.CENTER;
+        b.addView(ic, ilp);
+        b.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { act.run(); }});
+        return b;
+    }
+    // Pilula de acao: branca (Tocar) ou vidro (Aleatorio/
+    // Radio/Seguir), icone proprio + rotulo.
+    View obsActionPill(String icon, String label,
+            boolean primary, final Runnable act) {
+        LinearLayout b = row();
+        b.setGravity(Gravity.CENTER);
+        pad(b, 20, 26, 20, 26);
+        b.setBackground(primary ? round(0xFFFFFFFF, 999)
+            : obsGlass(999));
+        focusable(b, primary ? 0xFFFFFFFF : CARD, 999);
+        b.setContentDescription(label);
+        PlayerIcon ic = new PlayerIcon(this, icon,
+            primary ? Color.BLACK : TXT);
+        b.addView(ic, lp(s(38), s(38)));
+        TextView t = tv(label, 16,
+            primary ? Color.BLACK : TXT, true);
+        t.setSingleLine(true);
+        t.setEllipsize(
+            android.text.TextUtils.TruncateAt.END);
+        b.addView(t, lpM(-2, -2, 10, 0, 0, 0));
+        b.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { act.run(); }});
+        return b;
+    }
+    // Fileira voltar/... em vidro respeitando a safe area
+    // (chrome full-bleed: conteudo nasce atras da status
+    // bar, so esta fileira desce o inset dela).
+    View obsTopButtons(final Runnable options) {
+        LinearLayout top = row();
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        top.addView(obsCircleBtn("chevronLeft", "Voltar",
+            new Runnable() { public void run() {
+                onBackPressed(); }}),
+            lp(s(92), s(92)));
+        LinearLayout sp = col();
+        top.addView(sp, lpM(0, 1, 0, 0, 0, 0));
+        ((LinearLayout.LayoutParams) sp.getLayoutParams())
+            .weight = 1;
+        top.addView(obsCircleBtn("dotsH", "Opções", options),
+            lp(s(92), s(92)));
+        FrameLayout.LayoutParams tlp =
+            new FrameLayout.LayoutParams(-1, -2);
+        tlp.gravity = Gravity.TOP;
+        tlp.setMargins(s(32), cineInset(true) + s(16),
+            s(32), 0);
+        top.setLayoutParams(tlp);
+        return top;
+    }
+    // Brilho ambiente atras da capa/topo: a propria imagem
+    // em baixa resolucao esticada (suave) sob degrade
+    // obsidian -- cor da capa sem blur real caro.
+    void obsAmbient(FrameLayout host, String image,
+            float alpha) {
+        ImageView bg = new ImageView(this);
+        bg.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        bg.setAlpha(alpha);
+        host.addView(bg, new FrameLayout.LayoutParams(-1, -1));
+        if (image != null && !image.isEmpty())
+            loadImg(bg, img300(image), s(540));
+        View shade = new View(this);
+        shade.setBackground(new GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            new int[]{0x590A0A0C, 0xB30A0A0C, OBS_BG}));
+        host.addView(shade,
+            new FrameLayout.LayoutParams(-1, -1));
+    }
+    // Reaplica o espacamento da pilha quando a pilula entra/
+    // sai ou o mini aparece/some: base do mini consistente
+    // com/sem pilula e padding de Ajustes acompanhando.
+    void applyPhoneMiniSpacing() {
+        if (!PHONE || phoneMiniHost == null) return;
+        boolean pill = bottomNav != null
+            && bottomNav.getVisibility() == View.VISIBLE;
+        ViewGroup.LayoutParams lp =
+            phoneMiniHost.getLayoutParams();
+        if (lp instanceof LinearLayout.LayoutParams) {
+            LinearLayout.LayoutParams mlp =
+                (LinearLayout.LayoutParams) lp;
+            int want = s(pill ? 0f
+                : PHONE_PILL_BOTTOM - PHONE_MINI_BAR_INSET);
+            if (mlp.bottomMargin != want) {
+                mlp.bottomMargin = want;
+                phoneMiniHost.setLayoutParams(mlp);
+            }
+        }
+        if ("settings".equals(screen)
+                && settingsHomeInner != null
+                && settingsHomeInner.isAttachedToWindow()) {
+            int wantPad = s(phoneSettingsBottomPad());
+            if (settingsHomeInner.getPaddingBottom()
+                    != wantPad)
+                settingsHomeInner.setPadding(
+                    settingsHomeInner.getPaddingLeft(),
+                    settingsHomeInner.getPaddingTop(),
+                    settingsHomeInner.getPaddingRight(),
+                    wantPad);
+        }
+        // Playlist/Album/Artista: ultima faixa rola acima
+        // da pilha mini+dock, acompanhando o mini.
+        if (obsMusicScreen(screen) && obsMusicPageInner != null
+                && obsMusicPageInner.isAttachedToWindow()) {
+            int wantPad = s(phoneSettingsBottomPad());
+            if (obsMusicPageInner.getPaddingBottom() != wantPad)
+                obsMusicPageInner.setPadding(
+                    obsMusicPageInner.getPaddingLeft(),
+                    obsMusicPageInner.getPaddingTop(),
+                    obsMusicPageInner.getPaddingRight(),
+                    wantPad);
+        }
+        // Mini apareceu/sumiu com a busca de musica/cine
+        // aberta: padding acompanha.
+        if (("search-music".equals(screen)
+                || "search-cine".equals(screen))
+                && searchResults != null
+                && searchResults.isAttachedToWindow()) {
+            int wantPad = s(phoneMusicSearchBottomPad());
+            if (searchResults.getPaddingBottom() != wantPad)
+                searchResults.setPadding(
+                    searchResults.getPaddingLeft(),
+                    searchResults.getPaddingTop(),
+                    searchResults.getPaddingRight(),
+                    wantPad);
+        }
+    }
+    // Fundo Obsidian de Ajustes/Perfil (celular, referencia
+    // 26/12): base #0A0A0C com brilho ambiente sutil no
+    // topo (ambar a esquerda, indigo a direita), sem o
+    // brilho roxo forte do aurora nem cabecalho duplicado.
+    android.graphics.drawable.Drawable obsSettingsBg() {
+        GradientDrawable base = new GradientDrawable();
+        base.setColor(OBS_BG);
+        GradientDrawable warm = new GradientDrawable();
+        warm.setGradientType(GradientDrawable.RADIAL_GRADIENT);
+        warm.setColors(new int[]{0x2EB45309, 0x00B45309});
+        warm.setGradientRadius(s(760));
+        warm.setGradientCenter(0.08f, 0.0f);
+        GradientDrawable cool = new GradientDrawable();
+        cool.setGradientType(GradientDrawable.RADIAL_GRADIENT);
+        cool.setColors(new int[]{0x334338CA, 0x004338CA});
+        cool.setGradientRadius(s(820));
+        cool.setGradientCenter(0.95f, 0.02f);
+        return new android.graphics.drawable.LayerDrawable(
+            new android.graphics.drawable.Drawable[]{
+                base, warm, cool});
+    }
+    // Vidro fosco tintado (bento de Ajustes, celular): a cor
+    // da categoria bem diluida no obsidian, gradiente leve e
+    // borda fina na mesma tinta. Sem blur real (custo).
+    GradientDrawable obsTintedGlass(int tint, float r) {
+        int top = orbWithAlpha(
+            orbMix(tint, OBS_BG, 0.72f), 0xE6);
+        int bottom = orbWithAlpha(
+            orbMix(tint, OBS_BG, 0.84f), 0xE6);
+        GradientDrawable g = new GradientDrawable(
+            GradientDrawable.Orientation.TL_BR,
+            new int[]{top, bottom});
+        g.setCornerRadius(s(r));
+        g.setStroke(Math.max(1, s(1.5f)),
+            orbWithAlpha(orbMix(tint, Color.WHITE, 0.18f),
+                0x59));
+        return g;
+    }
+    // Meta Obsidian: estrela + IMDb em dourado (referencia).
+    // Token {star} no meio da frase nao vira icone (o
+    // IconTextView so trata prefixo/sufixo) e aparecia
+    // literal na tela; aqui entra o glifo de estrela com
+    // span dourado so no trecho do IMDb.
+    void obsSetMeta(TextView v, String text) {
+        if (v == null) return;
+        String t = nz(text).replace("{star}", "\u2605");
+        v.setText(t, TextView.BufferType.SPANNABLE);
+        int at = t.indexOf("\u2605 IMDb");
+        if (at >= 0 && v.getText() instanceof android.text.Spannable)
+            ((android.text.Spannable) v.getText()).setSpan(
+                new android.text.style.ForegroundColorSpan(OBS_GOLD),
+                at, t.length(),
+                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+    }
+    // Progresso fino com largura real da trilha (nada de
+    // largura fixa chutada: em tela mais larga/estreita o
+    // preenchimento passava ou faltava).
+    void obsProgress(final FrameLayout track, final View fill,
+                     final float frac) {
+        if (track == null || fill == null) return;
+        final float f = Math.max(0.03f, Math.min(1f, frac));
+        track.addOnLayoutChangeListener(
+            new View.OnLayoutChangeListener() {
+            public void onLayoutChange(View v, int l, int t,
+                    int r, int b, int ol, int ot, int orr, int ob) {
+                int w = r - l - v.getPaddingLeft()
+                    - v.getPaddingRight();
+                if (w <= 0) return;
+                ViewGroup.LayoutParams lp = fill.getLayoutParams();
+                int want = Math.round(w * f);
+                if (lp != null && lp.width != want) {
+                    lp.width = want;
+                    fill.setLayoutParams(lp);
+                }
+            } });
+    }
     // Fundo aurora: base escura + brilhos radiais verde (topo
     // esquerdo) e violeta (baixo direito), desenhados uma vez como
     // drawable (sem custo por frame, fluido).
     android.graphics.drawable.Drawable auroraBg() {
+        if (PHONE) {
+            // Obsidian (celular): fundo solido #0A0A0C na
+            // skin padrao, sem o brilho roxo do aurora.
+            // Outras skins/infantil mantem a base delas,
+            // tambem sem glow violeta. TV nao muda.
+            return new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                SKIN == 0 ? new int[]{OBS_BG, OBS_BG}
+                    : new int[]{BG2, BG, BG});
+        }
         if (SKIN == 1) {
             GradientDrawable black = new GradientDrawable();
             black.setColor(0xFF000000);
@@ -2268,7 +2791,9 @@ public class MainActivity extends Activity {
     // ---------- foto do perfil (preset, galeria, sync) ----------
     // Valor guardado no perfil (sincroniza na conta): "" = inicial,
     // "preset:<id>" = foto pronta do app, data URI jpeg 256px =
-    // foto da pessoa. Mesmo formato no PC.
+    // foto da pessoa, "tmdbimg:<url image.tmdb.org>|<rotulo>" =
+    // personagem do catalogo remoto (AvatarCatalogCore). Mesmo
+    // formato no PC.
     static final String[][] AVATAR_PRESETS = {
         {"goat", "Lil Goat"}, {"astro", "Astronauta"},
         {"robot", "Robô DJ"}, {"cat", "Gato lo-fi"},
@@ -2309,6 +2834,9 @@ public class MainActivity extends Activity {
     // Nao chama closeOverlay(): ele salvaria progresso do
     // filme da conta anterior por cima das prefs ja limpas.
     void clearAccountCaches() {
+        // Watch Party: sala e do escopo conta/perfil atual;
+        // logout/guest encerra sem deixar HUD/codigo atras.
+        wpLeaveRoom();
         accountGen++;
         smartAbortInFlight();
         cancelClipPreload();
@@ -2485,7 +3013,7 @@ public class MainActivity extends Activity {
             else redrawCurrentScreen();
         } else if (content != null) {
             content.removeAllViews();
-            screen = "home";
+            screen = PHONE ? "lilcine" : "home";
         }
     }
     // Hook publico p/ o nucleo chamar em qualquer troca de
@@ -2518,6 +3046,7 @@ public class MainActivity extends Activity {
         catch (Exception ignored) {}
     }
     void onProfileSwitchedUi() {
+        wpLeaveRoom();
         accountGen++;
         scheduleSmartDownloads(15000);
         applySkinLive(); // tema do perfil novo (kids manda)
@@ -2581,12 +3110,37 @@ public class MainActivity extends Activity {
         if (avatar.startsWith("preset:"))
             for (String[] pr : AVATAR_PRESETS)
                 if (pr[0].equals(avatar.substring(7))) return pr[1];
+        if (AvatarCatalogCore.isStored(avatar)) {
+            String label = AvatarCatalogCore.labelOf(avatar);
+            return label.isEmpty() ? "Personagem" : label;
+        }
         return "Foto sua";
     }
     // Avatar redondo: foto se tiver, senao inicial na cor do perfil.
+    // Personagem do catalogo (tmdbimg:) carrega remoto pelo
+    // loadImg de sempre (cache memoria+disco, dedupe, falha com
+    // cooldown), com a inicial atras como reserva offline/falha:
+    // nunca icone quebrado nem URL fora da allowlist TMDB.
     FrameLayout avatarView(String name, int color, String avatar,
             int size, float textSize) {
         FrameLayout wrap = new FrameLayout(this);
+        if (AvatarCatalogCore.isStored(avatar)) {
+            TextView t = tv(name == null || name.isEmpty() ? "?"
+                : name.substring(0, 1).toUpperCase(Locale.ROOT),
+                textSize, Color.BLACK, true);
+            t.setGravity(Gravity.CENTER);
+            t.setBackground(round(color, size / 2f));
+            wrap.addView(t, new FrameLayout.LayoutParams(-1, -1));
+            ImageView iv = new ImageView(this);
+            iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            clipRound(iv, size / 2f);
+            wrap.addView(iv, new FrameLayout.LayoutParams(-1, -1));
+            // Previa grande mantem w500/w780; topo/celula
+            // pequena rebaixa pra w342 dentro do loadImg.
+            loadImg(iv, AvatarCatalogCore.urlOf(avatar),
+                size >= 150 ? 512 : Math.max(192, size * 2));
+            return wrap;
+        }
         Bitmap bmp = avatarBitmap(avatar);
         if (bmp != null) {
             ImageView iv = new ImageView(this);
@@ -2630,6 +3184,9 @@ public class MainActivity extends Activity {
             ? new LinearLayout.LayoutParams(-1, -2)
             : new LinearLayout.LayoutParams(s(356), -1));
         headerRoot = fresh;
+        // Celular: cabecalho remontado respeita a tela atual
+        // (oculto em Ajustes/Lil Cine, sem duplicar no topo).
+        updatePhoneHeaderVisibility();
         // TV: barra fina do palco remonta junto (relogio,
         // mini player e tema nao vazam do perfil anterior).
         if (!PHONE && tvStage != null && tvTopBar != null) {
@@ -2646,6 +3203,7 @@ public class MainActivity extends Activity {
         bottomNavSig = "";
         updateSidebarActive();
         updateBottomNav();
+        updatePhoneHeaderVisibility();
         if (headerTagline != null)
             headerTagline.setVisibility("home".equals(screen)
                 ? View.VISIBLE : View.GONE);
@@ -2658,11 +3216,14 @@ public class MainActivity extends Activity {
             // Mesmo perfil infantil: so fica o permitido.
             cineHeroItems = new ArrayList<>(
                 kidsFilter(cineHeroItems));
+            if (cineHeroAll != null) cineHeroAll =
+                new ArrayList<>(kidsFilter(cineHeroAll));
             if (cineHeroIdx >= cineHeroItems.size())
                 cineHeroIdx = 0;
             return;
         }
         cineHeroItems = new ArrayList<>();
+        cineHeroAll = null;
         cineHeroTaste = new ArrayList<>();
         cineHeroIdx = 0;
         cineHeroDay = "";
@@ -3328,6 +3889,8 @@ public class MainActivity extends Activity {
                 && !navFromProfile)
             || (dest.equals("search") && screen.equals("search"))
             || (dest.equals("music") && screen.equals("search-music"))
+            || (dest.equals("music") && obsMusicDetail()
+                && obsMusicScreen(screen))
             || (dest.equals("lilcine") && screen.equals("search-cine"))
             || (dest.equals("tv") && screen.equals("search-tv"))
             || (dest.equals("library") && (screen.equals("liked")
@@ -3537,13 +4100,126 @@ public class MainActivity extends Activity {
     // ou troca de fonte, spinner/pulso no visual Lil Hub em vez de
     // texto tipo "fonte falhou". Falha de fonte e transicao
     // silenciosa; erro so aparece se TODAS as fontes falharem.
+    //
+    // Com a animacao central NA TELA (inclusive fade de
+    // entrada/saida), nenhuma entrada causa acao atras
+    // dela: toque/clique/arrastar/rolar e tecla de
+    // navegacao/OK/midia/digitacao morrem no dispatch da
+    // Activity (vale TV, celular e Segura, mesmo codigo).
+    // Excecoes seguras: Voltar segue a regra em camadas de
+    // sempre (cancela busca, fecha player/painel, nunca sai
+    // de primeira) e volume continua do aparelho/Connect.
+    // A graca de 650ms antes de aparecer nao trava nada, e
+    // a trava de seguranca de 35s do showLoadingNow solta
+    // a entrada junto com o icone se algo ficar preso.
+    // Linhas de carregamento dentro de lista (loadingRow)
+    // e a pilula de download nao sao a animacao central e
+    // nao travam a tela.
+    boolean loadingBlocksInput() {
+        return loadingHost != null
+            && loadingHost.getVisibility() == View.VISIBLE;
+    }
+    boolean loadingKeyAllowed(int code) {
+        return code == KeyEvent.KEYCODE_BACK
+            || code == KeyEvent.KEYCODE_VOLUME_UP
+            || code == KeyEvent.KEYCODE_VOLUME_DOWN
+            || code == KeyEvent.KEYCODE_VOLUME_MUTE;
+    }
+    // true = tecla morre aqui. Tecla apertada antes da
+    // animacao e solta durante/depois dela tambem morre:
+    // o UP nao ativa o botao focado por cima do fim do
+    // carregamento. Aperto novo (sem repeat) apos um UP
+    // perdido limpa a trava daquela tecla.
+    boolean loadingSwallowKey(KeyEvent e) {
+        int code = e.getKeyCode();
+        if (loadingKeyAllowed(code)) return false;
+        int action = e.getAction();
+        if (loadingBlocksInput()) {
+            if (action == KeyEvent.ACTION_DOWN
+                    || action == KeyEvent.ACTION_MULTIPLE)
+                loadingKeySwallow.add(code);
+            else if (action == KeyEvent.ACTION_UP)
+                loadingKeySwallow.remove(code);
+            return true;
+        }
+        if (!loadingKeySwallow.contains(code)) return false;
+        if (action == KeyEvent.ACTION_UP) {
+            loadingKeySwallow.remove(code);
+            return true;
+        }
+        if (action == KeyEvent.ACTION_DOWN
+                && e.getRepeatCount() == 0) {
+            loadingKeySwallow.remove(code);
+            return false;
+        }
+        return true;
+    }
+    // true = gesto morre aqui, inteiro: DOWN/MOVE/UP que
+    // cruza a animacao nao clica, nao arrasta e nao rola,
+    // nem soltando depois que ela some. Com a tela
+    // travada, quem consome e o bloqueio de tela (o botao
+    // de segurar pra desbloquear e Emergencia seguem
+    // vivos; nada atras deles recebe toque).
+    boolean loadingSwallowTouch(MotionEvent e) {
+        if (screenLocked) return false;
+        int action = e.getActionMasked();
+        if (loadingBlocksInput()) {
+            loadingTouchSwallow = true;
+            cancelDeliveredTouch(e);
+            if (action == MotionEvent.ACTION_UP
+                    || action == MotionEvent.ACTION_CANCEL)
+                loadingTouchSwallow = false;
+            return true;
+        }
+        if (!loadingTouchSwallow) return false;
+        if (action == MotionEvent.ACTION_DOWN) {
+            // Gesto novo apos UP perdido: comeca limpo.
+            loadingTouchSwallow = false;
+            return false;
+        }
+        if (action == MotionEvent.ACTION_UP
+                || action == MotionEvent.ACTION_CANCEL)
+            loadingTouchSwallow = false;
+        return true;
+    }
+    // Dedo ja estava na tela quando a animacao apareceu:
+    // cancela o gesto entregue pra nao disparar clique
+    // longo nem deixar botao preso no estado apertado.
+    void cancelDeliveredTouch(MotionEvent from) {
+        if (!touchDownDelivered) return;
+        touchDownDelivered = false;
+        MotionEvent cancel = from != null
+            ? MotionEvent.obtain(from)
+            : MotionEvent.obtain(
+                android.os.SystemClock.uptimeMillis(),
+                android.os.SystemClock.uptimeMillis(),
+                MotionEvent.ACTION_CANCEL, 0f, 0f, 0);
+        cancel.setAction(MotionEvent.ACTION_CANCEL);
+        try { super.dispatchTouchEvent(cancel); }
+        finally { cancel.recycle(); }
+    }
+    // Animacao acabou de aparecer: tecla/dedo ja apertados
+    // entram na trava, pra soltar depois nao agir.
+    void loadingInputTurnedOn() {
+        for (Integer code : keyDownDelivered)
+            if (!loadingKeyAllowed(code))
+                loadingKeySwallow.add(code);
+        if (touchDownDelivered) {
+            loadingTouchSwallow = true;
+            cancelDeliveredTouch(null);
+        }
+    }
     void buildLoadingHost() {
         // Carregamento proprio: somente waveform de barras
         // animadas no CENTRO da tela, sem fundo/blur/disco/
         // orbita. Sem texto, sem pilula, sem spinner.
         loadingHost = new FrameLayout(this);
         loadingHost.setVisibility(View.GONE);
-        loadingHost.setClickable(false); loadingHost.setFocusable(false);
+        // Clicavel (sem foco, pra nao roubar o D-pad): o
+        // host em tela cheia consome o toque como segunda
+        // barreira; a primeira e o dispatch da Activity,
+        // que tambem barra tecla e gesto ja comecado.
+        loadingHost.setClickable(true); loadingHost.setFocusable(false);
         // Sem blur/fundo de tela: aparece apenas o icone
         // animado no centro (pedido dele 26/12).
         loadingHost.setBackgroundColor(0x00000000);
@@ -3626,6 +4302,7 @@ public class MainActivity extends Activity {
         }
         loadingHost.setVisibility(View.VISIBLE);
         loadingHost.bringToFront();
+        loadingInputTurnedOn();
         loadingHost.setAlpha(0f);
         loadingHost.animate().alpha(1f)
             .setDuration(200)
@@ -3824,7 +4501,11 @@ public class MainActivity extends Activity {
     }
     String clean(String t) {
         if (t == null) return "";
-        return Html.fromHtml(t.replace("&quot;", "\"")).toString().trim();
+        // &apos; so existe em XML: o Html.fromHtml do Android
+        // nao decodifica e ela vazava pra tela (D&apos;Arcy).
+        // Troca antes; o resto (&amp; &quot; &#39;) ele sabe.
+        return Html.fromHtml(t.replace("&quot;", "\"")
+            .replace("&apos;", "'")).toString().trim();
     }
     // Titulo de musica legivel: o YouTube devolve "Artista - Musica
     // [Official Visualizer]" e o card cortava em "Artista - ...".
@@ -4340,6 +5021,59 @@ public class MainActivity extends Activity {
             return data;
         } catch (Exception e) { return null; }
     }
+    // Hit fresco no disco sem ler os bytes (prefetch de
+    // avatares confere as 192 artes sem baixar nada de novo).
+    boolean diskCacheHas(String kind, String key, long maxAgeMs) {
+        try {
+            java.io.File f = diskCacheFile(kind, key);
+            return f != null && f.exists() && f.length() > 0
+                && f.length() <= 16 * 1024 * 1024
+                && (maxAgeMs <= 0 || System.currentTimeMillis()
+                    - f.lastModified() <= maxAgeMs);
+        } catch (Exception e) { return false; }
+    }
+    // Escrita sincrona na thread chamadora, sem poda: o
+    // prefetch paralelo grava as 192 artes e poda uma vez no
+    // fim (diskCachePruneNow), em vez de listar o diretorio a
+    // cada arquivo na fila serial do diskNet.
+    void diskCacheWriteNow(String kind, String key, byte[] data) {
+        if (data == null || data.length == 0
+                || data.length > 16 * 1024 * 1024) return;
+        try {
+            java.io.File f = diskCacheFile(kind, key);
+            if (f == null) return;
+            java.io.File tmp = new java.io.File(
+                f.getParentFile(), f.getName() + "."
+                    + System.nanoTime() + ".tmp");
+            java.io.FileOutputStream out =
+                new java.io.FileOutputStream(tmp);
+            out.write(data); out.close();
+            if (!tmp.renameTo(f)) tmp.delete();
+        } catch (Exception ignored) {}
+    }
+    // Poda LRU do tipo: teto ~80 MB, apaga os mais antigos ate
+    // ~64 MB. Chamador ja esta fora da UI.
+    void diskCachePruneNow(String kind) {
+        try {
+            java.io.File dir = new java.io.File(getCacheDir(), kind);
+            java.io.File[] all = dir.listFiles();
+            if (all == null) return;
+            long total = 0;
+            for (java.io.File x : all) total += x.length();
+            if (total <= 80L * 1024 * 1024) return;
+            java.util.Arrays.sort(all,
+                new Comparator<java.io.File>() {
+                    public int compare(java.io.File a,
+                            java.io.File b) {
+                        return Long.compare(a.lastModified(),
+                            b.lastModified());
+                    }});
+            for (java.io.File x : all) {
+                if (total <= 64L * 1024 * 1024) break;
+                total -= x.length(); x.delete();
+            }
+        } catch (Exception ignored) {}
+    }
     void diskCacheWrite(final String kind, final String key,
             final byte[] data) {
         if (data == null || data.length == 0
@@ -4370,33 +5104,7 @@ public class MainActivity extends Activity {
                         diskWritePending.remove(pendKey);
                     }
                     return; }
-                // Poda: teto ~80 MB por tipo, apaga os mais antigos.
-                java.io.File[] all = f.getParentFile().listFiles();
-                if (all == null) {
-                    synchronized (diskWritePending) {
-                        diskWritePending.remove(pendKey);
-                    }
-                    return;
-                }
-                long total = 0;
-                for (java.io.File x : all) total += x.length();
-                if (total <= 80L * 1024 * 1024) {
-                    synchronized (diskWritePending) {
-                        diskWritePending.remove(pendKey);
-                    }
-                    return;
-                }
-                java.util.Arrays.sort(all,
-                    new Comparator<java.io.File>() {
-                        public int compare(java.io.File a,
-                                java.io.File b) {
-                            return Long.compare(a.lastModified(),
-                                b.lastModified());
-                        }});
-                for (java.io.File x : all) {
-                    if (total <= 64L * 1024 * 1024) break;
-                    total -= x.length(); x.delete();
-                }
+                diskCachePruneNow(kind);
             } catch (Exception ignored) {}
             synchronized (diskWritePending) {
                 diskWritePending.remove(pendKey);
@@ -4445,7 +5153,36 @@ public class MainActivity extends Activity {
     // baixar a mesma capa varias vezes em paralelo.
     final java.util.Map<String, java.util.List<java.lang.ref.WeakReference<ImageView>>> imgWait =
         new java.util.HashMap<>();
+    // URL de imagem normalizada: caminho relativo TMDB
+    // (profile_path/poster_path/still_path) ganha host.
+    static String imgUrlNorm(String url) {
+        if (url == null) return "";
+        String u = url.trim();
+        // URL protocol-relative do YTM/Google (//lh3...):
+        // sem esquema o HttpURLConnection nem abria e a
+        // capa ficava no placeholder cinza.
+        if (u.startsWith("//")) return "https:" + u;
+        if (u.startsWith("/") && u.length() > 1
+                && !u.contains(" "))
+            return "https://image.tmdb.org/t/p/w500" + u;
+        return u;
+    }
     void loadImg(final ImageView iv, final String url, int targetWIn) {
+        loadImg(iv, url, targetWIn, null);
+    }
+    // Com fallback: primaria vazia/quebrada troca pela
+    // reserva (poster da serie, backdrop) em vez de card
+    // vazio/degrade morto.
+    void loadImg(final ImageView iv, final String urlIn,
+            int targetWIn, final String fallbackIn) {
+        final String url = imgUrlNorm(urlIn);
+        final String fallback = imgUrlNorm(fallbackIn);
+        if (url.isEmpty()) {
+            if (!fallback.isEmpty()) {
+                loadImg(iv, fallback, targetWIn, null);
+                return;
+            }
+        }
         // Internet fraca: miniatura menor (menos bytes e
         // decode em lista longa), sem fingir resolucao.
         final int targetW = Bloco2Core.weakImageTarget(
@@ -4453,8 +5190,13 @@ public class MainActivity extends Activity {
         if (url == null || url.isEmpty()) { iv.setImageDrawable(null); return; }
         final String u0 = posterUrlForTarget(
             NetGuard.upgradePublicHttp(url), targetW);
+        // Card pequeno tambem ganha reserva: a maior thumb
+        // do YTM (lh3) falhando, tenta resolucoes menores da
+        // MESMA capa em vez de quadrado cinza (Albuns/Singles
+        // do artista, 26/12). Sem Referer: HttpURLConnection
+        // nao manda nenhum (equivalente ao no-referrer).
         final List<String> cands = targetW >= 384
-            ? coverCandidates(u0) : java.util.Collections.singletonList(u0);
+            ? coverCandidates(u0) : smallCoverCandidates(u0);
         final String u = cands.get(0);
         // 224 cobre card de 210-220 mesmo com a escala de
         // foco (1,03x): 23% menos pixels/textura que 256.
@@ -4496,8 +5238,14 @@ public class MainActivity extends Activity {
                 Long failAt = imgFailAt.get(key);
                 if (failAt != null
                         && System.currentTimeMillis() - failAt
-                            < 120000)
-                    return; // capa quebrada: nao martela 2 min
+                            < 120000) {
+                    // Capa quebrada: nao martela 2 min, mas a
+                    // reserva (outra arte) ainda entra.
+                    if (!fallback.isEmpty()
+                            && !fallback.equals(url))
+                        loadImg(iv, fallback, targetW, null);
+                    return;
+                }
             }
         }
         if (cached != null) {
@@ -4555,6 +5303,16 @@ public class MainActivity extends Activity {
             }
             final java.util.List<java.lang.ref.WeakReference<ImageView>> waiters;
             synchronized (imgWait) { waiters = imgWait.remove(key); }
+            if (fb == null && waiters != null
+                    && !fallback.isEmpty()
+                    && !fallback.equals(url))
+                ui.post(new Runnable() { public void run() {
+                    for (java.lang.ref.WeakReference<ImageView> r : waiters) {
+                        ImageView v = r.get();
+                        if (v != null && key.equals(v.getTag()))
+                            loadImg(v, fallback, targetW, null);
+                    }
+                }});
             if (fb != null && waiters != null) ui.post(new Runnable() { public void run() {
                 for (java.lang.ref.WeakReference<ImageView> r : waiters) {
                     ImageView v = r.get();
@@ -4628,7 +5386,7 @@ public class MainActivity extends Activity {
             long area = (long) Math.max(1, t.optInt("width"))
                 * Math.max(1, t.optInt("height", 1));
             if (!url.isEmpty() && area >= bestArea) {
-                best = url; bestArea = area;
+                best = imgUrlNorm(url); bestArea = area;
             }
         }
         return best;
@@ -4678,6 +5436,40 @@ public class MainActivity extends Activity {
             .replaceAll("([?&](?:w|width)=)\\d+", "$11600");
         if (!big.equals(x) && !out.contains(big)) out.add(0, big);
         if (!out.contains(x)) out.add(x);
+        return out;
+    }
+    // Reservas pra card pequeno: mesma capa Google/YTM em
+    // tamanhos menores (proporcao preservada), na ordem.
+    // Outra fonte: so a original, como sempre.
+    List<String> smallCoverCandidates(String u) {
+        List<String> out = new ArrayList<>();
+        if (u == null || u.isEmpty()) return out;
+        out.add(u);
+        if (u.contains("googleusercontent.com")
+                || u.contains("ggpht.com")) {
+            java.util.regex.Matcher wh = java.util.regex.Pattern
+                .compile("=w(\\d+)-h(\\d+)").matcher(u);
+            if (wh.find()) {
+                int ow = Integer.parseInt(wh.group(1));
+                int oh = Integer.parseInt(wh.group(2));
+                for (int cap : new int[]{544, 226}) {
+                    if (Math.max(ow, oh) <= cap) continue;
+                    double k = cap / (double) Math.max(ow, oh);
+                    String v = u.replaceAll("=w\\d+-h\\d+[^&]*",
+                        "=w" + Math.max(1, (int) Math.round(ow * k))
+                        + "-h" + Math.max(1, (int) Math.round(oh * k))
+                        + "-l90-rj");
+                    if (!out.contains(v)) out.add(v);
+                }
+            } else {
+                for (int cap : new int[]{544, 226}) {
+                    String v = u.replaceAll("=s\\d+[^&]*",
+                        "=s" + cap + "-l90-rj");
+                    if (!v.equals(u) && !out.contains(v))
+                        out.add(v);
+                }
+            }
+        }
         return out;
     }
     Bitmap decodeImgBytesHq(byte[] data, int bucket) {
@@ -5176,6 +5968,13 @@ public class MainActivity extends Activity {
     long clipStallSince = 0, clipStallBuffered = -1;
     long readyStuckSince = 0, idleStuckSince = 0;
     long resolvingStuckSince = 0;
+    // Silencio com cara de tocando: READY + isPlaying mas
+    // a posicao nao anda (decoder/sink/stream morto sem
+    // erro nem buffering). Estagio 1 seek+play na mesma
+    // posicao; estagio 2 troca/re-resolve a fonte nela.
+    long silentPosMs = -1, silentSince = 0;
+    int silentStage = 0;
+    String silentSongId = "";
     boolean noNetToastShown = false;
     volatile int playGen = 0;
     boolean optimisticTried = false, cascadeTried = false;
@@ -7256,6 +8055,20 @@ public class MainActivity extends Activity {
     }
     void playCandidate() {
         final Song x = currentSong(); if (x == null) return;
+        // Na sala, primeira candidata e a da mesma origem
+        // do anfitriao/comum (uma vez por faixa; failover
+        // segue a ordem ja montada).
+        if (wpInRoom() && wpDescriptor != null
+                && "music".equals(wpDescriptor.kind)
+                && wpDescriptor.mediaId.equals(nz(x.id))
+                && curCand >= 0) {
+            String orderKey = playGen + "|" + x.id;
+            if (!orderKey.equals(wpMusicOrderedKey)) {
+                wpMusicOrderedKey = orderKey;
+                wpOrderMusicCands(0);
+                curCand = 0;
+            }
+        }
         resolving = false;
         // Troca imediata: pre-cache da mesma faixa nao compete
         // com o stream; cache incompleto cai pro stream na
@@ -7873,8 +8686,14 @@ public class MainActivity extends Activity {
         // Sair da busca no celular fecha o teclado junto:
         // ele nao fica aberto por cima da tela seguinte.
         if (PHONE && !scr.startsWith("search"))
-            hidePhoneSearchIme();
+            dismissPhoneKeyboard();
+        boolean wasSettings = "settings".equals(screen);
         screen = scr;
+        updatePhoneHeaderVisibility();
+        // Lil Cine (celular): hero full-bleed no topo absoluto,
+        // atras da status bar.
+        if (PHONE) applyCineHeroChrome(scr.equals("lilcine")
+            || (obsMusicDetail() && obsMusicScreen(scr)));
         // Fundo tingido pela capa so na area de Musica; nos
         // outros menus volta o fundo aurora de sempre.
         if (PHONE && musicHomePaletteActive && mainLayout != null
@@ -7886,6 +8705,16 @@ public class MainActivity extends Activity {
                     && "music".equals(searchMode))) {
             mainLayout.setBackground(auroraBg());
             musicHomePaletteActive = false;
+        }
+        // Ajustes/Perfil (celular): fundo obsidian com brilho
+        // ambiente sutil no topo (referencia 26/12), sem o
+        // aurora roxo. Ao sair, volta o fundo de sempre (a
+        // paleta da capa da Musica reaplica depois, se ativa).
+        if (PHONE && mainLayout != null) {
+            if (scr.equals("settings") && !kidsActive())
+                mainLayout.setBackground(obsSettingsBg());
+            else if (wasSettings && !musicHomePaletteActive)
+                mainLayout.setBackground(auroraBg());
         }
         // Frase ao lado do logo so na tela inicial (pedido dele).
         if (headerTagline != null)
@@ -8057,6 +8886,10 @@ public class MainActivity extends Activity {
         focusSidebarDest(screen);
     }
     @Override public void onBackPressed() {
+        // Voltar com teclado aberto: desfoca/fecha ANTES de
+        // navegar, senao o EditText removido segura o IME e
+        // a janela fica com a altura do teclado.
+        if (PHONE) dismissPhoneKeyboard();
         if (screenLocked) return;
         // Login obrigatorio: Voltar nao pula a tela de entrar.
         // No QR/Google, Voltar volta pro formulario de login.
@@ -8096,6 +8929,11 @@ public class MainActivity extends Activity {
             if (overlayKind.equals("profileEditor")) {
                 profileEditor().cancel(); return;
             }
+            // Voltar no catalogo de avatares retorna ao editor
+            // com o rascunho intacto (nao cancela o perfil).
+            if (overlayKind.equals("avatarPicker")) {
+                profileEditor().closeAvatarPicker(); return;
+            }
             if (overlayKind.equals("pzSelector")) {
                 closePzSelector(false); return;
             }
@@ -8124,8 +8962,18 @@ public class MainActivity extends Activity {
             if (overlayKind.startsWith("cine")
                     && !overlayKind.equals("cinePlayer"))
                 cineCancelPending(false);
+            if (PHONE && overlayKind.equals("cineDetail")
+                    && !phoneDetailStack.isEmpty()) {
+                phoneDetailNav = true;
+                showJamDetail(phoneDetailStack.remove(
+                    phoneDetailStack.size() - 1));
+                return;
+            }
             closeOverlay();
-            if (toDetail && cineItem != null) showJamDetail(cineItem);
+            if (toDetail && cineItem != null) {
+                if (PHONE) phoneDetailNav = true;
+                showJamDetail(cineItem);
+            }
             return;
         }
         // Abas principais (TV): Voltar em 2 etapas --
@@ -8160,6 +9008,11 @@ public class MainActivity extends Activity {
             showSettings(); return;
         }
         if (!backStack.isEmpty()) { backStack.remove(backStack.size() - 1).run(); return; }
+        // Celular: Lil Cine e a raiz (Inicio); Voltar nele
+        // confirma a saida, nao remonta a mesma tela.
+        if (PHONE && screen.equals("lilcine")) {
+            confirmExit(); return;
+        }
         if (!screen.equals("home")) { showHome(); return; }
         confirmExit();
     }
@@ -8314,6 +9167,47 @@ public class MainActivity extends Activity {
         showOverlay(fr);
         stay.requestFocus();
     }
+    // Fechar player de video (Cine/TV ao vivo) encerra a
+    // reproducao NA HORA, em qualquer aparelho: pausa, para,
+    // limpa fonte/decoder e o estado, sem depender de
+    // sessao/overlay ainda marcados. Era o vazamento de
+    // 27/12: fechar o anime e minimizar deixava o audio
+    // tocando atras, porque a parada dependia de
+    // cineSessionActive/cinePlayerOpen (ja desligados em
+    // alguns caminhos de saida), o closeOverlay so pausava
+    // e o nowKind seguia "cine" com a fonte carregada.
+    // Progresso e salvo ANTES por quem chama (a posicao
+    // some com o clearMediaItems). Musica nao passa aqui:
+    // segundo plano/mini e o servico dela.
+    void stopVideoPlayback() {
+        if (!nowKind.equals("cine") && !nowKind.equals("tv"))
+            return;
+        // Invalida busca/failover em voo do Cine e resolucao
+        // de canal da TV: callback atrasado nao reabre nada.
+        cineCancelPending(false);
+        tvPlayGen++;
+        pipActive = false;
+        pipKind = "";
+        unregisterPipReceiver();
+        try {
+            if (player != null) {
+                player.pause();
+                player.stop();
+                player.clearMediaItems();
+                player.setVideoSurfaceView(null);
+                player.setPlaybackSpeed(1f);
+            }
+        } catch (Exception ignored) {}
+        musicWantPlay = false;
+        setNowKind("");
+        nowItem = null;
+        tvAutoZap = 0;
+        hideLoading();
+        updateKeepScreenOn();
+        // refreshPlayerBar -> updateMusicService: sem tipo
+        // tocando, servico/notificacao param junto.
+        refreshPlayerBar();
+    }
     void cineExitPlayer() {
         cineSaverHide(false);
         cineSaverPausedAt = 0;
@@ -8325,12 +9219,13 @@ public class MainActivity extends Activity {
         cineFlushSeekIntent();
         cineSaveProgress(true);
         cinePlayerOpen = false;
-        // Sair cancela a sessao: sem isso a fonte continuava
-        // carregando atras do detalhe, o erro/watchdog avancava
-        // pra proxima e o "Carregando" ficava preso na tela.
-        cineCancelPending(true);
-        try { player.setPlaybackSpeed(1f); } catch (Exception ignored) {}
-        refreshPlayerBar();
+        // Voltar/fechar o player: anfitriao fecha a midia
+        // pros convidados tambem (sala continua aberta).
+        wpOnLocalPlayerClosed("cine");
+        // Sair cancela a sessao e encerra a reproducao de vez:
+        // sem isso a fonte continuava carregando/tocando atras
+        // do detalhe e o audio vazava ao minimizar o app.
+        stopVideoPlayback();
         closeOverlay();
         if (cineItem != null) showJamDetail(cineItem);
         else showLilCine();
@@ -8389,13 +9284,26 @@ public class MainActivity extends Activity {
             cineCancelPending(false);
         if (cinePlayerOpen) hideLoading();
         exitFullscreen();
-        if (cinePlayerOpen) { cineCtrlCancelHide(); cineQualityRestore(); cineFlushSeekIntent(); cineSaveProgress(true); cinePlayerOpen = false; player.pause(); refreshPlayerBar(); }
-        // TV ao vivo: fechar o player para o canal (antes o audio
-        // vazava atras da interface e teclas zappavam invisivel).
-        if ("tvPlayer".equals(overlayKind)) {
-            player.pause(); setNowKind(""); nowItem = null;
-            tvAutoZap = 0; refreshPlayerBar();
+        if (cinePlayerOpen) {
+            cineCtrlCancelHide(); cineQualityRestore();
+            cineFlushSeekIntent(); cineSaveProgress(true);
+            cinePlayerOpen = false;
+            wpOnLocalPlayerClosed("cine");
+            stopVideoPlayback();
+        } else if (overlayKind.startsWith("cine")
+                && nowKind.equals("cine")) {
+            // Fechou detalhe/fontes com o filme ainda carregado
+            // atras (ex.: Fontes -> Voltar): o progresso ja foi
+            // salvo ao pausar/sair, entao encerra sem salvar de
+            // novo (a posicao interna pode ser antiga, ex.:
+            // retorno de player externo) pra nao sobrar audio
+            // nem fonte viva atras da interface.
+            stopVideoPlayback();
         }
+        // TV ao vivo: fechar o player para o canal de vez
+        // (antes so pausava: o audio vazava atras da interface
+        // e resolucao de canal atrasada reabria o player).
+        if ("tvPlayer".equals(overlayKind)) stopVideoPlayback();
         if (clipActive && clipSurface != null) {
             try { player.clearVideoSurfaceView(clipSurface); }
             catch (Exception ignored) {}
@@ -8428,6 +9336,7 @@ public class MainActivity extends Activity {
         overlayKind = "";
         overlayGen++;
         overlayHost.setVisibility(View.GONE); overlayHost.removeAllViews(); expandedOpen = false;
+        updateBottomNav();
         cancelClipPreload();
         expandedRoot = null;
         orbPlayerOpen = false; orbRoot = null; orbSheet = null;
@@ -8470,7 +9379,7 @@ public class MainActivity extends Activity {
     void showOverlay(View v) {
         // Overlay por cima da busca: teclado nao abre/fica
         // por cima dele (campo do overlay abre no toque).
-        if (PHONE) hidePhoneSearchIme();
+        if (PHONE) dismissPhoneKeyboard();
         // Com o portao ativo, so as telas do proprio login
         // entram por cima (login/QR). Atualizacao, aviso ou
         // qualquer outra tela espera a pessoa entrar.
@@ -8494,6 +9403,7 @@ public class MainActivity extends Activity {
         overlayHost.removeAllViews();
         overlayHost.addView(v, new FrameLayout.LayoutParams(-1, -1));
         overlayHost.setVisibility(View.VISIBLE);
+        updateBottomNav();
         v.setAlpha(0.88f); v.setTranslationY(s(10));
         v.animate().alpha(1f).translationY(0).setDuration(190)
             .setInterpolator(new android.view.animation
@@ -8698,6 +9608,39 @@ public class MainActivity extends Activity {
         return top;
     }
     // ---------- celular: cabecalho compacto + navegacao inferior ----------
+    // Celular: home do Lil Cine, Musica e Perfil/Ajustes
+    // nao tem cabecalho superior (LIL HUB/busca
+    // duplicada/avatar): hero e titulo da tela mandam
+    // (Musica tem rotulo/saudacao/lupa proprios). Outras
+    // telas mantem o topo compacto. TV nao passa aqui.
+    void updatePhoneHeaderVisibility() {
+        if (!PHONE || headerRoot == null) return;
+        boolean hide = screen.equals("lilcine")
+            || screen.equals("music")
+            || screen.equals("settings")
+            // Playlist/Album/Artista (Obsidian): topo proprio
+            // (voltar/... em vidro), sem LIL HUB duplicado.
+            || (obsMusicDetail() && obsMusicScreen(screen))
+            // Busca de musica/cine: cabecalho proprio
+            // (voltar de vidro + titulo), sem duplicar.
+            || screen.equals("search-music")
+            || screen.equals("search-cine");
+        headerRoot.setVisibility(
+            hide ? View.GONE : View.VISIBLE);
+    }
+    // Voltar "<" das subtelas internas (celular): mesmo
+    // caminho do Voltar do aparelho (pilha/overlay).
+    TextView phoneBackButton() {
+        TextView back = tv("{chevronLeft}", 26, TXT, true);
+        back.setGravity(Gravity.CENTER);
+        pad(back, 18, 14, 18, 14);
+        back.setBackground(obsGlass(999));
+        focusable(back, CARD, 999);
+        back.setContentDescription("Voltar");
+        back.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { onBackPressed(); } });
+        return back;
+    }
     LinearLayout buildPhoneHeader() {
         LinearLayout head = col();
         pad(head, 36, 20, 36, 10);
@@ -8754,19 +9697,32 @@ public class MainActivity extends Activity {
     }
     LinearLayout buildBottomNav() {
         LinearLayout nav = row();
-        nav.setBackground(glassDark(46));
+        nav.setBackground(obsGlass(999));
         nav.setGravity(Gravity.CENTER_VERTICAL);
         pad(nav, 14, 10, 14, 14);
+        // Pilula adaptativa: exatamente 4 abas. Inicio abre
+        // o Lil Cine (a antiga tela Inicio saiu do celular);
+        // Perfil abre os Ajustes. TV ao vivo segue acessivel
+        // pela Biblioteca, fora da pilula.
         String[][] items = {
-            {"home", "In\u00edcio", "home"}, {"note", "M\u00fasica", "music"},
-            {"film", "Lil Cine", "lilcine"}, {"tv", "TV ao vivo", "tv"},
+            {"home", "In\u00edcio", "lilcine"},
+            {"note", "M\u00fasica", "music"},
+            {"library", "Biblioteca", "library"},
             {"user", "Perfil", "profile"}};
         for (final String[] it : items) {
             LinearLayout b = col();
             b.setGravity(Gravity.CENTER);
             b.setTag(it[2]);
-            PlayerIcon icon = new PlayerIcon(this, it[0], MUT);
-            b.addView(icon, lp(s(52), s(52)));
+            if (it[2].equals("profile")) {
+                // Perfil com avatar circular do perfil ativo
+                // (referencia), nao icone generico.
+                FrameLayout avWrap = new FrameLayout(this);
+                avWrap.setTag("nav_avatar");
+                b.addView(avWrap, lp(s(52), s(52)));
+            } else {
+                PlayerIcon icon = new PlayerIcon(this, it[0], MUT);
+                b.addView(icon, lp(s(52), s(52)));
+            }
             TextView label = tv(it[1], 13, MUT, true);
             label.setGravity(Gravity.CENTER);
             label.setSingleLine(true);
@@ -8784,23 +9740,74 @@ public class MainActivity extends Activity {
     }
     String bottomNavSig = "";
     void updateBottomNav() {
-        if (!PHONE) return;
-        String sig = screen + "|" + navFromProfile + "|" + SKIN + "|" + GREEN + "|" + MUT
-            + "|" + kidsActive();
+        if (!PHONE || bottomNav == null) return;
+        // Pilula so nas telas principais das 4 abas: Inicio
+        // (Lil Cine), Musica, Biblioteca e Perfil principal
+        // (Ajustes sem subtela aberta). Subtela interna de
+        // Ajustes, detalhe de filme/serie (overlay), busca
+        // e demais telas ficam imersivos, sem pilula.
+        boolean pillScreen = screen.equals("lilcine")
+            || screen.equals("music")
+            || screen.equals("library")
+            // Playlist/Album/Artista (previas): dock visivel
+            // com Musica ativa, mini player logo acima.
+            || (obsMusicDetail() && obsMusicScreen(screen))
+            || (screen.equals("settings")
+                && !settingsDetailOpen);
+        boolean overlayOpen = overlayHost != null
+            && overlayHost.getVisibility() == View.VISIBLE;
+        bottomNav.setVisibility(pillScreen && !overlayOpen
+            && !imeOpen ? View.VISIBLE : View.GONE);
+        // Botao flutuante da sala acompanha pilula/overlay.
+        wpRefreshFab();
+        // Mini acima da pilula com espacamento consistente
+        // (com/sem pilula) + padding de Ajustes acompanhando.
+        applyPhoneMiniSpacing();
+        String sig = screen + "|" + settingsDetailOpen + "|" + navFromProfile + "|" + SKIN + "|" + GREEN + "|" + MUT
+            + "|" + kidsActive() + "|"
+            + (taste == null ? "" : taste.profileName())
+            + "|" + (taste == null ? ""
+                : nz(taste.profileAvatar()));
         if (sig.equals(bottomNavSig)) return;
         bottomNavSig = sig;
         for (View b : bottomNavItems) {
             String dest = (String) b.getTag();
+            // Um destaque so: Biblioteca tem item proprio,
+            // entao Perfil nao acende junto nela (nem no
+            // Radio, que mora na Biblioteca).
             boolean active = dest.equals("profile")
-                ? (screen.equals("settings") || screen.equals("library")
-                    || screen.equals("radio")
-                    || (navFromProfile && profileSubScreen()))
+                ? (screen.equals("settings")
+                    || (navFromProfile && profileSubScreen()
+                        && !(obsMusicDetail()
+                            && obsMusicScreen(screen))))
                 : isNavActive(dest);
             LinearLayout colB = (LinearLayout) b;
-            ((PlayerIcon) colB.getChildAt(0)).setColor(active ? kidsAccent() : MUT);
+            if (colB.getChildAt(0) instanceof PlayerIcon)
+                ((PlayerIcon) colB.getChildAt(0))
+                    .setColor(active ? TXT : MUT);
+            else if (colB.getChildAt(0) instanceof FrameLayout) {
+                FrameLayout avWrap =
+                    (FrameLayout) colB.getChildAt(0);
+                avWrap.removeAllViews();
+                avWrap.addView(avatarView(
+                    taste == null ? "" : taste.profileName(),
+                    GREEN,
+                    taste == null ? "" : taste.profileAvatar(),
+                    52, 17),
+                    new FrameLayout.LayoutParams(-1, -1));
+                avWrap.setBackground(active
+                    ? roundStroke(0x00000000, 999, TXT, 3)
+                    : round(0x00000000, 999));
+            }
             ((TextView) colB.getChildAt(1)).setTextColor(active ? TXT : MUT);
-            colB.setBackground(active ? roundStroke(skinAlpha(kidsAccent(), 0x33), 36, skinAlpha(kidsAccent(), 0x55), 2)
-                : round(0x00000000, 36));
+            // Adaptativa: item ativo expande em pilula de vidro
+            // claro (Obsidian Glass), os demais encolhem.
+            colB.setBackground(active
+                ? roundStroke(0x2EFFFFFF, 999, 0x40FFFFFF, 2)
+                : round(0x00000000, 999));
+            LinearLayout.LayoutParams blp =
+                (LinearLayout.LayoutParams) colB.getLayoutParams();
+            if (blp != null) blp.weight = active ? 1.55f : 1f;
         }
     }
     View sideItem(final String icon, final String label,
@@ -8863,6 +9870,7 @@ public class MainActivity extends Activity {
                     : 0x00000000, 20));
     }
     void go(String dest) {
+        if (PHONE) dismissPhoneKeyboard();
         if (dest.equals("liked") || dest.equals("playlists")
                 || dest.equals("mood") || dest.equals("recent")
                 || dest.equals("localplaylist")) {
@@ -8875,7 +9883,9 @@ public class MainActivity extends Activity {
             navFromProfile = true;
         else navFromProfile = false;
         backStack.clear(); closeOverlay();
-        if (dest.equals("home")) showHome();
+        if (dest.equals("home")) {
+            if (PHONE) showLilCine(); else showHome();
+        }
         else if (dest.equals("music")) showMusic();
         else if (dest.equals("search") || dest.equals("discover")) showSearch();
         else if (dest.equals("lilcine")) showLilCine();
@@ -9024,7 +10034,7 @@ public class MainActivity extends Activity {
     View musicDivider() {
         View d = new View(this);
         d.setBackgroundColor(orbWithAlpha(Color.WHITE, 22));
-        d.setLayoutParams(lpM(-1, Math.max(1, s(1.5f)), 132, 0, 18, 0));
+        d.setLayoutParams(lpM(-1, Math.max(1, s(1.5f)), 106, 0, 18, 0));
         return d;
     }
 
@@ -9032,13 +10042,18 @@ public class MainActivity extends Activity {
     View sectionTitle(String t) {
         LinearLayout r = row();
         r.setGravity(Gravity.CENTER_VERTICAL);
-        View bar = new View(this);
-        bar.setBackground(round(kidsAccent(), 6));
-        r.addView(bar, lp(s(kidsActive() ? 12 : 8),
-            s(kidsActive() ? 40 : 34)));
+        // Celular (Obsidian): titulo limpo, sem a barrinha
+        // colorida ao lado (a roxa do Continuar assistindo
+        // inclusive). TV mantem a barrinha de sempre.
+        if (!PHONE) {
+            View bar = new View(this);
+            bar.setBackground(round(kidsAccent(), 6));
+            r.addView(bar, lp(s(kidsActive() ? 12 : 8),
+                s(kidsActive() ? 40 : 34)));
+        }
         TextView v = tv(t, kidsActive() ? 30 : 27, TXT, true);
         v.setMaxLines(1); v.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        r.addView(v, lpM(0, -2, 16, 0, 0, 0));
+        r.addView(v, lpM(0, -2, PHONE ? 0 : 16, 0, 0, 0));
         ((LinearLayout.LayoutParams) v.getLayoutParams()).weight = 1;
         r.setLayoutParams(lpM(-1, -2, 0, 36, 0, 16));
         return r;
@@ -9116,6 +10131,12 @@ public class MainActivity extends Activity {
             final boolean deferImg) {
         LinearLayout c = col();
         pad(c, 16, 16, 16, 16);
+        // Busca de musica e detalhe Playlist/Album/
+        // Artista (celular): capa real em card de vidro
+        // obsidian; demais telas/TV como sempre.
+        if (phoneMusicSearch() || (obsMusicDetail()
+                && obsMusicScreen(screen)))
+            c.setBackground(obsGlass(26));
         focusable(c, CARD, PHONE ? 26 : 18);
         if (PHONE && screen.equals("music")) registerMusicTint(c, 26);
         ImageView iv = new ImageView(this);
@@ -9492,6 +10513,2763 @@ public class MainActivity extends Activity {
             }});
     }
 
+    // ---------- Watch Party: assistir/ouvir juntos ----------
+    // Sala sincronizada (WatchPartyCore decide a regra,
+    // WatchPartyTransport entrega). So conteudo escolhido,
+    // play/pause e linha do tempo viajam: audio, legenda,
+    // qualidade, velocidade escolhida e volume continuam
+    // LOCAIS em cada aparelho, e nenhuma fonte e forcada
+    // (cada um resolve a sua, igual ao castVideo). O
+    // descriptor nasce de sanitizeDescriptor com a capa ja
+    // filtrada por castSafeImage dentro do nucleo; URL de
+    // stream/token/e-mail/UID nunca entra no pacote.
+    //
+    // Transporte: WatchPartyWsTransport (backend de salas
+    // /api/wp, contrato no arquivo dele) quando o endpoint
+    // HTTPS estiver configurado; endpoint vazio mantem o
+    // Loopback em memoria (mesmo processo) e a tela diz
+    // isso com todas as letras em vez de fingir que o
+    // codigo ja conecta outro aparelho. Firestore/Connect
+    // v2 nao sao usados aqui (regra do dono / mesma conta
+    // e perfil). wpNewTransport e o unico ponto de troca.
+    static final int WP_BG = 0xFF111018;
+    static final int WP_CARD = 0xFF1B1926;
+    static final int WP_ACCENT = 0xFF8B5CF6;
+    // Sessao reutilizada: generation sobe a cada sala nova
+    // do anfitriao e pacote de sala velha nao entra.
+    final WatchPartyCore.Session wpSession =
+        new WatchPartyCore.Session();
+    WatchPartyTransport wpTransport;
+    WatchPartyCore.Descriptor wpDescriptor;
+    WatchPartyCore.Descriptor wpPendingDescriptor;
+    String wpCode = "", wpNickname = "", wpStatus = "";
+    boolean wpHost = false, wpApplyingRemote = false;
+    boolean wpChatOpen = false;
+    // Anfitriao recem-criou a sala e ainda nao tem
+    // convidado: reproducao SEGURADA (pausada, sem avancar)
+    // ate o 1o convidado entrar (comeca sozinho) ou o
+    // anfitriao apertar Comecar/play. Depois de comecar,
+    // convidado sair nao volta pra espera.
+    boolean wpHostWaiting = false;
+    // Anfitriao abrindo o titulo da sala ao liberar a
+    // espera: ate pousar nele, o broadcast segue com o
+    // descriptor da sala (nunca o conteudo antigo que
+    // estava atras).
+    boolean wpHostOpening = false;
+    // Convidado abrindo o conteudo do anfitriao aqui
+    // (resolvendo a propria fonte): chave do descriptor em
+    // abertura e o ultimo estado recebido, pra pousar na
+    // posicao projetada quando a fonte ficar pronta.
+    String wpOpeningKey = "";
+    long wpOpeningSinceMs = 0;
+    WatchPartyTransport.StatePacket wpLastHostPacket;
+    boolean wpGuestFailed = false;
+    // Gate "so toca se carregar nos dois" (27/12):
+    // intentPlaying e a vontade do anfitriao (playing do
+    // pacote e o efetivo); waitingReady/allReady/
+    // readyCount/startAtMs vem do snapshot autoritativo.
+    // wpGateKnown=false = servidor antigo sem gate: nada
+    // e segurado (compatibilidade honesta).
+    boolean wpIntentPlaying = false;
+    boolean wpGateKnown = false;
+    boolean wpWaitingReady = false, wpAllReady = true;
+    int wpReadyCount = 0, wpPartCount = 0;
+    long wpStartAtMs = 0, wpMediaGeneration = 0;
+    // Caps de origem (hash32 do nome normalizado): comuns
+    // a todos, falhadas nesta midia e a preferida do
+    // anfitriao (mesma fonte pra todos quando der). Nome/
+    // link/base de addon nunca entra aqui nem no payload.
+    final List<String> wpCommonCaps = new ArrayList<>();
+    final List<String> wpFailedCaps = new ArrayList<>();
+    String wpSourceCap = "";
+    List<String> wpMyCaps = new ArrayList<>();
+    String wpMyCapsKey = "";
+    long wpCapsCheckedMs = 0;
+    // Midia fechada pelo anfitriao: sala continua, todos
+    // aguardam ele escolher outra. wpGuestLocalClosedKey:
+    // convidado fechou so aqui (nao reabre sozinho na
+    // mesma midia; nao fecha nada do anfitriao).
+    boolean wpMediaClosed = false;
+    String wpGuestLocalClosedKey = "";
+    // Ready local real (buffer a frente) com debounce:
+    // candidato precisa persistir antes de virar ready/
+    // nao-ready enviado. wpGateConfirmedKey = midia que o
+    // servidor ja confirmou allReady (previsao local do
+    // gate antes do snapshot da troca de filme).
+    boolean wpLocalReady = false;
+    boolean wpReadyCandidate = false;
+    long wpReadyCandidateSinceMs = 0;
+    String wpReadySentKey = "";
+    boolean wpReadySentVal = false;
+    boolean wpReadySentKnown = false;
+    String wpGateConfirmedKey = "";
+    boolean wpAwaitingStart = false;
+    long wpAwaitingStartSinceMs = 0;
+    int wpStartGen = 0;
+    // Watchdog de carregamento: origem atual sem ready em
+    // ~18s vira sourceFailed + proxima fonte local.
+    String wpLoadKey = "", wpLoadCap = "";
+    long wpLoadSinceMs = 0;
+    int wpSourceTries = 0;
+    final java.util.Set<String> wpTriedCaps =
+        new HashSet<>();
+    String wpHostSwitchSig = "";
+    boolean wpRetryIgnoreFailed = false;
+    long wpLastBroadcastMs = 0;
+    String wpLastBroadcastSig = "";
+    String wpMusicOrderedKey = "";
+    String wpFollowSig = "";
+    long wpGuestPauseSuppressUntilMs = 0;
+    long wpRevision = 0, wpLastHostSeenMs = 0;
+    long wpLastActivityMs = 0, wpLastHintMs = 0;
+    long wpChatFlashUntilMs = 0;
+    int wpGenCapture = -1;
+    final List<WatchPartyTransport.Participant>
+        wpParticipants = new ArrayList<>();
+    final List<String> wpChatLines = new ArrayList<>();
+    LinearLayout wpHud;
+    TextView wpHudText;
+    // Celular: botao flutuante de entrar/criar sala e, ja
+    // conectado, painel da sala (codigo/pessoas/status/
+    // sair). Na TV nao existe: entradas sao detalhe/menu
+    // do player + HUD, sem mexer no D-pad.
+    FrameLayout wpFab;
+    TextView wpFabBadge;
+    // Tela exclusiva do convidado (overlay wpGuest):
+    // campos vivos pra atualizar sem remontar a tela.
+    TextView wpGuestTitle, wpGuestMeta, wpGuestStatus;
+    TextView wpGuestPeople, wpGuestChat, wpGuestRetry;
+    ImageView wpGuestCover;
+    String wpGuestCoverUrl = "";
+    android.app.AlertDialog wpDialog;
+    TextView wpDlgTitle, wpDlgStatus, wpDlgPeople;
+    TextView wpDlgChat, wpDlgPauseToggle, wpDlgStart;
+    TextView wpDlgRetry;
+    LinearLayout wpDlgQuick;
+    float wpSmoothBase = -1f;
+    long wpSmoothUntilMs = 0;
+    // Tick de 1s: ready/gate/watchdog/drift apertados,
+    // heartbeat do anfitriao com freio (wpBroadcastTick).
+    final Runnable wpTick = new Runnable() {
+        public void run() {
+            if (!wpInRoom()) return;
+            long now = System.currentTimeMillis();
+            if (WatchPartyCore.isRoomExpired(
+                    wpLastActivityMs, now)) {
+                toast("A sala expirou por inatividade.");
+                wpLeaveRoom();
+                return;
+            }
+            wpSmoothRestoreIfDue(now);
+            wpGateTick(now);
+            if (!wpHost) wpGuestTick(now);
+            if (wpHost) {
+                if (wpSession.shouldBroadcast(now))
+                    wpBroadcastTick(now);
+            } else if (wpSession.hostTimedOut(
+                    wpLastHostSeenMs, now)
+                    && wpLastHostSeenMs > 0
+                    && !wpMediaClosed) {
+                wpStatus = "Aguardando o anfitri\u00e3o";
+                wpRefreshUi();
+            }
+            ui.postDelayed(wpTick, 1000);
+        } };
+
+    boolean wpInRoom() {
+        return wpTransport != null && !wpCode.isEmpty()
+            && wpSession.state
+                != WatchPartyCore.State.IDLE
+            && wpSession.state
+                != WatchPartyCore.State.DISCONNECTED;
+    }
+    WatchPartyTransport wpNewTransport() {
+        // Ponto unico de troca: endpoint online vazio =
+        // Loopback (fluxo atual); configurado = sala
+        // online. Falha do online vira erro na tela, sem
+        // cair pro local fingindo que conectou.
+        return WatchPartyWsTransport.createDefault();
+    }
+    String wpTempNickname() {
+        return "Pessoa " + (1000
+            + new Random().nextInt(9000));
+    }
+    WatchPartyCore.Descriptor wpDescriptorForItem(
+            Item it, int season, int episode) {
+        if (it == null) return null;
+        String kind = nz(it.kind2).contains("series")
+            ? "series" : "movie";
+        String mediaId = !nz(it.imdbId).isEmpty()
+            ? it.imdbId : nz(it.id);
+        return WatchPartyCore.sanitizeDescriptor(kind,
+            mediaId, season, episode, nz(it.title),
+            YtmPlaylistCore.castSafeImage(it.image));
+    }
+    WatchPartyCore.Descriptor wpDescriptorForSong(Song x) {
+        if (x == null) return null;
+        String title = songTitle(x);
+        String artist = songArtist(x);
+        if (!artist.isEmpty()) title = title + " - " + artist;
+        return WatchPartyCore.sanitizeDescriptor("music",
+            nz(x.id), 0, 0, title,
+            YtmPlaylistCore.castSafeImage(x.image));
+    }
+    // Descriptor do que esta tocando AGORA neste aparelho
+    // (anfitriao trocou de episodio/musica, a sala segue).
+    WatchPartyCore.Descriptor wpCurrentDescriptor() {
+        if (nowKind.equals("music")) {
+            WatchPartyCore.Descriptor d =
+                wpDescriptorForSong(currentSong());
+            if (d != null) return d;
+        } else if (nowKind.equals("cine")
+                && cineItem != null) {
+            WatchPartyCore.Descriptor d =
+                wpDescriptorForItem(cineItem, cineSeason,
+                    cineEpisode);
+            if (d != null) return d;
+        }
+        return wpDescriptor;
+    }
+    long wpLocalPositionMs() {
+        if (player == null) return 0;
+        if (nowKind.equals("cine"))
+            return Math.max(0, cineEffectivePos());
+        return Math.max(0, player.getCurrentPosition());
+    }
+    // O conteudo local e o mesmo da sala? So id publico +
+    // temporada/episodio conferem; fonte/audio/legenda
+    // locais nao entram na comparacao de proposito.
+    boolean wpLocalMatches(
+            WatchPartyCore.Descriptor d) {
+        if (d == null || player == null) return false;
+        if ("music".equals(d.kind)) {
+            Song cur = currentSong();
+            return nowKind.equals("music") && cur != null
+                && d.mediaId.equals(nz(cur.id));
+        }
+        Item it = cineItem != null ? cineItem : nowItem;
+        if (!nowKind.equals("cine") || it == null)
+            return false;
+        boolean sameId = d.mediaId.equals(nz(it.id))
+            || d.mediaId.equals(nz(it.imdbId));
+        if (!sameId) return false;
+        if (d.season > 0 && cineSeason > 0
+                && d.season != cineSeason) return false;
+        if (d.episode > 0 && cineEpisode > 0
+                && d.episode != cineEpisode) return false;
+        return true;
+    }
+    // ---------- gate, caps e fontes da sala ----------
+    // Origem pessoal (biblioteca/lista do proprio usuario)
+    // nunca vira cap: hash do nome generico fingiria fonte
+    // comum entre bibliotecas diferentes e ainda revelaria
+    // o que a pessoa tem configurado.
+    boolean wpShareableOrigin(String origin) {
+        String o = nz(origin).trim();
+        if (o.isEmpty()) return false;
+        String low = o.toLowerCase(Locale.ROOT);
+        return !low.equals("jellyfin") && !low.equals("plex")
+            && !low.contains("minha lista")
+            && !low.contains("meu real-debrid")
+            && !low.equals("offline")
+            && !low.equals("cache-local")
+            && !low.equals("desconhecida");
+    }
+    String wpCapForOrigin(String origin) {
+        return wpShareableOrigin(origin)
+            ? WatchPartyCore.capFor(origin) : "";
+    }
+    // Familia de fonte de musica -> origem canonica do cap
+    // (clients diferentes do mesmo servico = mesma fonte).
+    String wpMusicOriginName(String label) {
+        String fam = MusicRaceCore.familyOf(label)
+            .toLowerCase(Locale.ROOT);
+        if (fam.startsWith("invidious")) return "Invidious";
+        if (fam.startsWith("jiosaavn")) return "JioSaavn";
+        if (fam.equals("offline") || fam.equals("cache-local")
+                || fam.startsWith("resolver")
+                || fam.equals("desconhecida"))
+            return "";
+        return "YouTube Music";
+    }
+    // Cap da fonte que ESTE aparelho esta usando agora
+    // (host publica como sourceCap; guest compara com o
+    // dele pra tocar da mesma origem). "" = origem pessoal
+    // ou fonte ainda nao escolhida.
+    String wpCurrentSourceCap() {
+        if (nowKind.equals("cine")) {
+            CineSource src = cineSourceIdx >= 0
+                    && cineSourceIdx < cineSources.size()
+                ? cineSources.get(cineSourceIdx) : null;
+            return src == null ? ""
+                : wpCapForOrigin(src.origin);
+        }
+        if (nowKind.equals("music")) {
+            String name = wpMusicOriginName(curSource);
+            return name.isEmpty() ? ""
+                : WatchPartyCore.capFor(name);
+        }
+        return "";
+    }
+    // Caps locais: addons instalados/ativados + origens
+    // builtin relevantes. So hashes saem daqui; nome, link
+    // e base do addon ficam neste aparelho.
+    List<String> wpLocalCaps() {
+        List<String> names = new ArrayList<>();
+        try {
+            JSONArray stored = addonsStored();
+            for (int i = 0; i < stored.length(); i++) {
+                JSONObject o = stored.optJSONObject(i);
+                if (o == null
+                        || !o.optBoolean("enabled", true))
+                    continue;
+                names.add(o.optString("name", ""));
+            }
+        } catch (Exception ignored) {}
+        // Builtin do cineAddons (sem link pessoal).
+        names.add("HdHub");
+        names.add("Brazuca");
+        names.add("MediaFusion");
+        try {
+            String rd = hub == null ? ""
+                : hub.secretPref("rd_token").trim();
+            if (!rd.isEmpty()) names.add("Torrentio");
+        } catch (Exception ignored) {}
+        if (archiveOn() && !kidsActive())
+            names.add("Archive.org");
+        if (commonsOn() && !kidsActive())
+            names.add("Wikimedia Commons");
+        names.add("Pluto TV");
+        names.add("YouTube Music");
+        names.add("Invidious");
+        names.add("JioSaavn");
+        return WatchPartyCore.capsForNames(names);
+    }
+    void wpSendCapsIfChanged(boolean force) {
+        if (wpTransport == null) return;
+        List<String> caps = wpLocalCaps();
+        String key = caps.toString();
+        if (!force && key.equals(wpMyCapsKey)) return;
+        wpMyCaps = caps;
+        wpMyCapsKey = key;
+        wpTransport.sendCapabilities(caps);
+    }
+    int wpPartCountEff() {
+        return Math.max(wpPartCount,
+            Math.max(wpParticipants.size(), 1));
+    }
+    String wpGateStatusText() {
+        int total = Math.max(1, wpPartCountEff());
+        int ready = Math.min(total,
+            Math.max(0, wpReadyCount));
+        StringBuilder b = new StringBuilder(
+            "Carregando nos dois\u2026 ")
+            .append(ready).append('/').append(total)
+            .append(" prontos");
+        // Quem falta, pelo apelido temporario (so quando a
+        // lista traz ready de verdade).
+        List<String> missing = new ArrayList<>();
+        boolean anyReady = false;
+        for (WatchPartyTransport.Participant part
+                : wpParticipants) {
+            if (part.ready) anyReady = true;
+            else if (part.capsKnown)
+                missing.add(part.nickname);
+        }
+        if (anyReady && !missing.isEmpty()
+                && missing.size() < total) {
+            b.append(" \u00b7 falta");
+            if (missing.size() > 1) b.append('m');
+            b.append(' ');
+            for (int i = 0; i < missing.size(); i++) {
+                if (i > 0) b.append(", ");
+                b.append(missing.get(i));
+            }
+        }
+        return b.toString();
+    }
+    // Ready real: mesma midia aberta aqui, player pronto
+    // com buffer a frente (WatchPartyCore.isReadyBuffer).
+    // Carregando/buffering/resolvendo/seek nao pousado =
+    // nao-ready, sem excecao.
+    boolean wpComputeReadyRaw() {
+        if (!wpInRoom() || wpMediaClosed
+                || wpDescriptor == null || player == null)
+            return false;
+        if (!wpGuestLocalClosedKey.isEmpty()
+                && wpGuestLocalClosedKey.equals(
+                    WatchPartyCore.descriptorKey(
+                        wpDescriptor)))
+            return false;
+        if (!wpLocalMatches(wpDescriptor)) return false;
+        int st = player.getPlaybackState();
+        if (st == Player.STATE_ENDED) return true;
+        if (st != Player.STATE_READY) return false;
+        if (nowKind.equals("music") && resolving)
+            return false;
+        // Fonte ainda nao pousou (busca/resolucao): buffer
+        // da midia velha nao conta como ready da nova.
+        if (nowKind.equals("cine")
+                && (cineSourceIdx < 0 || !cineStarted))
+            return false;
+        if (nowKind.equals("music")
+                && !wpDescriptor.mediaId.equals(
+                    nz(loadedSongId))
+                && curCand < 0)
+            return false;
+        long pos = wpLocalPositionMs();
+        if (nowKind.equals("cine") && cinePendingSeek > 0
+                && Math.abs(pos - cinePendingSeek) > 2000)
+            return false;
+        long buffered = player.getBufferedPosition();
+        if (nowKind.equals("cine") && cineTranscoded)
+            buffered += cinePosOffset;
+        long dur = player.getDuration();
+        if (nowKind.equals("cine") && cineDurOverride > 0)
+            dur = cineDurOverride;
+        return WatchPartyCore.isReadyBuffer(pos, buffered,
+            dur);
+    }
+    void wpSendReadyIfChanged(boolean force) {
+        if (wpTransport == null || !wpInRoom()) return;
+        String key = wpMediaClosed || wpDescriptor == null
+            ? "" : WatchPartyCore.descriptorKey(wpDescriptor);
+        boolean val = wpLocalReady && !key.isEmpty();
+        if (!force && wpReadySentKnown
+                && val == wpReadySentVal
+                && key.equals(wpReadySentKey))
+            return;
+        wpReadySentKnown = true;
+        wpReadySentVal = val;
+        wpReadySentKey = key;
+        wpTransport.sendReady(val, key);
+    }
+    void wpForceReadyFalse() {
+        wpLocalReady = false;
+        wpReadyCandidate = false;
+        wpReadyCandidateSinceMs =
+            System.currentTimeMillis();
+        wpSendReadyIfChanged(false);
+    }
+    // Debounce: ready precisa persistir ~500ms, nao-ready
+    // ~700ms (flicker de buffering nao pausa a sala; stall
+    // de verdade pausa os dois via servidor).
+    void wpEvaluateReady(long now) {
+        boolean raw = wpComputeReadyRaw();
+        if (raw == wpLocalReady) {
+            wpReadyCandidate = raw;
+            wpReadyCandidateSinceMs = now;
+            return;
+        }
+        if (wpReadyCandidate != raw) {
+            wpReadyCandidate = raw;
+            wpReadyCandidateSinceMs = now;
+            return;
+        }
+        long need = raw ? 500 : 700;
+        if (now - wpReadyCandidateSinceMs < need) return;
+        wpLocalReady = raw;
+        wpSendReadyIfChanged(false);
+        if (raw) {
+            wpRetryIgnoreFailed = false;
+            if (!wpHost) wpGuestFailed = false;
+        }
+    }
+    void wpOnPlaybackStateChanged(int st) {
+        if (!wpInRoom()) return;
+        // Reavalia logo apos o debounce, sem esperar o tick.
+        ui.postDelayed(new Runnable() { public void run() {
+            if (!wpInRoom()) return;
+            long now = System.currentTimeMillis();
+            wpEvaluateReady(now);
+            wpApplyGate(now);
+        } }, 750);
+    }
+    boolean wpGateHoldingNow(long now) {
+        if (!wpInRoom() || !wpIntentPlaying
+                || wpMediaClosed || wpHostWaiting)
+            return false;
+        if (!wpGateKnown) return false;
+        int part = wpPartCountEff();
+        if (part <= 1) return false;
+        if (WatchPartyCore.gateHolding(true,
+                wpWaitingReady, wpAllReady, wpStartAtMs,
+                now, part))
+            return true;
+        // Previsao local: troca de midia ou play manual
+        // ainda sem confirmacao do servidor segura aqui,
+        // sem furar o gate por 1s de heartbeat.
+        String key = WatchPartyCore.descriptorKey(
+            wpDescriptor);
+        if (!key.isEmpty()
+                && !key.equals(wpGateConfirmedKey))
+            return true;
+        if (wpAwaitingStart) return true;
+        if (!wpLocalReady
+                && wpLocalMatches(wpDescriptor))
+            return true;
+        return false;
+    }
+    void wpScheduleStart() {
+        if (wpStartAtMs <= 0) return;
+        final int gen = ++wpStartGen;
+        long delay = Math.max(0, wpStartAtMs
+            - System.currentTimeMillis());
+        ui.postDelayed(new Runnable() { public void run() {
+            if (gen != wpStartGen || !wpInRoom()) return;
+            long now = System.currentTimeMillis();
+            // Largada: convidado alinha na posicao combinada
+            // e os dois dao play no mesmo instante.
+            if (!wpHost && wpLastHostPacket != null
+                    && wpLocalMatches(wpDescriptor)) {
+                long target = wpProjected(
+                    wpLastHostPacket, now);
+                if (Math.abs(wpLocalPositionMs() - target)
+                        > WatchPartyCore.DRIFT_IGNORE_MS)
+                    wpApplyDrift(wpLocalPositionMs(),
+                        target, false);
+            }
+            wpApplyGate(now);
+        } }, delay);
+    }
+    void wpApplyGate(long now) {
+        if (!wpInRoom() || player == null) return;
+        if (wpMediaClosed || wpHostWaiting) return;
+        if (!wpGuestLocalClosedKey.isEmpty()
+                && wpGuestLocalClosedKey.equals(
+                    WatchPartyCore.descriptorKey(
+                        wpDescriptor)))
+            return;
+        boolean holding = wpGateHoldingNow(now);
+        if (holding) {
+            if (wpLocalMatches(wpDescriptor)
+                    && player.getPlayWhenReady()) {
+                wpApplyingRemote = true;
+                wpApplyPlaying(false);
+                ui.postDelayed(new Runnable() {
+                    public void run() {
+                        wpApplyingRemote = false;
+                    } }, 800);
+            }
+            wpSession.markRebuffering();
+            if (!wpGuestFailed) {
+                String text = wpGateStatusText();
+                if (!text.equals(wpStatus)) {
+                    wpStatus = text;
+                    wpRefreshUi();
+                }
+            }
+            return;
+        }
+        // Liberado: intencao de tocar + carregado aqui (ou
+        // sozinho/sem gate) = play. Pausa manual do
+        // anfitriao e intent=false e nunca cai aqui.
+        if (wpIntentPlaying
+                && now >= wpGuestPauseSuppressUntilMs
+                && wpLocalMatches(wpDescriptor)
+                && (wpLocalReady || !wpGateKnown
+                    || wpPartCountEff() <= 1)
+                && !player.getPlayWhenReady()) {
+            wpApplyingRemote = true;
+            wpApplyPlaying(true);
+            ui.postDelayed(new Runnable() {
+                public void run() {
+                    wpApplyingRemote = false;
+                } }, 800);
+            wpSession.markSynced();
+            if (wpStatus.startsWith("Carregando nos dois")) {
+                wpStatus = "Sincronizado";
+                wpRefreshUi();
+            }
+        }
+    }
+    long wpProjected(
+            WatchPartyTransport.StatePacket p, long now) {
+        if (p == null) return 0;
+        if (p.startAtMs > 0 && p.intentPlaying) {
+            if (now < p.startAtMs) return p.positionMs;
+            if (p.sentAtMs < p.startAtMs)
+                return p.positionMs + (now - p.startAtMs);
+        }
+        return WatchPartyCore.projectedPositionMs(
+            p.positionMs, p.sentAtMs, now, p.playing, 0);
+    }
+    void wpUpdateGateFromPacket(
+            WatchPartyTransport.StatePacket p) {
+        if (p.capsKnown) wpGateKnown = true;
+        wpWaitingReady = p.waitingReady;
+        wpAllReady = p.allReady;
+        wpReadyCount = p.readyCount;
+        if (p.participantCount > 0)
+            wpPartCount = p.participantCount;
+        wpStartAtMs = p.startAtMs;
+        if (p.mediaGeneration > 0)
+            wpMediaGeneration = p.mediaGeneration;
+        wpCommonCaps.clear();
+        wpCommonCaps.addAll(p.commonCaps);
+        wpFailedCaps.clear();
+        wpFailedCaps.addAll(p.failedCaps);
+        if (!wpHost) wpSourceCap = p.sourceCap;
+        if (p.allReady && p.descriptor != null)
+            wpGateConfirmedKey =
+                WatchPartyCore.descriptorKey(p.descriptor);
+        if (wpAwaitingStart && p.intentPlaying
+                && p.allReady
+                && (p.startAtMs > 0 || p.playing))
+            wpAwaitingStart = false;
+        if (p.startAtMs > System.currentTimeMillis()
+                && p.intentPlaying)
+            wpScheduleStart();
+    }
+    void wpResetLoadTracking(String key) {
+        wpLoadKey = key == null ? "" : key;
+        wpLoadCap = "";
+        wpLoadSinceMs = System.currentTimeMillis();
+        wpSourceTries = 0;
+        wpTriedCaps.clear();
+        wpHostSwitchSig = "";
+        wpRetryIgnoreFailed = false;
+    }
+    int wpCineSourceRank(CineSource src) {
+        return WatchPartyCore.sourceRank(
+            wpCapForOrigin(src == null ? "" : src.origin),
+            wpHost ? "" : wpSourceCap, wpCommonCaps,
+            wpRetryIgnoreFailed
+                ? Collections.<String>emptyList()
+                : wpFailedCaps);
+    }
+    // Ordem de fontes na sala: mesma origem do anfitriao,
+    // depois comum a todos, depois so minha, falhada por
+    // ultimo. Estavel: dentro do rank vale a ordem atual
+    // (qualidade/audio local de cada aparelho).
+    void wpOrderCineSources(List<CineSource> list) {
+        if (!wpInRoom() || list == null || list.size() < 2)
+            return;
+        Collections.sort(list,
+            new Comparator<CineSource>() {
+                public int compare(CineSource a,
+                        CineSource b) {
+                    return wpCineSourceRank(a)
+                        - wpCineSourceRank(b);
+                } });
+    }
+    int wpMusicCandRank(Cand c) {
+        String fam = MusicRaceCore.familyOf(c.label)
+            .toLowerCase(Locale.ROOT);
+        if (fam.equals("offline")
+                || fam.equals("cache-local"))
+            return 1;
+        String name = wpMusicOriginName(c.label);
+        String cap = name.isEmpty() ? ""
+            : WatchPartyCore.capFor(name);
+        int rank = WatchPartyCore.sourceRank(cap,
+            wpHost ? "" : wpSourceCap, wpCommonCaps,
+            wpRetryIgnoreFailed
+                ? Collections.<String>emptyList()
+                : wpFailedCaps);
+        // rank 0=mesma,1=comum,2=minha,3=falhada; offline
+        // (1 acima) fica entre mesma e comum.
+        return rank == 0 ? 0 : rank + 1;
+    }
+    void wpOrderMusicCands(int fromIdx) {
+        if (!wpInRoom() || curCands == null
+                || curCands.size() - fromIdx < 2)
+            return;
+        List<Cand> tail = new ArrayList<>(
+            curCands.subList(Math.max(0, fromIdx),
+                curCands.size()));
+        Collections.sort(tail, new Comparator<Cand>() {
+            public int compare(Cand a, Cand b) {
+                return wpMusicCandRank(a)
+                    - wpMusicCandRank(b);
+            } });
+        for (int i = 0; i < tail.size(); i++)
+            curCands.set(Math.max(0, fromIdx) + i,
+                tail.get(i));
+    }
+    // Proxima fonte local apos falha/timeout da atual.
+    // 1 = trocou, 0 = nao tem outra, -1 = ainda buscando.
+    int wpTryNextLocalSource() {
+        WatchPartyCore.Descriptor d = wpDescriptor;
+        if (d == null) return 0;
+        long pos = wpLocalMatches(d)
+            ? wpLocalPositionMs()
+            : wpLastHostPacket == null ? 0
+                : wpProjected(wpLastHostPacket,
+                    System.currentTimeMillis());
+        if (!"music".equals(d.kind)) {
+            if (cineSources == null || cineSources.isEmpty())
+                return cineSessionActive ? -1 : 0;
+            CineSource cur = cineSourceIdx >= 0
+                    && cineSourceIdx < cineSources.size()
+                ? cineSources.get(cineSourceIdx) : null;
+            if (cur != null) cur.failed = true;
+            List<Integer> order = new ArrayList<>();
+            for (int i = 0; i < cineSources.size(); i++)
+                if (i != cineSourceIdx) order.add(i);
+            Collections.sort(order,
+                new Comparator<Integer>() {
+                    public int compare(Integer a,
+                            Integer b) {
+                        int ra = wpCineSourceRank(
+                            cineSources.get(a));
+                        int rb = wpCineSourceRank(
+                            cineSources.get(b));
+                        return ra != rb ? ra - rb : a - b;
+                    } });
+            // Primeiro sem cap falhado/tentado; so no fim
+            // outra fonte de origem ja falhada.
+            for (int pass = 0; pass < 2; pass++) {
+                for (int idx : order) {
+                    CineSource src = cineSources.get(idx);
+                    if (src.failed
+                            || nz(src.url).isEmpty())
+                        continue;
+                    String cap =
+                        wpCapForOrigin(src.origin);
+                    boolean badCap = !cap.isEmpty()
+                        && (wpTriedCaps.contains(cap)
+                            || (!wpRetryIgnoreFailed
+                                && wpFailedCaps
+                                    .contains(cap)));
+                    if (pass == 0 && badCap) continue;
+                    cineArmPendingSeek(pos);
+                    cineTries++;
+                    wpForceReadyFalse();
+                    cineStartSource(idx);
+                    return 1;
+                }
+            }
+            return 0;
+        }
+        if (curCands == null || curCands.isEmpty()
+                || resolving)
+            return -1;
+        wpOrderMusicCands(curCand + 1);
+        if (curCand + 1 < curCands.size()) {
+            wpForceReadyFalse();
+            onStreamFailed();
+            return 1;
+        }
+        return 0;
+    }
+    // Watchdog: intent de tocar sem ready por ~18s na
+    // mesma origem = sourceFailed + proxima fonte. Limite
+    // de trocas por midia; falha final mantem o gate
+    // segurando o outro lado e oferece tentar de novo.
+    void wpWatchdog(long now) {
+        if (!wpInRoom() || wpMediaClosed
+                || wpDescriptor == null)
+            return;
+        String key = WatchPartyCore.descriptorKey(
+            wpDescriptor);
+        if (!key.equals(wpLoadKey)) {
+            wpResetLoadTracking(key);
+            return;
+        }
+        if (!wpIntentPlaying || wpLocalReady
+                || wpGuestFailed) {
+            wpLoadSinceMs = now;
+            if (wpLocalReady)
+                wpLoadCap = wpCurrentSourceCap();
+            return;
+        }
+        if (!wpGuestLocalClosedKey.isEmpty()
+                && wpGuestLocalClosedKey.equals(key))
+            return;
+        boolean opening = key.equals(wpOpeningKey)
+            || wpLocalMatches(wpDescriptor)
+            || (wpHost && wpHostOpening);
+        if (!opening) {
+            wpLoadSinceMs = now;
+            return;
+        }
+        String cap = wpCurrentSourceCap();
+        if (!cap.isEmpty() && !cap.equals(wpLoadCap)) {
+            wpLoadCap = cap;
+            wpLoadSinceMs = now;
+            return;
+        }
+        if (now - wpLoadSinceMs
+                < WatchPartyCore.LOAD_WATCHDOG_MS)
+            return;
+        if (cap.isEmpty()) {
+            // Ainda buscando fonte (sem origem escolhida):
+            // prazo novo, sem declarar falha de ninguem.
+            wpLoadSinceMs = now;
+            return;
+        }
+        if (wpSourceTries >= 4) {
+            wpLoadFinalFail();
+            return;
+        }
+        wpTriedCaps.add(cap);
+        if (!wpFailedCaps.contains(cap))
+            wpFailedCaps.add(cap);
+        wpTransport.sendSourceFailed(cap, key);
+        wpSourceTries++;
+        wpLoadSinceMs = now;
+        wpLoadCap = "";
+        int moved = wpTryNextLocalSource();
+        if (moved > 0) {
+            wpStatus = "Fonte n\u00e3o carregou aqui, "
+                + "tentando outra\u2026";
+            wpRefreshUi();
+            if (wpHost) wpBroadcastNow();
+        } else if (moved == 0) {
+            wpLoadFinalFail();
+        }
+    }
+    void wpLoadFinalFail() {
+        wpForceReadyFalse();
+        if (!wpHost) {
+            wpGuestFailed = true;
+            wpOpeningKey = "";
+            wpSession.markRebuffering();
+            wpStatus = "N\u00e3o consegui carregar aqui. "
+                + "Toque em Tentar de novo.";
+            wpRefreshUi();
+            boolean inFlow = "wpGuest".equals(overlayKind)
+                || overlayKind.startsWith("cine")
+                || expandedOpen;
+            if (inFlow && !cinePlayerOpen
+                    && !overlayKind.startsWith("cine"))
+                wpShowGuestScreen();
+        } else {
+            wpStatus = "N\u00e3o carregou aqui. Escolha "
+                + "outra fonte pra continuar juntos.";
+            wpRefreshUi();
+        }
+    }
+    // Origem atual entrou em failedCaps (convidado nao
+    // carregou): troca pra proxima comum/nao-falhada e
+    // republica, sem expor link nenhum.
+    void wpMaybeSwitchForFailedCaps() {
+        if (!wpInRoom() || wpMediaClosed
+                || wpDescriptor == null
+                || wpFailedCaps.isEmpty())
+            return;
+        String cap = wpCurrentSourceCap();
+        if (cap.isEmpty() || !wpFailedCaps.contains(cap))
+            return;
+        String sig = WatchPartyCore.descriptorKey(
+            wpDescriptor) + "|" + wpFailedCaps.toString();
+        if (sig.equals(wpHostSwitchSig)) return;
+        if (wpSourceTries >= 4) return;
+        wpHostSwitchSig = sig;
+        wpTriedCaps.add(cap);
+        wpSourceTries++;
+        int moved = wpTryNextLocalSource();
+        if (moved > 0) {
+            wpLoadSinceMs = System.currentTimeMillis();
+            wpLoadCap = "";
+            wpStatus = "Trocando pra uma fonte que "
+                + "carregue nos dois\u2026";
+            wpRefreshUi();
+            if (wpHost) wpBroadcastNow();
+        }
+    }
+    // Host trocou de origem (sourceCap novo): convidado
+    // segue pra mesma origem se ela existir aqui, na
+    // mesma posicao, uma vez por troca. Sem essa origem
+    // local, fica na dele (gate continua valendo).
+    void wpMaybeFollowSourceCap() {
+        if (wpHost || !wpInRoom() || wpMediaClosed
+                || wpDescriptor == null
+                || wpSourceCap.isEmpty()
+                || !wpLocalMatches(wpDescriptor)
+                || !wpGuestLocalClosedKey.isEmpty())
+            return;
+        String mine = wpCurrentSourceCap();
+        if (mine.isEmpty() || mine.equals(wpSourceCap))
+            return;
+        String sig = WatchPartyCore.descriptorKey(
+            wpDescriptor) + "|" + wpSourceCap;
+        if (sig.equals(wpFollowSig)) return;
+        long pos = wpLocalPositionMs();
+        if (!"music".equals(wpDescriptor.kind)) {
+            if (cineSources == null) return;
+            for (int i = 0; i < cineSources.size(); i++) {
+                CineSource src = cineSources.get(i);
+                if (i == cineSourceIdx || src.failed
+                        || nz(src.url).isEmpty()
+                        || !wpSourceCap.equals(
+                            wpCapForOrigin(src.origin)))
+                    continue;
+                wpFollowSig = sig;
+                cineArmPendingSeek(pos);
+                wpForceReadyFalse();
+                wpLoadSinceMs =
+                    System.currentTimeMillis();
+                wpLoadCap = "";
+                cineStartSource(i);
+                wpStatus = "Seguindo a fonte do "
+                    + "anfitri\u00e3o\u2026";
+                wpRefreshUi();
+                return;
+            }
+            return;
+        }
+        if (curCands == null || resolving) return;
+        for (int i = 0; i < curCands.size(); i++) {
+            if (i == curCand) continue;
+            String name = wpMusicOriginName(
+                curCands.get(i).label);
+            if (name.isEmpty()
+                    || !wpSourceCap.equals(
+                        WatchPartyCore.capFor(name)))
+                continue;
+            wpFollowSig = sig;
+            if (pos > 3000) resumePosMs = pos;
+            curCand = i;
+            wpForceReadyFalse();
+            wpLoadSinceMs = System.currentTimeMillis();
+            wpLoadCap = "";
+            playCandidate();
+            wpStatus = "Seguindo a fonte do "
+                + "anfitri\u00e3o\u2026";
+            wpRefreshUi();
+            return;
+        }
+    }
+    void wpGateTick(long now) {
+        if (!wpInRoom()) return;
+        if (now - wpCapsCheckedMs > 5000) {
+            wpCapsCheckedMs = now;
+            wpSendCapsIfChanged(false);
+        }
+        wpEvaluateReady(now);
+        wpWatchdog(now);
+        if (wpAwaitingStart
+                && now - wpAwaitingStartSinceMs > 3000
+                && wpAllReady && wpLocalReady)
+            wpAwaitingStart = false;
+        wpApplyGate(now);
+    }
+    // Fechar player de verdade (voltar/botao/parar), nao
+    // minimizar/PiP: anfitriao fecha a midia pros
+    // convidados; convidado fecha so aqui.
+    void wpOnLocalPlayerClosed(String kind) {
+        if (!wpInRoom() || wpApplyingRemote
+                || wpDescriptor == null || wpMediaClosed)
+            return;
+        boolean music = "music".equals(wpDescriptor.kind);
+        if (music != "music".equals(kind)) return;
+        String key = WatchPartyCore.descriptorKey(
+            wpDescriptor);
+        wpForceReadyFalse();
+        if (wpHost) {
+            wpMediaClosed = true;
+            wpIntentPlaying = false;
+            wpAwaitingStart = false;
+            wpStartAtMs = 0;
+            wpOpeningKey = "";
+            wpTransport.sendCloseMedia();
+            wpStatus = "Voc\u00ea fechou. Escolha outro "
+                + "pra continuar juntos.";
+        } else {
+            wpGuestLocalClosedKey = key;
+            wpOpeningKey = "";
+            wpStatus = "Voc\u00ea fechou aqui. Continua "
+                + "na sala.";
+            // Fechou so aqui = nao esta assistindo: nao
+            // segura o anfitriao pelo gate. Ready enviado
+            // aqui e opt-out, nao prova de buffer; ao
+            // reabrir (Tentar de novo) o ready real volta.
+            if (wpTransport != null) {
+                wpReadySentKnown = true;
+                wpReadySentVal = true;
+                wpReadySentKey = key;
+                wpTransport.sendReady(true, key);
+            }
+        }
+        wpRefreshUi();
+    }
+    void wpResetGateState() {
+        wpIntentPlaying = false;
+        wpGateKnown = false;
+        wpWaitingReady = false;
+        wpAllReady = true;
+        wpReadyCount = 0;
+        wpPartCount = 0;
+        wpStartAtMs = 0;
+        wpMediaGeneration = 0;
+        wpCommonCaps.clear();
+        wpFailedCaps.clear();
+        wpSourceCap = "";
+        wpMyCaps = new ArrayList<>();
+        wpMyCapsKey = "";
+        wpCapsCheckedMs = 0;
+        wpMediaClosed = false;
+        wpGuestLocalClosedKey = "";
+        wpLocalReady = false;
+        wpReadyCandidate = false;
+        wpReadyCandidateSinceMs = 0;
+        wpReadySentKey = "";
+        wpReadySentVal = false;
+        wpReadySentKnown = false;
+        wpGateConfirmedKey = "";
+        wpAwaitingStart = false;
+        wpAwaitingStartSinceMs = 0;
+        wpStartGen++;
+        wpLoadKey = "";
+        wpLoadCap = "";
+        wpLoadSinceMs = 0;
+        wpSourceTries = 0;
+        wpTriedCaps.clear();
+        wpHostSwitchSig = "";
+        wpRetryIgnoreFailed = false;
+        wpLastBroadcastMs = 0;
+        wpLastBroadcastSig = "";
+        wpMusicOrderedKey = "";
+        wpFollowSig = "";
+        wpGuestPauseSuppressUntilMs = 0;
+    }
+
+    // Perfil infantil: sala so com PIN verificado na hora
+    // (canJoin). Sem PIN neste aparelho, bloqueia em vez
+    // de liberar: chat com estranho nao e lugar de atalho.
+    void wpGuardKids(final Runnable action) {
+        if (WatchPartyCore.canJoin(kidsActive(), false)) {
+            action.run();
+            return;
+        }
+        final String pid = taste == null ? ""
+            : taste.profileId();
+        if (!kidsPinSet(pid)) {
+            toast("Perfil infantil sem PIN neste aparelho: "
+                + "a sala fica bloqueada. Defina o PIN em "
+                + "Editar perfil.");
+            return;
+        }
+        kidsPinPrompt(pid, "Assistir juntos",
+            new Cb<Boolean>() { public void ok(Boolean v) {
+                if (WatchPartyCore.canJoin(true,
+                        v != null && v)) action.run();
+                else toast("Sala bloqueada no perfil "
+                    + "infantil sem o PIN.");
+            } });
+    }
+    TextView wpButton(String label, boolean primary,
+            View.OnClickListener click) {
+        TextView v = tv(label, PHONE ? 15 : 16,
+            primary ? Color.WHITE : TXT, true);
+        v.setGravity(Gravity.CENTER);
+        v.setSingleLine(true);
+        pad(v, 28, 14, 28, 14);
+        v.setBackground(round(
+            primary ? WP_ACCENT : WP_CARD, 18));
+        focusable(v, primary ? WP_ACCENT : WP_CARD, 18);
+        if (click != null) v.setOnClickListener(click);
+        return v;
+    }
+    android.app.AlertDialog wpShowDialog(LinearLayout box) {
+        android.app.AlertDialog dlg =
+            new android.app.AlertDialog.Builder(this,
+                android.R.style.Theme_Material_Dialog_Alert)
+            .setView(box).create();
+        dlg.show();
+        if (dlg.getWindow() != null)
+            dlg.getWindow().setBackgroundDrawable(
+                round(WP_BG, 24));
+        return dlg;
+    }
+    // Entrada: detalhe do filme/serie ("Assistir juntos")
+    // e menu da musica ("Ouvir juntos"), sempre com
+    // "Entrar com código" do lado, sem item novo na
+    // navegacao principal.
+    void wpOpenMenu(
+            final WatchPartyCore.Descriptor descriptor,
+            final String verb) {
+        wpGuardKids(new Runnable() { public void run() {
+            LinearLayout box = col();
+            pad(box, 36, 30, 36, 30);
+            box.addView(tv(verb + " juntos",
+                PHONE ? 20 : 24, TXT, true));
+            String sub = descriptor == null
+                ? "Este título não pode abrir sala agora, "
+                    + "mas dá pra entrar numa sala com código."
+                : descriptor.title;
+            TextView subV = tv(sub, 14, MUT, false);
+            subV.setMaxLines(2);
+            box.addView(subV, lpM(-1, -2, 0, 8, 0, 0));
+            box.addView(tv(WatchPartyWsTransport
+                .isConfigured()
+                ? "Sala online: compartilhe o código pra "
+                    + "assistirem juntos. Cada pessoa "
+                    + "mantém seu áudio, legenda e "
+                    + "qualidade; só o conteúdo, "
+                    + "play/pause e o tempo sincronizam."
+                : "Sala neste aparelho (teste "
+                    + "local): o código ainda não conecta "
+                    + "outros aparelhos. Cada pessoa mantém "
+                    + "seu áudio, legenda e qualidade; só o "
+                    + "conteúdo, play/pause e o tempo "
+                    + "sincronizam.", 13, MUT, false),
+                lpM(-1, -2, 0, 10, 0, 18));
+            final android.app.AlertDialog[] ref =
+                new android.app.AlertDialog[1];
+            View first = null;
+            if (wpInRoom()) {
+                TextView ver = wpButton("Ver a sala "
+                    + wpCode, true,
+                    new View.OnClickListener() {
+                    public void onClick(View v) {
+                        if (ref[0] != null) ref[0].dismiss();
+                        wpShowRoomDialog();
+                    } });
+                box.addView(ver, lpM(-1, -2, 0, 0, 0, 10));
+                first = ver;
+                box.addView(wpButton("Sair da sala", false,
+                    new View.OnClickListener() {
+                    public void onClick(View v) {
+                        if (ref[0] != null) ref[0].dismiss();
+                        wpLeaveRoom();
+                        toast("Você saiu da sala.");
+                    } }), lpM(-1, -2, 0, 0, 0, 10));
+            } else {
+                if (descriptor != null) {
+                    TextView criar = wpButton("Criar sala",
+                        true, new View.OnClickListener() {
+                        public void onClick(View v) {
+                            if (ref[0] != null)
+                                ref[0].dismiss();
+                            wpCreateRoom(descriptor);
+                        } });
+                    box.addView(criar,
+                        lpM(-1, -2, 0, 0, 0, 10));
+                    first = criar;
+                }
+                TextView entrar = wpButton(
+                    "Entrar com código", descriptor == null,
+                    new View.OnClickListener() {
+                    public void onClick(View v) {
+                        if (ref[0] != null) ref[0].dismiss();
+                        wpJoinPrompt();
+                    } });
+                box.addView(entrar, lpM(-1, -2, 0, 0, 0, 10));
+                if (first == null) first = entrar;
+            }
+            box.addView(wpButton("Fechar", false,
+                new View.OnClickListener() {
+                public void onClick(View v) {
+                    if (ref[0] != null) ref[0].dismiss();
+                } }));
+            ref[0] = wpShowDialog(box);
+            if (!PHONE && first != null) first.requestFocus();
+        } });
+    }
+    void wpJoinPrompt() {
+        wpGuardKids(new Runnable() { public void run() {
+            LinearLayout box = col();
+            pad(box, 36, 30, 36, 30);
+            box.addView(tv("Entrar com código",
+                PHONE ? 20 : 24, TXT, true));
+            box.addView(tv("Digite o código da sala ("
+                + WatchPartyCore.CODE_LENGTH
+                + " letras e numeros).", 14, MUT, false),
+                lpM(-1, -2, 0, 8, 0, 16));
+            final android.widget.EditText et =
+                new android.widget.EditText(
+                    MainActivity.this);
+            et.setHint("Código da sala");
+            et.setSingleLine(true);
+            et.setAllCaps(true);
+            et.setTextColor(TXT);
+            et.setHintTextColor(MUT);
+            et.setBackground(round(WP_CARD, 14));
+            pad(et, 22, 16, 22, 16);
+            et.setFilters(new android.text.InputFilter[]{
+                new android.text.InputFilter.LengthFilter(
+                    WatchPartyCore.CODE_LENGTH + 2)});
+            box.addView(et, lpM(-1, -2, 0, 0, 0, 16));
+            final android.app.AlertDialog[] ref =
+                new android.app.AlertDialog[1];
+            TextView entrar = wpButton("Entrar", true,
+                new View.OnClickListener() {
+                public void onClick(View v) {
+                    String code = WatchPartyCore
+                        .normalizeCode(
+                            et.getText().toString());
+                    if (!WatchPartyCore.isValidCode(code)) {
+                        toast("Código inválido. Confira e "
+                            + "tente de novo.");
+                        return;
+                    }
+                    if (ref[0] != null) ref[0].dismiss();
+                    wpJoinRoom(code);
+                } });
+            box.addView(entrar, lpM(-1, -2, 0, 0, 0, 10));
+            box.addView(wpButton("Cancelar", false,
+                new View.OnClickListener() {
+                public void onClick(View v) {
+                    if (ref[0] != null) ref[0].dismiss();
+                } }));
+            ref[0] = wpShowDialog(box);
+            if (!PHONE) {
+                et.requestFocus();
+                ui.post(new Runnable() { public void run() {
+                    if (ref[0] != null && ref[0].isShowing())
+                        et.requestFocus();
+                } });
+            }
+        } });
+    }
+    WatchPartyTransport.Listener wpListener(
+            final int gen) {
+        return new WatchPartyTransport.Listener() {
+            public void onRoom(final String code,
+                    final boolean host) {
+                ui.post(new Runnable() { public void run() {
+                    if (gen != wpGenCapture
+                            || gen != accountGen) return;
+                    wpCode = code;
+                    wpHost = host;
+                    wpLastActivityMs =
+                        System.currentTimeMillis();
+                    wpOpeningKey = "";
+                    wpOpeningSinceMs = 0;
+                    wpLastHostPacket = null;
+                    wpGuestFailed = false;
+                    wpResetGateState();
+                    if (host) {
+                        wpSession.startHosting(code);
+                        // Padrao do nucleo: convidado nao
+                        // controla; anfitriao libera na sala.
+                        wpSession.guestPauseAllowed = false;
+                        wpRevision = 0;
+                        wpDescriptor = wpPendingDescriptor;
+                        // Sala nasce em ESPERA: mesmo se o
+                        // filme ja estava tocando aqui, pausa
+                        // e segura ate o 1o convidado entrar
+                        // (ai comeca sozinho, sincronizado)
+                        // ou o anfitriao apertar Comecar.
+                        wpHostWaiting = true;
+                        wpHostOpening = false;
+                        wpStatus = "Aguardando convidado "
+                            + "entrar\u2026";
+                        // Segura qualquer reproducao local
+                        // (a da sala ou outra atras): nada
+                        // avanca enquanto espera.
+                        wpApplyPlaying(false);
+                    } else {
+                        wpSession.startJoining(code);
+                        wpHostWaiting = false;
+                        wpLastHostSeenMs = 0;
+                        wpStatus = "Aguardando o anfitri\u00e3o "
+                            + "come\u00e7ar";
+                    }
+                    wpPendingDescriptor = null;
+                    // Caps (hashes) + ready inicial: o gate
+                    // sabe o que cada um tem e quem carregou.
+                    wpSendCapsIfChanged(true);
+                    wpEvaluateReady(
+                        System.currentTimeMillis());
+                    wpSendReadyIfChanged(true);
+                    wpEnsureHud();
+                    wpRefreshUi();
+                    ui.removeCallbacks(wpTick);
+                    ui.postDelayed(wpTick, 1000);
+                    if (host) {
+                        wpBroadcastNow();
+                        wpShowRoomDialog();
+                    } else {
+                        // Convidado cai na tela exclusiva da
+                        // sala dele; o estado do anfitriao
+                        // (joined) chega logo atras e, se ja
+                        // estiver tocando, abre o player
+                        // sozinho daqui.
+                        wpShowGuestScreen();
+                    }
+                } });
+            }
+            public void onState(
+                    final WatchPartyTransport.StatePacket p) {
+                ui.post(new Runnable() { public void run() {
+                    if (gen != wpGenCapture
+                            || gen != accountGen) return;
+                    wpOnRemoteState(p);
+                } });
+            }
+            public void onChat(
+                    final WatchPartyTransport.ChatMessage m) {
+                ui.post(new Runnable() { public void run() {
+                    if (gen != wpGenCapture
+                            || gen != accountGen) return;
+                    wpAddChatLine(m.nickname, m.text);
+                    wpChatFlashUntilMs =
+                        System.currentTimeMillis() + 6000;
+                    wpRefreshUi();
+                } });
+            }
+            public void onParticipants(
+                    final List<WatchPartyTransport
+                        .Participant> list) {
+                ui.post(new Runnable() { public void run() {
+                    if (gen != wpGenCapture
+                            || gen != accountGen) return;
+                    wpParticipants.clear();
+                    if (list != null)
+                        wpParticipants.addAll(list);
+                    wpSession.participantCount =
+                        wpParticipants.size();
+                    if (wpParticipants.size() > 0)
+                        wpPartCount = wpParticipants.size();
+                    wpLastActivityMs =
+                        System.currentTimeMillis();
+                    if (wpHost && wpHostWaiting
+                            && wpParticipants.size() > 1) {
+                        // 1o convidado entrou: comeca
+                        // automaticamente, sincronizado.
+                        wpHostStartTogether();
+                    } else {
+                        wpRefreshUi();
+                    }
+                } });
+            }
+            public void onClosed(final String reason) {
+                ui.post(new Runnable() { public void run() {
+                    if (gen != wpGenCapture
+                            || gen != accountGen) return;
+                    toast("host_left".equals(reason)
+                        ? "O anfitrião encerrou a sala."
+                        : "kicked".equals(reason)
+                            ? "Você foi removido da sala."
+                            : "A sala foi encerrada.");
+                    wpLeaveRoom();
+                } });
+            }
+            public void onError(final String error) {
+                ui.post(new Runnable() { public void run() {
+                    if (gen != wpGenCapture
+                            || gen != accountGen) return;
+                    toast(wpErrorText(error));
+                    if (!wpInRoom()) wpLeaveRoom();
+                } });
+            }
+        };
+    }
+    String wpErrorText(String error) {
+        if ("room_not_found".equals(error))
+            return WatchPartyWsTransport.isConfigured()
+                ? "Sala não encontrada. Confira o código "
+                    + "e tente de novo."
+                : "Sala não encontrada neste aparelho. "
+                    + "O código ainda não conecta outros "
+                    + "aparelhos.";
+        if ("room_full".equals(error))
+            return "A sala está cheia.";
+        if ("room_locked".equals(error))
+            return "A sala está trancada.";
+        if ("invalid_code".equals(error))
+            return "Código inválido. Confira e tente "
+                + "de novo.";
+        if ("transport_error".equals(error))
+            return "Sala online indisponível no momento";
+        return "Não consegui usar a sala agora.";
+    }
+    void wpCreateRoom(
+            WatchPartyCore.Descriptor descriptor) {
+        if (descriptor == null) {
+            toast("Este título não pode abrir sala agora.");
+            return;
+        }
+        wpLeaveRoom();
+        wpGenCapture = accountGen;
+        wpNickname = wpTempNickname();
+        wpPendingDescriptor = descriptor;
+        wpTransport = wpNewTransport();
+        wpTransport.setListener(wpListener(wpGenCapture));
+        wpTransport.createRoom(descriptor, wpNickname);
+        wpSendCapsIfChanged(true);
+    }
+    void wpJoinRoom(String code) {
+        wpLeaveRoom();
+        wpGenCapture = accountGen;
+        wpNickname = wpTempNickname();
+        wpTransport = wpNewTransport();
+        wpTransport.setListener(wpListener(wpGenCapture));
+        wpTransport.joinRoom(code, wpNickname);
+        wpSendCapsIfChanged(true);
+    }
+    void wpLeaveRoom() {
+        ui.removeCallbacks(wpTick);
+        wpSmoothRestore();
+        if (wpTransport != null) {
+            try { wpTransport.leave(); }
+            catch (Exception ignored) {}
+            wpTransport = null;
+        }
+        wpSession.disconnect();
+        wpCode = "";
+        wpHost = false;
+        wpHostWaiting = false;
+        wpHostOpening = false;
+        wpOpeningKey = "";
+        wpOpeningSinceMs = 0;
+        wpLastHostPacket = null;
+        wpGuestFailed = false;
+        wpResetGateState();
+        wpDescriptor = null;
+        wpPendingDescriptor = null;
+        wpParticipants.clear();
+        wpChatLines.clear();
+        wpChatOpen = false;
+        wpApplyingRemote = false;
+        if (wpHud != null) wpHud.setVisibility(View.GONE);
+        if (wpDialog != null && wpDialog.isShowing())
+            wpDialog.dismiss();
+        wpDialog = null;
+        wpCloseGuestScreen();
+        wpRefreshFab();
+    }
+    // Anfitriao libera a espera (1o convidado entrou ou
+    // apertou Comecar/play): se o conteudo ja esta aberto
+    // aqui, da play; se a sala nasceu do detalhe/menu sem
+    // tocar, abre o titulo agora. O broadcast seguinte ja
+    // sai com playing=true e o convidado abre sozinho.
+    void wpHostStartTogether() {
+        if (!wpInRoom() || !wpHost) return;
+        wpHostWaiting = false;
+        wpMediaClosed = false;
+        // Intencao de tocar: quem libera o play de verdade
+        // e o gate (todos carregados + largada), nao este
+        // clique. Sozinho na sala toca direto.
+        wpIntentPlaying = true;
+        if (wpGateKnown && wpPartCountEff() > 1) {
+            wpAwaitingStart = true;
+            wpAwaitingStartSinceMs =
+                System.currentTimeMillis();
+        }
+        wpStatus = wpGateKnown && wpPartCountEff() > 1
+            ? wpGateStatusText() : "Sincronizado";
+        // Filme comeca: painel da sala sai da frente.
+        if (wpDialog != null && wpDialog.isShowing())
+            wpDialog.dismiss();
+        if (wpLocalMatches(wpDescriptor)) {
+            wpHostOpening = false;
+            wpApplyGate(System.currentTimeMillis());
+        } else if (wpDescriptor != null) {
+            wpHostOpening = true;
+            wpForceReadyFalse();
+            if (!wpOpenDescriptorLocal(wpDescriptor,
+                    wpHostStartPositionMs(wpDescriptor),
+                    false)) {
+                // Nao abriu aqui (sem fonte/infantil):
+                // volta pra espera com o Comecar visivel
+                // pra tentar de novo, sem fingir que
+                // sincronizou.
+                wpHostOpening = false;
+                wpHostWaiting = true;
+                wpIntentPlaying = false;
+                wpAwaitingStart = false;
+                wpStatus = "N\u00e3o consegui abrir aqui "
+                    + "agora";
+            }
+        }
+        wpBroadcastNow();
+        wpRefreshUi();
+    }
+    // Posicao de abertura do anfitriao que criou do
+    // detalhe: continua de onde ele parou neste aparelho
+    // (mesma regra do botao Continuar); musica do comeco.
+    long wpHostStartPositionMs(
+            WatchPartyCore.Descriptor d) {
+        if (d == null || "music".equals(d.kind)) return 0;
+        Item it = wpItemForDescriptor(d);
+        int season = Math.max(1, d.season);
+        int episode = Math.max(1, d.episode);
+        long saved = cineSavedPos(it, season, episode);
+        return saved > CineResumeCore.MIN_RESUME_MS
+            ? saved : 0;
+    }
+    // Heartbeat do tick (1s): tocando publica a cada tick
+    // (drift apertado); pausado/esperando so quando algo
+    // muda ou a cada 5s, sem flood no servidor.
+    void wpBroadcastTick(long now) {
+        if (!wpHost || wpTransport == null) return;
+        String sig = WatchPartyCore.descriptorKey(
+                wpCurrentDescriptor())
+            + "|" + WatchPartyCore.descriptorKey(
+                wpDescriptor)
+            + "|" + wpIntentPlaying + "|" + wpHostWaiting
+            + "|" + wpMediaClosed + "|"
+            + wpCurrentSourceCap() + "|"
+            + wpSession.guestPauseAllowed + "|"
+            + (wpIntentPlaying && !wpGateHoldingNow(now)
+                ? wpLocalPositionMs() / 1000 : -1);
+        if (sig.equals(wpLastBroadcastSig)
+                && now - wpLastBroadcastMs < 5000)
+            return;
+        wpLastBroadcastSig = sig;
+        wpBroadcastNow();
+    }
+    void wpBroadcastNow() {
+        if (!wpHost || wpTransport == null) return;
+        // Midia fechada pelo anfitriao: nada de sync com o
+        // titulo velho. Abrir outro (local diferente ou
+        // reabrir) limpa o fechamento e sincroniza de novo.
+        WatchPartyCore.Descriptor current =
+            wpCurrentDescriptor();
+        if (wpMediaClosed) {
+            boolean reopened = current != null
+                && wpLocalMatches(current)
+                && player != null
+                && (player.getPlayWhenReady()
+                    || cineSessionActive || resolving);
+            if (!reopened) return;
+            wpMediaClosed = false;
+            wpIntentPlaying = true;
+            wpGuestFailed = false;
+            wpResetLoadTracking(
+                WatchPartyCore.descriptorKey(current));
+            wpForceReadyFalse();
+        }
+        // Em espera (ou abrindo o titulo da sala) quem
+        // manda e o descriptor da sala; depois de pousar,
+        // o anfitriao trocando de episodio/musica leva a
+        // sala junto pelo descriptor atual.
+        WatchPartyCore.Descriptor d =
+            (wpHostWaiting || wpHostOpening)
+                && wpDescriptor != null
+                ? wpDescriptor : current;
+        if (d == null) return;
+        String prevKey = WatchPartyCore.descriptorKey(
+            wpDescriptor);
+        String newKey = WatchPartyCore.descriptorKey(d);
+        if (!newKey.equals(prevKey) && !prevKey.isEmpty()
+                && !wpHostWaiting) {
+            // Host trocou de filme/musica: gate recomeca,
+            // ready velho nao vale, intencao e tocar.
+            wpResetLoadTracking(newKey);
+            wpForceReadyFalse();
+            wpIntentPlaying = true;
+            if (wpGateKnown && wpPartCountEff() > 1) {
+                wpAwaitingStart = true;
+                wpAwaitingStartSinceMs =
+                    System.currentTimeMillis();
+            }
+        }
+        wpDescriptor = d;
+        if (wpHostOpening && wpLocalMatches(d))
+            wpHostOpening = false;
+        wpLastActivityMs = System.currentTimeMillis();
+        wpLastBroadcastMs = wpLastActivityMs;
+        // Sala criada do detalhe sem tocar ainda: posicao
+        // de OUTRO conteudo nao entra no pacote.
+        boolean local = wpLocalMatches(d);
+        // playing do pacote = INTENCAO do anfitriao; o
+        // servidor/Loopback calcula o efetivo pelo gate e
+        // devolve waitingReady/startAt pros dois lados.
+        boolean intent = !wpHostWaiting && wpIntentPlaying;
+        String sourceCap = local
+            ? wpCurrentSourceCap() : wpSourceCap;
+        wpSourceCap = sourceCap;
+        long broadcastPos = !local ? 0
+            : nowKind.equals("cine") && !cineStarted
+                    && cinePendingSeek > 0
+                ? cinePendingSeek : wpLocalPositionMs();
+        wpTransport.sendState(
+            new WatchPartyTransport.StatePacket(d,
+                broadcastPos,
+                intent,
+                ++wpRevision, wpSession.generation,
+                wpLastActivityMs, wpNickname, true,
+                wpSession.guestPauseAllowed,
+                intent, wpWaitingReady, wpAllReady,
+                wpReadyCount, wpPartCountEff(),
+                wpStartAtMs, wpMediaGeneration, "sync",
+                wpCommonCaps, wpFailedCaps, sourceCap,
+                true));
+    }
+    // Play/pause local (listener do player): anfitriao
+    // publica a INTENCAO (playWhenReady, nao isPlaying:
+    // buffering nao e pausa); convidado so pede se o
+    // anfitriao liberou (canControl).
+    void wpOnLocalPlayState(boolean playing) {
+        if (!wpInRoom() || wpApplyingRemote) return;
+        long now = System.currentTimeMillis();
+        if (wpHost) {
+            if (wpHostWaiting) {
+                // Play manual durante a espera = Comecar.
+                if (playing
+                        || (player != null
+                            && player.getPlayWhenReady()))
+                    wpHostStartTogether();
+                return;
+            }
+            if (wpMediaClosed) {
+                // Reabriu algo: broadcast detecta e religa.
+                wpBroadcastNow();
+                return;
+            }
+            boolean want = player != null
+                && player.getPlayWhenReady();
+            if (want && !wpIntentPlaying) {
+                // Play manual nao fura o gate com convidado:
+                // registra a intencao e segura ate a largada.
+                wpIntentPlaying = true;
+                if (wpGateKnown && wpPartCountEff() > 1) {
+                    wpAwaitingStart = true;
+                    wpAwaitingStartSinceMs = now;
+                    wpApplyGate(now);
+                }
+                wpBroadcastNow();
+                return;
+            }
+            if (!want && wpIntentPlaying
+                    && !wpGateHoldingNow(now)) {
+                // Pausa manual de verdade (gate segurando
+                // pausa o player sem apagar a intencao).
+                wpIntentPlaying = false;
+                wpAwaitingStart = false;
+                wpBroadcastNow();
+                return;
+            }
+            if (playing) wpBroadcastNow();
+            return;
+        }
+        // Convidado: play/pause local so vira pedido com
+        // liberacao; sem ela o gate/pacote puxa de volta.
+        if (wpMediaClosed
+                || !wpGuestLocalClosedKey.isEmpty())
+            return;
+        String action = playing ? "play" : "pause";
+        if (WatchPartyCore.canControl(
+                WatchPartyCore.Role.GUEST, action,
+                wpSession.guestPauseAllowed)) {
+            if (!playing && wpGateHoldingNow(now))
+                return;
+            if (!playing)
+                wpGuestPauseSuppressUntilMs = now + 3000;
+            if (playing && wpGateKnown && !wpLocalReady
+                    && wpPartCountEff() > 1) {
+                // Pediu play sem carregar: segura aqui ate
+                // o gate liberar os dois.
+                wpApplyingRemote = true;
+                wpApplyPlaying(false);
+                ui.postDelayed(new Runnable() {
+                    public void run() {
+                        wpApplyingRemote = false;
+                    } }, 800);
+            }
+            wpTransport.sendState(
+                new WatchPartyTransport.StatePacket(
+                    wpDescriptor, wpLocalPositionMs(),
+                    playing, ++wpRevision,
+                    wpSession.generation,
+                    now, wpNickname,
+                    false, wpSession.guestPauseAllowed));
+        } else {
+            if (now - wpLastHintMs > 8000) {
+                wpLastHintMs = now;
+                toast("S\u00f3 o anfitri\u00e3o controla o "
+                    + "play nesta sala.");
+            }
+            // Sem liberacao, nao toca por conta propria.
+            if (playing) wpApplyGate(now);
+        }
+    }
+    void wpOnLocalSeek() {
+        if (!wpInRoom() || wpApplyingRemote) return;
+        // Seek pode cair em trecho sem buffer: ready
+        // reavalia e o gate segura os dois se precisar.
+        wpEvaluateReady(System.currentTimeMillis());
+        if (wpHost) wpBroadcastNow();
+    }
+    void wpApplyPlaying(boolean playing) {
+        if (player == null) return;
+        if (nowKind.equals("music"))
+            // Segurado pelo gate continua querendo tocar:
+            // resolucao/servico nao desistem no meio.
+            musicWantPlay = playing
+                || (wpInRoom() && wpIntentPlaying
+                    && wpDescriptor != null
+                    && "music".equals(wpDescriptor.kind)
+                    && !wpMediaClosed);
+        if (playing && !player.getPlayWhenReady())
+            player.play();
+        else if (!playing && player.getPlayWhenReady())
+            player.pause();
+        refreshPlayerBar();
+    }
+    void wpSmoothRestore() {
+        if (wpSmoothBase < 0) return;
+        float base = wpSmoothBase;
+        wpSmoothBase = -1f;
+        wpSmoothUntilMs = 0;
+        if (player != null) {
+            try { player.setPlaybackSpeed(base); }
+            catch (Exception ignored) {}
+        }
+    }
+    void wpSmoothRestoreIfDue(long now) {
+        if (wpSmoothBase >= 0 && now >= wpSmoothUntilMs)
+            wpSmoothRestore();
+    }
+    // Correcao suave (SMOOTH do nucleo, 250-1200ms):
+    // velocidade temporaria de +-5% por ate 15s, voltando
+    // pra velocidade que a pessoa tinha escolhido. Seek
+    // so acima disso, pelo caminho normal do player
+    // (cineSeekTo mantem as guardas de seek/failover).
+    void wpApplyDrift(long localMs, long projectedMs,
+            boolean playing) {
+        WatchPartyCore.DriftAction act =
+            WatchPartyCore.driftAction(localMs, projectedMs);
+        if (act == WatchPartyCore.DriftAction.IGNORE) {
+            wpSmoothRestore();
+            wpStatus = "Sincronizado";
+            return;
+        }
+        if (act == WatchPartyCore.DriftAction.SMOOTH
+                && playing) {
+            try {
+                if (wpSmoothBase < 0)
+                    wpSmoothBase = player
+                        .getPlaybackParameters().speed;
+                float factor = projectedMs > localMs
+                    ? 1.05f : 0.95f;
+                player.setPlaybackSpeed(
+                    wpSmoothBase * factor);
+                wpSmoothUntilMs =
+                    System.currentTimeMillis() + 15000;
+            } catch (Exception ignored) {}
+            wpStatus = "Ajustando...";
+            return;
+        }
+        wpSmoothRestore();
+        wpStatus = "Ajustando...";
+        if (nowKind.equals("cine") && cinePlayerOpen
+                && cineSessionActive)
+            cineSeekTo(projectedMs);
+        else if (player != null)
+            player.seekTo(projectedMs);
+    }
+    void wpOnRemoteState(
+            WatchPartyTransport.StatePacket p) {
+        if (p == null || !wpInRoom()) return;
+        long now = System.currentTimeMillis();
+        if (!p.fromHost) {
+            // Pedido de convidado: so play/pause e so se o
+            // anfitriao liberou. Seek/conteudo de convidado
+            // nunca aplica aqui. Play pedido tambem nao
+            // fura o gate: vira intencao e espera a largada.
+            if (!wpHost) return;
+            boolean want = p.intentPlaying || p.playing;
+            String action = want ? "play" : "pause";
+            if (!WatchPartyCore.canControl(
+                    WatchPartyCore.Role.GUEST, action,
+                    wpSession.guestPauseAllowed)) return;
+            wpLastActivityMs = now;
+            wpIntentPlaying = want;
+            if (want && wpGateKnown
+                    && wpPartCountEff() > 1) {
+                wpAwaitingStart = true;
+                wpAwaitingStartSinceMs = now;
+                wpApplyGate(now);
+            } else {
+                wpAwaitingStart = false;
+                wpApplyingRemote = true;
+                wpApplyPlaying(want);
+                ui.postDelayed(new Runnable() {
+                    public void run() {
+                        wpApplyingRemote = false;
+                    } }, 800);
+            }
+            wpBroadcastNow();
+            return;
+        }
+        if (wpHost) {
+            // Snapshot autoritativo de volta: gate,
+            // sourceFailed e closeMedia valem pro host
+            // tambem. Servidor antigo (sem gate) nao ecoa
+            // nada util: ignora.
+            if (!p.capsKnown
+                    && !"closeMedia".equals(p.action)
+                    && !"sourceFailed".equals(p.action))
+                return;
+            wpLastActivityMs = now;
+            wpUpdateGateFromPacket(p);
+            if ("closeMedia".equals(p.action)
+                    || p.descriptor == null) {
+                wpMediaClosed = true;
+                wpIntentPlaying = false;
+                wpAwaitingStart = false;
+                wpRefreshUi();
+                return;
+            }
+            if (!wpMediaClosed
+                    && wpLocalMatches(p.descriptor))
+                wpDescriptor = p.descriptor;
+            wpEvaluateReady(now);
+            wpMaybeSwitchForFailedCaps();
+            wpApplyGate(now);
+            wpRefreshUi();
+            return;
+        }
+        if (!wpSession.acceptPacket(p.revision,
+                p.generation)) return;
+        wpLastHostSeenMs = now;
+        wpLastActivityMs = now;
+        wpSession.guestPauseAllowed = p.guestPauseAllowed;
+        String prevKey = WatchPartyCore.descriptorKey(
+            wpDescriptor);
+        wpUpdateGateFromPacket(p);
+        wpIntentPlaying = p.intentPlaying;
+        if (p.descriptor == null) {
+            wpGuestCloseMedia(p);
+            return;
+        }
+        String newKey = WatchPartyCore.descriptorKey(
+            p.descriptor);
+        boolean mediaChanged = !newKey.equals(prevKey)
+            || wpMediaClosed;
+        wpDescriptor = p.descriptor;
+        wpMediaClosed = false;
+        wpLastHostPacket = p;
+        // Anti-eco: aplicar estado remoto nunca vira
+        // pedido/broadcast do convidado.
+        wpSession.suppressBroadcast(now, 1500);
+        if (mediaChanged) {
+            wpResetLoadTracking(newKey);
+            wpGuestFailed = false;
+            wpOpeningKey = "";
+            if (!newKey.equals(wpGuestLocalClosedKey))
+                wpGuestLocalClosedKey = "";
+            wpForceReadyFalse();
+        }
+        // Origem atual falhou pra alguem / host trocou de
+        // fonte: segue pra fonte comum do host quando der.
+        wpMaybeSwitchForFailedCaps();
+        wpMaybeFollowSourceCap();
+        if (!wpLocalMatches(p.descriptor)) {
+            wpSession.markRebuffering();
+            if (!wpGuestLocalClosedKey.isEmpty()
+                    && wpGuestLocalClosedKey.equals(newKey)) {
+                wpStatus = "Voc\u00ea fechou aqui. "
+                    + "Continua na sala.";
+                wpRefreshUi();
+                return;
+            }
+            if (p.intentPlaying || p.playing) {
+                // Intencao de tocar abre aqui mesmo com o
+                // gate segurando o play: e carregando que o
+                // ready libera os dois.
+                wpGuestOpenRemote(p, now);
+            } else {
+                wpOpeningKey = "";
+                wpStatus = wpGuestFailed
+                    ? "N\u00e3o consegui abrir aqui. Toque "
+                        + "em Tentar de novo."
+                    : "Aguardando o anfitri\u00e3o "
+                        + "come\u00e7ar";
+                wpRefreshUi();
+            }
+            return;
+        }
+        // Mesmo conteudo aberto aqui.
+        if (!wpOpeningKey.isEmpty()
+                && newKey.equals(wpOpeningKey)) {
+            // Pousou: watchdog continua valendo ate ready.
+        }
+        wpEvaluateReady(now);
+        boolean holding = wpGateHoldingNow(now);
+        long projected = wpProjected(p, now);
+        if (holding) {
+            wpApplyGate(now);
+            // Alinha pausado na posicao combinada.
+            if (Math.abs(wpLocalPositionMs()
+                    - p.positionMs)
+                    > WatchPartyCore.DRIFT_SMOOTH_MS)
+                wpApplyDrift(wpLocalPositionMs(),
+                    p.positionMs, false);
+            wpRefreshUi();
+            return;
+        }
+        wpApplyingRemote = true;
+        if (p.intentPlaying || p.playing) {
+            wpApplyPlaying(true);
+            wpApplyDrift(wpLocalPositionMs(), projected,
+                true);
+            wpSession.markSynced();
+            if (!wpStatus.startsWith("Fonte"))
+                wpStatus = "Sincronizado";
+        } else {
+            wpApplyPlaying(false);
+            if (Math.abs(wpLocalPositionMs() - projected)
+                    > WatchPartyCore.DRIFT_SMOOTH_MS)
+                wpApplyDrift(wpLocalPositionMs(),
+                    projected, false);
+            wpStatus = "Pausado pelo anfitri\u00e3o";
+        }
+        ui.postDelayed(new Runnable() {
+            public void run() { wpApplyingRemote = false; }
+        }, 800);
+        wpRefreshUi();
+    }
+    // Host fechou o filme/musica: convidado fecha o player
+    // encerrando o audio e salvando o progresso, volta pra
+    // tela exclusiva aguardando e CONTINUA na sala.
+    void wpGuestCloseMedia(
+            WatchPartyTransport.StatePacket p) {
+        wpMediaClosed = true;
+        wpIntentPlaying = false;
+        wpAwaitingStart = false;
+        wpOpeningKey = "";
+        wpGuestFailed = false;
+        wpGuestLocalClosedKey = "";
+        wpLastHostPacket = p;
+        wpSession.suppressBroadcast(
+            System.currentTimeMillis(), 1500);
+        wpForceReadyFalse();
+        wpApplyingRemote = true;
+        try {
+            if (nowKind.equals("cine")) {
+                cineFlushSeekIntent();
+                cineSaveProgress(true);
+                cinePlayerOpen = false;
+                stopVideoPlayback();
+            } else if (nowKind.equals("music")) {
+                Song x = currentSong();
+                if (x != null && player != null)
+                    setMusicResume(
+                        Math.max(0,
+                            player.getCurrentPosition()),
+                        x.id);
+                saveQueueState();
+                musicWantPlay = false;
+                if (player != null) {
+                    player.pause();
+                    player.stop();
+                    player.clearMediaItems();
+                }
+                loadedSongId = "";
+                refreshPlayerBar();
+            }
+            if (cinePlayerOpen || expandedOpen
+                    || overlayKind.startsWith("cine"))
+                closeOverlay();
+        } catch (Exception ignored) {
+        } finally {
+            ui.postDelayed(new Runnable() {
+                public void run() {
+                    wpApplyingRemote = false;
+                } }, 800);
+        }
+        wpStatus = "Anfitri\u00e3o fechou. Aguardando ele "
+            + "escolher\u2026";
+        wpRefreshUi();
+        wpShowGuestScreen();
+    }
+    // Item local a partir do descriptor da sala: so id
+    // publico/titulo/capa ja sanitizados (castSafeImage no
+    // nucleo). Fonte, audio e legenda sao resolvidos aqui.
+    Item wpItemForDescriptor(
+            WatchPartyCore.Descriptor d) {
+        Item it = new Item();
+        it.id = d.mediaId;
+        if (d.mediaId.startsWith("tt"))
+            it.imdbId = d.mediaId;
+        it.kind2 = "movie".equals(d.kind) ? "movie"
+            : "series";
+        it.title = nz(d.title);
+        it.origTitle = nz(d.title);
+        it.image = nz(d.posterUrl);
+        it.backdrop = nz(d.posterUrl);
+        it.seasonHint = Math.max(1, d.season);
+        it.episodeHint = Math.max(1, d.episode);
+        return it;
+    }
+    // Abre o conteudo da sala NESTE aparelho (convidado
+    // seguindo o anfitriao, ou anfitriao liberando a
+    // espera sem o titulo aberto). Devolve false sem
+    // abrir quando o perfil infantil barra o titulo.
+    boolean wpOpenDescriptorLocal(
+            WatchPartyCore.Descriptor d, long positionMs,
+            boolean playing) {
+        if (d == null) return false;
+        if ("music".equals(d.kind)) {
+            Song x = new Song();
+            x.id = d.mediaId;
+            x.title = nz(d.title);
+            x.image = nz(d.posterUrl);
+            x.source = "yt";
+            if (kidsActive() && !kidsSongAllowed(x)) {
+                toast("Esta m\u00fasica n\u00e3o entra no "
+                    + "perfil infantil.");
+                return false;
+            }
+            // Outro aparelho do mesmo perfil e o ativo do
+            // Connect: tocar aqui viraria comando pra la,
+            // sem som neste aparelho. Avisa em vez de
+            // fingir sincronizado (mesma regra do PC).
+            if (hub != null && hub.connectIsFollowerUi()) {
+                toast("Outro aparelho est\u00e1 tocando neste "
+                    + "perfil. Pause l\u00e1 pra ouvir junto "
+                    + "aqui.");
+                return false;
+            }
+            List<Song> one = new ArrayList<>();
+            one.add(x);
+            // Posicao do anfitriao entra como retomada
+            // DESTA faixa; playQueue limpa retomada de
+            // outra faixa e o gate Connect segue valendo.
+            playQueue(one, 0, MODE_RADIO);
+            setMusicResume(Math.max(0, positionMs), x.id);
+            if (!playing) {
+                musicWantPlay = false;
+                if (player != null) player.pause();
+            }
+            if (wpInRoom() && !wpHost) showExpanded();
+            return true;
+        }
+        Item it = wpItemForDescriptor(d);
+        if (kidsActive() && !kidsAllowed(it)) {
+            toast("Este t\u00edtulo n\u00e3o entra no perfil "
+                + "infantil.");
+            return false;
+        }
+        // Mesmo caminho do Assistir/cast: busca e resolve
+        // a fonte local (dublado/legendado daqui), pousa
+        // na posicao pedida pelo pending seek do player.
+        cinePlay(it, Math.max(1, d.season),
+            Math.max(1, d.episode),
+            Math.max(0, positionMs), false);
+        if (!playing && player != null) player.pause();
+        return cineSessionActive || cinePlayerOpen;
+    }
+    // Convidado: anfitriao tocando conteudo que nao esta
+    // aberto aqui. Abre uma vez por conteudo (troca de
+    // filme/episodio/musica reabre; heartbeat do mesmo
+    // conteudo nao reinicia a abertura).
+    void wpGuestOpenRemote(
+            WatchPartyTransport.StatePacket p, long now) {
+        String key = WatchPartyCore.descriptorKey(
+            p.descriptor);
+        if (key.equals(wpOpeningKey)) {
+            if (!wpGateHoldingNow(now))
+                wpStatus = "Abrindo aqui e "
+                    + "sincronizando\u2026";
+            wpRefreshUi();
+            return;
+        }
+        long projected = wpProjected(p, now);
+        wpOpeningKey = key;
+        wpOpeningSinceMs = now;
+        if (!key.equals(wpLoadKey))
+            wpResetLoadTracking(key);
+        wpGuestFailed = false;
+        wpForceReadyFalse();
+        wpStatus = wpGateKnown
+            ? wpGateStatusText()
+            : "Abrindo aqui e sincronizando\u2026";
+        wpRefreshUi();
+        // Player vai abrir: painel da sala sai da frente.
+        if (wpDialog != null && wpDialog.isShowing())
+            wpDialog.dismiss();
+        wpApplyingRemote = true;
+        // Com gate, abre PAUSADO e carrega: play so na
+        // largada, quando os dois estiverem prontos. Sem
+        // gate (servidor antigo), comportamento de sempre.
+        boolean opened = wpOpenDescriptorLocal(
+            p.descriptor, projected,
+            !wpGateKnown && p.playing);
+        ui.postDelayed(new Runnable() {
+            public void run() { wpApplyingRemote = false; }
+        }, 800);
+        if (!opened) {
+            wpOpeningKey = "";
+            wpGuestFailed = true;
+            wpForceReadyFalse();
+            wpStatus = "N\u00e3o consegui abrir aqui. Toque "
+                + "em Tentar de novo.";
+            wpRefreshUi();
+            wpShowGuestScreen();
+        }
+    }
+    // Tick do convidado (1s): pousou no conteudo, aplica
+    // gate/drift do ultimo estado; abrindo, confere falha
+    // de abertura. Watchdog de fonte mora no wpGateTick.
+    void wpGuestTick(long now) {
+        if (wpHost || !wpInRoom()) return;
+        WatchPartyTransport.StatePacket p = wpLastHostPacket;
+        if (p == null || p.descriptor == null) return;
+        if (wpLocalMatches(p.descriptor)) {
+            boolean wasOpening = !wpOpeningKey.isEmpty();
+            if (wasOpening) {
+                wpOpeningKey = "";
+                wpGuestFailed = false;
+            }
+            wpEvaluateReady(now);
+            if (wpGateHoldingNow(now)) {
+                wpApplyGate(now);
+                return;
+            }
+            if (p.intentPlaying || p.playing) {
+                long projected = wpProjected(p, now);
+                wpApplyingRemote = true;
+                wpApplyPlaying(true);
+                wpApplyDrift(wpLocalPositionMs(), projected,
+                    true);
+                ui.postDelayed(new Runnable() {
+                    public void run() {
+                        wpApplyingRemote = false;
+                    } }, 800);
+                wpSession.markSynced();
+                if (wasOpening
+                        || wpStatus.startsWith(
+                            "Carregando nos dois")) {
+                    wpStatus = "Sincronizado";
+                    wpRefreshUi();
+                }
+            } else if (wasOpening) {
+                wpStatus = "Pausado pelo anfitri\u00e3o";
+                wpRefreshUi();
+            }
+            return;
+        }
+        if (wpOpeningKey.isEmpty()) return;
+        boolean cineBusy = !"music".equals(p.descriptor.kind)
+            && cineSessionActive;
+        boolean musicBusy = "music".equals(p.descriptor.kind)
+            && resolving;
+        if (!cineBusy && !musicBusy
+                && now - wpOpeningSinceMs > 6000) {
+            wpGuestOpenFailed();
+        } else if (now - wpOpeningSinceMs > 75000) {
+            wpGuestOpenFailed();
+        }
+    }
+    void wpGuestOpenFailed() {
+        wpOpeningKey = "";
+        wpGuestFailed = true;
+        wpForceReadyFalse();
+        wpSession.markRebuffering();
+        wpStatus = "N\u00e3o consegui abrir aqui. Toque em "
+            + "Tentar de novo.";
+        // So avisa/volta pra tela exclusiva se a pessoa
+        // ainda esta no fluxo da sala/player; se ela ja
+        // saiu navegando, nao rouba a tela (o botao
+        // flutuante/HUD mostra o estado e o Tentar de novo
+        // fica na tela do convidado).
+        boolean inFlow = "wpGuest".equals(overlayKind)
+            || overlayKind.startsWith("cine")
+            || expandedOpen;
+        if (inFlow)
+            toast("N\u00e3o consegui abrir o conte\u00fado da "
+                + "sala aqui. Voc\u00ea continua na sala.");
+        wpRefreshUi();
+        if (inFlow && !cinePlayerOpen
+                && !overlayKind.startsWith("cine"))
+            wpShowGuestScreen();
+    }
+    void wpAddChatLine(String nickname, String text) {
+        String clean = WatchPartyCore.sanitizeChat(text);
+        if (clean == null) return;
+        wpChatLines.add(WatchPartyTransport
+            .sanitizeNickname(nickname) + ": " + clean);
+        while (wpChatLines.size() > 30)
+            wpChatLines.remove(0);
+    }
+    void wpSendChat(String text) {
+        if (!wpInRoom()) return;
+        String clean = WatchPartyCore.sanitizeChat(text);
+        if (clean == null) return;
+        wpAddChatLine(wpNickname, clean);
+        wpLastActivityMs = System.currentTimeMillis();
+        wpTransport.sendChat(clean);
+        wpRefreshUi();
+    }
+    void wpCopyCode() {
+        if (wpCode.isEmpty()) return;
+        try {
+            android.content.ClipboardManager cm =
+                (android.content.ClipboardManager)
+                getSystemService(CLIPBOARD_SERVICE);
+            cm.setPrimaryClip(android.content.ClipData
+                .newPlainText("Código da sala", wpCode));
+            toast("Código copiado: " + wpCode);
+        } catch (Exception e) {
+            toast("Não consegui copiar agora.");
+        }
+    }
+    String wpPeopleText() {
+        if (wpParticipants.isEmpty())
+            return wpInRoom() ? "1 pessoa" : "";
+        StringBuilder b = new StringBuilder();
+        b.append(wpParticipants.size())
+            .append(wpParticipants.size() == 1
+                ? " pessoa" : " pessoas");
+        for (WatchPartyTransport.Participant p
+                : wpParticipants) {
+            b.append("\n").append(p.nickname);
+            if (p.host) b.append(" (anfitrião)");
+            if (wpGateKnown && p.capsKnown
+                    && !wpMediaClosed)
+                b.append(p.ready ? " \u00b7 pronto"
+                    : " \u00b7 carregando");
+        }
+        return b.toString();
+    }
+    // HUD discreto sobre o player (filho do root, sem
+    // mexer no layout do player): codigo, pessoas e
+    // status. Toque/clique no texto copia o codigo;
+    // "Chat" abre a sala com as respostas rapidas.
+    void wpEnsureHud() {
+        if (wpHud != null || root == null) return;
+        wpHud = row();
+        wpHud.setGravity(Gravity.CENTER_VERTICAL);
+        wpHud.setBackground(roundStroke(WP_CARD, 999,
+            WP_ACCENT, 2));
+        wpHud.setAlpha(0.94f);
+        pad(wpHud, 22, 10, 12, 10);
+        wpHudText = tv("", PHONE ? 13 : 14, TXT, true);
+        wpHudText.setSingleLine(true);
+        wpHudText.setContentDescription(
+            "Sala juntos. Toque para copiar o código.");
+        focusable(wpHudText, WP_CARD, 999);
+        wpHudText.setOnClickListener(
+            new View.OnClickListener() {
+            public void onClick(View v) { wpCopyCode(); } });
+        wpHud.addView(wpHudText);
+        TextView chat = tv("Chat", PHONE ? 13 : 14,
+            Color.WHITE, true);
+        chat.setGravity(Gravity.CENTER);
+        pad(chat, 18, 8, 18, 8);
+        chat.setBackground(round(WP_ACCENT, 999));
+        focusable(chat, WP_ACCENT, 999);
+        chat.setContentDescription(
+            "Abrir a sala e o chat rápido");
+        chat.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                wpChatOpen = true;
+                wpShowRoomDialog();
+            } });
+        wpHud.addView(chat, lpM(-2, -2, 14, 0, 0, 0));
+        FrameLayout.LayoutParams lp =
+            new FrameLayout.LayoutParams(-2, -2);
+        lp.gravity = Gravity.TOP | Gravity.RIGHT;
+        lp.setMargins(s(20), PHONE ? s(120) : s(28),
+            s(20), 0);
+        root.addView(wpHud, lp);
+    }
+    String wpDescriptorMetaText() {
+        WatchPartyCore.Descriptor d = wpDescriptor;
+        if (d == null) return "";
+        if ("music".equals(d.kind)) return "M\u00fasica";
+        String kind = "movie".equals(d.kind) ? "Filme"
+            : "anime".equals(d.kind) ? "Anime"
+            : "dorama".equals(d.kind) ? "Dorama" : "S\u00e9rie";
+        if (!"movie".equals(d.kind) && d.season > 0
+                && d.episode > 0)
+            kind += "  \u00b7  T" + d.season + ":E" + d.episode;
+        return kind;
+    }
+    // Celular: botao flutuante pra criar/entrar na sala sem
+    // ca\u00e7ar menu. Conectado, ele vira o painel da sala
+    // (selo com pessoas; toque abre codigo/participantes/
+    // status/sair). Fica acima da pilha pilula+mini e some
+    // onde atrapalha: player em tela cheia (la manda o HUD
+    // discreto), teclado, login, bloqueio e folhas modais.
+    void wpEnsureFab() {
+        if (!PHONE || wpFab != null || root == null) return;
+        wpFab = new FrameLayout(this);
+        wpFab.setContentDescription(
+            "Assistir ou ouvir juntos");
+        PlayerIcon ic = new PlayerIcon(this, "party", TXT);
+        FrameLayout.LayoutParams ilp =
+            new FrameLayout.LayoutParams(s(56), s(56));
+        ilp.gravity = Gravity.CENTER;
+        wpFab.addView(ic, ilp);
+        wpFabBadge = tv("", 12, Color.WHITE, true);
+        wpFabBadge.setGravity(Gravity.CENTER);
+        wpFabBadge.setBackground(round(WP_ACCENT, 999));
+        wpFabBadge.setVisibility(View.GONE);
+        FrameLayout.LayoutParams blp =
+            new FrameLayout.LayoutParams(s(44), s(44));
+        blp.gravity = Gravity.TOP | Gravity.RIGHT;
+        wpFab.addView(wpFabBadge, blp);
+        wpFab.setClickable(true);
+        wpFab.setFocusable(false);
+        wpFab.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { wpFabClick(); } });
+        FrameLayout.LayoutParams lp =
+            new FrameLayout.LayoutParams(s(124), s(124));
+        lp.gravity = Gravity.BOTTOM | Gravity.RIGHT;
+        lp.setMargins(0, 0, s(32), s(36));
+        wpFab.setVisibility(View.GONE);
+        root.addView(wpFab, lp);
+    }
+    void wpFabClick() {
+        if (wpInRoom()) {
+            // Convidado fora do player volta pra tela
+            // exclusiva dele; no player (ou anfitriao) abre
+            // o painel sem derrubar a reproducao.
+            if (!wpHost && !cinePlayerOpen && !expandedOpen)
+                wpShowGuestScreen();
+            else
+                wpShowRoomDialog();
+            return;
+        }
+        WatchPartyCore.Descriptor d = wpCurrentDescriptor();
+        if (d == null) {
+            wpJoinPrompt();
+        } else {
+            wpOpenMenu(d, "music".equals(d.kind)
+                ? "Ouvir" : "Assistir");
+        }
+    }
+    void wpRefreshFab() {
+        if (!PHONE || root == null) return;
+        wpEnsureFab();
+        if (wpFab == null) return;
+        boolean modal = overlayHost != null
+            && overlayHost.getVisibility() == View.VISIBLE
+            && !"cineDetail".equals(overlayKind);
+        boolean wanted = !imeOpen && !screenLocked
+            && !cinePlayerOpen && !expandedOpen && !modal
+            && !screen.startsWith("search")
+            && !(hub != null && hub.loginGateActive
+                && !hub.hasSession());
+        int vis = wanted ? View.VISIBLE : View.GONE;
+        if (wpFab.getVisibility() != vis)
+            wpFab.setVisibility(vis);
+        if (!wanted) return;
+        // Acima da pilha pilula+mini quando ela existe;
+        // sem pilha (detalhe/subtela), respiro da base.
+        float bottom = 36f;
+        boolean pill = bottomNav != null
+            && bottomNav.getVisibility() == View.VISIBLE;
+        if (pill) bottom += PHONE_PILL_BOTTOM
+            + PHONE_PILL_H + PHONE_PILL_TOP;
+        if (phoneMiniWanted()) bottom += PHONE_MINI_H;
+        FrameLayout.LayoutParams lp =
+            (FrameLayout.LayoutParams)
+                wpFab.getLayoutParams();
+        if (lp != null && lp.bottomMargin != s(bottom)) {
+            lp.bottomMargin = s(bottom);
+            wpFab.setLayoutParams(lp);
+        }
+        boolean inRoom = wpInRoom();
+        Object tag = wpFab.getTag();
+        if (tag == null
+                || ((Boolean) tag).booleanValue() != inRoom) {
+            wpFab.setTag(Boolean.valueOf(inRoom));
+            wpFab.setBackground(inRoom
+                ? roundStroke(WP_CARD, 999, WP_ACCENT, 3)
+                : obsGlassStrong(999));
+            wpFab.setContentDescription(inRoom
+                ? "Sala juntos " + wpCode + ". Toque pra "
+                    + "ver codigo, pessoas e sair."
+                : "Assistir ou ouvir juntos");
+        }
+        int n = Math.max(1, wpParticipants.size());
+        String badge = inRoom ? String.valueOf(n) : "";
+        if (wpFabBadge != null) {
+            wpFabBadge.setVisibility(badge.isEmpty()
+                ? View.GONE : View.VISIBLE);
+            if (!badge.equals(
+                    wpFabBadge.getText().toString()))
+                wpFabBadge.setText(badge);
+        }
+        if (root.indexOfChild(wpFab)
+                != root.getChildCount() - 1)
+            wpFab.bringToFront();
+        if (loadingHost != null
+                && loadingHost.getVisibility()
+                    == View.VISIBLE
+                && root.indexOfChild(loadingHost)
+                    != root.getChildCount() - 1)
+            loadingHost.bringToFront();
+    }
+    // Tela exclusiva do convidado: ele esta na sala de
+    // outra pessoa. Mostra codigo, pessoas, o que o
+    // anfitriao esta vendo (capa/titulo/episodio), estado
+    // (aguardando/comecando/sincronizando/falha), chat
+    // rapido e sair. Play/seek nao sao dele (salvo pausa
+    // liberada pelo anfitriao, no player).
+    void wpShowGuestScreen() {
+        if (!wpInRoom() || wpHost) return;
+        if (hub != null && hub.loginGateActive
+                && hub.loginRequired()) return;
+        if ("wpGuest".equals(overlayKind)
+                && overlayHost != null
+                && overlayHost.getVisibility()
+                    == View.VISIBLE) {
+            wpRefreshGuestScreen();
+            return;
+        }
+        if (cinePlayerOpen || expandedOpen) return;
+        FrameLayout fr = new FrameLayout(this);
+        fr.setBackgroundColor(PHONE ? OBS_BG : WP_BG);
+        ScrollView sv = new ScrollView(this);
+        sv.setVerticalScrollBarEnabled(false);
+        LinearLayout box = col();
+        box.setGravity(Gravity.CENTER_HORIZONTAL);
+        pad(box, PHONE ? 48 : 420, PHONE ? 56 : 64,
+            PHONE ? 48 : 420, 56);
+        TextView label = tv(
+            "VOC\u00ca EST\u00c1 NA SALA DE OUTRA PESSOA",
+            13, WP_ACCENT, true);
+        label.setGravity(Gravity.CENTER);
+        label.setLetterSpacing(0.08f);
+        box.addView(label, lpM(-1, -2, 0, 0, 0, 22));
+        wpGuestCover = new ImageView(this);
+        wpGuestCover.setScaleType(
+            ImageView.ScaleType.CENTER_CROP);
+        wpGuestCover.setBackground(round(WP_CARD, 28));
+        wpGuestCover.setContentDescription(
+            "Capa do conteudo da sala");
+        box.addView(wpGuestCover,
+            lp(s(PHONE ? 330 : 300), s(PHONE ? 470 : 430)));
+        wpGuestCoverUrl = "";
+        wpGuestTitle = tv("", PHONE ? 24 : 28, TXT, true);
+        wpGuestTitle.setGravity(Gravity.CENTER);
+        wpGuestTitle.setMaxLines(2);
+        box.addView(wpGuestTitle, lpM(-1, -2, 0, 26, 0, 6));
+        wpGuestMeta = tv("", 14, MUT, false);
+        wpGuestMeta.setGravity(Gravity.CENTER);
+        box.addView(wpGuestMeta, lpM(-1, -2, 0, 0, 0, 16));
+        wpGuestStatus = tv("", 15, TXT, true);
+        wpGuestStatus.setGravity(Gravity.CENTER);
+        box.addView(wpGuestStatus, lpM(-1, -2, 0, 0, 0, 8));
+        TextView code = tv(wpCode, PHONE ? 34 : 44,
+            WP_ACCENT, true);
+        code.setGravity(Gravity.CENTER);
+        code.setLetterSpacing(0.12f);
+        code.setContentDescription("Codigo da sala "
+            + wpCode);
+        box.addView(code, lpM(-1, -2, 0, 0, 0, 16));
+        wpGuestPeople = tv("", 14, TXT, false);
+        wpGuestPeople.setGravity(Gravity.CENTER);
+        box.addView(wpGuestPeople, lpM(-1, -2, 0, 0, 0, 16));
+        wpGuestChat = tv("", 14, MUT, false);
+        wpGuestChat.setGravity(Gravity.CENTER);
+        box.addView(wpGuestChat, lpM(-1, -2, 0, 0, 0, 18));
+        LinearLayout quick = row();
+        quick.setGravity(Gravity.CENTER);
+        for (final String reply
+                : WatchPartyCore.QUICK_REPLIES) {
+            TextView q = wpButton(reply, false,
+                new View.OnClickListener() {
+                public void onClick(View v) {
+                    wpSendChat(reply);
+                } });
+            quick.addView(q, lpM(-2, -2, 0, 0, 10, 0));
+        }
+        HorizontalScrollView hs =
+            new HorizontalScrollView(this);
+        hs.setHorizontalScrollBarEnabled(false);
+        hs.addView(quick, new ViewGroup.LayoutParams(-2, -2));
+        box.addView(hs, lpM(-1, -2, 0, 0, 0, 22));
+        wpGuestRetry = wpButton("Tentar de novo", true,
+            new View.OnClickListener() {
+            public void onClick(View v) { wpGuestRetry(); } });
+        box.addView(wpGuestRetry, lpM(-1, -2, 0, 0, 0, 12));
+        box.addView(wpButton("Copiar codigo", false,
+            new View.OnClickListener() {
+            public void onClick(View v) { wpCopyCode(); } }),
+            lpM(-1, -2, 0, 0, 0, 12));
+        TextView back = wpButton("Voltar sem sair", false,
+            new View.OnClickListener() {
+            public void onClick(View v) {
+                wpCloseGuestScreen();
+            } });
+        box.addView(back, lpM(-1, -2, 0, 0, 0, 12));
+        box.addView(wpButton("Sair da sala", false,
+            new View.OnClickListener() {
+            public void onClick(View v) {
+                wpLeaveRoom();
+                toast("Voc\u00ea saiu da sala.");
+            } }));
+        sv.addView(box, new ViewGroup.LayoutParams(-1, -2));
+        fr.addView(sv, new FrameLayout.LayoutParams(-1, -1));
+        overlayKind = "wpGuest";
+        showOverlay(fr);
+        wpRefreshGuestScreen();
+        if (!PHONE) back.requestFocus();
+    }
+    void wpRefreshGuestScreen() {
+        if (wpGuestTitle == null) return;
+        wpGuestTitle.setText(wpDescriptor == null
+                || nz(wpDescriptor.title).isEmpty()
+            ? "Conte\u00fado da sala"
+            : nz(wpDescriptor.title));
+        String meta = wpDescriptorMetaText();
+        wpGuestMeta.setText(meta.isEmpty()
+            ? "Aguardando o anfitri\u00e3o escolher" : meta);
+        wpGuestStatus.setText(wpStatus
+            + "  \u00b7  voc\u00ea \u00e9 convidado");
+        wpGuestPeople.setText(wpPeopleText());
+        if (wpChatLines.isEmpty()) {
+            wpGuestChat.setText("Nenhuma mensagem ainda.");
+        } else {
+            StringBuilder b = new StringBuilder();
+            int from = Math.max(0, wpChatLines.size() - 6);
+            for (int i = from; i < wpChatLines.size(); i++) {
+                if (b.length() > 0) b.append("\n");
+                b.append(wpChatLines.get(i));
+            }
+            wpGuestChat.setText(b.toString());
+        }
+        if (wpGuestRetry != null)
+            wpGuestRetry.setVisibility(wpGuestFailed
+                    || !wpGuestLocalClosedKey.isEmpty()
+                ? View.VISIBLE : View.GONE);
+        String poster = wpDescriptor == null ? ""
+            : nz(wpDescriptor.posterUrl);
+        if (wpGuestCover != null
+                && !poster.equals(wpGuestCoverUrl)) {
+            wpGuestCoverUrl = poster;
+            if (!poster.isEmpty())
+                loadImg(wpGuestCover, poster, s(420));
+        }
+    }
+    void wpGuestRetry() {
+        WatchPartyTransport.StatePacket p = wpLastHostPacket;
+        if (p == null || p.descriptor == null) {
+            toast("Aguardando o anfitri\u00e3o come\u00e7ar.");
+            return;
+        }
+        wpGuestFailed = false;
+        wpOpeningKey = "";
+        wpGuestLocalClosedKey = "";
+        // Tentar de novo limpa o historico local de
+        // falhas: fonte que falhou pode ser transitoria.
+        wpResetLoadTracking(WatchPartyCore.descriptorKey(
+            p.descriptor));
+        wpRetryIgnoreFailed = true;
+        wpForceReadyFalse();
+        long now = System.currentTimeMillis();
+        if (p.intentPlaying || p.playing) {
+            wpGuestOpenRemote(p, now);
+        } else {
+            long projected = wpProjected(p, now);
+            wpOpeningKey = WatchPartyCore.descriptorKey(
+                p.descriptor);
+            wpOpeningSinceMs = now;
+            wpStatus = "Abrindo aqui e sincronizando\u2026";
+            wpRefreshUi();
+            if (!wpOpenDescriptorLocal(p.descriptor,
+                    projected, false)) {
+                wpOpeningKey = "";
+                wpGuestFailed = true;
+                wpStatus = "N\u00e3o consegui abrir aqui. "
+                    + "Toque em Tentar de novo.";
+                wpRefreshUi();
+            }
+        }
+    }
+    void wpCloseGuestScreen() {
+        if (!"wpGuest".equals(overlayKind)
+                || overlayHost == null) return;
+        overlayKind = "";
+        overlayGen++;
+        overlayHost.setVisibility(View.GONE);
+        overlayHost.removeAllViews();
+        setBehindFocusBlocked(false);
+        updateBottomNav();
+        wpRefreshFab();
+    }
+    void wpRefreshUi() {
+        if (!wpInRoom()) {
+            if (wpHud != null)
+                wpHud.setVisibility(View.GONE);
+            wpRefreshFab();
+            return;
+        }
+        wpEnsureHud();
+        // Celular fora do player: o botao flutuante carrega
+        // a sala; HUD so dentro do player em tela cheia.
+        boolean hudWanted = !PHONE || cinePlayerOpen
+            || expandedOpen;
+        if (wpHud != null && !hudWanted)
+            wpHud.setVisibility(View.GONE);
+        if (wpHud != null && hudWanted) {
+            wpHud.setVisibility(View.VISIBLE);
+            int n = Math.max(1, wpParticipants.size());
+            String status = wpStatus;
+            if (System.currentTimeMillis()
+                    < wpChatFlashUntilMs
+                    && !wpChatLines.isEmpty())
+                status = wpChatLines.get(
+                    wpChatLines.size() - 1);
+            wpHudText.setText("Juntos " + wpCode + "  ·  "
+                + n + (n == 1 ? " pessoa" : " pessoas")
+                + "  ·  " + status);
+        }
+        if (wpDialog != null && wpDialog.isShowing())
+            wpRefreshRoomDialog();
+        if ("wpGuest".equals(overlayKind))
+            wpRefreshGuestScreen();
+        wpRefreshFab();
+    }
+    void wpRefreshRoomDialog() {
+        if (wpDlgTitle != null) {
+            String meta = wpDescriptorMetaText();
+            wpDlgTitle.setText(wpDescriptor == null
+                ? "Sala juntos"
+                : nz(wpDescriptor.title)
+                    + (meta.isEmpty() ? "" : "\n" + meta));
+        }
+        if (wpDlgStart != null)
+            wpDlgStart.setVisibility(
+                wpHost && wpHostWaiting
+                    ? View.VISIBLE : View.GONE);
+        if (wpDlgRetry != null)
+            wpDlgRetry.setVisibility(!wpHost
+                    && (wpGuestFailed
+                        || !wpGuestLocalClosedKey.isEmpty())
+                ? View.VISIBLE : View.GONE);
+        if (wpDlgStatus != null)
+            wpDlgStatus.setText(wpStatus
+                + (wpHost ? "  ·  você é o anfitrião"
+                    : "  ·  você é convidado"));
+        if (wpDlgPeople != null)
+            wpDlgPeople.setText(wpPeopleText());
+        if (wpDlgChat != null) {
+            if (wpChatLines.isEmpty())
+                wpDlgChat.setText(
+                    "Nenhuma mensagem ainda.");
+            else {
+                StringBuilder b = new StringBuilder();
+                int from = Math.max(0,
+                    wpChatLines.size() - 6);
+                for (int i = from; i < wpChatLines.size();
+                        i++) {
+                    if (b.length() > 0) b.append("\n");
+                    b.append(wpChatLines.get(i));
+                }
+                wpDlgChat.setText(b.toString());
+            }
+        }
+        if (wpDlgQuick != null)
+            wpDlgQuick.setVisibility(wpChatOpen
+                ? View.VISIBLE : View.GONE);
+        if (wpDlgPauseToggle != null)
+            wpDlgPauseToggle.setText(
+                "Convidado pode pausar: "
+                + (wpSession.guestPauseAllowed
+                    ? "ligado" : "desligado"));
+    }
+    void wpShowRoomDialog() {
+        if (!wpInRoom()) return;
+        if (wpDialog != null && wpDialog.isShowing()) {
+            wpRefreshRoomDialog();
+            return;
+        }
+        LinearLayout box = col();
+        pad(box, 36, 30, 36, 30);
+        wpDlgTitle = tv("", PHONE ? 18 : 22, TXT, true);
+        wpDlgTitle.setMaxLines(2);
+        box.addView(wpDlgTitle);
+        // Codigo grande na TV (da pra ler/ditar de longe);
+        // no celular, copiar e um toque no botao/HUD.
+        TextView code = tv(wpCode, PHONE ? 34 : 48,
+            WP_ACCENT, true);
+        code.setGravity(Gravity.CENTER);
+        code.setLetterSpacing(0.12f);
+        code.setContentDescription("Código da sala "
+            + wpCode);
+        box.addView(code, lpM(-1, -2, 0, 14, 0, 4));
+        wpDlgStatus = tv("", 14, MUT, false);
+        wpDlgStatus.setGravity(Gravity.CENTER);
+        box.addView(wpDlgStatus, lpM(-1, -2, 0, 0, 0, 14));
+        wpDlgPeople = tv("", 14, TXT, false);
+        box.addView(wpDlgPeople, lpM(-1, -2, 0, 0, 0, 14));
+        wpDlgChat = tv("", 14, MUT, false);
+        box.addView(wpDlgChat, lpM(-1, -2, 0, 0, 0, 14));
+        // Chat rapido recolhido: respostas prontas em
+        // texto, sem emoji, focaveis no D-pad.
+        wpDlgQuick = row();
+        wpDlgQuick.setGravity(Gravity.CENTER_VERTICAL);
+        for (final String reply
+                : WatchPartyCore.QUICK_REPLIES) {
+            TextView q = wpButton(reply, false,
+                new View.OnClickListener() {
+                public void onClick(View v) {
+                    wpSendChat(reply);
+                } });
+            wpDlgQuick.addView(q, lpM(-2, -2, 0, 0, 10, 0));
+        }
+        HorizontalScrollView hs =
+            new HorizontalScrollView(this);
+        hs.setHorizontalScrollBarEnabled(false);
+        hs.addView(wpDlgQuick,
+            new ViewGroup.LayoutParams(-2, -2));
+        box.addView(hs, lpM(-1, -2, 0, 0, 0, 14));
+        TextView copy = wpButton("Copiar código", true,
+            new View.OnClickListener() {
+            public void onClick(View v) { wpCopyCode(); } });
+        box.addView(copy, lpM(-1, -2, 0, 0, 0, 10));
+        wpDlgStart = null;
+        if (wpHost) {
+            // Em espera o filme fica pausado; comeca
+            // sozinho quando o 1o convidado entrar, ou
+            // agora por este botao.
+            wpDlgStart = wpButton("Come\u00e7ar agora", true,
+                new View.OnClickListener() {
+                public void onClick(View v) {
+                    if (wpDialog != null)
+                        wpDialog.dismiss();
+                    wpHostStartTogether();
+                } });
+            box.addView(wpDlgStart, lpM(-1, -2, 0, 0, 0, 10));
+        }
+        wpDlgRetry = null;
+        if (!wpHost) {
+            wpDlgRetry = wpButton("Tentar de novo", true,
+                new View.OnClickListener() {
+                public void onClick(View v) {
+                    if (wpDialog != null)
+                        wpDialog.dismiss();
+                    wpGuestRetry();
+                } });
+            box.addView(wpDlgRetry, lpM(-1, -2, 0, 0, 0, 10));
+        }
+        box.addView(wpButton("Chat rápido", false,
+            new View.OnClickListener() {
+            public void onClick(View v) {
+                wpChatOpen = !wpChatOpen;
+                wpRefreshRoomDialog();
+            } }), lpM(-1, -2, 0, 0, 0, 10));
+        wpDlgPauseToggle = null;
+        if (wpHost) {
+            wpDlgPauseToggle = wpButton("", false,
+                new View.OnClickListener() {
+                public void onClick(View v) {
+                    wpSession.guestPauseAllowed =
+                        !wpSession.guestPauseAllowed;
+                    wpRefreshRoomDialog();
+                    wpBroadcastNow();
+                } });
+            box.addView(wpDlgPauseToggle,
+                lpM(-1, -2, 0, 0, 0, 10));
+        }
+        box.addView(wpButton("Sair da sala", false,
+            new View.OnClickListener() {
+            public void onClick(View v) {
+                wpLeaveRoom();
+                toast("Você saiu da sala.");
+            } }), lpM(-1, -2, 0, 0, 0, 10));
+        box.addView(wpButton("Fechar", false,
+            new View.OnClickListener() {
+            public void onClick(View v) {
+                if (wpDialog != null) wpDialog.dismiss();
+            } }));
+        ScrollView sv = new ScrollView(this);
+        sv.addView(box, new ViewGroup.LayoutParams(-1, -2));
+        wpDialog = new android.app.AlertDialog.Builder(this,
+                android.R.style.Theme_Material_Dialog_Alert)
+            .setView(sv).create();
+        wpDialog.show();
+        if (wpDialog.getWindow() != null)
+            wpDialog.getWindow().setBackgroundDrawable(
+                round(WP_BG, 24));
+        wpRefreshRoomDialog();
+        if (!PHONE) copy.requestFocus();
+    }
+
     // ---------- legenda avancada por perfil ----------
     // Chave do perfil: sub_size_<profileId> etc. Sem valor do
     // perfil ainda, o global antigo e o ponto de partida; a
@@ -9719,7 +13497,8 @@ public class MainActivity extends Activity {
         songsIn = kidsSongFilter(songsIn);
         if (songsIn == null || songsIn.isEmpty()) return;
         boolean recent = title != null
-            && title.startsWith("Ouvido recentemente");
+            && (title.startsWith("Ouvido recentemente")
+                || title.startsWith("Tocados recentemente"));
         List<Song> songs;
         if (recent) {
             songs = new ArrayList<>(songsIn);
@@ -10633,14 +14412,16 @@ public class MainActivity extends Activity {
     // curada (quem nao achar no catalogo simplesmente nao entra).
     void loadDoramaRow(final LinearLayout slot, final String title,
             final String[] titlesIn, final Runnable done) {
-        // Celular: fatia de 16 do dia (não 40 buscas de uma vez,
+        // Celular: fatia de 24 do dia (não 40 buscas de uma vez,
         // era parte do travamento); TV mantém a lista curada.
+        // 24 buscas pra fileira nascer cheia (>=15, alvo 20),
+        // nunca trilho de 1-3 titulos.
         final String[] titles;
-        if (PHONE && titlesIn.length > 16) {
+        if (PHONE && titlesIn.length > 24) {
             int start = dayPick("dorama-" + title,
-                titlesIn.length - 15);
+                titlesIn.length - 23);
             titles = java.util.Arrays.copyOfRange(
-                titlesIn, start, start + 16);
+                titlesIn, start, start + 24);
         } else titles = titlesIn;
         final int gen = cinePhoneGen;
         final Item[] found = new Item[titles.length];
@@ -10688,9 +14469,54 @@ public class MainActivity extends Activity {
                                     && (!PHONE || gen == cinePhoneGen)) {
                                 List<Item> row = feedFresh(
                                     java.util.Arrays.asList(found),
-                                    PHONE ? 12 : 24);
-                                if (!row.isEmpty())
-                                    addPosterRow(slot, title, row);
+                                    PHONE ? 20 : 24);
+                                if (PHONE && row.size() < 20) {
+                                    // Completa no MESMO trilho
+                                    // com o catalogo da
+                                    // categoria (dedupe por id,
+                                    // inedito primeiro): nunca
+                                    // fileira nova "mais" nem
+                                    // trilho com 1-3 titulos.
+                                    java.util.Set<String> have =
+                                        new HashSet<>();
+                                    for (Item x : row)
+                                        have.add(nz(x.id));
+                                    List<Item> pool =
+                                        cineCatItemsCopy(
+                                            title.contains("C-dramas")
+                                                ? "cdrama"
+                                                : "dorama");
+                                    for (int pass = 0; pass < 2
+                                            && row.size() < 20;
+                                            pass++)
+                                        for (Item x : pool) {
+                                            if (row.size() >= 20)
+                                                break;
+                                            if (x.id.isEmpty()
+                                                    || x.image.isEmpty()
+                                                    || have.contains(
+                                                        nz(x.id)))
+                                                continue;
+                                            boolean seen =
+                                                feedSeenVideos
+                                                    .contains(
+                                                        nz(x.id));
+                                            if ((pass == 0) == seen)
+                                                continue;
+                                            if (!cineFilterMatch(x,
+                                                    "dorama"))
+                                                continue;
+                                            have.add(nz(x.id));
+                                            row.add(x);
+                                            feedMarkSeen(
+                                                java.util.Collections
+                                                    .singletonList(x));
+                                        }
+                                }
+                                if (!PHONE || row.size() >= 15)
+                                    if (!row.isEmpty())
+                                        addPosterRow(slot, title,
+                                            row);
                             }
                             done.run();
                         } else pump[0].run();
@@ -10794,22 +14620,71 @@ public class MainActivity extends Activity {
             dailyShuffle(explore, "cine-descobrir");
             topics.addAll(explore);
         }
+        // Filtro da tela inteira (celular): Descobrir so
+        // puxa topicos da categoria (sem gastar leva em
+        // fileira que o classificador esvaziaria).
+        if (PHONE && !cineHeroFilter.equals("tudo")) {
+            List<String[]> kept = new ArrayList<>();
+            for (String[] topic : topics)
+                if (cineTopicMatchesFilter(topic))
+                    kept.add(topic);
+            topics.clear();
+            topics.addAll(kept);
+            if (topics.isEmpty()) {
+                loadSlot.addView(loadingRow(
+                    "Nada dessa categoria por aqui agora."));
+                cineLoadMoreHook = null;
+                return;
+            }
+        }
+        // Cada titulo de secao aparece NO MAXIMO uma vez:
+        // topico repetido (gosto x Descobrir) e topico que ja
+        // e fileira dedicada da categoria ficam fora. Na aba
+        // Animes o filme de animacao do Descobrir e a fileira
+        // dedicada "Filmes de Anime" (antes "Animacao pra
+        // familia", nome errado pros filmes de anime que o
+        // filtro estrito deixa); em Doramas, famosos/Netflix
+        // ja sao fileiras dedicadas no topo.
+        {
+            List<String[]> uniq = new ArrayList<>();
+            java.util.Set<String> seenTitles = new HashSet<>();
+            for (String[] topic : topics) {
+                String t = topic[0];
+                if (t.equals("Animação pra família")
+                        && PHONE
+                        && cineHeroFilter.equals("anime"))
+                    continue;
+                if (PHONE && cineHeroFilter.equals("dorama")
+                        && (topic[2].equals("doramas:famosos")
+                            || topic[2].equals(
+                                "doramas:netflix")))
+                    continue;
+                String norm = t.toLowerCase(Locale.ROOT)
+                    .replace(" · mais", "");
+                if (!seenTitles.add(norm)) continue;
+                uniq.add(topic);
+            }
+            topics.clear();
+            topics.addAll(uniq);
+        }
         final java.util.Map<String, Integer> skips = new java.util.HashMap<>();
         final int[] next = {0};
         final int[] inFlight = {0};
         final Runnable[] loadMore = new Runnable[1];
-        // Celular leve: 2 fileiras por leva, 12 pôsteres cada,
-        // parse fora da UI. TV como sempre: 4 fileiras, 20 cada.
+        // Celular leve: 2 fileiras por leva; cada trilho
+        // agrega paginas ate 20 titulos validos (minimo 15
+        // pra renderizar), parse fora da UI. TV: 4 por leva.
         final int rowsPerLoad = PHONE ? 2 : 4;
-        final int postersPerRow = PHONE ? 12 : 20;
+        final int postersPerRow = 20;
+        final int minPerRow = 15;
         final int gen = cinePhoneGen;
-        // Leva = rowsPerLoad tópicos, uma por vez. Sem teto de
-        // rodadas: os tópicos giram paginando (skip) pra sempre.
-        // Só para de verdade após 3 levas vazias seguidas (rede/
-        // catálogo esgotado), mostrando o fim honesto em vez de
-        // loop infinito de rede. Leva que rendeu pouco com o fim
-        // visível puxa a próxima sozinha (cooldown), sem depender
-        // de rolagem que talvez nem exista.
+        // Leva = rowsPerLoad tópicos, cada topico UMA vez:
+        // paginas seguintes do mesmo topico entram no MESMO
+        // carrossel (dedupe por id), nunca fileira nova com
+        // sufixo "mais". Topicos acabaram = fim honesto.
+        // Leva que rendeu pouco com o fim visível puxa a
+        // próxima sozinha (cooldown), sem depender de
+        // rolagem que talvez nem exista.
         final int[] levaRendered = {0};
         final int[] emptyStreak = {0};
         final int[] totalRendered = {0};
@@ -10823,7 +14698,8 @@ public class MainActivity extends Activity {
             if (PHONE && gen != cinePhoneGen) return;
             if (levaRendered[0] > 0) emptyStreak[0] = 0;
             else emptyStreak[0]++;
-            if (emptyStreak[0] >= 3) {
+            if (next[0] >= topics.size()
+                    || emptyStreak[0] >= 3) {
                 stopped[0] = true;
                 loadSlot.addView(loadingRow(totalRendered[0] > 0
                     ? "Você chegou ao fim do catálogo por aqui."
@@ -10855,14 +14731,14 @@ public class MainActivity extends Activity {
             levaRendered[0] = 0;
             loadSlot.removeAllViews();
             loadSlot.addView(loadingRow("Carregando…"));
-            for (int n = 0; n < rowsPerLoad; n++) {
-                final String[] topic = topics.get(next[0] % topics.size());
-                final int round = next[0] / topics.size();
+            for (int n = 0; n < rowsPerLoad
+                    && next[0] < topics.size(); n++) {
+                final String[] topic = topics.get(next[0]);
                 next[0]++;
                 final String type = topic[1], spec = topic[2];
                 final String key = type + "|" + spec;
                 int skip = skips.containsKey(key) ? skips.get(key) : 0;
-                if (spec.startsWith("doramas:") && round == 0) {
+                if (spec.startsWith("doramas:")) {
                     final LinearLayout dslot = col();
                     grid.addView(dslot);
                     inFlight[0]++;
@@ -10881,44 +14757,28 @@ public class MainActivity extends Activity {
                         }});
                     continue;
                 }
-                String url;
-                String effSpec = spec;
-                if (effSpec.startsWith("doramas:"))
-                    effSpec = effSpec.equals("doramas:cdrama")
-                        ? "search:chinese" : "search:korean";
-                if (effSpec.startsWith("search:") && round > 1) {
-                    // Busca nao pagina: rodada seguinte vira genero
-                    // paginado, sem travar nem repetir a fileira.
-                    String[] gs = {"Drama", "Romance", "Comedy",
-                        "Action", "Thriller", "Animation"};
-                    effSpec = gs[(next[0] + round) % gs.length];
-                }
-                if (effSpec.startsWith("search:")) {
-                    url = "https://v3-cinemeta.strem.io/catalog/" + type
-                        + "/top/search=" + enc(effSpec.substring(7)) + ".json";
-                } else {
+                final String effSpec = spec;
+                // Pagina inicial gira por dia e avanca no mapa
+                // compartilhado: topico irmao do mesmo genero
+                // comeca depois das paginas que este agregar.
+                if (!effSpec.startsWith("search:")) {
                     String skipKey = type + "|" + effSpec;
                     if (!skips.containsKey(skipKey)) {
-                        // Página inicial gira por dia: nem sempre
-                        // a mesma primeira página do catálogo.
                         int startPage = effSpec.isEmpty()
                             ? dayPick("cine-top-" + type, 2)
                             : dayPick("cine-skip-" + skipKey, 3);
                         skips.put(skipKey, startPage * 50);
                     }
                     skip = skips.get(skipKey);
-                    skips.put(skipKey, skip + 50);
-                    url = "https://v3-cinemeta.strem.io/catalog/" + type + "/top/"
-                        + (effSpec.isEmpty() ? "" : "genre=" + enc(effSpec) + "&")
-                        + "skip=" + skip + ".json";
                 }
                 final LinearLayout slot = col();
                 grid.addView(slot);
                 inFlight[0]++;
                 final String fEffSpec = effSpec;
-                final String title = round == 0 ? topic[0]
-                    : topic[0] + " · mais";
-                final String fUrl = url;
+                final String title = topic[0];
+                final int fStartSkip = skip;
+                final String fFilter = PHONE
+                    ? cineHeroFilter : "tudo";
                 // Busca e parse fora da UI (celular não trava
                 // rolando); na UI só dedupe e montar a fileira.
                 // Pool curto de catalogo (3), nao o net do play.
@@ -10951,6 +14811,19 @@ public class MainActivity extends Activity {
                             List<Item> fresh = kidsFilter(
                                 feedFresh(rankedKids,
                                     postersPerRow));
+                            if (fresh.size() < minPerRow)
+                                for (Item x : rankedKids) {
+                                    if (fresh.size()
+                                            >= minPerRow)
+                                        break;
+                                    boolean have = false;
+                                    for (Item y : fresh)
+                                        if (nz(y.id).equals(
+                                                nz(x.id)))
+                                            have = true;
+                                    if (!have && kidsAllowed(x))
+                                        fresh.add(x);
+                                }
                             if (Bloco3Core.kidsRowShouldShow(
                                     fresh.size(), false)) {
                                 addPosterRow(slot, title, fresh);
@@ -10961,35 +14834,114 @@ public class MainActivity extends Activity {
                         }});
                         return;
                     }
-                    List<Item> parsed = new ArrayList<>();
-                    try {
-                        JSONObject o = new JSONObject(httpGet(fUrl));
-                        JSONArray metas = o.optJSONArray("metas");
-                        if (metas != null)
-                        for (int i = 0; i < metas.length(); i++) {
-                            JSONObject meta = metas.optJSONObject(i);
-                            if (!fEffSpec.isEmpty()
-                                    && !fEffSpec.startsWith("search:")
-                                    && (meta == null || !catMetaOk(
-                                        "cinemeta|" + type + "|" + fEffSpec,
-                                        meta))) continue;
-                            Item it = parseMeta(meta, type);
-                            if (!it.id.isEmpty() && !it.image.isEmpty())
-                                parsed.add(it);
+                    // Agrega paginas do MESMO topico no mesmo
+                    // array (dedupe por id) ate juntar o alvo
+                    // de titulos validos e ineditos na tela;
+                    // filtro estrito anime/dorama pode deixar
+                    // 1-3 por pagina, entao pagina sozinha
+                    // nunca vira trilho.
+                    java.util.Set<String> seenSnap =
+                        new HashSet<>(feedSeenVideos);
+                    Map<String, Item> byId =
+                        new java.util.LinkedHashMap<>();
+                    boolean catFilter = fFilter.equals("anime")
+                        || fFilter.equals("dorama");
+                    int maxPages = fEffSpec.startsWith("search:")
+                        ? 1 : catFilter ? 8 : 4;
+                    int pagesUsed = 0;
+                    for (int pg = 0; pg < maxPages; pg++) {
+                        List<Item> page = fetchCineCatalogPage(
+                            type, fEffSpec,
+                            fStartSkip + pg * 50);
+                        pagesUsed++;
+                        for (Item it : page)
+                            if (!byId.containsKey(nz(it.id)))
+                                byId.put(nz(it.id), it);
+                        int valid = 0;
+                        for (Item it : byId.values())
+                            if (!seenSnap.contains(nz(it.id))
+                                    && cineFilterMatch(it,
+                                        fFilter))
+                                valid++;
+                        if (valid >= postersPerRow) break;
+                        if (page.size() < 10) break;
+                    }
+                    if (!fEffSpec.startsWith("search:"))
+                        synchronized (skips) {
+                            skips.put(type + "|" + fEffSpec,
+                                fStartSkip + pagesUsed * 50);
                         }
-                    } catch (Exception ignored) {}
+                    List<Item> parsed =
+                        new ArrayList<>(byId.values());
+                    if (catFilter) {
+                        // Complemento do catalogo pre-carregado
+                        // da categoria, no mesmo trilho.
+                        List<Item> pool = new ArrayList<>();
+                        if (fFilter.equals("anime"))
+                            pool.addAll(
+                                cineCatItemsCopy("anime"));
+                        else {
+                            pool.addAll(
+                                cineCatItemsCopy("dorama"));
+                            pool.addAll(
+                                cineCatItemsCopy("cdrama"));
+                        }
+                        for (Item it : pool) {
+                            if (parsed.size()
+                                    >= postersPerRow * 3)
+                                break;
+                            if (!type.equals(it.kind2)
+                                    || byId.containsKey(
+                                        nz(it.id)))
+                                continue;
+                            byId.put(nz(it.id), it);
+                            parsed.add(it);
+                        }
+                    }
                     final List<Item> ranked =
-                        cineRankForFeed(parsed, "descobrir-" + title);
+                        cineRankForFeed(parsed,
+                            "descobrir-" + title);
                     ui.post(new Runnable() { public void run() {
                         inFlight[0]--;
                         if (!screen.equals("lilcine")
-                                || (PHONE && gen != cinePhoneGen)) {
+                                || (PHONE
+                                    && gen != cinePhoneGen)) {
                             levaDone[0].run();
                             return;
                         }
-                        List<Item> fresh =
-                            feedFresh(ranked, postersPerRow);
-                        if (!fresh.isEmpty()) {
+                        List<Item> fresh = new ArrayList<>();
+                        for (Item it : ranked) {
+                            if (fresh.size() >= postersPerRow)
+                                break;
+                            if (!cineFilterMatch(it, fFilter))
+                                continue;
+                            if (feedSeenVideos.contains(
+                                    nz(it.id)))
+                                continue;
+                            feedMarkSeen(java.util.Collections
+                                .singletonList(it));
+                            fresh.add(it);
+                        }
+                        // Ainda abaixo do minimo: completa
+                        // com validos ja vistos em outra
+                        // fileira, no mesmo carrossel, em
+                        // vez de trilho de 1-3 ou "mais".
+                        if (fresh.size() < minPerRow) {
+                            java.util.Set<String> have =
+                                new HashSet<>();
+                            for (Item x : fresh)
+                                have.add(nz(x.id));
+                            for (Item it : ranked) {
+                                if (fresh.size() >= minPerRow)
+                                    break;
+                                if (!have.add(nz(it.id))
+                                        || !cineFilterMatch(it,
+                                            fFilter))
+                                    continue;
+                                fresh.add(it);
+                            }
+                        }
+                        if (fresh.size() >= minPerRow) {
                             addPosterRow(slot, title, fresh);
                             levaRendered[0]++;
                             totalRendered[0]++;
@@ -11041,6 +14993,11 @@ public class MainActivity extends Activity {
         return c;
     }
     void showHome() {
+        // Celular: antiga tela Inicio nao existe mais como
+        // destino; qualquer rota "home" (abertura, login,
+        // troca de perfil, Voltar) cai no Lil Cine. A home
+        // da TV segue intacta abaixo.
+        if (PHONE) { showLilCine(); return; }
         screen = "home";
         LinearLayout page = col();
         if (PHONE) pad(page, 36, 14, 36, 64); else pad(page, 44, 10, 64, 56);
@@ -11754,6 +15711,8 @@ public class MainActivity extends Activity {
     void renderHomeEditor(final String focusTag) {
         final Bloco2Core.HomeLayout layout = homeLayout();
         LinearLayout page = col();
+        if (PHONE) page.addView(phoneBackButton(),
+            lpM(s(76), s(76), 0, 0, 0, 14));
         page.addView(tv("Personalizar início", 34, TXT, true));
         page.addView(tv("Ordem, blocos e atalhos do perfil "
             + taste.profileName()
@@ -12138,6 +16097,8 @@ public class MainActivity extends Activity {
             Bloco2Core.filterHistory(all, profilePart(),
                 histCat, histQuery, kidsActive());
         LinearLayout page = col();
+        if (PHONE) page.addView(phoneBackButton(),
+            lpM(s(76), s(76), 0, 0, 0, 14));
         page.addView(tv("Histórico", 34, TXT, true));
         page.addView(tv("Só do perfil "
             + taste.profileName()
@@ -12612,13 +16573,20 @@ public class MainActivity extends Activity {
             c.setBackground(round(kc[Math.abs(title.hashCode())
                 % kc.length], 36));
         } else {
-            // Vidro tingido pela capa, igual ao resto do menu.
-            registerMusicTint(c, 30);
+            // Vidro tinto na cor do atalho (rosa/indigo/
+            // ambar/esmeralda) sobre o obsidian, borda fina
+            // na mesma tinta; nao segue a capa.
+            c.setBackground(obsTintedGlass(tint, 30));
         }
         c.setContentDescription(title);
         FrameLayout chip = new FrameLayout(this);
-        chip.setBackground(round(orbWithAlpha(Color.WHITE, 26), 24));
-        PlayerIcon ic = new PlayerIcon(this, icon, Color.WHITE);
+        chip.setBackground(kidsActive()
+            ? round(orbWithAlpha(Color.WHITE, 26), 24)
+            : roundStroke(orbWithAlpha(tint, 52), 24,
+                orbWithAlpha(tint, 110), 1.5f));
+        PlayerIcon ic = new PlayerIcon(this, icon,
+            kidsActive() ? Color.WHITE
+                : orbMix(tint, Color.WHITE, 0.35f));
         chip.addView(ic, new FrameLayout.LayoutParams(
             s(46), s(46), Gravity.CENTER));
         c.addView(chip, lp(s(76), s(76)));
@@ -12660,63 +16628,41 @@ public class MainActivity extends Activity {
         sv.setFillViewport(true);
         sv.setVerticalScrollBarEnabled(false);
         LinearLayout wrap = col();
-        wrap.setPadding(0, 0, 0, s(28));
+        wrap.setPadding(0, 0, 0, s(64));
 
-        // Topo sem bloco de cor propria: o fundo da tela inteira
-        // ja e tingido pela capa (applyMusicHomePalette), o hero
-        // so traz saudacao, tocando agora e busca em vidro.
+        // Topo da referencia: rotulo MÚSICA + saudacao por
+        // horario com o nome real do perfil e lupa de vidro
+        // a direita abrindo a busca de musica. Sem
+        // cabecalho LIL HUB/avatar (some em
+        // updatePhoneHeaderVisibility), sem card Tocando
+        // agora (o miniplayer acima da pilula ja mostra) e
+        // sem busca larga duplicada.
         LinearLayout hero = col();
-        pad(hero, 40, 22, 40, 4);
+        pad(hero, 40, 30, 40, 4);
+        LinearLayout heroTop = row();
+        heroTop.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout heroTxt = col();
         musicHomeEyebrow = tv(kidsActive() ? "MÚSICA INFANTIL" : "MÚSICA",
             13, kidsActive() ? KIDS_ACCENT : musicHomeAccent(), true);
         musicHomeEyebrow.setLetterSpacing(0.22f);
-        hero.addView(musicHomeEyebrow);
+        heroTxt.addView(musicHomeEyebrow);
         TextView greet = tv(greetingLine(), 36, TXT, true);
         greet.setMaxLines(2);
-        hero.addView(greet, lpM(-1, -2, 0, 8, 0, 4));
+        heroTxt.addView(greet, lpM(-1, -2, 0, 8, 0, 0));
+        heroTop.addView(heroTxt, lpM(0, -2, 0, 0, 16, 0));
+        ((LinearLayout.LayoutParams) heroTxt.getLayoutParams()).weight = 1;
+        FrameLayout searchBtn = new FrameLayout(this);
+        searchBtn.setBackground(obsGlass(999));
+        searchBtn.setContentDescription("Buscar música");
+        searchBtn.addView(new PlayerIcon(this, "search", TXT),
+            new FrameLayout.LayoutParams(s(44), s(44), Gravity.CENTER));
+        orbPressable(searchBtn, new Runnable() { public void run() {
+            pushBack(new Runnable() { public void run() { showMusic(); } });
+            showSearchMode("music");
+        }});
+        heroTop.addView(searchBtn, lp(s(84), s(84)));
+        hero.addView(heroTop);
         final Song cur = currentSong();
-        if (cur != null && nowKind.equals("music")) {
-            LinearLayout now = row();
-            now.setGravity(Gravity.CENTER_VERTICAL);
-            pad(now, 16, 14, 20, 14);
-            registerMusicTint(now, 28);
-            now.setContentDescription("Tocando agora: " + songTitle(cur));
-            ImageView ncv = new ImageView(this);
-            ncv.setScaleType(ImageView.ScaleType.CENTER_CROP);
-            ncv.setBackground(round(CARD2, 18));
-            clipRound(ncv, 18);
-            now.addView(ncv, lp(s(76), s(76)));
-            loadImg(ncv, cur.image, s(256));
-            LinearLayout nt = col();
-            TextView nlab = tv("TOCANDO AGORA", 11, musicHomeAccent(), true);
-            nlab.setLetterSpacing(0.18f);
-            nt.addView(nlab);
-            TextView ntt = tv(songTitle(cur), 16, TXT, true);
-            ntt.setMaxLines(1);
-            ntt.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            nt.addView(ntt, lpM(-1, -2, 0, 3, 0, 1));
-            TextView nar = tv(songArtist(cur), 13, MUT, false);
-            nar.setMaxLines(1);
-            nar.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            nt.addView(nar);
-            now.addView(nt, lpM(0, -2, 18, 0, 8, 0));
-            ((LinearLayout.LayoutParams) nt.getLayoutParams()).weight = 1;
-            PlayerIcon nplay = new PlayerIcon(this,
-                uiPlaying() ? "pause" : "play", TXT);
-            now.addView(nplay, lp(s(44), s(44)));
-            orbPressable(now, new Runnable() { public void run() {
-                openNowPlaying();
-            }});
-            hero.addView(now, lpM(-1, -2, 0, 14, 0, 2));
-        } else {
-            hero.addView(tv("Suas músicas, playlists e descobertas num lugar só",
-                15, MUT, false));
-        }
-        View search = searchPill("{search}  Buscar música, álbum ou artista", "music",
-            new Runnable() { public void run() { showMusic(); } });
-        pad(search, 30, 17, 30, 17);
-        registerMusicTint(search, 40);
-        hero.addView(search, lpM(-1, -2, 0, 20, 0, 6));
         LinearLayout chips = row();
         String[] chipLabels = kidsActive()
             ? new String[]{"Pra você", "Desenhos", "Cantigas",
@@ -12737,14 +16683,15 @@ public class MainActivity extends Activity {
                     ? (cIdx == 1 ? "musicas desenho animado infantil"
                         : cIdx == 2 ? "cantigas de roda infantil"
                         : "musicas ninar infantil")
-                    : (cIdx == 1 ? "trap brasileiro"
-                        : cIdx == 2 ? "R&B" : "hits brasil"));
+                    : (cIdx == 1 ? "trap brasileiro oficial"
+                        : cIdx == 2 ? "R&B hits oficial"
+                        : "hits brasil oficial"));
                 pushBack(new Runnable() { public void run() { showMusic(); } });
                 showSearchMode("music");
             }});
             chips.addView(chip, lpM(-2, -2, 0, 0, 12, 0));
         }
-        hero.addView(hRow(chips), lpM(-1, -2, 0, 14, 0, 8));
+        hero.addView(hRow(chips), lpM(-1, -2, 0, 20, 0, 8));
         wrap.addView(hero, lp(-1, -2));
 
         LinearLayout body = col();
@@ -12759,23 +16706,23 @@ public class MainActivity extends Activity {
         }
         LinearLayout tiles1 = row();
         tiles1.addView(musicQuickTile("heartFill", "Favoritos",
-            likedSongs().size() + " curtidas", 0xFF3B1D6E,
+            likedSongs().size() + " curtidas", 0xFFEC4899,
             new Runnable() { public void run() { go("liked"); }}),
             new LinearLayout.LayoutParams(0, s(188), 1f));
         View sp1 = new View(this); tiles1.addView(sp1, lp(s(16), 1));
         tiles1.addView(musicQuickTile("queue", "Playlists",
-            localPlaylists().size() + " suas", CARD,
+            localPlaylists().size() + " suas", 0xFF6366F1,
             new Runnable() { public void run() { go("playlists"); }}),
             new LinearLayout.LayoutParams(0, s(188), 1f));
         body.addView(tiles1, lpM(-1, -2, 0, 10, 0, 16));
         LinearLayout tiles2 = row();
-        tiles2.addView(musicQuickTile("note", "Recentes",
-            historySongs().size() + " ouvidas", 0xFF1E2A38,
+        tiles2.addView(musicQuickTile("history", "Recentes",
+            historySongs().size() + " ouvidas", 0xFFF59E0B,
             new Runnable() { public void run() { showRecentSongs(); }}),
             new LinearLayout.LayoutParams(0, s(188), 1f));
         View sp2 = new View(this); tiles2.addView(sp2, lp(s(16), 1));
         tiles2.addView(musicQuickTile("download", "Baixadas",
-            dlCount + " offline", 0xFF33241A,
+            dlCount + " offline", 0xFF10B981,
             new Runnable() { public void run() { showDownloadedSongs(); }}),
             new LinearLayout.LayoutParams(0, s(188), 1f));
         body.addView(tiles2, lpM(-1, -2, 0, 0, 0, 8));
@@ -12800,7 +16747,7 @@ public class MainActivity extends Activity {
         }
         addTasteRow(body);
         List<Song> recent = historySongs();
-        if (!recent.isEmpty()) addSongRow(body, "Ouvido recentemente", recent);
+        if (!recent.isEmpty()) addSongRow(body, "Tocados recentemente", recent);
         final LinearLayout topSlot = col();
         body.addView(topSlot);
         // Equilibrio da home: playlists entram so depois das
@@ -12813,14 +16760,8 @@ public class MainActivity extends Activity {
             public void ok(final List<Song> songsIn) {
                 if (!screen.equals("music")) return;
                 if (songsIn.isEmpty()) {
-                    feat.removeAllViews();
-                    TextView err = tv("Sem conexão com a fonte de música. Toque pra tentar de novo.",
-                        16, MUT, false);
-                    pad(err, 30, 30, 30, 30);
-                    feat.addView(err);
-                    orbPressable(feat, new Runnable() { public void run() {
-                        showMusic();
-                    }});
+                    // Sem faixa real, o destaque some.
+                    feat.setVisibility(View.GONE);
                     return;
                 }
                 final Song[] featOut = {null};
@@ -12839,7 +16780,8 @@ public class MainActivity extends Activity {
                     new int[]{0x00000000, 0xB3000000}));
                 feat.addView(veil, new FrameLayout.LayoutParams(-1, -1));
                 LinearLayout ft = col();
-                TextView featLab = tv(featSpec[1], 12,
+                TextView featLab = tv(kidsActive() ? featSpec[1]
+                    : "DESTAQUE PRA VOCÊ", 12,
                     musicHomeAccent(), true);
                 featLab.setLetterSpacing(0.18f);
                 ft.addView(featLab);
@@ -12850,7 +16792,7 @@ public class MainActivity extends Activity {
                 ft.addView(tv(songArtist(f), 15, 0xFFE2E2E2, false));
                 FrameLayout.LayoutParams ftLp = new FrameLayout.LayoutParams(-1, -2);
                 ftLp.gravity = Gravity.BOTTOM;
-                ftLp.setMargins(s(30), 0, s(30), s(26));
+                ftLp.setMargins(s(30), 0, s(136), s(26));
                 feat.addView(ft, ftLp);
                 FrameLayout playBadge = new FrameLayout(MainActivity.this);
                 playBadge.setBackground(round(GREEN, 60));
@@ -12869,11 +16811,38 @@ public class MainActivity extends Activity {
                 registerMusicTint(panel, 30);
                 pad(panel, 10, 8, 10, 14);
                 panel.setLayoutParams(lpM(-1, -2, 0, 34, 0, 0));
-                LinearLayout phead = col();
-                pad(phead, 20, 16, 20, 8);
-                phead.addView(tv(featSpec[2], 24, TXT, true));
-                phead.addView(tv(featSpec[3], 13, MUT, false),
+                LinearLayout phead = row();
+                phead.setGravity(Gravity.CENTER_VERTICAL);
+                pad(phead, 20, 16, 12, 8);
+                LinearLayout ptxt = col();
+                ptxt.addView(tv(kidsActive() ? featSpec[2]
+                    : "Músicas em alta", 24, TXT, true));
+                ptxt.addView(tv(featSpec[3], 13, MUT, false),
                     lpM(-1, -2, 0, 3, 0, 0));
+                phead.addView(ptxt, lpM(0, -2, 0, 0, 12, 0));
+                ((LinearLayout.LayoutParams) ptxt.getLayoutParams()).weight = 1;
+                TextView seeAll = tv("Ver tudo", 14,
+                    musicHomeAccent(), true);
+                pad(seeAll, 22, 10, 22, 10);
+                seeAll.setBackground(obsGlass(40));
+                seeAll.setContentDescription("Ver tudo: Músicas em alta");
+                orbPressable(seeAll, new Runnable() { public void run() {
+                    pushBack(new Runnable() { public void run() {
+                        showMusic();
+                    }});
+                    LinearLayout page = col();
+                    pad(page, 36, 28, 36, 64);
+                    page.addView(tv(kidsActive() ? featSpec[2]
+                        : "Músicas em alta", 34, TXT, true));
+                    page.addView(tv(featSpec[3] + " · "
+                        + songs.size() + " músicas", 14, MUT, false),
+                        lpM(-2, -2, 0, 4, 0, 18));
+                    LinearLayout listBody = col();
+                    page.addView(listBody);
+                    showTrackList(listBody, songs, MODE_RADIO);
+                    setContent(scrollPage(page), "music-top");
+                }});
+                phead.addView(seeAll);
                 panel.addView(phead);
                 List<Song> topUse = topPanel.get(1);
                 for (int i = 0; i < topUse.size(); i++) {
@@ -13586,7 +17555,65 @@ public class MainActivity extends Activity {
         });
     }
     View songRowCompact(final Song x, final List<Song> ctx, int num) { return songRowCompact(x, ctx, num, MODE_RADIO); }
+    // Linha de musica da busca (celular, referencia):
+    // vidro obsidian, capa real, titulo, artista - duracao
+    // (so quando a fonte traz duracao) e menu tocavel.
+    View phoneMusicSearchSongRow(final Song x,
+            final List<Song> ctx, final int mode) {
+        LinearLayout r = row();
+        r.setGravity(Gravity.CENTER_VERTICAL);
+        pad(r, 16, 14, 10, 14);
+        r.setBackground(obsGlass(22));
+        focusable(r, CARD, 22);
+        ImageView iv = new ImageView(this);
+        iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        iv.setBackground(round(CARD2, 16));
+        clipRound(iv, 16);
+        r.addView(iv, lp(s(84), s(84)));
+        loadImg(iv, x.image, s(168));
+        LinearLayout t = col();
+        TextView tt = tv(songTitle(x), 16, TXT, true);
+        tt.setMaxLines(1);
+        tt.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        t.addView(tt);
+        String sub = songArtist(x)
+            + (x.duration > 0
+                ? " · " + fmtTime(x.duration * 1000L) : "");
+        TextView aa = tv(sub, 13, OBS_MUT, false);
+        aa.setMaxLines(1);
+        aa.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        t.addView(aa, lpM(-1, -2, 0, 5, 0, 0));
+        r.addView(t, lpM(0, -2, 18, 0, 8, 0));
+        ((LinearLayout.LayoutParams) t.getLayoutParams())
+            .weight = 1;
+        r.addView(clipIconView(x), lpM(-2, -2, 0, 0, 6, 0));
+        FrameLayout menu = new FrameLayout(this);
+        menu.setContentDescription(
+            "Opções de " + songTitle(x));
+        menu.setClickable(true);
+        menu.setBackground(round(0x00000000, 999));
+        PlayerIcon dots = new PlayerIcon(this, "dotsV", OBS_MUT);
+        FrameLayout.LayoutParams dotsLp =
+            new FrameLayout.LayoutParams(s(44), s(44));
+        dotsLp.gravity = Gravity.CENTER;
+        menu.addView(dots, dotsLp);
+        menu.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { songMenu(x); }});
+        r.addView(menu, lp(s(72), s(72)));
+        r.setContentDescription(songTitle(x) + ", " + sub);
+        r.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                playQueueFromList(ctx, ctx.indexOf(x), mode);
+            }});
+        r.setOnLongClickListener(new View.OnLongClickListener() {
+            public boolean onLongClick(View v) {
+                songMenu(x); return true;
+            }});
+        return r;
+    }
     View songRowCompact(final Song x, final List<Song> ctx, int num, final int mode) {
+        if (phoneMusicSearch())
+            return phoneMusicSearchSongRow(x, ctx, mode);
         LinearLayout r = row();
         r.setGravity(Gravity.CENTER_VERTICAL);
         boolean panelRow = PHONE && screen.equals("music");
@@ -13597,10 +17624,11 @@ public class MainActivity extends Activity {
         // painel de vidro da secao (Top Songs/Pra voce): sem
         // caixa propria, so divisoria fina entre as musicas.
         if (panelRow) r.setBackground(round(0x00000000, 18));
-        TextView rank = tv(String.valueOf(num), 16,
-            panelRow && num <= 3 ? musicHomeAccent() : MUT, true);
-        rank.setGravity(Gravity.CENTER);
-        r.addView(rank, lp(s(panelRow ? 44 : 36), -2));
+        if (!panelRow) {
+            TextView rank = tv(String.valueOf(num), 16, MUT, true);
+            rank.setGravity(Gravity.CENTER);
+            r.addView(rank, lp(s(36), -2));
+        }
         ImageView iv = new ImageView(this);
         iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
         if (panelRow) clipRound(iv, 16);
@@ -13616,7 +17644,19 @@ public class MainActivity extends Activity {
         r.addView(t, lpM(0, -2, 16, 0, 8, 0));
         ((LinearLayout.LayoutParams) t.getLayoutParams()).weight = 1;
         r.addView(clipIconView(x), lpM(-2, -2, 0, 0, 10, 0));
-        r.addView(tv(fmtTime(x.duration * 1000L), 13, MUT, false));
+        if (!panelRow || x.duration > 0)
+            r.addView(tv(fmtTime(x.duration * 1000L), 13, MUT, false));
+        if (panelRow) {
+            FrameLayout menuBtn = new FrameLayout(this);
+            menuBtn.setContentDescription("Opções de " + songTitle(x));
+            menuBtn.addView(new PlayerIcon(this, "dotsV", MUT),
+                new FrameLayout.LayoutParams(s(40), s(40),
+                    Gravity.CENTER));
+            orbPressable(menuBtn, new Runnable() { public void run() {
+                songMenu(x);
+            }});
+            r.addView(menuBtn, lpM(s(56), s(72), 6, 0, 0, 0));
+        }
         r.setOnClickListener(new View.OnClickListener() { public void onClick(View v) {
             playQueueFromList(ctx, ctx.indexOf(x), mode);
         }});
@@ -13822,10 +17862,12 @@ public class MainActivity extends Activity {
             "Rádio desta música",
             "Rádio do artista", "Ver álbum", "Ver artista",
             isDownloaded(x) ? "Baixada (remover download)" : "Baixar para ouvir offline",
-            "Compartilhar"};
+            "Compartilhar", "Ouvir juntos",
+            "Entrar com código"};
         final String[] kinds = {"next", "plus", "queue", "heartFill",
             "plus", "library", "radio", "user", "disc", "user",
-            isDownloaded(x) ? "check" : "download", "share"};
+            isDownloaded(x) ? "check" : "download", "share",
+            "devices", "devices"};
         showIconMenu(songTitle(x) + " — " + songArtist(x), kinds, opts,
             new IconMenuClick() {
                 public void onPick(int w) {
@@ -13842,6 +17884,9 @@ public class MainActivity extends Activity {
                     else if (w == 9) openSongArtist(x);
                     else if (w == 10) { if (isDownloaded(x)) removeDownload(x); else downloadSong(x); }
                     else if (w == 11) shareSong(x);
+                    else if (w == 12) wpOpenMenu(
+                        wpDescriptorForSong(x), "Ouvir");
+                    else if (w == 13) wpJoinPrompt();
                 }
             });
     }
@@ -15966,7 +20011,12 @@ public class MainActivity extends Activity {
     // acento violeta, chip de icone, pill a direita e
     // interruptor violeta/cinza. Sem blur. Perfil infantil
     // tem precedencia: paleta viva dele no lugar desta.
-    int setBg() { return kidsActive() ? BG : SettingsStyleCore.BG; }
+    int setBg() {
+        // Celular (Obsidian): painel/subtelas de Ajustes no
+        // mesmo #0A0A0C da home. TV e infantil intactos.
+        if (PHONE && !kidsActive()) return OBS_BG;
+        return kidsActive() ? BG : SettingsStyleCore.BG;
+    }
     int setCard() { return kidsActive() ? CARD : SettingsStyleCore.CARD; }
     int setChip() { return kidsActive() ? CARD2 : SettingsStyleCore.CHIP; }
     int setBorder() {
@@ -19216,6 +23266,47 @@ public class MainActivity extends Activity {
     }
     View settingsCard(final int idx, String icon, String name, String desc,
             int c1, int c2, boolean wide) {
+        if (PHONE && !kidsActive()) {
+            // Bento Obsidian (referencia 26/12): vidro fosco
+            // tintado da categoria, borda fina na tinta,
+            // icone colorido ao lado do nome (sem chip) e
+            // descricao embaixo. Mesma tag/rota de sempre;
+            // so a camada visual muda. TV/infantil abaixo.
+            LinearLayout bento = col();
+            bento.setTag("set_cat" + idx);
+            bento.setId(View.generateViewId());
+            bento.setBackground(obsTintedGlass(c1, 26));
+            pad(bento, 24, 22, 24, 20);
+            LinearLayout topRow = row();
+            topRow.setGravity(Gravity.CENTER_VERTICAL);
+            topRow.addView(new PlayerIcon(this, icon,
+                orbMix(c1, Color.WHITE, 0.12f)),
+                lp(s(46), s(46)));
+            TextView bn = tv(name, 17, TXT, true);
+            bn.setSingleLine(true);
+            bn.setIncludeFontPadding(true);
+            bn.setEllipsize(android.text.TextUtils
+                .TruncateAt.END);
+            topRow.addView(bn, lpM(0, -2, 14, 0, 0, 0));
+            ((LinearLayout.LayoutParams)
+                bn.getLayoutParams()).weight = 1;
+            bento.addView(topRow);
+            TextView bd = tv(desc, 13, 0xB3FFFFFF, false);
+            bd.setLineSpacing(0, 1.15f);
+            bd.setMaxLines(wide ? 1 : 2);
+            bd.setEllipsize(android.text.TextUtils
+                .TruncateAt.END);
+            bento.addView(bd, lpM(-1, -2, 0, 12, 0, 0));
+            bento.setContentDescription(name + ". " + desc);
+            focusable(bento, orbMix(c1, OBS_BG, 0.72f), 26);
+            bento.setOnClickListener(
+                new View.OnClickListener() {
+                public void onClick(View v) {
+                    openSettingsCategory(idx, null);
+                }
+            });
+            return bento;
+        }
         LinearLayout card = wide ? row() : col();
         card.setTag("set_cat" + idx);
         card.setId(View.generateViewId());
@@ -19274,9 +23365,14 @@ public class MainActivity extends Activity {
         return card;
     }
     TextView settingsGroupTitle(String label) {
+        // Celular Obsidian: rotulo de secao cinza discreto
+        // (referencia), sem acento violeta. TV/infantil idem.
+        boolean obs = PHONE && !kidsActive();
         TextView t = tv(label.toUpperCase(Locale.ROOT), 13,
-            setAccent(), true);
-        t.setLetterSpacing(0.09f);
+            obs ? 0x99FFFFFF : setAccent(), true);
+        t.setLetterSpacing(obs ? 0.12f : 0.09f);
+        t.setSingleLine(true);
+        t.setIncludeFontPadding(true);
         return t;
     }
     // Home dos Ajustes em grupos claros, mesma ordem no
@@ -19321,20 +23417,137 @@ public class MainActivity extends Activity {
             {0xFF0E7490, 0xFF155E75}, {CARD2, BG2},
             {CARD2, BG2}, {CARD2, BG2},
             {0xFF3A1522, 0xFF24111F}};
+        boolean obs = PHONE && !kidsActive();
+        if (obs) {
+            // Tintas da referencia (26/12): Conta indigo,
+            // Legendas ciano, Trakt vermelho; demais secoes
+            // existentes no mesmo bento, sem perder funcao.
+            colors[9] = new int[]{0xFF6366F1, 0xFF4338CA};
+            colors[5] = new int[]{0xFF06B6D4, 0xFF0E7490};
+            colors[13] = new int[]{0xFFEF4444, 0xFF991B1B};
+            colors[8] = new int[]{0xFF64748B, 0xFF475569};
+            colors[10] = new int[]{0xFF0EA5E9, 0xFF0369A1};
+            colors[11] = new int[]{0xFFA855F7, 0xFF7E22CE};
+            colors[12] = new int[]{0xFF71717A, 0xFF52525B};
+            descs[2] = "Extensões e fontes";
+            descs[13] = "Histórico e listas";
+        }
         LinearLayout inner = col();
-        // Folga embaixo no celular maior que miniplayer +
-        // navegacao: ultimo item nunca fica cortado atras
-        // do player (print 19/12).
-        if (PHONE) pad(inner, 36, 14, 36, 320);
+        settingsHomeInner = PHONE ? inner : null;
+        // Celular: laterais na area segura (36, igual ao
+        // resto), topo com respiro sem cabecalho duplicado
+        // e padding inferior que reserva mini+pilula
+        // (mini so quando presente) pros ultimos cards
+        // rolarem ate acima da pilha, nunca cobertos.
+        if (PHONE) pad(inner, 36, 30, 36,
+            phoneSettingsBottomPad());
         else pad(inner, 44, 18, 64, 40);
-        inner.addView(tv("Ajustes", 32, TXT, true));
-        TextView sub = tv("Perfil " + taste.profileName()
-            + (logged ? " · conta sincronizada"
-                : " · neste aparelho, sem conta"),
-            14, setMut(), false);
-        sub.setMaxLines(2);
-        sub.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        inner.addView(sub, lpM(-1, -2, 0, 6, 0, 4));
+        if (obs) {
+            // Card de perfil em vidro fosco tintado (topo,
+            // referencia): avatar circular com ponto verde
+            // so com conta sincronizada de verdade, nome real
+            // e subtitulo real (e-mail so se existir na conta;
+            // sem selo Premium inventado). Toque abre a mesma
+            // rota do card Perfil (categoria 0).
+            LinearLayout prof = row();
+            prof.setTag("set_profile_card");
+            prof.setGravity(Gravity.CENTER_VERTICAL);
+            GradientDrawable profBg = new GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                new int[]{0x402E3A55, 0x26202A3D});
+            profBg.setCornerRadius(s(30));
+            profBg.setStroke(Math.max(1, s(1.5f)),
+                0x33FFFFFF);
+            prof.setBackground(profBg);
+            pad(prof, 26, 24, 26, 24);
+            FrameLayout avWrap = new FrameLayout(this);
+            avWrap.addView(avatarView(taste.profileName(),
+                GREEN, taste.profileAvatar(), 112, 30),
+                new FrameLayout.LayoutParams(-1, -1));
+            if (logged) {
+                View dot = new View(this);
+                dot.setBackground(roundStroke(GREEN, 999,
+                    OBS_BG, 3));
+                FrameLayout.LayoutParams dlp =
+                    new FrameLayout.LayoutParams(s(28), s(28),
+                        Gravity.BOTTOM | Gravity.RIGHT);
+                dlp.setMargins(0, 0, s(4), s(4));
+                avWrap.addView(dot, dlp);
+            }
+            prof.addView(avWrap, lp(s(112), s(112)));
+            LinearLayout ptxt = col();
+            TextView pname = tv(taste.profileName(), 22,
+                TXT, true);
+            pname.setSingleLine(true);
+            pname.setIncludeFontPadding(true);
+            pname.setEllipsize(android.text.TextUtils
+                .TruncateAt.END);
+            ptxt.addView(pname);
+            String email = prefs.getString("fb_email", "");
+            String psub = logged
+                ? "Conta sincronizada"
+                    + (email.isEmpty() ? ""
+                        : " \u2022 " + email)
+                : (hub != null && hub.guestActive()
+                    ? "Convidado neste aparelho"
+                    : "Neste aparelho, sem conta");
+            TextView psubV = tv(psub, 14, OBS_MUT, false);
+            psubV.setMaxLines(2);
+            psubV.setIncludeFontPadding(true);
+            psubV.setEllipsize(android.text.TextUtils
+                .TruncateAt.END);
+            ptxt.addView(psubV, lpM(-1, -2, 0, 6, 0, 0));
+            prof.addView(ptxt, lpM(0, -2, 24, 0, 0, 0));
+            ((LinearLayout.LayoutParams)
+                ptxt.getLayoutParams()).weight = 1;
+            prof.setContentDescription("Perfil de "
+                + taste.profileName() + ". " + psub);
+            focusable(prof, 0xFF1A2030, 30);
+            prof.setOnClickListener(
+                new View.OnClickListener() {
+                public void onClick(View v) {
+                    openSettingsCategory(0, null);
+                }
+            });
+            inner.addView(prof, lpM(-1, -2, 0, 0, 0, 0));
+            // Titulo grande alinhado a esquerda da area
+            // segura + sliders discreto a direita abrindo a
+            // Personalizacao (funcao real, categoria 11).
+            LinearLayout titleRow = row();
+            titleRow.setGravity(Gravity.CENTER_VERTICAL);
+            TextView title = tv("Ajustes", 36, TXT, true);
+            title.setSingleLine(true);
+            title.setIncludeFontPadding(true);
+            titleRow.addView(title, lpM(0, -2, 0, 0, 0, 0));
+            ((LinearLayout.LayoutParams)
+                title.getLayoutParams()).weight = 1;
+            FrameLayout sliders = new FrameLayout(this);
+            sliders.setContentDescription("Personalização");
+            sliders.addView(new PlayerIcon(this, "eq",
+                0x99FFFFFF),
+                new FrameLayout.LayoutParams(s(46), s(46),
+                    Gravity.CENTER));
+            focusable(sliders, 0x00000000, 999);
+            sliders.setOnClickListener(
+                new View.OnClickListener() {
+                public void onClick(View v) {
+                    openSettingsCategory(11, null);
+                }
+            });
+            titleRow.addView(sliders, lp(s(72), s(72)));
+            inner.addView(titleRow,
+                lpM(-1, -2, 0, 30, 0, 2));
+        } else {
+            inner.addView(tv("Ajustes", 32, TXT, true));
+            TextView sub = tv("Perfil " + taste.profileName()
+                + (logged ? " · conta sincronizada"
+                    : " · neste aparelho, sem conta"),
+                14, setMut(), false);
+            sub.setMaxLines(2);
+            sub.setEllipsize(android.text.TextUtils
+                .TruncateAt.END);
+            inner.addView(sub, lpM(-1, -2, 0, 6, 0, 4));
+        }
         java.util.List<View> focusCards =
             new java.util.ArrayList<>();
         java.util.List<int[]> focusPos =
@@ -19343,7 +23556,9 @@ public class MainActivity extends Activity {
         int visualRow = 0;
         for (int g = 0; g < groupNames.length; g++) {
             inner.addView(settingsGroupTitle(groupNames[g]),
-                lpM(-1, -2, 2, g == 0 ? 18 : 26, 0, 12));
+                lpM(-1, -2, obs ? 0 : 2,
+                    g == 0 ? (obs ? 22 : 18) : (obs ? 30 : 26),
+                    0, obs ? 14 : 12));
             int[] cats = groupCats[g];
             for (int start = 0; start < cats.length;
                     start += cols) {
@@ -19358,18 +23573,22 @@ public class MainActivity extends Activity {
                     // TV: 186 cortava a descricao (pad+chip+
                     // nome+desc passavam da caixa com a fonte
                     // 1.9x, print 26/12). Altura com folga.
-                    int h = cat == 12 ? (PHONE ? 118 : 122)
+                    // Bento Obsidian: card compacto da
+                    // referencia (icone+nome, descricao).
+                    int h = obs
+                        ? (cat == 12 ? 140 : wide ? 152 : 176)
+                        : cat == 12 ? (PHONE ? 118 : 122)
                         : wide ? (PHONE ? 150 : 144)
                         : (PHONE ? 226 : 220);
                     gridRow.addView(card, lpM(0, s(h),
-                        i == 0 ? 0 : 16, 0, 0, 0));
+                        i == 0 ? 0 : (obs ? 18 : 16), 0, 0, 0));
                     ((LinearLayout.LayoutParams)
                         card.getLayoutParams()).weight = 1;
                     focusCards.add(card);
                     focusPos.add(new int[]{visualRow, i});
                 }
                 inner.addView(gridRow, lpM(-1, -2, 0,
-                    start == 0 ? 0 : 16, 0, 0));
+                    start == 0 ? 0 : (obs ? 18 : 16), 0, 0));
                 visualRow++;
             }
         }
@@ -19378,7 +23597,8 @@ public class MainActivity extends Activity {
             // favoritos, playlists e radios. Busca e Ajustes
             // ja tem lugar proprio no topo e nesta tela.
             inner.addView(settingsGroupTitle("Atalhos"),
-                lpM(-1, -2, 2, 26, 0, 12));
+                lpM(-1, -2, obs ? 0 : 2, obs ? 30 : 26,
+                    0, obs ? 14 : 12));
             String[][] shortcuts = {
                 {"library", "Biblioteca", "library"},
                 {"heartFill", "Favoritos", "liked"},
@@ -19391,9 +23611,10 @@ public class MainActivity extends Activity {
                 b.setId(View.generateViewId());
                 b.setGravity(Gravity.CENTER_VERTICAL);
                 FrameLayout chip = new FrameLayout(this);
-                chip.setBackground(round(setChip(), 18));
+                chip.setBackground(obs
+                    ? obsGlass(18) : round(setChip(), 18));
                 chip.addView(new PlayerIcon(this, sc[0],
-                    setAccent()),
+                    obs ? TXT : setAccent()),
                     new FrameLayout.LayoutParams(s(42), s(42),
                         Gravity.CENTER));
                 b.addView(chip, lp(s(64), s(64)));
@@ -19405,9 +23626,11 @@ public class MainActivity extends Activity {
                 ((LinearLayout.LayoutParams)
                     lab.getLayoutParams()).weight = 1;
                 pad(b, 24, 16, 24, 16);
-                b.setBackground(settingsCardBg(18));
+                b.setBackground(obs
+                    ? obsGlass(24) : settingsCardBg(18));
                 b.setContentDescription(sc[1]);
-                focusable(b, setCard(), 18);
+                focusable(b, obs ? 0xFF16161A : setCard(),
+                    obs ? 24 : 18);
                 b.setOnClickListener(
                     new View.OnClickListener() {
                     public void onClick(View v) { go(sc[2]); } });
@@ -19703,23 +23926,31 @@ public class MainActivity extends Activity {
         else pad(modal, 48, 36, 48, 32);
         LinearLayout top = row();
         top.setGravity(Gravity.CENTER_VERTICAL);
-        TextView eyebrow = tv("• LIL HUB •", 13, setAccent(), true);
-        eyebrow.setLetterSpacing(0.12f);
-        top.addView(eyebrow);
-        LinearLayout tsp = col();
-        top.addView(tsp, lpM(0, 1, 0, 0, 0, 0));
-        ((LinearLayout.LayoutParams) tsp.getLayoutParams()).weight = 1;
-        TextView close = tv("{close}", 20, setMut(), true);
+        // Celular: subtela interna sem eyebrow LIL HUB e com
+        // voltar "<" a esquerda (sem pilula inferior). TV
+        // mantem eyebrow + X a direita, como sempre.
+        TextView close = tv(PHONE ? "{chevronLeft}" : "{close}",
+            PHONE ? 26 : 20, PHONE ? TXT : setMut(), true);
         close.setTag("set_back");
         close.setId(View.generateViewId());
         close.setGravity(Gravity.CENTER);
         pad(close, 18, 14, 18, 14);
-        close.setBackground(round(setChip(), 999));
+        close.setBackground(PHONE ? obsGlass(999)
+            : round(setChip(), 999));
         focusable(close, setChip(), 999);
-        close.setContentDescription("Fechar");
+        close.setContentDescription(PHONE ? "Voltar" : "Fechar");
         close.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) { closeSettingsMenu(); } });
-        top.addView(close, lp(s(76), s(76)));
+        if (PHONE) top.addView(close, lp(s(76), s(76)));
+        else {
+            TextView eyebrow = tv("• LIL HUB •", 13, setAccent(), true);
+            eyebrow.setLetterSpacing(0.12f);
+            top.addView(eyebrow);
+        }
+        LinearLayout tsp = col();
+        top.addView(tsp, lpM(0, 1, 0, 0, 0, 0));
+        ((LinearLayout.LayoutParams) tsp.getLayoutParams()).weight = 1;
+        if (!PHONE) top.addView(close, lp(s(76), s(76)));
         modal.addView(top, lpM(-1, -2, 0, 0, 0, 18));
         final LinearLayout panel = settingsPanel(settingsCategory);
         final ScrollView scroll = new FocusScrollView(this, !PHONE);
@@ -20725,7 +24956,11 @@ public class MainActivity extends Activity {
     void playCurrentInternal() {
         cancelFade();
         fadeTriedKey = "";
-        if (player != null && sleepAtMs <= 0) player.setVolume(1f);
+        // Sleep so armado nao segura volume baixo de fade
+        // anterior: so a janela final de fade (30s) segura.
+        if (player != null && !PlayerGuardCore.sleepFadeActive(
+                sleepAtMs, System.currentTimeMillis()))
+            player.setVolume(1f);
         final Song x = currentSong();
         android.util.Log.i("LilHub", "playCurrent idx=" + qIndex);
         if (x == null) return;
@@ -21531,9 +25766,22 @@ public class MainActivity extends Activity {
     // continua (a busca da Musica fica logo abaixo dele, no conteudo).
     void updateSearchBar() {
         if (searchBarHost == null) return;
+        // Album/Artista/Playlist (Obsidian): topo limpo, so
+        // voltar/... em vidro. A pilula global "Buscar
+        // musica, album ou artista" vazava pra cima da
+        // status bar nessas telas (print 26/12).
+        if (obsMusicDetail() && obsMusicScreen(screen)) {
+            searchBarHost.removeAllViews();
+            searchBarPill = null;
+            searchBarHost.setVisibility(View.GONE);
+            return;
+        }
         String label = null, mode = null;
         Runnable back = null;
-        if (screen.equals("lilcine")) {
+        if (screen.equals("lilcine") && !PHONE) {
+            // Celular: sem o input "Buscar filme ou serie" na
+            // home do Lil Cine (busca duplicada); a busca
+            // unificada segue nas outras telas. TV mantem.
             label = "{search}  Buscar filme ou s\u00e9rie"; mode = "cine";
             back = new Runnable() { public void run() { showLilCine(); } };
         } else if (screen.equals("tvcat")
@@ -22204,14 +26452,26 @@ public class MainActivity extends Activity {
         // so gasta CPU.
         if ((PHONE || Edition.SECURE_ONLY) && !activityResumed
                 && !pipActive) return;
+        if (PHONE) wpRefreshFab();
         if (PHONE) {
             playerBarHost.setVisibility(View.GONE);
-            if (nowKind.isEmpty() || expandedOpen || cinePlayerOpen) {
-                phoneMiniHost.removeAllViews();
+            if (nowKind.isEmpty() || expandedOpen || cinePlayerOpen
+                    || imeOpen) {
+                // Com teclado aberto o mini sai do fluxo (nao
+                // fica preso na metade da tela); ao fechar, o
+                // watcher chama refreshPlayerBar de volta.
+                if (!imeOpen) phoneMiniHost.removeAllViews();
+                else phoneMiniHost.setVisibility(View.GONE);
                 phoneMiniHost.setVisibility(View.GONE);
+                // Mini ausente: padding de Ajustes encolhe
+                // junto (sem vao fantasma do mini).
+                applyPhoneMiniSpacing();
                 return;
             }
             phoneMiniHost.setVisibility(View.VISIBLE);
+            // Mini presente acima da pilula em todas as abas,
+            // inclusive Ajustes/Perfil, mesmo espacamento.
+            applyPhoneMiniSpacing();
             if (phoneMiniHost.getChildCount() == 0
                     || !miniBuiltKind.equals(nowKind)) {
                 miniBuiltKind = nowKind;
@@ -22474,7 +26734,10 @@ public class MainActivity extends Activity {
             public void onClick(View v) { openNowPlaying(); }});
         host.removeAllViews();
         FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(-1, -1);
-        blp.setMargins(s(20), s(8), s(20), s(8));
+        // Laterais alinhadas com a pilula (referencia).
+        blp.setMargins(s(PHONE_PILL_SIDE),
+            s(PHONE_MINI_BAR_INSET), s(PHONE_PILL_SIDE),
+            s(PHONE_MINI_BAR_INSET));
         host.addView(bar, blp);
         bar.setAlpha(0f);
         bar.setTranslationY(s(34));
@@ -22484,7 +26747,9 @@ public class MainActivity extends Activity {
     }
     void buildMiniPlayer(final FrameLayout host) {
         LinearLayout bar = col();
-        bar.setBackground(PHONE ? glassDark(36)
+        // Celular: vidro obsidian do miniplayer (referencia);
+        // o de musica segue tintado pela capa (Orb).
+        bar.setBackground(PHONE ? obsGlassStrong(36)
             : roundStroke(0xF2161616, 40, CARD2, 2));
         // Respiro vertical menor na casca pra caber o
         // respiro interno do bloco titulo/subtitulo sem
@@ -22567,7 +26832,9 @@ public class MainActivity extends Activity {
         bar.addView(miniSeek, lpM(-1, s(28), 2, 2, 2, 0));
         host.removeAllViews();
         FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(-1, -1);
-        if (PHONE) blp.setMargins(s(20), s(8), s(20), s(8));
+        if (PHONE) blp.setMargins(s(PHONE_PILL_SIDE),
+            s(PHONE_MINI_BAR_INSET), s(PHONE_PILL_SIDE),
+            s(PHONE_MINI_BAR_INSET));
         host.addView(bar, blp);
     }
     void refreshProgress() {
@@ -24574,9 +28841,11 @@ public class MainActivity extends Activity {
         long left = sleepAtMs - System.currentTimeMillis();
         if (left <= 0) { sleepFire(); return; }
         // Últimos 30s: volume desce devagar em vez de cortar seco.
-        if (left < 30000 && player != null && player.isPlaying()
+        if (left < PlayerGuardCore.SLEEP_FADE_MS
+                && player != null && player.isPlaying()
                 && !crossfading)
-            player.setVolume(Math.max(0.05f, left / 30000f));
+            player.setVolume(Math.max(0.05f,
+                left / (float) PlayerGuardCore.SLEEP_FADE_MS));
         refreshSleepBtn();
     }
     void showSleepPanel() {
@@ -24679,7 +28948,11 @@ public class MainActivity extends Activity {
             try { fadePlayer.pause(); fadePlayer.release(); } catch (Exception ignored) {}
             fadePlayer = null;
         }
-        if (player != null && sleepAtMs <= 0) {
+        // Cancelar o fade devolve o volume na hora, mesmo
+        // com sleep armado: so a janela final de fade do
+        // sleep (30s) mantem o volume descendo.
+        if (player != null && !PlayerGuardCore.sleepFadeActive(
+                sleepAtMs, System.currentTimeMillis())) {
             try { player.setVolume(1f); } catch (Exception ignored) {}
         }
     }
@@ -30387,11 +34660,12 @@ public class MainActivity extends Activity {
                 : "Baixar para ouvir offline",
             "Compartilhar", "Som (equalizador)",
             sleepLabelText(),
-            clipOnly ? "Só videoclipes (ligado)" : "Só videoclipes"};
+            clipOnly ? "Só videoclipes (ligado)" : "Só videoclipes",
+            "Ouvir juntos", "Entrar com código"};
         final String[] kinds = {"next", "plus", "queue", "heartFill",
             "plus", "library", "radio", "user", "disc", "user",
             isDownloaded(x) ? "check" : "download", "share",
-            "eq", "moon", "tv"};
+            "eq", "moon", "tv", "devices", "devices"};
         LinearLayout list = col();
         list.setClipChildren(false); list.setClipToPadding(false);
         View focusFirst = null;
@@ -30508,6 +34782,9 @@ public class MainActivity extends Activity {
                         showSleepPanel();
                     }
                     else if (w == 14) setClipOnly(!clipOnly);
+                    else if (w == 15) wpOpenMenu(
+                        wpDescriptorForSong(x), "Ouvir");
+                    else if (w == 16) wpJoinPrompt();
                 }
             });
             list.addView(r, lpM(-1, -2, 0, 0, 0, 10));
@@ -31624,7 +35901,17 @@ public class MainActivity extends Activity {
     View searchKeyboard, lastKbFocus;
     boolean kbHidden = false;
     int searchTab = 0; // 0 all 1 songs 2 albums 3 artists 4 playlists
-    int cineSearchFilter = 0; // 0 todos 1 filmes 2 series (busca Lil Cine)
+    // Busca de musica (celular, Obsidian): filtros fixos sob
+    // a barra (ordem da referencia Tudo/Musicas/Artistas/
+    // Albuns/Playlists sobre os mesmos indices internos) e
+    // botao x de limpar dentro da pilula.
+    final List<TextView> phoneMusicFilterBtns = new ArrayList<>();
+    View phoneSearchClear;
+    boolean phoneMusicSearch() {
+        return PHONE && "music".equals(searchMode)
+            && "search-music".equals(screen);
+    }
+    int cineSearchFilter = 0; // 0 todos 1 filmes 2 series 3 animes 4 doramas (busca Lil Cine)
     final List<TextView> cineFilterBtns = new ArrayList<>();
     // Teclado estilo YouTube TV: some ao buscar/descer pros resultados
     // (resultados ganham a tela) e volta ao subir alem da 1a fileira,
@@ -31654,22 +35941,129 @@ public class MainActivity extends Activity {
             if (t != null) t.requestFocus();
         }
     }
-    void hidePhoneSearchIme() {
-        if (!PHONE || phoneSearchInput == null) return;
+    void hidePhoneSearchIme() { dismissPhoneKeyboard(); }
+    // Fecha o teclado desfocando o campo ANTES (blur) e
+    // agenda a restauracao da altura real. Sem o blur, o
+    // EditText que sai da arvore na navegacao mantinha a
+    // conexao de entrada viva e a janela nao voltava da
+    // altura com teclado (dock/mini presos no meio).
+    void dismissPhoneKeyboard() {
+        if (!PHONE) return;
+        View focused = getCurrentFocus();
+        boolean wasInput = focused instanceof
+            android.widget.EditText || imeOpen;
         try {
+            if (focused instanceof android.widget.EditText)
+                focused.clearFocus();
+            if (phoneSearchInput != null
+                    && phoneSearchInput.isFocused())
+                phoneSearchInput.clearFocus();
             android.view.inputmethod.InputMethodManager imm =
                 (android.view.inputmethod.InputMethodManager)
                 getSystemService(INPUT_METHOD_SERVICE);
-            if (imm != null && phoneSearchInput.getWindowToken() != null)
-                imm.hideSoftInputFromWindow(
-                    phoneSearchInput.getWindowToken(), 0);
+            android.os.IBinder token = focused != null
+                ? focused.getWindowToken() : null;
+            if (token == null && root != null)
+                token = root.getWindowToken();
+            if (imm != null && token != null)
+                imm.hideSoftInputFromWindow(token, 0);
         } catch (Exception ignored) {}
+        if (wasInput) scheduleViewportRestore();
+    }
+    // Altura real de volta: limpa deslocamento residual,
+    // pede insets novos e remede o layout depois da
+    // animacao do teclado (180/340ms). Dock/mini voltam
+    // pra base pelo updateBottomNav/refreshPlayerBar.
+    void scheduleViewportRestore() {
+        if (!PHONE) return;
+        final int gen = ++imeRestoreGen;
+        for (long delay : new long[]{180, 340}) {
+            ui.postDelayed(new Runnable() { public void run() {
+                if (gen != imeRestoreGen || root == null)
+                    return;
+                try {
+                    android.view.View decor =
+                        getWindow().getDecorView();
+                    decor.scrollTo(0, 0);
+                    decor.requestApplyInsets();
+                } catch (Exception ignored) {}
+                for (View v : new View[]{root, mainLayout,
+                        content, bottomNav, phoneMiniHost}) {
+                    if (v == null) continue;
+                    v.setTranslationY(0f);
+                    v.requestLayout();
+                    v.invalidate();
+                }
+                if (root != null) root.requestApplyInsets();
+                updateBottomNav();
+                refreshPlayerBar();
+            }}, delay);
+        }
+    }
+    // Vigia do IME pelo frame visivel (sem listener de
+    // insets, que roubaria o fitsSystemWindows/full-bleed):
+    // abriu -> dock/mini somem; fechou -> restaura altura.
+    // Cobre tambem o Voltar do sistema com teclado aberto,
+    // que o IME consome sem chamar onBackPressed.
+    void installImeWatcher() {
+        if (root == null) return;
+        root.getViewTreeObserver().addOnGlobalLayoutListener(
+            new android.view.ViewTreeObserver
+                .OnGlobalLayoutListener() {
+            public void onGlobalLayout() {
+                try {
+                    android.graphics.Rect frame =
+                        new android.graphics.Rect();
+                    root.getWindowVisibleDisplayFrame(frame);
+                    int screenH = getResources()
+                        .getDisplayMetrics().heightPixels;
+                    int hidden = screenH - frame.bottom;
+                    int threshold = (int) (150
+                        * getResources().getDisplayMetrics()
+                            .density);
+                    // Split-screen tambem encolhe o frame:
+                    // so e teclado com campo focado (ou ja
+                    // aberto, pra enxergar o fechamento apos
+                    // o blur).
+                    boolean open = hidden > threshold
+                        && (imeOpen || getCurrentFocus()
+                            instanceof android.widget.EditText);
+                    if (open == imeOpen) return;
+                    imeOpen = open;
+                    if (open) {
+                        updateBottomNav();
+                        if (phoneMiniHost != null)
+                            phoneMiniHost.setVisibility(
+                                View.GONE);
+                    } else {
+                        scheduleViewportRestore();
+                    }
+                } catch (Exception ignored) {}
+            }});
     }
     void showSearch() { showSearchMode("all"); }
     void refreshCineFilterButtons() {
         for (int i = 0; i < cineFilterBtns.size(); i++) {
             TextView b = cineFilterBtns.get(i);
             boolean active = cineSearchFilter == i;
+            if (PHONE) {
+                // Obsidian (referencia): ativo pilula branca
+                // texto preto, demais vidro translucido.
+                b.setTextColor(active ? Color.BLACK : TXT);
+                android.graphics.drawable.Drawable off = active
+                    ? round(0xFFFFFFFF, 999) : obsGlass(999);
+                android.graphics.drawable.StateListDrawable st =
+                    new android.graphics.drawable.StateListDrawable();
+                st.addState(new int[]{
+                        android.R.attr.state_pressed},
+                    new android.graphics.drawable.LayerDrawable(
+                        new android.graphics.drawable.Drawable[]{
+                            off, roundStroke(0x00000000, 999,
+                                Color.WHITE, 3)}));
+                st.addState(new int[]{}, off);
+                b.setBackground(st);
+                continue;
+            }
             b.setTextColor(active ? Color.BLACK : TXT);
             if (!b.isFocused())
                 b.setBackground(roundStroke(active ? GREEN : CARD2, 30,
@@ -31789,28 +36183,65 @@ public class MainActivity extends Activity {
         if (searchQuery.trim().isEmpty()) showSearchEmpty(); else runSearch();
     }
     void showSearchPhone(final String mode) {
+        final boolean music = mode.equals("music");
+        final boolean cine = mode.equals("cine");
+        // Musica e Lil Cine (celular, referencias): mesmo
+        // desenho Obsidian -- voltar de vidro + titulo,
+        // barra pilula de vidro com lupa e x, filtros.
+        final boolean obs = music || cine;
         LinearLayout page = col();
-        pad(page, 36, 16, 36, 10);
-        String title = mode.equals("music") ? "Buscar música"
-            : mode.equals("cine") ? "Buscar no Lil Cine"
+        pad(page, 36, obs ? 20 : 16, 36, 10);
+        if (obs && !kidsActive()) {
+            // Obsidian #0A0A0C: pagina solida, sem a tinta
+            // da capa da home de Musica vazando pra busca.
+            page.setBackgroundColor(OBS_BG);
+            if (mainLayout != null)
+                mainLayout.setBackground(auroraBg());
+        }
+        String title = music ? "Buscar Música"
+            : cine ? "Buscar"
             : mode.equals("tv") ? "Buscar canal"
             : "Buscar em tudo";
-        page.addView(tv(title, 28, TXT, true));
+        if (obs) {
+            LinearLayout head = row();
+            head.setGravity(Gravity.CENTER_VERTICAL);
+            head.addView(phoneBackButton());
+            TextView ht = tv(title, 27, TXT, true);
+            ht.setMaxLines(1);
+            head.addView(ht, lpM(0, -2, 20, 0, 0, 0));
+            ((LinearLayout.LayoutParams) ht.getLayoutParams())
+                .weight = 1;
+            page.addView(head, lpM(-1, -2, 0, 0, 0, 4));
+        } else page.addView(tv(title, 28, TXT, true));
         phoneSearchInput = new android.widget.EditText(this);
-        phoneSearchInput.setHint(searchPlaceholder());
+        phoneSearchInput.setHint(music
+            ? "Música, artista, álbum ou playlist..."
+            : searchPlaceholder());
         phoneSearchInput.setText(searchQuery);
         phoneSearchInput.setSelection(phoneSearchInput.getText().length());
         phoneSearchInput.setSingleLine(true);
         phoneSearchInput.setTextColor(TXT);
-        phoneSearchInput.setHintTextColor(MUT);
-        phoneSearchInput.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, 18 * S * 1.9f);
-        phoneSearchInput.setBackground(glass(44));
-        pad(phoneSearchInput, 30, 18, 30, 18);
+        phoneSearchInput.setHintTextColor(obs ? OBS_MUT : MUT);
+        phoneSearchInput.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX,
+            (obs ? 17 : 18) * S * 1.9f);
+        if (obs) {
+            // Pilula de vidro e o container (lupa + campo +
+            // x); o EditText em si fica transparente.
+            phoneSearchInput.setBackgroundColor(0x00000000);
+            pad(phoneSearchInput, 14, 16, 8, 16);
+        } else {
+            phoneSearchInput.setBackground(glass(44));
+            pad(phoneSearchInput, 30, 18, 30, 18);
+        }
         phoneSearchInput.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
         phoneSearchInput.addTextChangedListener(new android.text.TextWatcher() {
             public void beforeTextChanged(CharSequence c, int a, int b, int d) {}
             public void onTextChanged(CharSequence c, int a, int b, int d) {
                 searchQuery = c.toString();
+                if (phoneSearchClear != null)
+                    phoneSearchClear.setVisibility(
+                        searchQuery.isEmpty()
+                            ? View.GONE : View.VISIBLE);
                 debounceSearch();
             }
             public void afterTextChanged(android.text.Editable e) {}
@@ -31820,41 +36251,123 @@ public class MainActivity extends Activity {
             public boolean onEditorAction(android.widget.TextView v, int actionId,
                     KeyEvent event) {
                 submitSearch();
-                android.view.inputmethod.InputMethodManager imm =
-                    (android.view.inputmethod.InputMethodManager)
-                    getSystemService(INPUT_METHOD_SERVICE);
-                if (imm != null) imm.hideSoftInputFromWindow(v.getWindowToken(), 0);
+                dismissPhoneKeyboard();
                 return true;
             } });
-        page.addView(phoneSearchInput, lpM(-1, -2, 0, 16, 0, 6));
+        phoneSearchClear = null;
+        phoneMusicFilterBtns.clear();
+        if (obs) {
+            LinearLayout bar = row();
+            bar.setGravity(Gravity.CENTER_VERTICAL);
+            bar.setBackground(obsGlass(999));
+            pad(bar, 26, 6, 10, 6);
+            bar.addView(new PlayerIcon(this, "search", OBS_MUT),
+                lp(s(42), s(42)));
+            bar.addView(phoneSearchInput, lpM(0, -2, 0, 0, 4, 0));
+            ((LinearLayout.LayoutParams)
+                phoneSearchInput.getLayoutParams()).weight = 1;
+            TextView clear = tv("{close}", 17, TXT, true);
+            clear.setGravity(Gravity.CENTER);
+            clear.setIncludeFontPadding(false);
+            pad(clear, 16, 12, 16, 12);
+            clear.setBackground(obsGlass(999));
+            focusable(clear, CARD, 999);
+            clear.setContentDescription("Limpar busca");
+            clear.setVisibility(searchQuery.isEmpty()
+                ? View.GONE : View.VISIBLE);
+            clear.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    // Limpar volta pro Explorar generos
+                    // (filtro escolhido se mantem).
+                    searchQuery = "";
+                    if (phoneSearchInput != null) {
+                        phoneSearchInput.setText("");
+                        phoneSearchInput.requestFocus();
+                    }
+                    hideSuggestions();
+                    showSearchEmpty();
+                }});
+            phoneSearchClear = clear;
+            bar.addView(clear, lpM(-2, -2, 0, 0, 2, 0));
+            page.addView(bar, lpM(-1, -2, 0, 18, 0, 6));
+        } else page.addView(phoneSearchInput,
+            lpM(-1, -2, 0, 16, 0, 6));
         searchSuggestHost = col();
         searchSuggestHost.setVisibility(View.GONE);
         page.addView(searchSuggestHost, lpM(-1, -2, 0, 4, 0, 2));
-        if (mode.equals("cine")) {
-            LinearLayout filter = row();
-            filter.setGravity(Gravity.CENTER_VERTICAL);
-            String[] labels = {"Todos", "Filmes", "Séries"};
+        if (music) {
+            // Filtros fixos (referencia): filtram os
+            // resultados reais da busca existente; ordem
+            // da tela sobre os indices internos de sempre
+            // (2 albuns, 3 artistas).
+            LinearLayout chips = row();
+            chips.setGravity(Gravity.CENTER_VERTICAL);
+            String[] labels = {"Tudo", "Músicas", "Artistas",
+                "Álbuns", "Playlists"};
+            int[] idxs = {0, 1, 3, 2, 4};
             for (int i = 0; i < labels.length; i++) {
-                final int idx = i;
-                TextView b = tv(labels[i], 16, TXT, true);
+                final int idx = idxs[i];
+                TextView b = tv(labels[i], 15, TXT, true);
                 b.setGravity(Gravity.CENTER);
-                pad(b, 30, 13, 30, 13);
-                focusable(b, CARD2, 30);
+                b.setIncludeFontPadding(false);
+                pad(b, 28, 13, 28, 13);
+                b.setTag(idx);
+                b.setBackground(obsGlass(999));
+                focusable(b, CARD, 999);
                 b.setOnClickListener(new View.OnClickListener() {
                     public void onClick(View v) {
+                        if (searchTab == idx) return;
+                        searchTab = idx;
+                        refreshPhoneMusicFilters();
+                        if (!searchQuery.trim().isEmpty())
+                            runSearch();
+                    }});
+                phoneMusicFilterBtns.add(b);
+                chips.addView(b, lpM(-2, -2, 0, 0, 12, 0));
+            }
+            HorizontalScrollView chipScroll = hRow(chips);
+            chips.setPadding(0, s(6), s(10), s(6));
+            page.addView(chipScroll, lpM(-1, -2, 0, 10, 0, 2));
+            refreshPhoneMusicFilters();
+        }
+        if (cine) {
+            // Filtros (referencia): Todos/Filmes/Series/
+            // Animes/Doramas filtrando os resultados reais;
+            // rolam na horizontal sem espremer (5 pilulas).
+            LinearLayout filter = row();
+            filter.setGravity(Gravity.CENTER_VERTICAL);
+            String[] labels = {"Todos", "Filmes", "Séries",
+                "Animes", "Doramas"};
+            for (int i = 0; i < labels.length; i++) {
+                final int idx = i;
+                TextView b = tv(labels[i], 15, TXT, true);
+                b.setGravity(Gravity.CENTER);
+                b.setIncludeFontPadding(false);
+                pad(b, 28, 13, 28, 13);
+                b.setBackground(obsGlass(999));
+                focusable(b, CARD, 999);
+                b.setContentDescription(
+                    "Filtrar resultados: " + labels[i]);
+                b.setOnClickListener(new View.OnClickListener() {
+                    public void onClick(View v) {
+                        if (cineSearchFilter == idx) return;
                         cineSearchFilter = idx;
                         refreshCineFilterButtons();
-                        if (searchQuery.trim().isEmpty()) showSearchEmpty();
+                        if (searchQuery.trim().isEmpty())
+                            showSearchEmpty();
                         else runCineSearch();
                     } });
                 cineFilterBtns.add(b);
                 filter.addView(b, lpM(-2, -2, 0, 0, 12, 0));
             }
-            page.addView(filter, lpM(-1, -2, 0, 10, 0, 6));
+            HorizontalScrollView filterScroll = hRow(filter);
+            filter.setPadding(0, s(6), s(10), s(6));
+            page.addView(filterScroll, lpM(-1, -2, 0, 10, 0, 2));
             refreshCineFilterButtons();
         }
         searchResults = col();
-        searchResults.setPadding(0, s(8), 0, s(40));
+        searchResults.setPadding(0, s(8), 0,
+            obs ? s(phoneMusicSearchBottomPad()) : s(40));
         ScrollView rsv = new FocusScrollView(this, !PHONE);
         searchScroll = rsv;
         attachCatScroll(rsv);
@@ -31885,6 +36398,137 @@ public class MainActivity extends Activity {
             if (imm != null) imm.showSoftInput(input,
                 android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT);
         }}, 250);
+    }
+    // Filtro ativo da busca de musica (celular): pilula
+    // clara cheia; os demais vidro obsidian translucido.
+    void refreshPhoneMusicFilters() {
+        for (TextView b : phoneMusicFilterBtns) {
+            int idx = b.getTag() instanceof Integer
+                ? (Integer) b.getTag() : -1;
+            boolean active = searchTab == idx;
+            b.setTextColor(active ? Color.BLACK : TXT);
+            android.graphics.drawable.Drawable off = active
+                ? round(0xFFFFFFFF, 999) : obsGlass(999);
+            android.graphics.drawable.StateListDrawable st =
+                new android.graphics.drawable.StateListDrawable();
+            st.addState(new int[]{
+                    android.R.attr.state_pressed},
+                new android.graphics.drawable.LayerDrawable(
+                    new android.graphics.drawable.Drawable[]{
+                        off, roundStroke(0x00000000, 999,
+                            Color.WHITE, 3)}));
+            st.addState(new int[]{}, off);
+            b.setBackground(st);
+        }
+    }
+    // Titulo de secao da busca de musica (celular) com
+    // "Ver tudo" opcional: troca pro filtro da secao e
+    // mostra a lista inteira ja buscada/buscavel.
+    View phoneMusicSectionRow(String title, final int verTudoTab) {
+        LinearLayout r = row();
+        r.setGravity(Gravity.CENTER_VERTICAL);
+        TextView t = tv(title, 21, TXT, true);
+        t.setMaxLines(1);
+        t.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        r.addView(t, lpM(0, -2, 0, 0, 12, 0));
+        ((LinearLayout.LayoutParams) t.getLayoutParams())
+            .weight = 1;
+        if (verTudoTab >= 0) {
+            TextView all = tv("Ver tudo", 14, GREEN, true);
+            all.setGravity(Gravity.CENTER);
+            all.setIncludeFontPadding(false);
+            pad(all, 22, 10, 22, 10);
+            all.setBackground(obsGlass(999));
+            focusable(all, CARD, 999);
+            all.setContentDescription(
+                "Ver tudo em " + title);
+            all.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    searchTab = verTudoTab;
+                    refreshPhoneMusicFilters();
+                    runSearch();
+                    if (searchScroll != null)
+                        searchScroll.scrollTo(0, 0);
+                }});
+            r.addView(all, lpM(-2, -2, 0, 0, 0, 0));
+        }
+        r.setLayoutParams(lpM(-1, -2, 0, 30, 0, 14));
+        return r;
+    }
+    // Fileira de albuns/playlists da busca de musica
+    // (celular): carrossel de capas reais; no Tudo corta
+    // em 8 com Ver tudo, no filtro proprio mostra tudo
+    // que a busca trouxe.
+    void addPhoneMusicAlbumRow(LinearLayout slot, String title,
+            List<Item> items, boolean playlist, int tabAtStart) {
+        if (items == null || items.isEmpty()) return;
+        int verTudo = -1;
+        List<Item> show = items;
+        if (tabAtStart == 0 && items.size() > 8) {
+            show = new ArrayList<>(items.subList(0, 8));
+            verTudo = playlist ? 4 : 2;
+        }
+        slot.addView(phoneMusicSectionRow(title, verTudo));
+        LinearLayout r = row();
+        r.setTag("poster_row");
+        posterRowsCache = null;
+        for (Item it : show) {
+            View card = albumCard(it, playlist);
+            card.setTag("poster_card");
+            r.addView(card);
+        }
+        slot.addView(hRow(r));
+    }
+    void addPhoneMusicArtistRow(LinearLayout slot,
+            List<Item> artists, int tabAtStart) {
+        if (artists == null || artists.isEmpty()) return;
+        int verTudo = -1;
+        List<Item> show = artists;
+        if (tabAtStart == 0 && artists.size() > 8) {
+            show = new ArrayList<>(artists.subList(0, 8));
+            verTudo = 3;
+        }
+        slot.addView(phoneMusicSectionRow("Artistas", verTudo));
+        LinearLayout r = row();
+        for (final Item a2 : show) {
+            LinearLayout c = col();
+            c.setGravity(Gravity.CENTER_HORIZONTAL);
+            pad(c, 18, 18, 18, 16);
+            c.setBackground(obsGlass(26));
+            focusable(c, CARD, 26);
+            FrameLayout photo = new FrameLayout(this);
+            photo.setBackground(roundStroke(0x14FFFFFF, 999,
+                0x1FFFFFFF, 1.5f));
+            PlayerIcon ph = new PlayerIcon(this, "user", OBS_MUT);
+            FrameLayout.LayoutParams phLp =
+                new FrameLayout.LayoutParams(s(64), s(64));
+            phLp.gravity = Gravity.CENTER;
+            photo.addView(ph, phLp);
+            ImageView iv = new ImageView(this);
+            iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            clipRound(iv, 999);
+            photo.addView(iv,
+                new FrameLayout.LayoutParams(-1, -1));
+            if (nz(a2.image).isEmpty())
+                iv.setVisibility(View.GONE);
+            else loadImg(iv, img300(a2.image), s(220));
+            c.addView(photo, lp(s(150), s(150)));
+            TextView t = tv(a2.title, 16, TXT, true);
+            t.setMaxLines(1);
+            t.setEllipsize(
+                android.text.TextUtils.TruncateAt.END);
+            t.setGravity(Gravity.CENTER);
+            c.addView(t, lpM(s(176), -2, 0, 14, 0, 3));
+            c.addView(tv("Artista", 13, OBS_MUT, false));
+            c.setLayoutParams(lpM(-2, -2, 0, 0, 16, 12));
+            c.setContentDescription("Artista " + a2.title);
+            c.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    showArtist(a2);
+                }});
+            r.addView(c);
+        }
+        slot.addView(hRow(r));
     }
     String searchPlaceholder() {
         // Texto limpo, sem token de icone: no celular isto e
@@ -31954,6 +36598,9 @@ public class MainActivity extends Activity {
             searchField.setText(searchQuery.isEmpty() ? searchPlaceholder() : searchQuery);
             searchField.setTextColor(searchQuery.isEmpty() ? MUT : TXT);
         }
+        if (PHONE && phoneSearchClear != null)
+            phoneSearchClear.setVisibility(searchQuery.isEmpty()
+                ? View.GONE : View.VISIBLE);
     }
     Runnable searchDeb, suggestDeb;
     void debounceSearch() {
@@ -32316,7 +36963,8 @@ public class MainActivity extends Activity {
             if (fresh) {
                 r = row();
                 r.setGravity(Gravity.CENTER_VERTICAL);
-                if (PHONE) r.setBackground(glass(18));
+                if (PHONE) r.setBackground(phoneMusicSearch()
+                    ? obsGlass(18) : glass(18));
                 focusable(r, CARD, 18);
                 icon = tv("", 16, MUT, false);
                 icon.setGravity(Gravity.CENTER);
@@ -32400,8 +37048,89 @@ public class MainActivity extends Activity {
             return;
         }
         if (searchMode.equals("cine")) {
-            searchResults.addView(firstSectionTitle(cineSearchFilter == 1 ? "Explorar filmes"
-                : cineSearchFilter == 2 ? "Explorar séries" : "Explorar no Lil Cine"));
+            searchResults.addView(firstSectionTitle(
+                cineSearchFilter == 1 ? "Explorar filmes"
+                : cineSearchFilter == 2 ? "Explorar séries"
+                : cineSearchFilter == 3 ? "Explorar animes"
+                : cineSearchFilter == 4 ? "Explorar doramas"
+                : "Explorar no Lil Cine"));
+            if (PHONE && !kidsActive()) {
+                // Estado inicial (referencia): grade 2 col
+                // de cards de vidro tinto por categoria, com
+                // icone proprio desenhado; tocar busca de
+                // verdade no motor de sempre (genero/
+                // categoria real, filtro Animes/Doramas
+                // acompanha o card). Sem blur real: vidro
+                // translucido tintado + borda fina.
+                // rotulo, tinta, icone proprio
+                Object[][] cats = {
+                    {"Dorama", 0xFFEC4899, "heart"},
+                    {"Anime", 0xFFF59E0B, "star"},
+                    {"C-drama", 0xFFFF7F50, "people"},
+                    {"Terror", 0xFFDC143C, "moon"},
+                    {"Ação", 0xFFF97316, "play"},
+                    {"Comédia", 0xFFEAB308, "moodHappy"},
+                    {"Romance", 0xFFD946EF, "heartFill"},
+                    {"Suspense", 0xFF6366F1, "search"},
+                    {"Drama", 0xFF14B8A6, "chat"},
+                    {"Animação", 0xFF06B6D4, "clip"},
+                    {"Ficção científica", 0xFF3B82F6, "infinity"},
+                    {"Crime", 0xFF64748B, "lock"}};
+                LinearLayout grid = col();
+                for (int i = 0; i < cats.length; i += 2) {
+                    LinearLayout r = row();
+                    for (int j = i;
+                            j < Math.min(i + 2, cats.length); j++) {
+                        final String name = (String) cats[j][0];
+                        int tint = (Integer) cats[j][1];
+                        LinearLayout c = col();
+                        pad(c, 24, 20, 24, 20);
+                        c.setBackground(obsTintedGlass(tint, 24));
+                        focusable(c, tint, 24);
+                        c.addView(new PlayerIcon(this,
+                            (String) cats[j][2],
+                            orbWithAlpha(
+                                orbMix(tint, Color.WHITE, 0.35f),
+                                0xD9)), lp(s(46), s(46)));
+                        View sp = new View(this);
+                        c.addView(sp, lpM(-1, 0, 0, 0, 0, 0));
+                        ((LinearLayout.LayoutParams)
+                            sp.getLayoutParams()).weight = 1;
+                        TextView label = tv(name, 20, TXT, true);
+                        label.setMaxLines(1);
+                        label.setEllipsize(
+                            android.text.TextUtils.TruncateAt.END);
+                        c.addView(label, lpM(-1, -2, 0, 8, 0, 0));
+                        c.setContentDescription("Buscar " + name);
+                        c.setOnClickListener(
+                            new View.OnClickListener() {
+                            public void onClick(View v) {
+                                if (name.equals("Anime"))
+                                    cineSearchFilter = 3;
+                                else if (name.equals("Dorama")
+                                        || name.equals("C-drama"))
+                                    cineSearchFilter = 4;
+                                refreshCineFilterButtons();
+                                searchQuery = name;
+                                updateSearchField();
+                                hidePhoneSearchIme();
+                                focusSearchResults = false;
+                                submitSearch();
+                            } });
+                        r.addView(c, lpM(0, s(158), 0, 0,
+                            j == i ? 16 : 0, 16));
+                        ((LinearLayout.LayoutParams)
+                            c.getLayoutParams()).weight = 1;
+                    }
+                    grid.addView(r);
+                }
+                searchResults.addView(grid);
+                searchResults.addView(tv(
+                    "Experimente buscar só o gênero: dorama, c-drama, terror, "
+                        + "comédia romântica, filme de ação…",
+                    14, OBS_MUT, false), lpM(-2, -2, 4, 6, 0, 0));
+                return;
+            }
             // No infantil, categoria adulta nem aparece como
             // atalho (o resultado tambem e filtrado na grade).
             String[] cats = kidsActive()
@@ -32443,6 +37172,76 @@ public class MainActivity extends Activity {
     }
     void showSearchCategories() {
         searchResults.removeAllViews();
+        if (PHONE) {
+            // Estado inicial da busca de musica (celular,
+            // referencia): Explorar generos, grade 2 col
+            // de vidro tinto; tocar busca o genero de
+            // verdade na busca/ranking de sempre.
+            View title = phoneMusicSectionRow(
+                "Explorar gêneros", -1);
+            title.setLayoutParams(lpM(-1, -2, 0, 10, 0, 16));
+            searchResults.addView(title);
+            // rotulo, consulta real, tinta, icone proprio
+            Object[][] genres = {
+                {"Trap", "trap", 0xFF7C3AED, "wave"},
+                {"R&B", "R&B", 0xFFDB2777, "heart"},
+                {"Brasil", "música brasileira", 0xFF16A34A, "note"},
+                {"Hip-Hop", "hip-hop", 0xFFD97706, "eq"},
+                {"Pop", "pop", 0xFFE13300, "star"},
+                {"Eletrônica", "música eletrônica", 0xFF2563EB, "radio"},
+                {"Funk", "funk brasileiro", 0xFF9333EA, "bars"},
+                {"Lo-fi & Chill", "lo-fi chill", 0xFF477D95, "moon"},
+                {"Rock", "rock", 0xFFDC2626, "disc"},
+                {"Sertanejo", "sertanejo", 0xFFA5673F, "audio"}};
+            LinearLayout grid = col();
+            for (int i = 0; i < genres.length; i += 2) {
+                LinearLayout r = row();
+                for (int j = i;
+                        j < Math.min(i + 2, genres.length); j++) {
+                    final String name = (String) genres[j][0];
+                    final String query = (String) genres[j][1];
+                    int tint = (Integer) genres[j][2];
+                    LinearLayout c = col();
+                    pad(c, 24, 20, 24, 20);
+                    c.setBackground(obsTintedGlass(tint, 24));
+                    focusable(c, tint, 24);
+                    c.addView(new PlayerIcon(this,
+                        (String) genres[j][3],
+                        orbWithAlpha(
+                            orbMix(tint, Color.WHITE, 0.35f),
+                            0xD9)), lp(s(46), s(46)));
+                    View sp = new View(this);
+                    c.addView(sp, lpM(-1, 0, 0, 0, 0, 0));
+                    ((LinearLayout.LayoutParams)
+                        sp.getLayoutParams()).weight = 1;
+                    TextView label = tv(name, 20, TXT, true);
+                    label.setMaxLines(1);
+                    label.setEllipsize(
+                        android.text.TextUtils.TruncateAt.END);
+                    c.addView(label, lpM(-1, -2, 0, 8, 0, 0));
+                    c.setContentDescription(
+                        "Buscar gênero " + name);
+                    c.setOnClickListener(
+                        new View.OnClickListener() {
+                        public void onClick(View v) {
+                            searchTab = 0;
+                            refreshPhoneMusicFilters();
+                            searchQuery = query;
+                            updateSearchField();
+                            hidePhoneSearchIme();
+                            focusSearchResults = false;
+                            submitSearch();
+                        }});
+                    r.addView(c, lpM(0, s(158), 0, 0,
+                        j == i ? 16 : 0, 16));
+                    ((LinearLayout.LayoutParams)
+                        c.getLayoutParams()).weight = 1;
+                }
+                grid.addView(r);
+            }
+            searchResults.addView(grid);
+            return;
+        }
         searchResults.addView(firstSectionTitle("Explorar"));
         Object[][] cats = {
             {"Pop", 0xFFE13300}, {"Hip-Hop", 0xFFBA5D07}, {"Rock", 0xFF777777}, {"Brasil", 0xFF148A08},
@@ -32645,6 +37444,55 @@ public class MainActivity extends Activity {
     // músicas; sem casamento exato, melhor pelo uso/gosto.
     static class BestPick {
         Item item; Song song; int score; String kind = "";
+        // Artista que domina as musicas retornadas e casa com
+        // a busca: manda no Melhor Resultado (album/single de
+        // terceiro com o nome dele no titulo nunca ganha).
+        boolean dominant;
+    }
+    // Artista dominante das musicas que casa com a busca
+    // (exato ou comeco de nome, ex. "travis sco"): maioria
+    // clara das faixas. "" se nao houver.
+    String dominantArtistName(List<Song> songs, String nq) {
+        if (songs == null || songs.isEmpty()) return "";
+        Map<String, Integer> counts = new HashMap<>();
+        Map<String, String> names = new HashMap<>();
+        for (Song x : songs) {
+            String a = songArtist(x);
+            String k = searchNorm(a);
+            if (k.isEmpty()) continue;
+            Integer c = counts.get(k);
+            counts.put(k, c == null ? 1 : c + 1);
+            if (!names.containsKey(k)) names.put(k, a);
+        }
+        String best = ""; int bestC = 0;
+        for (Map.Entry<String, Integer> e : counts.entrySet()) {
+            if (exactNameScore(names.get(e.getKey()), nq) < 72)
+                continue;
+            if (e.getValue() > bestC) {
+                bestC = e.getValue(); best = names.get(e.getKey());
+            }
+        }
+        // Maioria clara: pelo menos 2 faixas e 40% do retorno.
+        if (bestC >= 2 && bestC * 5 >= songs.size() * 2)
+            return best;
+        return "";
+    }
+    // Albuns coerentes com o artista dominante: so a
+    // discografia dele (single/tributo de terceiro com o
+    // nome buscado no titulo sai). Sem album dele no
+    // retorno, mantem a lista ordenada como reserva.
+    List<Item> albumsForDominantArtist(List<Item> albums,
+            List<Song> songs, String nq) {
+        if (albums == null) return new ArrayList<>();
+        String dom = dominantArtistName(songs, nq);
+        if (dom.isEmpty()) return albums;
+        String dk = AlbumSearchCore.titleKey(dom);
+        List<Item> own = new ArrayList<>();
+        for (Item a : albums)
+            if (AlbumSearchCore.titleKey(
+                    AlbumSearchCore.artistOf(a.sub)).equals(dk))
+                own.add(a);
+        return own.isEmpty() ? albums : own;
     }
     int exactNameScore(String name, String nq) {
         String n = searchNorm(name);
@@ -32681,10 +37529,23 @@ public class MainActivity extends Activity {
         if (albums == null) return;
         final Map<Item, Integer> source = new HashMap<>();
         final Map<Item, Double> scores = new HashMap<>();
+        String dom = dominantArtistName(songs, nq);
+        String dk = AlbumSearchCore.titleKey(dom);
         for (int i = 0; i < albums.size(); i++) {
-            source.put(albums.get(i), i);
-            scores.put(albums.get(i), albumSearchScore(
-                albums.get(i), songs, nq, i));
+            Item a = albums.get(i);
+            source.put(a, i);
+            double sc = albumSearchScore(a, songs, nq, i);
+            if (!dk.isEmpty()) {
+                boolean own = AlbumSearchCore.titleKey(
+                    AlbumSearchCore.artistOf(a.sub)).equals(dk);
+                // Discografia do artista buscado na frente;
+                // album/single de terceiro com o nome dele
+                // no titulo afunda pro fim.
+                if (own) sc += 10000;
+                else if (exactNameScore(a.title, nq) >= 72)
+                    sc -= 10000;
+            }
+            scores.put(a, sc);
         }
         Collections.sort(albums, new Comparator<Item>() {
             public int compare(Item a, Item b) {
@@ -32696,6 +37557,11 @@ public class MainActivity extends Activity {
     }
     BestPick bestAlbumPick(List<Item> albums, List<Song> songs,
                            String nq) {
+        // Busca e o artista (domina as musicas): Melhor
+        // Resultado e o artista, nunca album/single alheio
+        // com o nome dele no titulo.
+        if (!dominantArtistName(songs, nq).isEmpty())
+            return null;
         BestPick best = null;
         double bestScore = -1;
         if (albums != null) for (int i = 0;
@@ -32745,19 +37611,161 @@ public class MainActivity extends Activity {
                 best.item = it; best.score = sc; best.kind = "artist";
             }
         }
-        if (best != null) return best;
-        if (songs != null) for (Song x : songs) {
-            if (exactNameScore(songArtist(x), nq) < 100) continue;
-            Item it = new Item();
-            it.id = nz(x.artistId); it.title = songArtist(x);
-            it.sub = "Artista"; it.image = x.image;
+        String dom = dominantArtistName(songs, nq);
+        if (!dom.isEmpty()) {
+            // Artista oficial a partir das proprias musicas
+            // (vale tambem pra busca parcial, "travis sco",
+            // quando a busca de canais nao trouxe o artista).
+            Item it = best != null ? best.item : null;
+            String img = it == null ? "" : it.image;
+            String id = it == null ? "" : nz(it.id);
+            if (songs != null) for (Song x : songs) {
+                if (!searchNorm(songArtist(x))
+                        .equals(searchNorm(dom))) continue;
+                if (id.isEmpty()) id = nz(x.artistId);
+                if (nz(img).isEmpty()) img = x.image;
+                break;
+            }
+            if (it == null) {
+                it = new Item();
+                it.title = dom; it.sub = "Artista";
+            }
+            it.id = id; it.image = img;
             BestPick p = new BestPick();
-            p.item = it; p.score = 100; p.kind = "artist";
+            p.item = it; p.kind = "artist"; p.dominant = true;
+            p.score = exactNameScore(dom, nq) >= 100 ? 100 : 90;
             return p;
         }
+        if (best != null) return best;
         return null;
     }
+    // Melhor Resultado (celular, referencia): card de
+    // vidro, foto circular real do artista quando existe
+    // (sem inventar verificado/ouvintes: dado que a busca
+    // nao traz nao aparece), nome, tipo e botao Ouvir.
+    // Tocar no card abre artista/album real; Ouvir toca
+    // musicas reais do artista (do resultado ou de busca
+    // nova pelo nome), a musica promovida, ou abre o
+    // album pra tocar de la.
+    View phoneMusicBestCard(final BestPick pick,
+            final List<Song> ctx) {
+        LinearLayout c = row();
+        c.setGravity(Gravity.CENTER_VERTICAL);
+        pad(c, 22, 22, 22, 22);
+        c.setBackground(obsGlass(28));
+        focusable(c, CARD, 28);
+        final boolean song = pick.kind.equals("song")
+            && pick.song != null;
+        final boolean album = pick.kind.equals("album");
+        final Item it = pick.item;
+        String image = song ? pick.song.image
+            : it == null ? "" : it.image;
+        FrameLayout photo = new FrameLayout(this);
+        photo.setBackground(roundStroke(0x14FFFFFF,
+            album || song ? 22 : 999, 0x1FFFFFFF, 1.5f));
+        PlayerIcon ph = new PlayerIcon(this,
+            song || album ? "note" : "user", OBS_MUT);
+        FrameLayout.LayoutParams phLp =
+            new FrameLayout.LayoutParams(s(60), s(60));
+        phLp.gravity = Gravity.CENTER;
+        photo.addView(ph, phLp);
+        ImageView iv = new ImageView(this);
+        iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        clipRound(iv, album || song ? 22 : 999);
+        photo.addView(iv, new FrameLayout.LayoutParams(-1, -1));
+        if (nz(image).isEmpty()) iv.setVisibility(View.GONE);
+        else loadImg(iv, song ? image : img300(image), s(260));
+        c.addView(photo, lp(s(140), s(140)));
+        LinearLayout t = col();
+        String name = song ? songTitle(pick.song)
+            : it == null ? "" : it.title;
+        TextView tt = tv(name, 22, TXT, true);
+        tt.setMaxLines(2);
+        tt.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        t.addView(tt);
+        String sub = song
+            ? "Música · " + songArtist(pick.song)
+            : album ? "Álbum" + (it == null
+                    || nz(it.sub).isEmpty() ? ""
+                    : " · " + it.sub)
+            : "Artista";
+        TextView st = tv(sub, 14, OBS_MUT, false);
+        st.setMaxLines(1);
+        st.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        t.addView(st, lpM(-1, -2, 0, 7, 0, 14));
+        LinearLayout listen = row();
+        listen.setGravity(Gravity.CENTER_VERTICAL);
+        pad(listen, 24, 11, 28, 11);
+        listen.setBackground(round(0xFFFFFFFF, 999));
+        focusable(listen, 0xFFFFFFFF, 999);
+        listen.addView(new PlayerIcon(this, "play", Color.BLACK),
+            lp(s(34), s(34)));
+        TextView listenTx = tv("Ouvir", 15, Color.BLACK, true);
+        listenTx.setIncludeFontPadding(false);
+        listen.addView(listenTx, lpM(-2, -2, 8, 0, 0, 0));
+        listen.setContentDescription("Ouvir " + name);
+        listen.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                if (song) {
+                    playQueueFromList(ctx,
+                        ctx.indexOf(pick.song), MODE_RADIO);
+                    return;
+                }
+                if (album) { showAlbum(it); return; }
+                // Artista: toca as musicas dele que ja
+                // estao no resultado; sem nenhuma, busca
+                // pelo nome e toca a fila real encontrada.
+                List<Song> mine = new ArrayList<>();
+                String want = searchNorm(it.title);
+                if (ctx != null) for (Song x : ctx) {
+                    String have = searchNorm(songArtist(x));
+                    if (have.equals(want)
+                            || have.startsWith(want + " ")
+                            || have.contains(" " + want + " ")
+                            || have.endsWith(" " + want))
+                        mine.add(x);
+                }
+                if (!mine.isEmpty()) {
+                    playQueueFromList(mine, 0, MODE_RADIO);
+                    return;
+                }
+                final String artistName = it.title;
+                searchSongs(artistName, 20,
+                    new Cb<List<Song>>() {
+                    public void ok(List<Song> songs) {
+                        List<Song> ranked = rankSongs(
+                            artistName, songs);
+                        if (ranked != null
+                                && !ranked.isEmpty())
+                            playQueueFromList(ranked, 0,
+                                MODE_RADIO);
+                        else toast("Nenhuma música de "
+                            + artistName
+                            + " encontrada agora.");
+                    }});
+            }});
+        t.addView(listen, lpM(-2, -2, 0, 0, 0, 0));
+        c.addView(t, lpM(0, -2, 22, 0, 6, 0));
+        ((LinearLayout.LayoutParams) t.getLayoutParams())
+            .weight = 1;
+        c.setContentDescription(sub + ": " + name);
+        c.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                if (song) playQueueFromList(ctx,
+                    ctx.indexOf(pick.song), MODE_RADIO);
+                else if (album) showAlbum(it);
+                else showArtist(it);
+            }});
+        if (song) c.setOnLongClickListener(
+            new View.OnLongClickListener() {
+            public boolean onLongClick(View v) {
+                songMenu(pick.song); return true;
+            }});
+        return c;
+    }
     View searchBestCard(final BestPick pick, final List<Song> ctx) {
+        if (phoneMusicSearch())
+            return phoneMusicBestCard(pick, ctx);
         LinearLayout c = row();
         c.setGravity(Gravity.CENTER_VERTICAL);
         pad(c, 18, 18, 18, 18);
@@ -32883,7 +37891,10 @@ public class MainActivity extends Activity {
         if ("album".equals(p.kind))
             return p.score >= 100 ? 500 : 300 + p.score;
         if ("artist".equals(p.kind))
-            return p.score >= 100 ? 400 : 200 + p.score;
+            // Artista dominante/exato derruba album exato
+            // promovido antes das musicas chegarem.
+            return p.dominant || p.score >= 100
+                ? 600 : 200 + p.score;
         return 0; // música
     }
     void runSearch() {
@@ -32900,6 +37911,10 @@ public class MainActivity extends Activity {
         final int tabAtStart = searchTab;
         final int gen = ++searchGen;
         searchResults.removeAllViews();
+        // Celular: filtros ja moram fixos sob a barra
+        // (showSearchPhone); aqui so sincroniza o ativo.
+        // TV mantem as abas dentro dos resultados.
+        if (phoneMusicSearch()) refreshPhoneMusicFilters();
         // abas
         LinearLayout tabs = row();
         tabs.setLayoutParams(lpM(-2, -2, 0, 0, 0, 6));
@@ -32920,7 +37935,8 @@ public class MainActivity extends Activity {
             }});
             tabs.addView(t, lpM(-2, -2, 0, 0, 12, 0));
         }
-        searchResults.addView(PHONE ? hRow(tabs) : tabs);
+        if (!phoneMusicSearch())
+            searchResults.addView(PHONE ? hRow(tabs) : tabs);
         // Slots fixos reservados ANTES da rede, na ordem da tela:
         // melhor resultado, músicas, álbuns, artistas, playlists.
         // O álbum exato nasce no topo, não anexado no fim.
@@ -32978,26 +37994,45 @@ public class MainActivity extends Activity {
                 slot.removeAllViews();
                 nothingShown[0] = false;
                 if (rest.isEmpty()) return;
-                slot.addView(songsTitle[0].startsWith("Resultados")
+                // Celular no Tudo: previa de 5 + Ver tudo
+                // (filtro Musicas mostra a lista inteira).
+                boolean phonePrev = phoneMusicSearch()
+                    && tabAtStart == 0;
+                int showSongs = phonePrev
+                    ? Math.min(5, rest.size()) : rest.size();
+                if (phoneMusicSearch())
+                    slot.addView(phoneMusicSectionRow(
+                        songsTitle[0],
+                        phonePrev && rest.size() > showSongs
+                            ? 1 : -1));
+                else slot.addView(
+                    songsTitle[0].startsWith("Resultados")
                     ? firstSectionTitle(songsTitle[0])
                     : sectionTitle(songsTitle[0]));
-                for (int i = 0; i < rest.size(); i++)
+                for (int i = 0; i < showSongs; i++)
                     slot.addView(songRowCompact(rest.get(i),
                         foundSongs[0], i + 1),
-                        lpM(-1, -2, 0, 0, 0, 8));
+                        lpM(-1, -2, 0, 0, 0,
+                            phoneMusicSearch() ? 12 : 8));
             }};
         final Runnable renderAlbumSlot = new Runnable() {
             public void run() {
                 if (albumSlot.getChildCount() == 0
                         || foundAlbums[0].isEmpty()) return;
                 List<Item> rest = new ArrayList<>();
-                for (Item a : foundAlbums[0])
+                for (Item a : albumsForDominantArtist(
+                        foundAlbums[0], foundSongs[0], nq))
                     if (!("album".equals(promotedKind[0])
                             && nz(a.id).equals(promotedId[0])))
                         rest.add(a);
                 albumSlot.removeAllViews();
-                if (!rest.isEmpty())
-                    addAlbumRow(albumSlot, "Álbuns", rest, false);
+                if (!rest.isEmpty()) {
+                    if (phoneMusicSearch())
+                        addPhoneMusicAlbumRow(albumSlot,
+                            "Álbuns", rest, false, tabAtStart);
+                    else addAlbumRow(albumSlot, "Álbuns",
+                        rest, false);
+                }
             }};
         final Runnable renderArtistSlot = new Runnable() {
             public void run() {
@@ -33011,7 +38046,12 @@ public class MainActivity extends Activity {
                                 .equals(promotedTitle[0])))
                         rest.add(a);
                 artistSlot.removeAllViews();
-                if (!rest.isEmpty()) addArtistRow(artistSlot, rest);
+                if (!rest.isEmpty()) {
+                    if (phoneMusicSearch())
+                        addPhoneMusicArtistRow(artistSlot,
+                            rest, tabAtStart);
+                    else addArtistRow(artistSlot, rest);
+                }
             }};
         final Runnable[] renderBest = new Runnable[2]; // [0] normal [1] forçado
         renderBest[0] = new Runnable() { public void run() {
@@ -33042,7 +38082,10 @@ public class MainActivity extends Activity {
             // Álbum exato manda na hora. Artista exato espera os
             // álbuns (álbum exato ganharia). Começo de nome
             // espera as outras fontes ou o prazo.
-            if (album != null && album.score >= 100) pick = album;
+            if (artist != null && artist.dominant) pick = artist;
+            else if (album != null && album.score >= 100
+                    && !(artist != null && artist.score >= 100))
+                pick = album;
             else if (artist != null && artist.score >= 100
                     && (albumsDone[0] || force)) pick = artist;
             else if (album != null && (artistsDone[0] || force)
@@ -33119,7 +38162,13 @@ public class MainActivity extends Activity {
                 nothingShown[0] = false;
             }
             bestSlot.removeAllViews();
-            bestSlot.addView(firstSectionTitle("Melhor resultado"));
+            if (phoneMusicSearch()) {
+                View bt = phoneMusicSectionRow(
+                    "Melhor Resultado", -1);
+                bt.setLayoutParams(lpM(-1, -2, 0, 14, 0, 14));
+                bestSlot.addView(bt);
+            } else bestSlot.addView(
+                firstSectionTitle("Melhor resultado"));
             bestSlot.addView(searchBestCard(pick, foundSongs[0]),
                 lpM(-1, -2, 0, 0, 0, 6));
             if (focusSearchResults && !upgrade) {
@@ -33225,6 +38274,14 @@ public class MainActivity extends Activity {
                     }
                     songsDone[0] = true;
                     foundSongs[0] = songs;
+                    // Musicas definem o artista dominante:
+                    // albuns que chegaram antes reordenam e
+                    // a fileira vira a discografia dele.
+                    if (!foundAlbums[0].isEmpty()) {
+                        sortAlbumsForSearch(foundAlbums[0],
+                            songs, nq);
+                        renderAlbumSlot.run();
+                    }
                     slot.removeAllViews();
                     final boolean wantFocus = focusSearchResults;
                     focusSearchResults = false;
@@ -33253,12 +38310,19 @@ public class MainActivity extends Activity {
                         foundSongs[0], nq);
                     foundAlbums[0] = new ArrayList<>(albums);
                     List<Item> show = new ArrayList<>();
-                    for (Item a : albums)
+                    for (Item a : albumsForDominantArtist(
+                            albums, foundSongs[0], nq))
                         if (!("album".equals(promotedKind[0])
                                 && nz(a.id).equals(promotedId[0])))
                             show.add(a);
-                    if (!show.isEmpty())
-                        addAlbumRow(albumSlot, "Álbuns", show, false);
+                    if (!show.isEmpty()) {
+                        if (phoneMusicSearch())
+                            addPhoneMusicAlbumRow(albumSlot,
+                                "Álbuns", show, false,
+                                tabAtStart);
+                        else addAlbumRow(albumSlot, "Álbuns",
+                            show, false);
+                    }
                     if (albums.size() < 4) {
                         getJson(saavn("search.getAlbumResults",
                             "n=12&p=1&q=" + enc(q)),
@@ -33294,11 +38358,19 @@ public class MainActivity extends Activity {
                                             && nz(a.id).equals(
                                                 promotedId[0])))
                                         showFresh.add(a);
-                                if (!showFresh.isEmpty())
-                                    addAlbumRow(albumSlot,
-                                        albums.isEmpty() ? "Álbuns"
-                                            : "Mais álbuns",
-                                        showFresh, false);
+                                if (!showFresh.isEmpty()) {
+                                    String aTitle =
+                                        albums.isEmpty()
+                                        ? "Álbuns" : "Mais álbuns";
+                                    if (phoneMusicSearch())
+                                        addPhoneMusicAlbumRow(
+                                            albumSlot, aTitle,
+                                            showFresh, false,
+                                            tabAtStart);
+                                    else addAlbumRow(albumSlot,
+                                        aTitle, showFresh,
+                                        false);
+                                }
                                 renderBest[0].run();
                             }
                         });
@@ -33343,7 +38415,12 @@ public class MainActivity extends Activity {
                                     .equals(promotedTitle[0])
                                 && !promotedTitle[0].isEmpty()))
                             show.add(a2);
-                    if (!show.isEmpty()) addArtistRow(artistSlot, show);
+                    if (!show.isEmpty()) {
+                        if (phoneMusicSearch())
+                            addPhoneMusicArtistRow(artistSlot,
+                                show, tabAtStart);
+                        else addArtistRow(artistSlot, show);
+                    }
                     renderBest[0].run();
                 }
             });
@@ -33378,7 +38455,10 @@ public class MainActivity extends Activity {
                         focusIdx = foc.indexOf(cur);
                     }
                     playlistSlot.removeAllViews();
-                    addAlbumRow(playlistSlot, "Playlists",
+                    if (phoneMusicSearch())
+                        addPhoneMusicAlbumRow(playlistSlot,
+                            "Playlists", use, true, tabAtStart);
+                    else addAlbumRow(playlistSlot, "Playlists",
                         use, true);
                     if (focusIdx >= 0) {
                         final int at = focusIdx;
@@ -33833,9 +38913,18 @@ public class MainActivity extends Activity {
     // AnimesFHD deu 403 daqui: nao depende dele pra lista.
     // {chave, rotulo, fonte|tipo|genero-ou-idioma...}
     static final String[][] CINE_CAT_DEFS = {
-        {"dorama", "Doramas", "tmdb|series|Korean"},
-        {"anime", "Anime", "tmdb|series|Japanese"},
-        {"cdrama", "C-dramas", "tmdb|series|Chinese"},
+        // Anime/dorama amplos (26/12): varias fontes por
+        // idioma+tipo; |anim exige Animacao, |live proibe
+        // Animacao (dorama e live-action, nunca anime).
+        {"anime", "Anime", "tmdb|series|Japanese|anim",
+            "tmdb|movie|Japanese|anim",
+            "tmdb|series|Chinese|anim",
+            "tmdb|series|Korean|anim"},
+        {"dorama", "Doramas", "tmdb|series|Korean|live",
+            "tmdb|series|Chinese|live",
+            "tmdb|series|Japanese|live",
+            "tmdb|series|Thai|live"},
+        {"cdrama", "C-dramas", "tmdb|series|Chinese|live"},
         {"terror", "Terror", "cinemeta|movie|Horror",
             "cinemeta|series|Horror"},
         {"comedia", "Comédia", "cinemeta|movie|Comedy",
@@ -33857,8 +38946,14 @@ public class MainActivity extends Activity {
             "cinemeta|series|Crime"},
     };
     static final int CAT_TARGET = 450; // centenas por categoria
-    static final int CAT_CAP = 900;    // teto do cache guardado
+    static final int CAT_CAP = 1400;    // teto do cache guardado
     static final int CAT_CHUNK = 48;   // cards por leva na grade
+    int catTarget(CineCatState st) {
+        if (st.key.equals("anime") || st.key.equals("dorama"))
+            return 1200;
+        if (st.key.equals("cdrama")) return 700;
+        return CAT_TARGET;
+    }
     static class CineCatState {
         String key = "", label = "";
         String[] streams = new String[0];
@@ -33874,7 +38969,10 @@ public class MainActivity extends Activity {
     final Map<String, CineCatState> cineCatStates = new HashMap<>();
     // Preload com concorrencia baixa; demanda da tela em pool
     // proprio pra nao esperar atras de centenas de paginas.
-    ExecutorService catNet = Executors.newFixedThreadPool(3);
+    // 1 requisicao por vez: prefetch nunca compete com a
+    // tela ativa (antes eram 3 threads de catalogo).
+    ExecutorService catNet =
+        Executors.newSingleThreadExecutor();
     ExecutorService catUiNet = Executors.newFixedThreadPool(2);
     volatile boolean catPreloadStarted = false;
     ScrollView searchScroll;
@@ -33966,6 +39064,22 @@ public class MainActivity extends Activity {
                             arr.optJSONObject(i));
                         if (item.id.isEmpty() || item.image.isEmpty())
                             continue;
+                        // Cache antigo nao vaza titulo errado:
+                        // anime exige sinal estrito, dorama/
+                        // c-drama rejeita Animacao.
+                        if (st.key.equals("anime")
+                                && !PtMeta.isStrongAnime(item)
+                                && !nz(item.extra).contains("Anime"))
+                            continue;
+                        if ((st.key.equals("dorama")
+                                || st.key.equals("cdrama"))
+                                && (nz(item.extra).toLowerCase(
+                                        Locale.ROOT)
+                                        .contains("animação")
+                                    || nz(item.extra).toLowerCase(
+                                        Locale.ROOT)
+                                        .contains("animation")))
+                            continue;
                         if (!st.ids.add(catItemKey(item))) continue;
                         if (st.key.equals("anime")
                                 && !nz(item.extra).contains("Anime"))
@@ -34043,13 +39157,24 @@ public class MainActivity extends Activity {
             }
             return false;
         }
-        if (parts[2].equals("Japanese")) {
+        boolean anim = false;
+        for (String g : gs)
+            if (g.equalsIgnoreCase("Animação")
+                    || g.equalsIgnoreCase("Animation"))
+                anim = true;
+        String mode = parts.length > 3 ? parts[3] : "";
+        if (mode.equals("anim")) return anim;
+        if (mode.equals("live")) {
+            if (anim) return false;
             for (String g : gs)
-                if (g.equalsIgnoreCase("Animação")
-                        || g.equalsIgnoreCase("Animation"))
-                    return true;
-            return false;
+                if (g.equalsIgnoreCase("Reality")
+                        || g.equalsIgnoreCase("News")
+                        || g.equalsIgnoreCase("Talk")
+                        || g.equalsIgnoreCase("Notícias"))
+                    return false;
+            return true;
         }
+        if (parts[2].equals("Japanese")) return anim;
         for (String g : gs)
             if (g.equalsIgnoreCase("Reality")
                     || g.equalsIgnoreCase("News")
@@ -34085,7 +39210,8 @@ public class MainActivity extends Activity {
             for (String host : PtMeta.TMDB_HOSTS)
                 if (!host.contains("elfhosted"))
                     urls.add(PtMeta.tmdbBase(ptHost, host)
-                        + "/catalog/series/tmdb.language/genre="
+                        + "/catalog/" + type
+                        + "/tmdb.language/genre="
                         + enc(parts[2]) + "&skip=" + skip + ".json");
         }
         for (String url : urls) {
@@ -34101,7 +39227,8 @@ public class MainActivity extends Activity {
                     if (meta == null || !catMetaOk(stream, meta))
                         continue;
                     Item it = parseMeta(meta, type);
-                    if (parts[2].equals("Japanese")
+                    if ((parts.length > 3
+                                && parts[3].equals("anim"))
                             && !nz(it.extra).contains("Anime"))
                         it.extra = nz(it.extra).isEmpty() ? "Anime"
                             : it.extra + ", Anime";
@@ -34140,7 +39267,7 @@ public class MainActivity extends Activity {
         boolean saveNow = forceSave;
         synchronized (st) {
             if (st.unsavedPages >= 4
-                    || st.items.size() >= CAT_TARGET) saveNow = true;
+                    || st.items.size() >= catTarget(st)) saveNow = true;
             if (saveNow) st.unsavedPages = 0;
         }
         if (saveNow) saveCineCat(st);
@@ -34164,9 +39291,13 @@ public class MainActivity extends Activity {
         catPreloadStarted = true;
         catNet.execute(new Runnable() { public void run() {
             List<CineCatState> states = new ArrayList<>();
+            // Animes/Doramas primeiro: sao as abas que ele
+            // abre e quer instantaneas (26/12).
             for (String[] def : CINE_CAT_DEFS) {
                 CineCatState st = cineCatState(def[0]);
                 if (st == null) continue;
+                try { waitCatPrefetchGate(); }
+                catch (Exception ignored) { return; }
                 loadCineCat(st);
                 states.add(st);
             }
@@ -34174,8 +39305,12 @@ public class MainActivity extends Activity {
             for (final CineCatState st : states) {
                 final boolean refresh;
                 synchronized (st) {
-                    refresh = st.items.isEmpty()
-                        || now - st.refreshedAt > 15 * 60 * 1000;
+                    // Stale-while-revalidate: cache de horas
+                    // renderiza na hora; so confere novidade
+                    // se vencido (6h) ou catalogo ainda raso.
+                    refresh = st.items.size() < 60
+                        || now - st.refreshedAt
+                            > 6 * 60 * 60 * 1000;
                 }
                 for (final String stream : st.streams) {
                     catNet.execute(new Runnable() {
@@ -34186,26 +39321,40 @@ public class MainActivity extends Activity {
             }
         }});
     }
+    // Prefetch so ocioso na Tela Inicial (Lil Cine em
+    // "Tudo", sem rolar, sem overlay, nada tocando).
+    // Navegar pra Musica/detalhe pausa na hora: a pagina
+    // em voo termina (timeout da fonte) e a proxima so
+    // sai quando voltar pra inicial ocioso.
+    boolean catPrefetchAllowed() {
+        if (!activityResumed) return false;
+        if (catVideoPlaying()) return false;
+        try {
+            if (nowKind.equals("music") && player != null
+                    && player.isPlaying()) return false;
+        } catch (Exception ignored) {}
+        if (overlayHost != null
+                && overlayHost.getVisibility() == View.VISIBLE)
+            return false;
+        if (PHONE)
+            return "lilcine".equals(screen)
+                && "tudo".equals(cineHeroFilter)
+                && System.currentTimeMillis()
+                    >= cineScrollBusyUntil;
+        return ("home".equals(screen)
+                || "lilcine".equals(screen))
+            && System.currentTimeMillis() - lastNavAt >= 3000;
+    }
+    void waitCatPrefetchGate() throws Exception {
+        while (!catPrefetchAllowed()) Thread.sleep(800);
+    }
     void catPreloadStream(final CineCatState st, final String stream,
             boolean refresh, final int pagesLeft, final int zeroStreak) {
         try {
-            while (catVideoPlaying()
-                    || (nowKind.equals("music") && player != null
-                        && player.isPlaying())
-                    // Navegando no Lil Cine (celular ou TV) ou
-                    // andando no D-pad: o preload de categorias
-                    // (rede+parse+disco em 3 threads) espera,
-                    // pra nao competir com a navegacao.
-                    // Retoma sozinho ao sair/parar.
-                    || (PHONE && (!activityResumed
-                        || "lilcine".equals(screen)))
-                    || (!PHONE && ("lilcine".equals(screen)
-                        || System.currentTimeMillis()
-                            - lastNavAt < 3000)))
-                Thread.sleep(2000);
+            waitCatPrefetchGate();
             synchronized (st) {
                 if (st.exhausted.contains(stream)) return;
-                if (!refresh && st.items.size() >= CAT_TARGET) return;
+                if (!refresh && st.items.size() >= catTarget(st)) return;
             }
             int skip = 0;
             if (!refresh) synchronized (st) {
@@ -34221,13 +39370,13 @@ public class MainActivity extends Activity {
             if (refresh) saveCineCat(st);
             boolean needMore;
             synchronized (st) {
-                needMore = st.items.size() < CAT_TARGET
+                needMore = st.items.size() < catTarget(st)
                     && !st.exhausted.contains(stream);
             }
             if (!needMore || pagesLeft <= 0) return;
             final int zs = (!refresh && fresh == 0) ? zeroStreak + 1 : 0;
             if (zs >= 3) return; // fonte so repetindo: para nesta abertura
-            Thread.sleep(150); // gentil com a fonte e com o aparelho
+            Thread.sleep(600); // intervalo entre paginas do prefetch
             catNet.execute(new Runnable() { public void run() {
                 catPreloadStream(st, stream, false,
                     pagesLeft - 1, zs);
@@ -34253,8 +39402,15 @@ public class MainActivity extends Activity {
         final CatUi cui = new CatUi();
         cui.gen = ++catUiGen;
         cui.q = q;
-        cui.filter = in.typeFilter != 0
-            ? in.typeFilter : cineSearchFilter;
+        // Anime/dorama/c-drama ja e recorte de series:
+        // pilula Filmes/Animes/Doramas nao esvazia a grade
+        // (snapshot/hasMore so entendem 1 filmes/2 series).
+        boolean seriesCat = catKey.equals("anime")
+            || catKey.equals("dorama")
+            || catKey.equals("cdrama");
+        cui.filter = PHONE && seriesCat ? 0
+            : in.typeFilter != 0 ? in.typeFilter
+            : cineSearchFilter;
         cui.state = st;
         currentCatUi = cui;
         searchResults.removeAllViews();
@@ -34419,6 +39575,140 @@ public class MainActivity extends Activity {
             }});
         }});
     }
+    // Busca dentro da categoria anime/dorama (filtro do
+    // celular): genero cruza com a categoria, titulo casa
+    // no cache real (centenas, TMDB por idioma); cache
+    // curto/vazio pagina a fonte ate achar ou acabar.
+    // Doramas junta coreano + chines (c-drama tambem e
+    // dorama no recorte do app).
+    List<Item> cineCatSearchMatches(List<CineCatState> states,
+            CineIntent in, String term) {
+        List<Item> out = new ArrayList<>();
+        java.util.Set<String> seen = new HashSet<>();
+        String nt = searchNorm(term);
+        final List<String> toks = new ArrayList<>();
+        if (!nt.isEmpty())
+            for (String t : nt.split(" ")) toks.add(t);
+        final Map<Item, Integer> scores = new HashMap<>();
+        for (CineCatState st : states) {
+            List<Item> items;
+            synchronized (st) {
+                items = new ArrayList<>(st.items);
+            }
+            for (Item it : items) {
+                if (!in.genres.isEmpty()
+                        && !itemHasAllGenres(it, in.genres))
+                    continue;
+                int sc = 0;
+                if (!toks.isEmpty()) {
+                    sc = cineTitleScore(it, nt, toks);
+                    if (sc < 14) continue;
+                }
+                if (seen.add(catItemKey(it))) {
+                    out.add(it);
+                    scores.put(it, sc);
+                }
+            }
+        }
+        if (!toks.isEmpty())
+            Collections.sort(out, new Comparator<Item>() {
+                public int compare(Item a, Item b) {
+                    int d = scores.get(b) - scores.get(a);
+                    if (d != 0) return d;
+                    return b.rating > a.rating ? 1
+                        : b.rating < a.rating ? -1 : 0;
+                } });
+        return out.size() > 48
+            ? new ArrayList<>(out.subList(0, 48)) : out;
+    }
+    void runCineSearchInCategory(final String q,
+            final CineIntent in, final String key) {
+        final int gen = ++catUiGen;
+        final int filter = cineSearchFilter;
+        final boolean anime = key.equals("anime");
+        final String term = !in.rest.isEmpty() ? in.rest
+            : in.special.startsWith("keyword:")
+                ? in.special.substring(8)
+            : in.special.equals("novela") ? "novela" : "";
+        String suffix = in.any() ? in.label()
+            : term.isEmpty() ? "" : term;
+        searchResults.addView(firstSectionTitle(
+            (anime ? "Animes" : "Doramas")
+            + (suffix.isEmpty() ? "" : " · " + suffix)));
+        final LinearLayout slot = col();
+        slot.addView(loadingRow(anime
+            ? "Buscando animes…" : "Buscando doramas…"));
+        searchResults.addView(slot);
+        catUiNet.execute(new Runnable() { public void run() {
+            List<CineCatState> states = new ArrayList<>();
+            CineCatState main = cineCatState(key);
+            if (main != null) states.add(main);
+            if (!anime) {
+                CineCatState cn = cineCatState("cdrama");
+                if (cn != null) states.add(cn);
+            }
+            for (CineCatState st : states) loadCineCat(st);
+            List<Item> found =
+                cineCatSearchMatches(states, in, term);
+            // Titulo ja achado nao espera paginacao; genero
+            // quer grade cheia. Fonte que nao responde ou
+            // acabou para o laco (nada inventado).
+            int pages = 0;
+            while (pages < 6
+                    && (term.isEmpty()
+                        ? found.size() < 24 : found.isEmpty())) {
+                boolean progressed = false;
+                for (CineCatState st : states) {
+                    for (String stream : st.streams) {
+                        int skip;
+                        synchronized (st) {
+                            if (st.exhausted.contains(stream))
+                                continue;
+                            Integer cur =
+                                st.nextSkip.get(stream);
+                            skip = cur == null ? 0
+                                : cur.intValue();
+                        }
+                        CatPage page =
+                            fetchCatPage(stream, skip);
+                        if (!page.ok) continue;
+                        progressed = true;
+                        applyCatPage(st, stream, skip, page,
+                            false, true);
+                    }
+                }
+                pages++;
+                if (!progressed) break;
+                found = cineCatSearchMatches(states, in, term);
+            }
+            final List<Item> display = found;
+            ui.post(new Runnable() { public void run() {
+                if (gen != catUiGen || !cineSearchAlive(q)
+                        || cineSearchFilter != filter) return;
+                slot.removeAllViews();
+                if (display.isEmpty()) {
+                    slot.addView(loadingRow(anime
+                        ? "Nenhum anime assim por aqui. Experimente outro gênero ou título."
+                        : "Nenhum dorama assim por aqui. Experimente outro gênero ou título."));
+                    return;
+                }
+                slot.addView(tv(display.size()
+                    + (display.size() == 1
+                        ? " título" : " títulos")
+                    + " · dublado primeiro ao assistir",
+                    14, PHONE ? OBS_MUT : MUT, false),
+                    lpM(-2, -2, 4, 0, 0, 12));
+                addPosterGrid(slot, display);
+                if (focusSearchResults) {
+                    focusSearchResults = false;
+                    ui.post(new Runnable() { public void run() {
+                        View f = firstFocusable(slot);
+                        if (f != null) f.requestFocus();
+                    } });
+                }
+            } });
+        } });
+    }
     void runCineSearch() {
         final String q = searchQuery.trim();
         final int filter = cineSearchFilter;
@@ -34428,10 +39718,24 @@ public class MainActivity extends Activity {
             return;
         }
         final CineIntent in = parseCineIntent(q);
-        int eff = in.typeFilter != 0 ? in.typeFilter : filter;
+        int eff = in.typeFilter != 0 ? in.typeFilter
+            : filter >= 3 ? 2 : filter;
         if (searchHint != null)
             searchHint.setText(in.any()
                 ? "Só " + in.label().toLowerCase(Locale.ROOT) : "");
+        // Filtro Animes/Doramas (celular): genero/titulo
+        // dentro da categoria real. Consulta que ja diz
+        // anime/dorama/c-drama segue o caminho de sempre
+        // abaixo (a categoria pedida vence a pilula, e
+        // trocar a pilula depois nao fica preso nela).
+        if (PHONE && (filter == 3 || filter == 4)
+                && !in.special.equals("anime")
+                && !in.special.equals("dorama")
+                && !in.special.equals("cdrama")) {
+            runCineSearchInCategory(q, in,
+                filter == 3 ? "anime" : "dorama");
+            return;
+        }
         String catKey = cineCatKeyForIntent(in);
         if (catKey != null) { runCategorySearch(q, in, catKey); return; }
         catUiGen++; // busca comum invalida grade de categoria aberta
@@ -34847,7 +40151,296 @@ public class MainActivity extends Activity {
     }
 
     // ---------- detalhe álbum / playlist / artista ----------
-    View detailHeader(String image, String kind, String title, String sub, final List<Song> songs) {
+    // Meta limpa das previas: sem repetir contagem nem o
+    // artista (que vira pilula no album). "2026 • 45
+    // músicas • 2h 46min" / "Álbum • 2026 • 16 músicas •
+    // 43 min". Duracao total so com duracao real das
+    // faixas (todas conhecidas); senao fica a da fonte.
+    String obsDetailMeta(String kind, String sub,
+            List<Song> songs, String artistName) {
+        List<String> parts = new ArrayList<>();
+        boolean album = "Álbum".equals(kind);
+        if (album) parts.add("Álbum");
+        String raw = nz(sub).replace("·", "•");
+        for (String piece : raw.split("•")) {
+            String t = piece.trim();
+            if (t.isEmpty()) continue;
+            String low = t.toLowerCase(Locale.ROOT);
+            if (low.equals("álbum") || low.equals("album")
+                    || low.equals("playlist")) continue;
+            if (t.matches("[0-9]+ músicas?")
+                    || t.matches("[0-9]+ faixas?")
+                    || low.endsWith("músicas curtidas"))
+                continue;
+            if (artistName != null && !artistName.isEmpty()
+                    && t.equalsIgnoreCase(artistName))
+                continue;
+            if (!parts.contains(t)) parts.add(t);
+        }
+        if (songs != null && !songs.isEmpty()) {
+            parts.add(songs.size()
+                + (songs.size() == 1 ? " música" : " músicas"));
+            long total = 0; boolean known = true;
+            for (Song x : songs) {
+                if (x.duration <= 0) { known = false; break; }
+                total += x.duration;
+            }
+            if (known && total > 0) {
+                // Duracao da fonte sai: vale a soma real.
+                for (int i = parts.size() - 1; i >= 0; i--) {
+                    String low = parts.get(i)
+                        .toLowerCase(Locale.ROOT);
+                    if (low.contains("hora")
+                            || low.matches("[0-9]+ ?min.*")
+                            || low.matches("[0-9]+h.*"))
+                        parts.remove(i);
+                }
+                long h = total / 3600, m = (total % 3600) / 60;
+                parts.add(h > 0 ? h + "h " + m + "min"
+                    : Math.max(1, m) + " min");
+            }
+        }
+        StringBuilder out = new StringBuilder();
+        for (String t : parts) {
+            if (out.length() > 0) out.append("  •  ");
+            out.append(t);
+        }
+        return out.toString();
+    }
+    void obsDownloadAll(final List<Song> songs) {
+        if (songs == null || songs.isEmpty()) {
+            toast("Carregando faixas…");
+            return;
+        }
+        int queued = 0;
+        for (final Song x : kidsSongFilter(songs)) {
+            if (isDownloaded(x)
+                    || downloadingIds.contains(nz(x.id)))
+                continue;
+            // Escalonado: baixar o album inteiro nao
+            // dispara dezenas de resolucoes de uma vez.
+            final int at = queued;
+            ui.postDelayed(new Runnable() {
+                public void run() { downloadSong(x); }},
+                at * 1200L);
+            queued++;
+        }
+        toast(queued > 0
+            ? "Baixando " + queued + " músicas…"
+            : "Tudo já está baixado neste aparelho.");
+    }
+    // Cabecalho Playlist/Album (celular, previas Obsidian):
+    // brilho da capa atras, voltar/... em vidro na safe
+    // area, capa quadrada centralizada, tag/artista,
+    // titulo, meta limpa e acoes Tocar/Aleatorio/salvar/
+    // baixar. TV e infantil usam o detailHeader de sempre.
+    View obsDetailHeader(final String image,
+            final String kind, final String title,
+            final String sub, final List<Song> songs,
+            final Item item, final Item artist) {
+        final boolean album = "Álbum".equals(kind);
+        final List<Song> use = songs == null ? null
+            : kidsSongFilter(songs);
+        FrameLayout head = new FrameLayout(this);
+        head.setBackgroundColor(OBS_BG);
+        obsAmbient(head, image, 0.55f);
+        final LinearLayout saveHost = row();
+        final Runnable[] paintSave = new Runnable[1];
+        final Runnable saveAct = new Runnable() {
+            public void run() {
+                if (album && item != null
+                        && !nz(item.id).isEmpty()) {
+                    toggleSaveAlbum(item);
+                    if (paintSave[0] != null)
+                        paintSave[0].run();
+                } else {
+                    Item fake = item != null ? item
+                        : new Item();
+                    if (nz(fake.title).isEmpty())
+                        fake.title = title;
+                    showSavePlaylistDialog(fake,
+                        use == null
+                            ? new ArrayList<Song>() : use);
+                }
+            }};
+        head.addView(obsTopButtons(new Runnable() {
+            public void run() {
+                showIconMenu(title,
+                    new String[]{"play", "shuffle",
+                        album && item != null
+                            && isSavedAlbum(item.id)
+                            ? "check" : "save",
+                        "download", "share"},
+                    new String[]{"Tocar", "Aleatório",
+                        album ? (item != null
+                                && isSavedAlbum(item.id)
+                            ? "Remover da biblioteca"
+                            : "Salvar álbum")
+                            : "Salvar playlist",
+                        "Baixar músicas", "Compartilhar"},
+                    new IconMenuClick() {
+                        public void onPick(int w) {
+                            if (w == 0) {
+                                if (use != null
+                                        && !use.isEmpty())
+                                    playQueue(use, 0,
+                                        MODE_ORDERED);
+                                else toast(
+                                    "Carregando faixas…");
+                            } else if (w == 1) {
+                                shuffle = true;
+                                if (use != null
+                                        && !use.isEmpty())
+                                    playQueue(use,
+                                        new Random().nextInt(
+                                            use.size()),
+                                        MODE_ORDERED);
+                                else toast(
+                                    "Carregando faixas…");
+                            } else if (w == 2) saveAct.run();
+                            else if (w == 3)
+                                obsDownloadAll(use);
+                            else shareTextIntent(
+                                title + " — Lil Hub",
+                                "Compartilhar");
+                        }});
+            }}));
+        LinearLayout colH = col();
+        colH.setGravity(Gravity.CENTER_HORIZONTAL);
+        pad(colH, 36, 0, 36, 34);
+        // Respiro do topo: safe area + botoes flutuantes.
+        View spacer = new View(this);
+        colH.addView(spacer,
+            lp(1, cineInset(true) + s(150)));
+        FrameLayout coverWrap = new FrameLayout(this);
+        coverWrap.setElevation(s(24));
+        ImageView iv = new ImageView(this);
+        iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        iv.setBackground(round(CARD2, 32));
+        clipRound(iv, 32);
+        coverWrap.addView(iv,
+            new FrameLayout.LayoutParams(-1, -1));
+        if (image == null || image.isEmpty()) {
+            TextView note = tv("{note}", 90, OBS_MUT, true);
+            note.setGravity(Gravity.CENTER);
+            coverWrap.addView(note,
+                new FrameLayout.LayoutParams(-1, -1));
+        } else loadImg(iv, img500(image), s(500));
+        colH.addView(coverWrap, lp(s(500), s(500)));
+        if (!album) {
+            TextView tag = tv(kind, 14, OBS_MUT, true);
+            tag.setGravity(Gravity.CENTER);
+            pad(tag, 28, 10, 28, 10);
+            tag.setBackground(obsGlass(999));
+            colH.addView(tag, lpM(-2, -2, 0, 34, 0, 0));
+        }
+        TextView big = tv(title, 40, TXT, true);
+        big.setGravity(Gravity.CENTER);
+        big.setMaxLines(2);
+        big.setEllipsize(
+            android.text.TextUtils.TruncateAt.END);
+        colH.addView(big, lpM(-1, -2, 0, album ? 36 : 22,
+            0, 0));
+        if (album && artist != null
+                && !nz(artist.title).isEmpty()) {
+            LinearLayout pill = row();
+            pill.setGravity(Gravity.CENTER_VERTICAL);
+            pad(pill, 12, 10, 26, 10);
+            pill.setBackground(obsGlass(999));
+            focusable(pill, CARD, 999);
+            pill.setContentDescription(
+                "Ver artista " + artist.title);
+            ImageView av = new ImageView(this);
+            av.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            av.setBackground(round(CARD2, 999));
+            clipRound(av, 999);
+            pill.addView(av, lp(s(56), s(56)));
+            loadImg(av, artist.image == null
+                || artist.image.isEmpty()
+                ? image : artist.image, s(112));
+            TextView an = tv(artist.title, 16, TXT, true);
+            an.setSingleLine(true);
+            pill.addView(an, lpM(-2, -2, 16, 0, 0, 0));
+            TextView chev = tv("{chevronRight}", 18,
+                OBS_MUT, true);
+            pill.addView(chev, lpM(-2, -2, 10, 0, 0, 0));
+            pill.setOnClickListener(
+                new View.OnClickListener() {
+                public void onClick(View v) {
+                    showArtist(artist); }});
+            colH.addView(pill, lpM(-2, -2, 0, 20, 0, 0));
+        }
+        String meta = obsDetailMeta(kind, sub, use,
+            artist == null ? "" : artist.title);
+        if (!meta.isEmpty()) {
+            TextView metaTv = tv(meta, 16, OBS_MUT, false);
+            metaTv.setGravity(Gravity.CENTER);
+            metaTv.setMaxLines(2);
+            colH.addView(metaTv, lpM(-1, -2, 0, 18, 0, 0));
+        }
+        // Acoes em flex dentro da largura real (desenho
+        // 840 - padding 72): pilulas dividem o que sobra,
+        // circulos fixos -- nada corta na direita.
+        LinearLayout acts = row();
+        acts.setGravity(Gravity.CENTER_VERTICAL);
+        View playPill = obsActionPill("play", "Tocar", true,
+            new Runnable() { public void run() {
+                if (use != null && !use.isEmpty())
+                    playQueue(use, 0, MODE_ORDERED);
+                else toast("Carregando faixas…");
+            }});
+        acts.addView(playPill, lpM(0, s(100), 0, 0, 0, 0));
+        ((LinearLayout.LayoutParams)
+            playPill.getLayoutParams()).weight = 1;
+        View shufflePill = obsActionPill("shuffle",
+            "Aleatório", false, new Runnable() {
+                public void run() {
+                shuffle = true;
+                if (use != null && !use.isEmpty())
+                    playQueue(use, new Random()
+                        .nextInt(use.size()), MODE_ORDERED);
+                else toast("Carregando faixas…");
+            }});
+        acts.addView(shufflePill,
+            lpM(0, s(100), 16, 0, 0, 0));
+        ((LinearLayout.LayoutParams)
+            shufflePill.getLayoutParams()).weight = 1;
+        paintSave[0] = new Runnable() {
+            public void run() {
+                saveHost.removeAllViews();
+                saveHost.addView(obsCircleBtn(
+                    album && item != null
+                        && isSavedAlbum(item.id)
+                        ? "check" : "save",
+                    album ? "Salvar álbum"
+                        : "Salvar playlist", saveAct),
+                    lp(s(100), s(100)));
+            }};
+        paintSave[0].run();
+        acts.addView(saveHost,
+            lpM(s(100), s(100), 16, 0, 0, 0));
+        acts.addView(obsCircleBtn("download",
+            "Baixar músicas", new Runnable() {
+                public void run() {
+                    obsDownloadAll(use); }}),
+            lpM(s(100), s(100), 16, 0, 0, 0));
+        colH.addView(acts, lpM(-1, -2, 0, 34, 0, 0));
+        head.addView(colH,
+            new FrameLayout.LayoutParams(-1, -2));
+        return head;
+    }
+    View detailHeader(String image, String kind,
+            String title, String sub,
+            final List<Song> songs) {
+        return detailHeader(image, kind, title, sub, songs,
+            null, null);
+    }
+    View detailHeader(String image, String kind,
+            String title, String sub,
+            final List<Song> songs, Item item, Item artist) {
+        if (obsMusicDetail())
+            return obsDetailHeader(image, kind, title, sub,
+                songs, item, artist);
         LinearLayout head = row();
         head.setGravity(Gravity.BOTTOM);
         head.setBackground(grad(CARD2, BG2, 0));
@@ -34887,12 +40480,115 @@ public class MainActivity extends Activity {
         ((LinearLayout.LayoutParams) t.getLayoutParams()).weight = 1;
         return head;
     }
+    // Linha de faixa dentro do container unico (previas):
+    // numero, capa (playlist/artista; album nao repete a
+    // capa), titulo, Artista • duracao real e menu. Sem
+    // duracao da fonte, omite -- nunca 0:00.
+    View obsTrackRow(final Song x, final List<Song> ctx,
+            int num, final int mode, boolean withCover) {
+        LinearLayout r = row();
+        r.setGravity(Gravity.CENTER_VERTICAL);
+        pad(r, 24, 18, 14, 18);
+        // Sem card proprio dentro do container: fundo
+        // transparente, so clareia ao pressionar. A
+        // separacao e a divisoria fina entre linhas.
+        r.setClickable(true);
+        android.graphics.drawable.StateListDrawable rowBg =
+            new android.graphics.drawable.StateListDrawable();
+        rowBg.addState(
+            new int[]{android.R.attr.state_pressed},
+            round(0x14FFFFFF, 0));
+        rowBg.addState(new int[]{},
+            round(0x00000000, 0));
+        r.setBackground(rowBg);
+        TextView rank = tv(String.valueOf(num), 16,
+            OBS_MUT, false);
+        rank.setGravity(Gravity.CENTER);
+        r.addView(rank, lp(s(48), -2));
+        if (withCover) {
+            ImageView iv = new ImageView(this);
+            iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            iv.setBackground(round(CARD2, 16));
+            clipRound(iv, 16);
+            r.addView(iv, lpM(s(88), s(88), 10, 0, 0, 0));
+            loadImg(iv, x.image, s(176));
+        }
+        LinearLayout t = col();
+        TextView tt = tv(songTitle(x), 17, TXT, true);
+        tt.setMaxLines(1);
+        tt.setEllipsize(
+            android.text.TextUtils.TruncateAt.END);
+        t.addView(tt);
+        String artist = nz(songArtist(x)).trim();
+        String dur = x.duration > 0
+            ? fmtTime(x.duration * 1000L) : "";
+        // Sem artista: so a duracao, sem ponto solto.
+        String sub = artist.isEmpty() ? dur
+            : dur.isEmpty() ? artist
+            : artist + "  •  " + dur;
+        TextView aa = tv(sub, 14, OBS_MUT, false);
+        aa.setMaxLines(1);
+        aa.setEllipsize(
+            android.text.TextUtils.TruncateAt.END);
+        t.addView(aa, lpM(-1, -2, 0, 6, 0, 0));
+        r.addView(t, lpM(0, -2, 20, 0, 8, 0));
+        ((LinearLayout.LayoutParams) t.getLayoutParams())
+            .weight = 1;
+        r.addView(clipIconView(x), lpM(-2, -2, 0, 0, 4, 0));
+        FrameLayout menu = new FrameLayout(this);
+        menu.setContentDescription(
+            "Opções de " + songTitle(x));
+        focusable(menu, CARD, 999);
+        PlayerIcon dots = new PlayerIcon(this, "dotsH",
+            OBS_MUT);
+        FrameLayout.LayoutParams dlp =
+            new FrameLayout.LayoutParams(s(46), s(46));
+        dlp.gravity = Gravity.CENTER;
+        menu.addView(dots, dlp);
+        menu.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { songMenu(x); }});
+        r.addView(menu, lp(s(76), s(88)));
+        r.setContentDescription(songTitle(x) + ", " + sub);
+        r.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                playQueueFromList(ctx, ctx.indexOf(x), mode);
+            }});
+        r.setOnLongClickListener(
+            new View.OnLongClickListener() {
+            public boolean onLongClick(View v) {
+                songMenu(x); return true; }});
+        return r;
+    }
     void showTrackList(LinearLayout page, List<Song> songs) { showTrackList(page, songs, MODE_ORDERED); }
     void showTrackList(LinearLayout page, List<Song> songs, int mode) {
+        showTrackList(page, songs, mode, true);
+    }
+    // withCover=false no album (previa Nitrous: sem repetir
+    // a capa em toda linha).
+    void showTrackList(LinearLayout page, List<Song> songs,
+            int mode, boolean withCover) {
         songs = kidsSongFilter(songs);
         if (songs.isEmpty()) { page.addView(loadingRow(kidsActive()
             ? "Nenhuma música infantil por aqui ainda."
             : "Nenhuma faixa disponível.")); return; }
+        if (obsMusicDetail()) {
+            LinearLayout box = col();
+            box.setBackground(obsGlass(36));
+            pad(box, 0, 10, 0, 10);
+            for (int i = 0; i < songs.size(); i++) {
+                if (i > 0) {
+                    View div = new View(this);
+                    div.setBackgroundColor(0x14FFFFFF);
+                    box.addView(div, lpM(-1,
+                        Math.max(1, s(1.5f)),
+                        withCover ? 178 : 92, 0, 24, 0));
+                }
+                box.addView(obsTrackRow(songs.get(i), songs,
+                    i + 1, mode, withCover));
+            }
+            page.addView(box, lpM(-1, -2, 0, 0, 0, 8));
+            return;
+        }
         for (int i = 0; i < songs.size(); i++)
             page.addView(songRowCompact(songs.get(i), songs, i + 1, mode), lpM(-1, -2, 0, 0, 0, 8));
     }
@@ -35625,9 +41321,19 @@ public class MainActivity extends Activity {
                 sub.append(use.size()).append(" músicas");
                 if (!head[2].isEmpty())
                     sub.append(" · ").append(head[2]);
-                headSlot.addView(detailHeader(it.image, kind, title,
-                    sub.toString(), use));
-                // Acoes: ver artista + salvar album (sincroniza).
+                Item headArtist = null;
+                if (!head[3].isEmpty()) {
+                    headArtist = new Item();
+                    headArtist.id = head[4];
+                    headArtist.title = head[3];
+                    headArtist.image = it.image;
+                }
+                headSlot.addView(detailHeader(it.image, kind,
+                    title, sub.toString(), use, it,
+                    headArtist));
+                // Celular Obsidian: artista/salvar/baixar ja
+                // moram no cabecalho (previas), sem fileira
+                // duplicada embaixo. TV/infantil como sempre.
                 LinearLayout acts = row();
                 acts.setGravity(Gravity.CENTER_VERTICAL);
                 if (!head[4].isEmpty()) {
@@ -35661,10 +41367,12 @@ public class MainActivity extends Activity {
                         lpM(-2, -2,
                             acts.getChildCount() > 0 ? 14 : 0,
                             0, 0, 0));
-                if (acts.getChildCount() > 0)
+                if (acts.getChildCount() > 0
+                        && !obsMusicDetail())
                     body.addView(PHONE ? hRow(acts) : acts,
                         lpM(-1, -2, 0, 6, 0, 16));
-                showTrackList(body, use);
+                showTrackList(body, use, MODE_ORDERED,
+                    !"Álbum".equals(kind));
                 // Relacionadas so fora do infantil: prateleira
                 // adulta nao entra pela playlist infantil.
                 if (!kidsActive())
@@ -35694,12 +41402,23 @@ public class MainActivity extends Activity {
     }
     void showAlbum(final Item it) {
         final LinearLayout page = col();
-        page.setPadding(0, 0, 0, s(28));
+        page.setPadding(0, 0, 0, s(obsMusicDetail()
+            ? phoneSettingsBottomPad() : 28));
+        if (obsMusicDetail()) obsMusicPageInner = page;
         final LinearLayout headSlot = col();
-        headSlot.addView(detailHeader(it.image, "Álbum", it.title, it.sub, null));
+        Item albumArtist = null;
+        if (it.sub != null && !it.sub.trim().isEmpty()
+                && !it.sub.contains("•")
+                && !it.sub.contains("·")) {
+            albumArtist = new Item();
+            albumArtist.title = it.sub.trim();
+            albumArtist.image = it.image;
+        }
+        headSlot.addView(detailHeader(it.image, "Álbum",
+            it.title, it.sub, null, it, albumArtist));
         page.addView(headSlot);
         final LinearLayout body = col();
-        if (PHONE) pad(body, 36, 26, 36, 0); else pad(body, 48, 26, 48, 0);
+        if (PHONE) pad(body, 36, 8, 36, 0); else pad(body, 48, 26, 48, 0);
         body.addView(loadingRow("Carregando faixas…"));
         page.addView(body);
         ScrollView sv = new FocusScrollView(this, !PHONE);
@@ -35722,9 +41441,16 @@ public class MainActivity extends Activity {
                     headSlot.removeAllViews();
                     String sub = clean(o.optString("primary_artists")) + " · " + o.optString("year") +
                         " · " + songs.size() + " músicas";
-                    headSlot.addView(detailHeader(o.optString("image"), "Álbum",
-                        clean(o.optString("title")), sub, songs));
-                    showTrackList(body, songs);
+                    Item saavnArtist = new Item();
+                    saavnArtist.title =
+                        clean(o.optString("primary_artists"));
+                    saavnArtist.image = o.optString("image");
+                    headSlot.addView(detailHeader(
+                        o.optString("image"), "Álbum",
+                        clean(o.optString("title")), sub,
+                        songs, it, saavnArtist));
+                    showTrackList(body, songs,
+                        MODE_ORDERED, false);
                 }
             });
     }
@@ -35744,12 +41470,15 @@ public class MainActivity extends Activity {
         }
         it.image = YtmPlaylistCore.castSafeImage(it.image);
         final LinearLayout page = col();
-        page.setPadding(0, 0, 0, s(36));
+        page.setPadding(0, 0, 0, s(obsMusicDetail()
+            ? phoneSettingsBottomPad() : 36));
+        if (obsMusicDetail()) obsMusicPageInner = page;
         final LinearLayout headSlot = col();
-        headSlot.addView(detailHeader(it.image, "Playlist", it.title, it.sub, null));
+        headSlot.addView(detailHeader(it.image, "Playlist",
+            it.title, it.sub, null, it, null));
         page.addView(headSlot);
         final LinearLayout body = col();
-        if (PHONE) pad(body, 36, 26, 36, 0); else pad(body, 48, 26, 48, 0);
+        if (PHONE) pad(body, 36, 8, 36, 0); else pad(body, 48, 26, 48, 0);
         body.addView(loadingRow("Carregando faixas…"));
         page.addView(body);
         ScrollView sv = new FocusScrollView(this, !PHONE);
@@ -35778,10 +41507,14 @@ public class MainActivity extends Activity {
                     List<Song> songs = kidsSongFilter(
                         parseYtVideos(o.optJSONArray("videos"), 100));
                     headSlot.removeAllViews();
-                    headSlot.addView(detailHeader(it.image, "Playlist",
-                        clean(o.optString("title")), songs.size() + " músicas", songs));
-                    body.addView(savePlaylistButton(it, songs),
-                        lpM(-2, -2, 0, 6, 0, 16));
+                    headSlot.addView(detailHeader(it.image,
+                        "Playlist", clean(o.optString("title")),
+                        songs.size() + " músicas", songs,
+                        it, null));
+                    if (!obsMusicDetail())
+                        body.addView(
+                            savePlaylistButton(it, songs),
+                            lpM(-2, -2, 0, 6, 0, 16));
                     showTrackList(body, songs);
                 }
             });
@@ -35801,9 +41534,13 @@ public class MainActivity extends Activity {
                     headSlot.addView(detailHeader(
                         YtmPlaylistCore.castSafeImage(
                             o.optString("image")), "Playlist",
-                        clean(o.optString("listname")), songs.size() + " músicas", songs));
-                    body.addView(savePlaylistButton(it, songs),
-                        lpM(-2, -2, 0, 6, 0, 16));
+                        clean(o.optString("listname")),
+                        songs.size() + " músicas", songs,
+                        it, null));
+                    if (!obsMusicDetail())
+                        body.addView(
+                            savePlaylistButton(it, songs),
+                            lpM(-2, -2, 0, 6, 0, 16));
                     showTrackList(body, songs);
                 }
             });
@@ -35866,18 +41603,62 @@ public class MainActivity extends Activity {
             return null;
         }
     }
+    // Thumb do YTM em qualquer das formas que a fonte usa:
+    // linha de faixa = thumbnail.musicThumbnailRenderer.
+    // thumbnail.thumbnails; item de prateleira (Albuns/
+    // Singles do artista) = thumbnailRenderer.
+    // musicThumbnailRenderer.thumbnail.thumbnails -- o
+    // parser antigo so conhecia a primeira e passava o
+    // thumbnailRenderer direto, entao capa de album/single
+    // nascia vazia (quadrado cinza) enquanto Populares/
+    // Videos carregavam. Busca recursiva com prioridade
+    // pras chaves de thumbnail, maior resolucao do array.
     String ytmThumb(JSONObject holder) {
         try {
-            JSONObject th = holder.optJSONObject("thumbnail");
-            JSONObject mtr = th == null ? null
-                : th.optJSONObject("musicThumbnailRenderer");
-            JSONObject inner = mtr == null ? null
-                : mtr.optJSONObject("thumbnail");
-            JSONArray thumbs = inner == null ? null
-                : inner.optJSONArray("thumbnails");
-            if (thumbs != null && thumbs.length() > 0)
-                return largestThumbUrl(thumbs);
+            String img = ytmThumbDeep(holder, 0);
+            if (!img.isEmpty()) return img;
         } catch (Exception ignored) {}
+        return "";
+    }
+    String ytmThumbDeep(Object node, int depth) {
+        if (node == null || depth > 6) return "";
+        if (node instanceof JSONArray) {
+            JSONArray a = (JSONArray) node;
+            for (int i = 0; i < a.length(); i++) {
+                String img = ytmThumbDeep(a.opt(i), depth + 1);
+                if (!img.isEmpty()) return img;
+            }
+            return "";
+        }
+        if (!(node instanceof JSONObject)) return "";
+        JSONObject o = (JSONObject) node;
+        JSONArray thumbs = o.optJSONArray("thumbnails");
+        if (thumbs != null && thumbs.length() > 0) {
+            String img = largestThumbUrl(thumbs);
+            if (!img.isEmpty()) return img;
+        }
+        for (String key : new String[]{"thumbnailRenderer",
+                "musicThumbnailRenderer", "thumbnail",
+                "header", "foregroundThumbnail"}) {
+            Object child = o.opt(key);
+            if (child != null) {
+                String img = ytmThumbDeep(child, depth + 1);
+                if (!img.isEmpty()) return img;
+            }
+        }
+        Iterator<String> keys = o.keys();
+        while (keys.hasNext()) {
+            String k = keys.next();
+            if (k.equals("thumbnailRenderer")
+                    || k.equals("musicThumbnailRenderer")
+                    || k.equals("thumbnail")) continue;
+            Object child = o.opt(k);
+            if (child instanceof JSONObject
+                    || child instanceof JSONArray) {
+                String img = ytmThumbDeep(child, depth + 1);
+                if (!img.isEmpty()) return img;
+            }
+        }
         return "";
     }
     Song parseYtmRowGeneric(JSONObject row, String fallbackArtist) {
@@ -35914,12 +41695,22 @@ public class MainActivity extends Activity {
             s.title = ytmColumnText(cols, 0);
             if (s.title.isEmpty()) return null;
             s.artist = fallbackArtist == null ? "" : fallbackArtist;
+            // Duracao real: lengthText da linha ou token
+            // "3:08" dentro da coluna de meta (antes so a
+            // coluna inteira era testada e Populares nascia
+            // com 0:00).
+            int lenDur = parseClock(runsText(
+                row.optJSONObject("lengthText")).trim());
+            if (lenDur > 0) s.duration = lenDur;
             for (int i = 1; i < cols.length(); i++) {
                 String t = ytmColumnText(cols, i).replace("\u00A0", " ");
                 if (t.contains("visualiza") || t.contains("vezes"))
                     s.viewCount = parsePtViews(t);
-                int dur = parseClock(t.trim());
-                if (dur > 0 && t.contains(":")) s.duration = dur;
+                for (String tok : t.split("•")) {
+                    int dur = parseClock(tok.trim());
+                    if (dur > 0 && tok.contains(":"))
+                        s.duration = dur;
+                }
             }
             JSONArray fixed = row.optJSONArray("fixedColumns");
             if (fixed != null) for (int i = 0; i < fixed.length(); i++) {
@@ -36153,7 +41944,178 @@ public class MainActivity extends Activity {
             }
         });
     }
+    // Estatisticas limpas da previa: "126 mi ouvintes
+    // mensais • 3,2 mi inscritos", so com dado real da
+    // fonte (nada inventado).
+    String obsArtistStats(ArtistData data) {
+        if (data == null) return "";
+        StringBuilder meta = new StringBuilder();
+        String lis = nz(data.listeners)
+            .replace("milhões de ouvintes mensais",
+                "mi ouvintes mensais")
+            .replace("milhão de ouvintes mensais",
+                "mi ouvintes mensais")
+            .replace("milhões", "mi")
+            .replace("milhão", "mi").trim();
+        if (!lis.isEmpty()) meta.append(lis);
+        String subs = nz(data.subs).trim();
+        if (!subs.isEmpty()) {
+            if (meta.length() > 0) meta.append("  •  ");
+            meta.append(subs);
+            if (!subs.toLowerCase(Locale.ROOT)
+                    .contains("inscrit"))
+                meta.append(" inscritos");
+        }
+        return meta.toString();
+    }
     View artistHero(final Item it, final ArtistData data) {
+        final List<Song> top = data == null ? null : data.top;
+        if (obsMusicDetail()) {
+            // Previa Don Toliver: foto full-bleed desde o
+            // topo absoluto (atras da status bar), degrade
+            // fundindo no obsidian, badge/nome/estatisticas
+            // e Tocar/Radio/Seguir sobre a base.
+            FrameLayout hero = new FrameLayout(this);
+            hero.setBackgroundColor(OBS_BG);
+            ImageView bg = new ImageView(this);
+            bg.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            hero.addView(bg,
+                new FrameLayout.LayoutParams(-1, -1));
+            String img = data != null
+                && !data.image.isEmpty() ? data.image : it.image;
+            if (img != null && !img.isEmpty())
+                loadImg(bg, img, s(1080));
+            View shade = new View(this);
+            shade.setBackground(new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0x330A0A0C, 0x000A0A0C,
+                    0x990A0A0C, OBS_BG}));
+            hero.addView(shade,
+                new FrameLayout.LayoutParams(-1, -1));
+            hero.addView(obsTopButtons(new Runnable() {
+                public void run() {
+                    showIconMenu(it.title,
+                        new String[]{"play", "radio",
+                            isFollowingArtist(it.id, it.title)
+                                ? "check" : "plus", "share"},
+                        new String[]{"Tocar",
+                            "Rádio do artista",
+                            isFollowingArtist(it.id, it.title)
+                                ? "Deixar de seguir" : "Seguir",
+                            "Compartilhar"},
+                        new IconMenuClick() {
+                            public void onPick(int w) {
+                                if (w == 0) {
+                                    if (top != null
+                                            && !top.isEmpty())
+                                        playQueue(top, 0,
+                                            MODE_ORDERED);
+                                    else artistRadio(
+                                        it.title, top);
+                                } else if (w == 1)
+                                    artistRadio(it.title, top);
+                                else if (w == 2)
+                                    toggleFollowArtist(it.id,
+                                        it.title,
+                                        data != null
+                                            && !data.image
+                                                .isEmpty()
+                                            ? data.image
+                                            : it.image);
+                                else shareTextIntent(
+                                    it.title + " — Lil Hub",
+                                    "Compartilhar");
+                            }});
+                }}));
+            LinearLayout info = col();
+            pad(info, 36, 30, 36, 36);
+            if (data != null) {
+                LinearLayout badge = row();
+                badge.setGravity(Gravity.CENTER_VERTICAL);
+                pad(badge, 22, 11, 26, 11);
+                badge.setBackground(obsGlass(999));
+                PlayerIcon seal = new PlayerIcon(this,
+                    "check", TXT);
+                badge.addView(seal, lp(s(34), s(34)));
+                TextView bt = tv("Artista verificado", 14,
+                    TXT, true);
+                badge.addView(bt, lpM(-2, -2, 12, 0, 0, 0));
+                LinearLayout badgeRow = row();
+                badgeRow.addView(badge);
+                info.addView(badgeRow);
+            }
+            TextView big = tv(data != null
+                && !data.name.isEmpty() ? data.name : it.title,
+                56, TXT, true);
+            big.setMaxLines(2);
+            big.setEllipsize(
+                android.text.TextUtils.TruncateAt.END);
+            info.addView(big, lpM(-1, -2, 0, 20, 0, 0));
+            String stats = obsArtistStats(data);
+            if (!stats.isEmpty()) {
+                TextView st = tv(stats, 16, OBS_MUT, false);
+                st.setMaxLines(2);
+                info.addView(st, lpM(-1, -2, 0, 14, 0, 0));
+            }
+            // Tres pilulas em flex na largura real: cada
+            // uma 1/3 do que sobra, sem cortar a direita.
+            LinearLayout acts = row();
+            acts.setGravity(Gravity.CENTER_VERTICAL);
+            View playPill = obsActionPill("play", "Tocar",
+                true, new Runnable() { public void run() {
+                    if (top != null && !top.isEmpty())
+                        playQueue(top, 0, MODE_ORDERED);
+                    else artistRadio(it.title, top);
+                }});
+            acts.addView(playPill, lpM(0, s(100), 0, 0, 0, 0));
+            ((LinearLayout.LayoutParams)
+                playPill.getLayoutParams()).weight = 1;
+            View radioPill = obsActionPill("radio", "Rádio",
+                false, new Runnable() { public void run() {
+                    artistRadio(it.title, top);
+                }});
+            acts.addView(radioPill,
+                lpM(0, s(100), 16, 0, 0, 0));
+            ((LinearLayout.LayoutParams)
+                radioPill.getLayoutParams()).weight = 1;
+            final LinearLayout followHost = row();
+            final Runnable[] paintFollow = new Runnable[1];
+            paintFollow[0] = new Runnable() {
+                public void run() {
+                    followHost.removeAllViews();
+                    boolean following =
+                        isFollowingArtist(it.id, it.title);
+                    followHost.addView(obsActionPill(
+                        following ? "check" : "plus",
+                        following ? "Seguindo" : "Seguir",
+                        false, new Runnable() {
+                            public void run() {
+                                toggleFollowArtist(it.id,
+                                    it.title,
+                                    data != null
+                                        && !data.image
+                                            .isEmpty()
+                                        ? data.image
+                                        : it.image);
+                                paintFollow[0].run();
+                            }}), lpM(0, s(100), 0, 0, 0, 0));
+                    ((LinearLayout.LayoutParams) followHost
+                        .getChildAt(0).getLayoutParams())
+                        .weight = 1;
+                }};
+            paintFollow[0].run();
+            acts.addView(followHost,
+                lpM(0, s(100), 16, 0, 0, 0));
+            ((LinearLayout.LayoutParams)
+                followHost.getLayoutParams()).weight = 1;
+            info.addView(acts, lpM(-1, -2, 0, 32, 0, 0));
+            FrameLayout.LayoutParams ip =
+                new FrameLayout.LayoutParams(-1, -2);
+            ip.gravity = Gravity.BOTTOM;
+            hero.addView(info, ip);
+            hero.setLayoutParams(lpM(-1, s(1040), 0, 0, 0, 0));
+            return hero;
+        }
         FrameLayout hero = new FrameLayout(this);
         ImageView bg = new ImageView(this);
         bg.setScaleType(ImageView.ScaleType.CENTER_CROP);
@@ -36190,7 +42152,6 @@ public class MainActivity extends Activity {
         info.addView(metaTv, lpM(-1, -2, 0, 0, 0, 22));
         LinearLayout acts = row();
         acts.setGravity(Gravity.CENTER_VERTICAL);
-        final List<Song> top = data == null ? null : data.top;
         TextView play = tv("{play}  Tocar", 17, Color.BLACK, true);
         pad(play, 34, 15, 34, 15);
         focusable(play, GREEN, 40);
@@ -36348,7 +42309,9 @@ public class MainActivity extends Activity {
     }
     void showArtist(final Item it) {
         final LinearLayout page = col();
-        page.setPadding(0, 0, 0, s(36));
+        page.setPadding(0, 0, 0, s(obsMusicDetail()
+            ? phoneSettingsBottomPad() : 36));
+        if (obsMusicDetail()) obsMusicPageInner = page;
         final LinearLayout heroSlot = col();
         heroSlot.addView(artistHero(it, null));
         page.addView(heroSlot);
@@ -36360,7 +42323,15 @@ public class MainActivity extends Activity {
         pushBack(new Runnable() { public void run() {
             go(prev.equals("artist") || prev.equals("discography")
                 ? "music" : prev); }});
-        setContent(scrollPage(page), "artist");
+        if (obsMusicDetail()) {
+            // Hero full-bleed: sem o padding do scrollPage.
+            ScrollView sv = new FocusScrollView(this, false);
+            sv.setFillViewport(true);
+            sv.setVerticalScrollBarEnabled(false);
+            sv.addView(page,
+                new ViewGroup.LayoutParams(-1, -2));
+            setContent(sv, "artist");
+        } else setContent(scrollPage(page), "artist");
         net.execute(new Runnable() { public void run() {
             String browseId = it.id == null ? "" : it.id;
             ArtistData data = null;
@@ -36382,9 +42353,46 @@ public class MainActivity extends Activity {
                     heroSlot.addView(artistHero(it, fData));
                     body.removeAllViews();
                     if (!fData.top.isEmpty()) {
-                        body.addView(sectionTitle("Populares"));
-                        showTrackList(body, fData.top, MODE_ORDERED);
-                        if (!fData.topBrowse.isEmpty()) {
+                        if (obsMusicDetail()
+                                && !fData.topBrowse.isEmpty()) {
+                            LinearLayout phead = row();
+                            phead.setGravity(
+                                Gravity.CENTER_VERTICAL);
+                            TextView pt = tv("Populares", 27,
+                                TXT, true);
+                            phead.addView(pt,
+                                lpM(0, -2, 0, 0, 12, 0));
+                            ((LinearLayout.LayoutParams)
+                                pt.getLayoutParams())
+                                .weight = 1;
+                            TextView all = tv("Ver tudo", 15,
+                                OBS_MUT, true);
+                            pad(all, 22, 12, 22, 12);
+                            focusable(all, CARD, 999);
+                            all.setContentDescription(
+                                "Ver todas as populares de "
+                                + it.title);
+                            all.setOnClickListener(
+                                new View.OnClickListener() {
+                                public void onClick(View v) {
+                                    Item pl = new Item();
+                                    pl.id = fData.topBrowse;
+                                    pl.title = "Populares de "
+                                        + it.title;
+                                    pl.image = fData.image;
+                                    pl.extra = "ytm-playlist";
+                                    showPlaylist(pl);
+                                }});
+                            phead.addView(all);
+                            phead.setLayoutParams(
+                                lpM(-1, -2, 0, 36, 0, 16));
+                            body.addView(phead);
+                        } else body.addView(
+                            sectionTitle("Populares"));
+                        showTrackList(body, fData.top,
+                            MODE_ORDERED);
+                        if (!obsMusicDetail()
+                                && !fData.topBrowse.isEmpty()) {
                             TextView more = tv("Ver todas as populares",
                                 15, GREEN, true);
                             pad(more, 26, 13, 26, 13);
@@ -36409,7 +42417,8 @@ public class MainActivity extends Activity {
                         body.addView(sectionTitle("Sobre"));
                         LinearLayout card = col();
                         pad(card, 30, 26, 30, 26);
-                        card.setBackground(round(CARD, 22));
+                        card.setBackground(obsMusicDetail()
+                            ? obsGlass(28) : round(CARD, 22));
                         if (!fData.views.isEmpty())
                             card.addView(tv(fData.views, 15, GREEN, true),
                                 lpM(-1, -2, 0, 0, 0, 12));
@@ -36507,12 +42516,18 @@ public class MainActivity extends Activity {
     void showLiked() {
         LinearLayout page = col();
         List<Song> liked = likedSongs();
-        page.addView(detailHeader("", "Playlist", "Favoritos", liked.size() + " músicas curtidas", liked));
+        page.addView(detailHeader(
+            liked.isEmpty() ? "" : liked.get(0).image,
+            "Playlist", "Favoritos",
+            liked.size() + " músicas curtidas", liked));
         LinearLayout body = col();
-        if (PHONE) pad(body, 36, 26, 36, 0); else pad(body, 48, 26, 48, 0);
+        if (PHONE) pad(body, 36, 8, 36, 0); else pad(body, 48, 26, 48, 0);
         if (liked.isEmpty()) body.addView(loadingRow("Nenhuma música curtida ainda."));
         else showTrackList(body, liked);
         LinearLayout wrap = col();
+        wrap.setPadding(0, 0, 0, s(obsMusicDetail()
+            ? phoneSettingsBottomPad() : 36));
+        if (obsMusicDetail()) obsMusicPageInner = wrap;
         wrap.addView(page); wrap.addView(body);
         ScrollView sv = new FocusScrollView(this, !PHONE);
         if (!PHONE) sv.setBackgroundColor(BG2); sv.setFillViewport(true);
@@ -36729,9 +42744,13 @@ public class MainActivity extends Activity {
         statsFlush();
         Bloco3Core.Stats st = loadStats();
         LinearLayout page = col();
-        TextView eyebrow = tv("• LIL HUB •", 13, setAccent(), true);
-        eyebrow.setLetterSpacing(0.12f);
-        page.addView(eyebrow, lpM(-1, -2, 0, 0, 0, 10));
+        if (PHONE) page.addView(phoneBackButton(),
+            lpM(s(76), s(76), 0, 0, 0, 14));
+        if (!PHONE) {
+            TextView eyebrow = tv("• LIL HUB •", 13, setAccent(), true);
+            eyebrow.setLetterSpacing(0.12f);
+            page.addView(eyebrow, lpM(-1, -2, 0, 0, 0, 10));
+        }
         settingsHeader(page, "Estatísticas de uso",
             "Resumo local de " + taste.profileName()
             + (kidsActive() ? " · Infantil" : "")
@@ -36970,6 +42989,8 @@ public class MainActivity extends Activity {
     }
     void showCollections() {
         LinearLayout page = col();
+        if (PHONE) page.addView(phoneBackButton(),
+            lpM(s(76), s(76), 0, 0, 0, 14));
         page.addView(tv("Minhas coleções", 34, TXT, true));
         page.addView(tv("Filmes, séries e músicas juntos, "
             + "só deste perfil.", 15, MUT, false),
@@ -37296,6 +43317,8 @@ public class MainActivity extends Activity {
         visible = Bloco3Core.sortDownloads(visible);
         long[] sum = Bloco3Core.downloadSummary(visible);
         LinearLayout page = col();
+        if (PHONE) page.addView(phoneBackButton(),
+            lpM(s(76), s(76), 0, 0, 0, 14));
         page.addView(tv("Downloads", 34, TXT, true));
         long free = 0;
         try {
@@ -37534,9 +43557,13 @@ public class MainActivity extends Activity {
                 LinearLayout p = col();
                 p.addView(detailHeader(e.getValue().isEmpty() ? "" : e.getValue().get(0).image,
                     "Playlist", e.getKey(), e.getValue().size() + " músicas", e.getValue()));
-                LinearLayout b = col(); if (PHONE) pad(b, 36, 26, 36, 0); else pad(b, 48, 26, 48, 0);
+                LinearLayout b = col(); if (PHONE) pad(b, 36, 8, 36, 0); else pad(b, 48, 26, 48, 0);
                 showTrackList(b, e.getValue());
                 LinearLayout wrap = col(); wrap.addView(p); wrap.addView(b);
+                wrap.setPadding(0, 0, 0, s(obsMusicDetail()
+                    ? phoneSettingsBottomPad() : 36));
+                if (obsMusicDetail())
+                    obsMusicPageInner = wrap;
                 ScrollView sv = new FocusScrollView(MainActivity.this, !PHONE);
                 if (!PHONE) sv.setBackgroundColor(BG2); sv.setFillViewport(true);
         sv.setVerticalScrollBarEnabled(false);
@@ -37585,11 +43612,17 @@ public class MainActivity extends Activity {
                             "Playlist importada", ip.name,
                             songs.size() + " músicas", songs));
                         LinearLayout b = col();
-                        if (PHONE) pad(b, 36, 26, 36, 0);
+                        if (PHONE) pad(b, 36, 8, 36, 0);
                         else pad(b, 48, 26, 48, 0);
                         showTrackList(b, songs);
                         LinearLayout wrap = col();
                         wrap.addView(p2); wrap.addView(b);
+                        wrap.setPadding(0, 0, 0,
+                            s(obsMusicDetail()
+                                ? phoneSettingsBottomPad()
+                                : 36));
+                        if (obsMusicDetail())
+                            obsMusicPageInner = wrap;
                         ScrollView sv = new FocusScrollView(
                             MainActivity.this, !PHONE);
                         if (!PHONE) sv.setBackgroundColor(BG2);
@@ -39065,7 +45098,23 @@ public class MainActivity extends Activity {
         posterRowsCache = null;
         List<ImportTraktCore.TraktItem> visible =
             ImportTraktCore.traktVisible(items, kidsActive());
+        if (PHONE && "lilcine".equals(screen)
+                && !cineHeroFilter.equals("tudo")) {
+            List<ImportTraktCore.TraktItem> kept =
+                new ArrayList<>();
+            for (ImportTraktCore.TraktItem t : visible)
+                if (cineFilterMatch(traktToItem(t))) kept.add(t);
+            visible = kept;
+        }
         if (visible.isEmpty() && hideIfEmpty) return;
+        // Categoria anime/dorama: trilho do Trakt recortado
+        // com poucos titulos nao renderiza (Continuar e
+        // pessoal, fica fora da regra).
+        if (PHONE && "lilcine".equals(screen)
+                && (cineHeroFilter.equals("anime")
+                    || cineHeroFilter.equals("dorama"))
+                && !title.startsWith("Continuar")
+                && visible.size() < 15) return;
         body.addView(sectionTitle(title));
         if (visible.isEmpty()) {
             body.addView(tv("Nada aqui ainda no Trakt.",
@@ -39158,6 +45207,7 @@ public class MainActivity extends Activity {
     // onde esta).
     String traktCineSignature() {
         StringBuilder b = new StringBuilder(traktDataProfile);
+        if (PHONE) b.append('|').append(cineHeroFilter);
         List<List<ImportTraktCore.TraktItem>> rows =
             new ArrayList<>();
         rows.add(traktPlayback);
@@ -39214,14 +45264,44 @@ public class MainActivity extends Activity {
         // primeira fileira (sumiu e ele pediu restaurar).
         traktPosterRow(slot, "Continuar assistindo",
             traktPlayback, true);
-        traktPosterRow(slot, "Filmes recomendados",
-            traktRecMovies, true);
-        traktPosterRow(slot, "Séries recomendadas",
-            traktRecShows, true);
-        traktPosterRow(slot, "Filmes em alta",
-            traktTrendMovies, true);
-        traktPosterRow(slot, "Séries em alta",
-            traktTrendShows, true);
+        // Filtro de categoria (celular): nenhuma fileira de
+        // outra categoria no topo. Animes/Doramas juntam
+        // filmes+series do Trakt ja recortados pelo
+        // classificador, com titulo da categoria; Filmes so
+        // fileiras de filme, Series so de serie.
+        String f = PHONE ? cineHeroFilter : "tudo";
+        if (f.equals("anime") || f.equals("dorama")) {
+            String cat = f.equals("anime") ? "Animes" : "Doramas";
+            List<ImportTraktCore.TraktItem> rec =
+                new ArrayList<>(traktRecShows);
+            rec.addAll(traktRecMovies);
+            traktPosterRow(slot,
+                "Recomendados pra você", rec, true);
+            List<ImportTraktCore.TraktItem> trend =
+                new ArrayList<>(traktTrendShows);
+            trend.addAll(traktTrendMovies);
+            traktPosterRow(slot, "Em alta pra você",
+                trend, true);
+        } else if (f.equals("movie")) {
+            traktPosterRow(slot, "Filmes recomendados",
+                traktRecMovies, true);
+            traktPosterRow(slot, "Filmes em alta",
+                traktTrendMovies, true);
+        } else if (f.equals("series")) {
+            traktPosterRow(slot, "Séries recomendadas",
+                traktRecShows, true);
+            traktPosterRow(slot, "Séries em alta",
+                traktTrendShows, true);
+        } else {
+            traktPosterRow(slot, "Filmes recomendados",
+                traktRecMovies, true);
+            traktPosterRow(slot, "Séries recomendadas",
+                traktRecShows, true);
+            traktPosterRow(slot, "Filmes em alta",
+                traktTrendMovies, true);
+            traktPosterRow(slot, "Séries em alta",
+                traktTrendShows, true);
+        }
         if (focusInside) {
             View first = traktFirstPosterCard(slot);
             if (first != null) first.requestFocus();
@@ -42693,6 +48773,13 @@ public class MainActivity extends Activity {
                 android.view.WindowManager.LayoutParams.FLAG_FULLSCREEN);
             decor.setSystemUiVisibility(
                 android.view.View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
+            // Voltou pro Lil Cine: hero continua full-bleed
+            // atras da status bar.
+            if (PHONE && screen.equals("lilcine")
+                    && cineHeroChromeOn) {
+                cineHeroChromeOn = false;
+                applyCineHeroChrome(true);
+            }
         }
         // Reaplica a proporcao no novo tamanho da tela. O
         // player Orb e remontado: sem isso o layout nascido em
@@ -43086,7 +49173,7 @@ public class MainActivity extends Activity {
     void plutoRows(final LinearLayout body) {
         if (!plutoCineEnabled()) return;
         final LinearLayout slot = col();
-        slot.setMinimumHeight(s(500));
+        cineReserveRowSlot(slot);
         body.addView(slot);
         final int gen = cinePhoneGen;
         net.execute(new Runnable() { public void run() {
@@ -43422,6 +49509,12 @@ public class MainActivity extends Activity {
     }
     class DetailUi {
         LinearLayout extra, moreRow, card, actionsRow;
+        // Celular (detalhe novo): elenco/direcao e "Mais como
+        // este" nascem ocultos e so aparecem com dado real;
+        // synRefresh reavalia o "Ler mais" quando a sinopse
+        // PT chega e troca o texto no lugar.
+        LinearLayout castBox, relatedBox;
+        Runnable synRefresh;
         View primarySpacer, progressTrack, progressFill;
         ScrollView scroll;
         View back, initialFocus;
@@ -43429,6 +49522,13 @@ public class MainActivity extends Activity {
             progressLabel;
         final List<TextView> chipViews = new ArrayList<>();
     }
+    // Pilha do detalhe do celular: "Mais como este" abre outro
+    // titulo por cima (overlay e unico) e o Voltar retorna ao
+    // anterior, igual Netflix. phoneDetailNav marca navegacao
+    // dentro da pilha (relacionado/voltar/player/fontes) pra
+    // abertura nova de fora limpar a pilha.
+    final List<Item> phoneDetailStack = new ArrayList<>();
+    boolean phoneDetailNav;
     interface SeasonPick { void pick(int season); }
     // Abertura do detalhe (item 10): Continuar/Assistir e o
     // foco inicial; sem principal, o voltar (topo, seguro).
@@ -43588,6 +49688,12 @@ public class MainActivity extends Activity {
             View.OnClickListener primaryClick,
             List<DetailChip> chips, List<DetailChip> moreChips,
             boolean myListChip, String audioLine) {
+        // Celular tem tela propria (full-bleed, acoes com
+        // rotulo, elenco, relacionados); TV segue neste
+        // caminho, sem mudanca de comportamento.
+        if (PHONE) return buildPhoneDetail(it, badge, isSeries,
+            primaryLabel, primaryClick, chips, moreChips,
+            myListChip, audioLine);
         cineDetailGen++;
         cineDetailItem = it;
         ptPrepare(it);
@@ -43710,7 +49816,7 @@ public class MainActivity extends Activity {
         fill.setBackground(round(GREEN, 8));
         float frac = savedDur > 0 ? Math.max(0.03f,
             Math.min(1f, (float) saved / (float) savedDur)) : 0.03f;
-        int trackW = PHONE ? s(688) : s(1696);
+        int trackW = PHONE ? s(440) : s(1696);
         track.addView(fill, new FrameLayout.LayoutParams(
             Math.round(trackW * frac), -1));
         track.setVisibility(saved > CineResumeCore.MIN_RESUME_MS && savedDur > 0
@@ -43806,6 +49912,14 @@ public class MainActivity extends Activity {
         // Segunda fileira: fontes / do inicio / Jellyfin (filme).
         ui2.moreRow = row();
         ui2.moreRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView shareChip = tv("{share}  Compartilhar", 15, TXT, true);
+        pad(shareChip, 30, 14, 30, 14);
+        shareChip.setBackground(obsGlass(999));
+        focusable(shareChip, CARD2, 40);
+        shareChip.setContentDescription("Compartilhar este t\u00edtulo");
+        shareChip.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { shareCineItem(it); } });
+        ui2.moreRow.addView(shareChip, lpM(-2, -2, 0, 0, 14, 0));
         if (moreChips != null) for (DetailChip c : moreChips) {
             TextView v = detailChipView(c);
             ui2.moreRow.addView(v, lpM(-2, -2, 0, 0, 14, 0));
@@ -43818,7 +49932,7 @@ public class MainActivity extends Activity {
             ui2.moreRow.getChildCount() > 0 ? 16 : 0, 0, 0));
         ui2.syn = tv(nz(it.extra2).isEmpty()
             ? PtMeta.fallbackSyn(ptHost, it) : it.extra2,
-            16, 0xFFD8E6E2, false);
+            16, 0xD9FFFFFF, false);
         ui2.syn.setLineSpacing(s(7), 1f);
         ui2.syn.setMaxLines(PHONE ? 8 : 5);
         ui2.syn.setEllipsize(android.text.TextUtils.TruncateAt.END);
@@ -43830,6 +49944,56 @@ public class MainActivity extends Activity {
         msv.setVerticalScrollBarEnabled(false);
         msv.addView(modal, new ViewGroup.LayoutParams(-1, -2));
         fr.addView(msv, new FrameLayout.LayoutParams(-1, -1));
+        // Barra fixa de vidro ao rolar (referencia): voltar,
+        // titulo centrado e + lista. Some no topo (hero manda).
+        final LinearLayout sticky = row();
+        sticky.setGravity(Gravity.CENTER_VERTICAL);
+        sticky.setBackground(obsGlassStrong(0));
+        pad(sticky, 32, 30, 32, 22);
+        TextView stBack = tv("{chevronLeft}", 26, TXT, true);
+        stBack.setGravity(Gravity.CENTER);
+        stBack.setBackground(obsGlass(999));
+        focusableLight(stBack, CARD2, 100);
+        stBack.setContentDescription("Voltar");
+        stBack.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { phoneDetailBack(); } });
+        sticky.addView(stBack, lp(s(84), s(84)));
+        TextView stTitle = tv(nz(it.title)
+            .toUpperCase(Locale.ROOT), 17, TXT, true);
+        stTitle.setGravity(Gravity.CENTER);
+        stTitle.setLetterSpacing(0.05f);
+        stTitle.setSingleLine(true);
+        stTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams stLp = lpM(0, -2, 16, 0, 16, 0);
+        stLp.weight = 1;
+        sticky.addView(stTitle, stLp);
+        final TextView stPlus = tv(
+            cineInMyList(it) ? "{check}" : "{plus}", 24, TXT, true);
+        stPlus.setGravity(Gravity.CENTER);
+        stPlus.setBackground(obsGlass(999));
+        focusableLight(stPlus, CARD2, 100);
+        stPlus.setContentDescription(cineInMyList(it)
+            ? "Remover da minha lista" : "Adicionar \u00e0 minha lista");
+        stPlus.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                boolean added = cineToggleMyList(it);
+                stPlus.setText(added ? "{check}" : "{plus}");
+                toast(added ? "Adicionado \u00e0 minha lista"
+                    : "Removido da minha lista");
+            } });
+        sticky.addView(stPlus, lp(s(84), s(84)));
+        sticky.setVisibility(View.GONE);
+        FrameLayout.LayoutParams stickyLp =
+            new FrameLayout.LayoutParams(-1, -2);
+        stickyLp.gravity = Gravity.TOP;
+        fr.addView(sticky, stickyLp);
+        msv.setOnScrollChangeListener(
+            new View.OnScrollChangeListener() {
+                public void onScrollChange(View v, int x, int y,
+                        int ox, int oy) {
+                    sticky.setVisibility(y > s(640)
+                        ? View.VISIBLE : View.GONE);
+                } });
         ui2.scroll = msv;
         ui2.initialFocus = detailInitialFocusKind(
             ui2.primary != null) == 1 ? ui2.primary : ui2.back;
@@ -43841,19 +50005,1330 @@ public class MainActivity extends Activity {
         detailAnchorOpen(ui2);
         return ui2;
     }
+    // ---------- detalhe do celular (26/12) ----------
+    // Padrao Netflix/Disney+/Apple TV no celular: backdrop
+    // full-bleed fundindo no fundo, titulo sobre o degrade,
+    // metadados numa linha, Assistir largura total, acoes com
+    // rotulo (nada de icone orfao), sinopse com Ler mais,
+    // elenco/direcao quando o meta traz, episodios em lista
+    // limpa e "Mais como este" do mesmo genero. Contratos com
+    // o resto iguais aos da TV: DetailUi (primary/avail/
+    // progress/meta/syn/moreRow/extra), cineAvailBindDetail,
+    // detailShowContinue e localizeDetail funcionam sem saber
+    // qual tela montou. Regra dele mantida: serie sem
+    // progresso nao ganha Assistir generico.
+    // Meta do detalhe celular (referencia): ano/anos -
+    // duracao - classificacao - IMDb nota. Generos vao nas
+    // pilulas, nao repetidos aqui.
+    String phoneDetailMeta(Item it, boolean isSeries, int seasons) {
+        List<String> parts = new ArrayList<>();
+        java.util.regex.Matcher ym = java.util.regex.Pattern
+            .compile("(19|20)\\d\\d(\\s*[-\u2013]\\s*(19|20)\\d\\d)?")
+            .matcher(nz(it.sub));
+        if (ym.find()) parts.add(ym.group().replace(" ", ""));
+        java.util.regex.Matcher rm = java.util.regex.Pattern
+            .compile("(\\d+)\\s*min").matcher(nz(it.sub));
+        if (rm.find()) {
+            int mins = Integer.parseInt(rm.group(1));
+            parts.add(mins >= 60
+                ? (mins / 60) + "h " + String.format(Locale.US,
+                    "%02dm", mins % 60)
+                : mins + "m");
+        } else if (isSeries && seasons > 0)
+            parts.add(seasons + (seasons == 1
+                ? " temporada" : " temporadas"));
+        if (!nz(it.ageRating).isEmpty()) parts.add(it.ageRating);
+        if (it.rating > 0) parts.add("{star} IMDb "
+            + String.format(Locale.US, "%.1f", it.rating));
+        StringBuilder b = new StringBuilder();
+        for (String x : parts) {
+            if (b.length() > 0) b.append("  \u2022  ");
+            b.append(x);
+        }
+        return b.toString();
+    }
+    DetailUi buildPhoneDetail(final Item it, String badge,
+            final boolean isSeries, String primaryLabel,
+            View.OnClickListener primaryClick,
+            List<DetailChip> chips, List<DetailChip> moreChips,
+            boolean myListChip, String audioLine) {
+        if (!phoneDetailNav) phoneDetailStack.clear();
+        phoneDetailNav = false;
+        cineDetailGen++;
+        cineDetailItem = it;
+        ptPrepare(it);
+        final DetailUi ui2 = new DetailUi();
+        final int sHint = Math.max(1, it.seasonHint);
+        final int eHint = Math.max(1, it.episodeHint);
+        final long saved = cineSavedPos(it, sHint, eHint);
+        final long savedDur = cineSavedDur(it, sHint, eHint);
+        FrameLayout fr = new FrameLayout(this);
+        fr.setBackgroundColor(OBS_BG);
+        LinearLayout modal = col();
+        modal.setBackgroundColor(OBS_BG);
+        // --- hero full-bleed ---
+        FrameLayout hero = new FrameLayout(this);
+        hero.setBackgroundColor(skinAlpha(BG, 0xFF));
+        ImageView bg = new ImageView(this);
+        bg.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        bg.setContentDescription(null);
+        hero.addView(bg, new FrameLayout.LayoutParams(-1, -1));
+        loadImg(bg, nz(it.backdrop).isEmpty() ? it.image : it.backdrop,
+            s(1080));
+        // Sombra no topo (voltar/busca legiveis em backdrop
+        // claro) + fusao com o fundo embaixo (titulo legivel
+        // e sem corte seco, padrao Disney+/Apple TV).
+        View topShade = new View(this);
+        topShade.setBackground(new GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            new int[]{0x73000000, 0x00000000}));
+        FrameLayout.LayoutParams topLp =
+            new FrameLayout.LayoutParams(-1, s(220));
+        topLp.gravity = Gravity.TOP;
+        hero.addView(topShade, topLp);
+        View fade = new View(this);
+        fade.setBackground(new GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            new int[]{0x000A0A0C, 0x660A0A0C, 0xCC0A0A0C,
+                OBS_BG}));
+        FrameLayout.LayoutParams fadeLp =
+            new FrameLayout.LayoutParams(-1, s(520));
+        fadeLp.gravity = Gravity.BOTTOM;
+        hero.addView(fade, fadeLp);
+        LinearLayout heroTop = row();
+        heroTop.setGravity(Gravity.CENTER_VERTICAL);
+        // Safe area igual a sticky: com o hero full-bleed
+        // atras da status bar (cineHeroChromeOn), voltar/
+        // favorito descem o inset dela + respiro; fora do
+        // Lil Cine a raiz ja nasce abaixo dela e fica so o
+        // respiro normal (sem inset dobrado). So celular:
+        // buildPhoneDetail so e chamado com PHONE e
+        // cineHeroChromeOn so liga no celular.
+        int heroTopPad = cineHeroChromeOn
+            ? cineInset(true) + s(14) : s(36);
+        heroTop.setPadding(s(32), heroTopPad, s(32), 0);
+        TextView back = tv("{chevronLeft}", 30, TXT, true);
+        back.setGravity(Gravity.CENTER);
+        back.setBackground(obsGlass(999));
+        focusableLight(back, CARD2, 100);
+        back.setContentDescription("Voltar");
+        ui2.back = back;
+        back.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { phoneDetailBack(); } });
+        heroTop.addView(back, lp(s(92), s(92)));
+        LinearLayout heroSpacer = col();
+        heroTop.addView(heroSpacer, lpM(0, 1, 0, 0, 0, 0));
+        ((LinearLayout.LayoutParams)
+            heroSpacer.getLayoutParams()).weight = 1;
+        final TextView bookmark = tv(
+            cineIsFavorite(it) ? "{heartFill}" : "{heart}",
+            24, cineIsFavorite(it) ? OBS_GOLD : TXT, true);
+        bookmark.setGravity(Gravity.CENTER);
+        bookmark.setBackground(obsGlass(999));
+        focusableLight(bookmark, CARD2, 100);
+        bookmark.setContentDescription(cineIsFavorite(it)
+            ? "Remover dos favoritos" : "Favoritar");
+        bookmark.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                boolean fav = cineToggleFavorite(it);
+                bookmark.setText(fav ? "{heartFill}" : "{heart}");
+                bookmark.setTextColor(fav ? OBS_GOLD : TXT);
+                bookmark.setContentDescription(fav
+                    ? "Remover dos favoritos" : "Favoritar");
+                toast(fav ? "Adicionado aos favoritos"
+                    : "Removido dos favoritos");
+            } });
+        heroTop.addView(bookmark, lp(s(92), s(92)));
+        hero.addView(heroTop, new FrameLayout.LayoutParams(-1, -2));
+        // Titulo centrado sobre o degrade (logo oficial nao
+        // vem do catalogo: titulo em caixa alta com tracking,
+        // mesmo lugar/peso da referencia).
+        LinearLayout titleBox = col();
+        titleBox.setGravity(Gravity.CENTER_HORIZONTAL);
+        pad(titleBox, 44, 0, 44, 6);
+        if (!nz(badge).isEmpty()) {
+            TextView seal = tv(badge, 13, OBS_GOLD, true);
+            seal.setGravity(Gravity.CENTER);
+            seal.setLetterSpacing(0.14f);
+            seal.setSingleLine(true);
+            titleBox.addView(seal, lpM(-1, -2, 0, 0, 0, 12));
+        }
+        TextView big = tv(nz(it.title).toUpperCase(Locale.ROOT),
+            nz(it.title).length() > 34 ? 30 : 38, TXT, true);
+        ui2.title = big;
+        big.setGravity(Gravity.CENTER);
+        big.setLetterSpacing(0.04f);
+        big.setMaxLines(2);
+        big.setContentDescription(nz(it.title));
+        big.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        big.setLineSpacing(s(2), 1f);
+        titleBox.addView(big, lpM(-1, -2, 0, 0, 0, 0));
+        // altTitle sempre na arvore (oculto sem alt): o
+        // localizeDetail troca texto/visibilidade no lugar.
+        ui2.altTitle = tv("", 15, MUT, false);
+        ui2.altTitle.setMaxLines(2);
+        ui2.altTitle.setEllipsize(
+            android.text.TextUtils.TruncateAt.END);
+        String alt0 = nz(it.ptDetailTitle);
+        if (!alt0.isEmpty() && !alt0.equals(nz(it.title)))
+            ui2.altTitle.setText(alt0);
+        else ui2.altTitle.setVisibility(View.GONE);
+        ui2.altTitle.setGravity(Gravity.CENTER);
+        titleBox.addView(ui2.altTitle, lpM(-1, -2, 0, 6, 0, 0));
+        // Pilulas de genero em vidro (max 3, dado real).
+        String genresPt = cineGenresPt(it.extra);
+        if (!genresPt.isEmpty()) {
+            LinearLayout genreRow = row();
+            genreRow.setGravity(Gravity.CENTER);
+            String[] gs = genresPt.split(", ");
+            for (int gi = 0; gi < Math.min(3, gs.length); gi++) {
+                TextView gp = tv(gs[gi], 14, TXT, false);
+                gp.setSingleLine(true);
+                pad(gp, 26, 10, 26, 10);
+                gp.setBackground(obsGlass(999));
+                genreRow.addView(gp, lpM(-2, -2,
+                    gi == 0 ? 0 : 12, 0, 0, 0));
+            }
+            titleBox.addView(genreRow, lpM(-1, -2, 0, 22, 0, 0));
+        }
+        // Meta centrada: ano - duracao - idade - IMDb.
+        ui2.meta = tv("", 15.5f, OBS_MUT, false);
+        obsSetMeta(ui2.meta, phoneDetailMeta(it, isSeries, 0));
+        ui2.meta.setGravity(Gravity.CENTER);
+        ui2.meta.setMaxLines(1);
+        ui2.meta.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        titleBox.addView(ui2.meta, lpM(-1, -2, 0, 18, 0, 0));
+        FrameLayout.LayoutParams titleLp =
+            new FrameLayout.LayoutParams(-1, -2);
+        titleLp.gravity = Gravity.BOTTOM;
+        hero.addView(titleBox, titleLp);
+        modal.addView(hero, lp(-1, s(900)));
+        // --- corpo ---
+        LinearLayout body = col();
+        body.setBackgroundColor(OBS_BG);
+        pad(body, 40, 22, 40, 90);
+        ui2.card = body;
+        // Metadados/generos vivem no hero (referencia).
+        // Audio/baixavel em texto claro (sem icone criptico).
+        boolean downloadable = !nz(it.kind2).startsWith("pluto-");
+        String audioText = nz(audioLine);
+        if (!audioText.trim().isEmpty())
+            body.addView(tv(audioText, 14.5f, MUT, false),
+                lpM(-1, -2, 0, 8, 0, 0));
+        // Progresso integrado na base do botao branco
+        // (referencia). Label fica oculto no celular; o
+        // detailShowContinue so liga a barra no lugar.
+        ui2.progressLabel = tv("", 1, TXT, false);
+        ui2.progressLabel.setVisibility(View.GONE);
+        body.addView(ui2.progressLabel, lpM(-1, s(1), 0, 0, 0, 0));
+        // Acoes (referencia): pilula branca Retomar/Assistir
+        // + circulos de vidro (+ lista, baixar).
+        LinearLayout actions = row();
+        ui2.actionsRow = actions;
+        actions.setGravity(Gravity.CENTER_VERTICAL);
+        FrameLayout primaryWrap = new FrameLayout(this);
+        primaryWrap.setBackground(round(0xFFFFFFFF, 999));
+        clipRound(primaryWrap, 999);
+        if (primaryLabel != null && primaryClick != null) {
+            String label = primaryLabel;
+            if (saved > CineResumeCore.MIN_RESUME_MS
+                    && label.contains("Continuar"))
+                label = isSeries
+                    ? "{play}  Retomar T" + sHint + " E" + eHint
+                    : "{play}  Retomar " + fmtTime(saved);
+            ui2.primary = tv(label, 19, Color.BLACK, true);
+            ui2.primary.setGravity(Gravity.CENTER);
+            ui2.primary.setSingleLine(true);
+            ui2.primary.setEllipsize(
+                android.text.TextUtils.TruncateAt.END);
+            pad(ui2.primary, 36, 0, 36, 0);
+            ui2.primary.setBackground(round(0x00000000, 999));
+            focusableLight(ui2.primary, 0xFFFFFFFF, 999);
+            ui2.primary.setContentDescription(label
+                .replaceAll("^\\{[a-zA-Z]+\\}\\s*", ""));
+            ui2.primary.setOnClickListener(primaryClick);
+            primaryWrap.addView(ui2.primary,
+                new FrameLayout.LayoutParams(-1, -1));
+        } else {
+            LinearLayout sp = col();
+            ui2.primarySpacer = sp;
+            primaryWrap.addView(sp,
+                new FrameLayout.LayoutParams(-1, -1));
+        }
+        FrameLayout track = new FrameLayout(this);
+        track.setBackground(round(0x2E000000, 8));
+        clipRound(track, 8);
+        View fill = new View(this);
+        fill.setBackground(round(0xFF111111, 8));
+        float frac = savedDur > 0 ? Math.max(0.03f,
+            Math.min(1f, (float) saved / (float) savedDur)) : 0.03f;
+        track.addView(fill, new FrameLayout.LayoutParams(0, -1));
+        obsProgress(track, fill, frac);
+        track.setVisibility(saved > CineResumeCore.MIN_RESUME_MS
+            && savedDur > 0 ? View.VISIBLE : View.GONE);
+        ui2.progressTrack = track;
+        ui2.progressFill = fill;
+        FrameLayout.LayoutParams trackLp =
+            new FrameLayout.LayoutParams(-1, s(8));
+        trackLp.gravity = Gravity.BOTTOM;
+        trackLp.setMargins(s(40), 0, s(40), s(14));
+        primaryWrap.addView(track, trackLp);
+        LinearLayout.LayoutParams wrapLp =
+            lpM(0, s(104), 0, 0, 0, 0);
+        wrapLp.weight = 1;
+        // Serie sem progresso nao tem primario: nada de
+        // pilula branca vazia na tela.
+        if (primaryLabel == null || primaryClick == null)
+            primaryWrap.setVisibility(View.GONE);
+        actions.addView(primaryWrap, wrapLp);
+        final TextView listCircle = tv(
+            cineInMyList(it) ? "{check}" : "{plus}", 26, TXT, true);
+        listCircle.setGravity(Gravity.CENTER);
+        listCircle.setBackground(obsGlass(999));
+        focusableLight(listCircle, CARD2, 100);
+        listCircle.setContentDescription(cineInMyList(it)
+            ? "Remover da minha lista" : "Adicionar \u00e0 minha lista");
+        listCircle.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                boolean added = cineToggleMyList(it);
+                listCircle.setText(added ? "{check}" : "{plus}");
+                listCircle.setContentDescription(added
+                    ? "Remover da minha lista"
+                    : "Adicionar \u00e0 minha lista");
+                toast(added ? "Adicionado \u00e0 minha lista"
+                    : "Removido da minha lista");
+            } });
+        actions.addView(listCircle, lpM(s(104), s(104), 18, 0, 0, 0));
+        if (downloadable) {
+            final int dlSeason = isSeries ? sHint : 1;
+            final int dlEpisode = isSeries ? eHint : 1;
+            TextView dlCircle = tv("{download}", 24, TXT, true);
+            dlCircle.setGravity(Gravity.CENTER);
+            dlCircle.setBackground(obsGlass(999));
+            focusableLight(dlCircle, CARD2, 100);
+            dlCircle.setContentDescription(isSeries
+                ? "Baixar o epis\u00f3dio T" + dlSeason + ":E"
+                    + dlEpisode + " para assistir offline"
+                : "Baixar o filme para assistir offline");
+            dlCircle.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    cineDownload(it, dlSeason, dlEpisode);
+                } });
+            actions.addView(dlCircle, lpM(s(104), s(104), 18, 0, 0, 0));
+        }
+        body.addView(actions, lpM(-1, -2, 0, 8, 0, 0));
+        // Secundarios quietos numa fileira so: Do inicio,
+        // Colecao, Jellyfin (chega async no moreRow) e chip
+        // clicavel nao-verde que algum caminho mande. Genero
+        // ja esta nos metadados; Minha lista ja e acao acima.
+        // Disponibilidade honesta logo abaixo das acoes
+        // (cineAvailBindDetail preenche; sem isto o aviso
+        // nascia numa view fora da arvore no celular).
+        ui2.avail = tv("", 14.5f, OBS_MUT, true);
+        ui2.avail.setVisibility(View.GONE);
+        pad(ui2.avail, 6, 8, 6, 8);
+        body.addView(ui2.avail, lpM(-1, -2, 0, 14, 0, 0));
+        ui2.moreRow = row();
+        ui2.moreRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView shareChip = tv("{share}  Compartilhar", 15,
+            TXT, true);
+        pad(shareChip, 30, 14, 30, 14);
+        shareChip.setBackground(obsGlass(999));
+        focusable(shareChip, CARD2, 40);
+        shareChip.setContentDescription(
+            "Compartilhar este t\u00edtulo");
+        shareChip.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { shareCineItem(it); } });
+        ui2.moreRow.addView(shareChip, lpM(-2, -2, 0, 0, 14, 0));
+        if (chips != null) for (DetailChip c : chips) {
+            if (c.click == null || c.green) continue;
+            TextView v = detailChipView(c);
+            ui2.chipViews.add(v);
+            ui2.moreRow.addView(v, lpM(-2, -2, 0, 0, 14, 0));
+        }
+        if (moreChips != null) for (DetailChip c : moreChips) {
+            TextView v = detailChipView(c);
+            ui2.moreRow.addView(v, lpM(-2, -2, 0, 0, 14, 0));
+        }
+        HorizontalScrollView hs2 = new FocusHScrollView(this, false);
+        hs2.setClipChildren(false); hs2.setClipToPadding(false);
+        hs2.setHorizontalScrollBarEnabled(false);
+        hs2.addView(ui2.moreRow, new ViewGroup.LayoutParams(-2, -2));
+        body.addView(hs2, lpM(-1, -2, 0, 26, 0, 0));
+        // Sinopse: 3 linhas + Ler mais so quando corta.
+        ui2.syn = tv(nz(it.extra2).isEmpty()
+            ? PtMeta.fallbackSyn(ptHost, it) : it.extra2,
+            16, 0xFFD8E6E2, false);
+        ui2.syn.setLineSpacing(s(7), 1f);
+        ui2.syn.setMaxLines(3);
+        ui2.syn.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        body.addView(ui2.syn, lpM(-1, -2, 0, 30, 0, 0));
+        final TextView synToggle = tv("Mostrar mais \u25be", 15, OBS_MUT, true);
+        synToggle.setVisibility(View.GONE);
+        pad(synToggle, 2, 12, 24, 12);
+        synToggle.setContentDescription("Ler a sinopse completa");
+        final boolean[] synOpen = new boolean[1];
+        synToggle.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                synOpen[0] = !synOpen[0];
+                ui2.syn.setMaxLines(synOpen[0]
+                    ? Integer.MAX_VALUE : 3);
+                synToggle.setText(synOpen[0] ? "Mostrar menos"
+                    : "Mostrar mais \u25be");
+                synToggle.setContentDescription(synOpen[0]
+                    ? "Recolher a sinopse"
+                    : "Ler a sinopse completa");
+            } });
+        focusable(synToggle, CARD2, 16);
+        body.addView(synToggle, lpM(-2, -2, 0, 2, 0, 0));
+        ui2.synRefresh = new Runnable() { public void run() {
+            ui2.syn.post(new Runnable() { public void run() {
+                if (synOpen[0]) {
+                    synToggle.setVisibility(View.VISIBLE);
+                    return;
+                }
+                android.text.Layout lay = ui2.syn.getLayout();
+                boolean cut = lay != null && lay.getLineCount() > 0
+                    && lay.getEllipsisCount(
+                        lay.getLineCount() - 1) > 0;
+                synToggle.setVisibility(cut
+                    ? View.VISIBLE : View.GONE);
+            }});
+        }};
+        ui2.synRefresh.run();
+        // Elenco/direcao (oculto ate o meta trazer nomes).
+        ui2.castBox = col();
+        ui2.castBox.setVisibility(View.GONE);
+        body.addView(ui2.castBox, lpM(-1, -2, 0, 34, 0, 0));
+        detailCastRefresh(ui2, it);
+        // Episodios (serie) entram aqui, como na TV.
+        ui2.extra = col();
+        body.addView(ui2.extra);
+        // Mais como este (oculto ate carregar de verdade).
+        ui2.relatedBox = col();
+        ui2.relatedBox.setVisibility(View.GONE);
+        body.addView(ui2.relatedBox, lpM(-1, -2, 0, 40, 0, 0));
+        LinearLayout bento = phoneBentoDetails(it, isSeries);
+        if (bento != null)
+            body.addView(bento, lpM(-1, -2, 0, 40, 0, 0));
+        modal.addView(body);
+        ScrollView msv = new FocusScrollView(this, false);
+        msv.setClipChildren(true); msv.setClipToPadding(true);
+        msv.setVerticalScrollBarEnabled(false);
+        msv.addView(modal, new ViewGroup.LayoutParams(-1, -2));
+        fr.addView(msv, new FrameLayout.LayoutParams(-1, -1));
+        // Barra fixa de vidro ao rolar (referencia): voltar,
+        // titulo centrado e + lista sincronizado com o
+        // circulo das acoes. No topo ela some (hero manda).
+        // Safe area: com o hero full-bleed a tela vai atras
+        // da status bar (cineHeroChromeOn, fits desligado),
+        // entao o topo da barra reserva a altura real da
+        // status bar (cineInset) + respiro; sem isso voltar/
+        // titulo/+ invadiam a status bar. Fora do Lil Cine a
+        // raiz ja nasce abaixo dela e o respiro normal basta.
+        final LinearLayout sticky = row();
+        sticky.setGravity(Gravity.CENTER_VERTICAL);
+        sticky.setBackground(obsStickyGlass());
+        sticky.setElevation(s(16));
+        int stickyTop = cineHeroChromeOn
+            ? cineInset(true) + s(14) : s(30);
+        sticky.setPadding(s(32), stickyTop, s(32), s(18));
+        TextView stBack = tv("{chevronLeft}", 26, TXT, true);
+        stBack.setGravity(Gravity.CENTER);
+        stBack.setBackground(obsGlass(999));
+        focusableLight(stBack, CARD2, 100);
+        stBack.setContentDescription("Voltar");
+        stBack.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { phoneDetailBack(); } });
+        sticky.addView(stBack, lp(s(84), s(84)));
+        TextView stTitle = tv(nz(it.title)
+            .toUpperCase(Locale.ROOT), 17, TXT, true);
+        stTitle.setGravity(Gravity.CENTER);
+        stTitle.setLetterSpacing(0.05f);
+        stTitle.setSingleLine(true);
+        stTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams stLp = lpM(0, -2, 16, 0, 16, 0);
+        stLp.weight = 1;
+        sticky.addView(stTitle, stLp);
+        final TextView stPlus = tv(
+            cineInMyList(it) ? "{check}" : "{plus}", 24, TXT, true);
+        stPlus.setGravity(Gravity.CENTER);
+        stPlus.setBackground(obsGlass(999));
+        focusableLight(stPlus, CARD2, 100);
+        stPlus.setContentDescription(cineInMyList(it)
+            ? "Remover da minha lista"
+            : "Adicionar \u00e0 minha lista");
+        stPlus.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                boolean added = cineToggleMyList(it);
+                stPlus.setText(added ? "{check}" : "{plus}");
+                listCircle.setText(added ? "{check}" : "{plus}");
+                toast(added ? "Adicionado \u00e0 minha lista"
+                    : "Removido da minha lista");
+            } });
+        sticky.addView(stPlus, lp(s(84), s(84)));
+        sticky.setVisibility(View.GONE);
+        FrameLayout.LayoutParams stickyLp =
+            new FrameLayout.LayoutParams(-1, -2);
+        stickyLp.gravity = Gravity.TOP;
+        fr.addView(sticky, stickyLp);
+        msv.setOnScrollChangeListener(
+            new View.OnScrollChangeListener() {
+                public void onScrollChange(View v, int x, int y,
+                        int ox, int oy) {
+                    sticky.setVisibility(y > s(640)
+                        ? View.VISIBLE : View.GONE);
+                } });
+        ui2.scroll = msv;
+        ui2.initialFocus = detailInitialFocusKind(
+            ui2.primary != null) == 1 ? ui2.primary : ui2.back;
+        overlayKind = "cineDetail";
+        showOverlay(fr);
+        detailAnchorOpen(ui2);
+        phoneDetailRelated(it, ui2);
+        return ui2;
+    }
+    // Voltar do detalhe do celular: pilha de relacionados
+    // primeiro, depois fecha (mesma regra do Voltar fisico).
+    void phoneDetailBack() {
+        if (!phoneDetailStack.isEmpty()) {
+            phoneDetailNav = true;
+            showJamDetail(phoneDetailStack.remove(
+                phoneDetailStack.size() - 1));
+        } else closeOverlay();
+    }
+    // Acao com rotulo: circulo de vidro + texto embaixo,
+    // coluna inteira tocavel e descrita pro leitor de tela.
+    View phoneDetailAction(String icon, String label, String cd,
+            int iconColor, View.OnClickListener click,
+            TextView[] iconRef, TextView[] labelRef) {
+        LinearLayout colBtn = col();
+        colBtn.setBackground(round(0x00000000, 24));
+        colBtn.setGravity(Gravity.CENTER_HORIZONTAL);
+        pad(colBtn, 8, 6, 8, 6);
+        TextView ic = tv(icon, 23, iconColor, true);
+        ic.setGravity(Gravity.CENTER);
+        ic.setBackground(roundStroke(0x33FFFFFF, 100,
+            0x40FFFFFF, 2));
+        colBtn.addView(ic, lp(s(88), s(88)));
+        TextView lb = tv(label, 13.5f, MUT, true);
+        lb.setGravity(Gravity.CENTER);
+        lb.setSingleLine(true);
+        lb.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        colBtn.addView(lb, lpM(-1, -2, 0, 10, 0, 0));
+        if (iconRef != null) iconRef[0] = ic;
+        if (labelRef != null) labelRef[0] = lb;
+        colBtn.setContentDescription(cd);
+        focusable(colBtn, CARD, 24);
+        colBtn.setOnClickListener(click);
+        return colBtn;
+    }
+    // Elenco/direcao no detalhe do celular: so com nome real
+    // do meta; sem dado a secao nem existe na tela.
+    // Elenco celular (referencia): cards retrato em vidro
+    // com nome embaixo. O meta so manda nome (sem
+    // profile_path): a foto vem de phoneCastPhotosAsync
+    // (TVmaze/Wikidata) ou do objeto do meta quando ele
+    // traz; sem foto na fonte, inicial grande sobre vidro,
+    // sem foto inventada.
+    void phoneCastRefresh(LinearLayout box, Item it) {
+        boolean hasCast = !nz(it.cast).isEmpty();
+        boolean hasDir = !nz(it.directors).isEmpty();
+        if (!hasCast && !hasDir) {
+            box.setVisibility(View.GONE);
+            return;
+        }
+        if (hasCast) {
+            box.addView(tv("Elenco", 21, TXT, true),
+                lpM(-1, -2, 0, 0, 0, 20));
+            LinearLayout rowIn = row();
+            rowIn.setClipChildren(false);
+            rowIn.setClipToPadding(false);
+            // Fotos alinhadas por posicao com os nomes; foto
+            // de elenco anterior (cast trocou) nao reaproveita.
+            String[] castNames = it.cast.split(",", -1);
+            String[] castPhotos = it.cast.equals(it.castPhotosFor)
+                ? nz(it.castPhotos).split("\\|", -1)
+                : new String[0];
+            // Quem tem foto primeiro (ordem estavel dentro
+            // de cada grupo): inicial so no fim, ultimo
+            // recurso de quem nao tem foto na fonte.
+            List<Integer> castOrder = new ArrayList<>();
+            for (int pass = 0; pass < 2; pass++)
+                for (int i = 0; i < castNames.length; i++) {
+                    boolean has = i < castPhotos.length
+                        && !PtMeta.castPhotoUrl(castPhotos[i])
+                            .isEmpty();
+                    if ((pass == 0) == has) castOrder.add(i);
+                }
+            for (int cio = 0; cio < castOrder.size(); cio++) {
+                int ci = castOrder.get(cio);
+                String n = PtMeta.decodeEntities(castNames[ci])
+                    .trim();
+                if (n.isEmpty()) continue;
+                LinearLayout c = col();
+                FrameLayout ph = new FrameLayout(this);
+                ph.setBackground(obsGlassStrong(24));
+                clipRound(ph, 24);
+                TextView ini = tv(n.substring(0, 1)
+                    .toUpperCase(Locale.ROOT), 40, OBS_MUT, true);
+                ini.setGravity(Gravity.CENTER);
+                ph.addView(ini, new FrameLayout.LayoutParams(-1, -1));
+                String photo = ci < castPhotos.length
+                    ? PtMeta.castPhotoUrl(castPhotos[ci]) : "";
+                if (!photo.isEmpty()) {
+                    ImageView piv = new ImageView(this);
+                    piv.setScaleType(
+                        ImageView.ScaleType.CENTER_CROP);
+                    piv.setContentDescription("Foto de " + n);
+                    ph.addView(piv,
+                        new FrameLayout.LayoutParams(-1, -1));
+                    loadImg(piv, photo, s(176));
+                    // Sem o placeholder do loadImg por cima:
+                    // enquanto carrega (ou se a URL morrer) a
+                    // inicial de baixo e o fallback visivel.
+                    piv.setBackgroundColor(0x00000000);
+                }
+                c.addView(ph, lp(s(176), s(220)));
+                TextView nm = tv(n, 14.5f, TXT, false);
+                nm.setGravity(Gravity.CENTER);
+                nm.setMaxLines(2);
+                nm.setEllipsize(android.text.TextUtils
+                    .TruncateAt.END);
+                c.addView(nm, lpM(s(176), -2, 2, 12, 2, 0));
+                rowIn.addView(c, lpM(-2, -2, 0, 0, 18, 0));
+            }
+            HorizontalScrollView hs =
+                new FocusHScrollView(this, false);
+            hs.setClipChildren(false); hs.setClipToPadding(false);
+            hs.setHorizontalScrollBarEnabled(false);
+            hs.addView(rowIn, new ViewGroup.LayoutParams(-2, -2));
+            box.addView(hs);
+        }
+        if (hasDir) {
+            LinearLayout dirRow = row();
+            dirRow.addView(tv("Dire\u00e7\u00e3o  ", 15.5f, TXT, true));
+            TextView dn = tv(it.directors, 15.5f, OBS_MUT, false);
+            dn.setLineSpacing(s(6), 1f);
+            dirRow.addView(dn, lpM(0, -2, 0, 0, 0, 0));
+            ((LinearLayout.LayoutParams)
+                dn.getLayoutParams()).weight = 1;
+            box.addView(dirRow, lpM(-1, -2, 0, hasCast ? 24 : 0,
+                0, 0));
+        }
+        box.setVisibility(View.VISIBLE);
+    }
+    // Foto do elenco do celular: busca uma vez por elenco
+    // (cache em disco 30 dias, negativo incluso), troca no
+    // lugar quando chega. Sem IMDb ainda (item tmdb:) nao
+    // marca como feito: o localize traz o IMDb e o
+    // detailCastRefresh seguinte dispara de novo. Rede fora
+    // (fetchCastPhotos null) tambem nao vira negativo.
+    final Set<String> castPhotoBusy = new HashSet<>();
+    final Set<String> castPhotoDone = new HashSet<>();
+    void phoneCastPhotosAsync(final DetailUi ui2,
+            final Item it) {
+        if (!PHONE || it == null || nz(it.cast).isEmpty())
+            return;
+        final String castSnapshot = it.cast;
+        final String key = ptKey(it) + "|"
+            + PtMeta.norm(castSnapshot);
+        synchronized (castPhotoBusy) {
+            if (castPhotoDone.contains(key)
+                    || castPhotoBusy.contains(key)) return;
+        }
+        String imdb = nz(it.imdbId).startsWith("tt")
+            ? it.imdbId
+            : nz(it.id).startsWith("tt") ? it.id : "";
+        if (imdb.isEmpty()) return;
+        synchronized (castPhotoBusy) {
+            if (!castPhotoBusy.add(key)) return;
+        }
+        final int gen = cineDetailGen;
+        // Copia estavel pro fundo: o Item vivo pode trocar de
+        // elenco na UI enquanto a busca roda.
+        final Item probe = new Item();
+        probe.cast = castSnapshot;
+        probe.castPhotos = castSnapshot.equals(it.castPhotosFor)
+            ? nz(it.castPhotos) : "";
+        probe.imdbId = imdb;
+        probe.id = it.id;
+        probe.kind2 = it.kind2;
+        net.execute(new Runnable() { public void run() {
+            String photos = null;
+            try {
+                byte[] data = diskCacheRead("castphotos2", key,
+                    30L * 24 * 3600 * 1000);
+                if (data != null) {
+                    String raw = new String(data, "UTF-8");
+                    int nl = raw.indexOf('\n');
+                    if (nl >= 0 && raw.substring(0, nl)
+                            .equals(castSnapshot))
+                        photos = raw.substring(nl + 1);
+                }
+            } catch (Exception ignored) {}
+            if (photos == null) {
+                try {
+                    photos = PtMeta.fetchCastPhotos(ptHost, probe);
+                } catch (Exception ignored) { photos = null; }
+                if (photos != null) {
+                    try {
+                        diskCacheWrite("castphotos2", key,
+                            (castSnapshot + "\n" + photos)
+                                .getBytes("UTF-8"));
+                    } catch (Exception ignored) {}
+                }
+            }
+            synchronized (castPhotoBusy) {
+                castPhotoBusy.remove(key);
+                if (photos != null) castPhotoDone.add(key);
+            }
+            if (photos == null) return;
+            final String donePhotos = photos;
+            ui.post(new Runnable() { public void run() {
+                // Elenco trocou no meio: foto velha nao entra.
+                if (!castSnapshot.equals(it.cast)) return;
+                it.castPhotos = donePhotos;
+                it.castPhotosFor = castSnapshot;
+                if (cineDetailCurrent(gen, it, ui2.castBox))
+                    detailCastRefresh(ui2, it);
+            }});
+        }});
+    }
+    // Detalhes em grade 2 colunas (bento de vidro), so com
+    // dado real do catalogo.
+    LinearLayout phoneBentoDetails(Item it, boolean isSeries) {
+        List<String[]> tiles = new ArrayList<>();
+        java.util.regex.Matcher ym = java.util.regex.Pattern
+            .compile("(19|20)\\d\\d(\\s*[-\u2013]\\s*(19|20)\\d\\d)?")
+            .matcher(nz(it.sub));
+        String yearStr = ym.find()
+            ? ym.group().replace(" ", "") : "";
+        // Status so com dado: intervalo de anos fechado =
+        // encerrada; ano unico nao prova nada, sem tile.
+        if (isSeries && (yearStr.contains("-")
+                || yearStr.contains("\u2013")))
+            tiles.add(new String[]{"Status", "Encerrada"});
+        if (!yearStr.isEmpty())
+            tiles.add(new String[]{"Lan\u00e7amento", yearStr});
+        java.util.regex.Matcher rm = java.util.regex.Pattern
+            .compile("(\\d+)\\s*min").matcher(nz(it.sub));
+        if (rm.find()) {
+            int mins = Integer.parseInt(rm.group(1));
+            tiles.add(new String[]{"Dura\u00e7\u00e3o", mins >= 60
+                ? (mins / 60) + "h " + String.format(Locale.US,
+                    "%02dm", mins % 60) : mins + "m"});
+        }
+        if (!nz(it.ageRating).isEmpty())
+            tiles.add(new String[]{"Classifica\u00e7\u00e3o",
+                it.ageRating});
+        if (it.rating > 0) tiles.add(new String[]{"IMDb",
+            String.format(Locale.US, "%.1f", it.rating)});
+        if (!nz(it.directors).isEmpty())
+            tiles.add(new String[]{"Dire\u00e7\u00e3o", it.directors});
+        String genresPt = cineGenresPt(it.extra);
+        if (!genresPt.isEmpty())
+            tiles.add(new String[]{"G\u00eaneros", genresPt});
+        if (tiles.isEmpty()) return null;
+        LinearLayout box = col();
+        box.addView(tv("Detalhes", 21, TXT, true),
+            lpM(-1, -2, 0, 0, 0, 20));
+        for (int i = 0; i < tiles.size(); i += 2) {
+            LinearLayout r = row();
+            for (int j = i; j < Math.min(i + 2, tiles.size()); j++) {
+                LinearLayout tile = col();
+                tile.setBackground(obsGlass(24));
+                pad(tile, 28, 22, 28, 22);
+                String tileIcon = tiles.get(j)[0].equals("Status")
+                    ? "{check}" : tiles.get(j)[0]
+                        .startsWith("Lan") ? "{history}"
+                    : tiles.get(j)[0].startsWith("Dura")
+                        ? "{history}" : tiles.get(j)[0]
+                        .startsWith("Class") ? "{info}"
+                    : tiles.get(j)[0].equals("IMDb") ? "{star}"
+                    : tiles.get(j)[0].startsWith("Dire")
+                        ? "{film}" : "{library}";
+                LinearLayout tileHead = row();
+                tileHead.setGravity(Gravity.CENTER_VERTICAL);
+                tileHead.addView(tv(tileIcon, 15, OBS_MUT, true),
+                    lpM(-2, -2, 0, 0, 12, 0));
+                tileHead.addView(tv(tiles.get(j)[0], 13.5f,
+                    OBS_MUT, false));
+                tile.addView(tileHead);
+                TextView val = tv(tiles.get(j)[1], 17, TXT, true);
+                val.setMaxLines(2);
+                val.setEllipsize(android.text.TextUtils
+                    .TruncateAt.END);
+                tile.addView(val, lpM(-1, -2, 0, 6, 0, 0));
+                LinearLayout.LayoutParams tlp = lpM(0, -2,
+                    j == i ? 0 : 16, 0, 0, 0);
+                tlp.weight = 1;
+                r.addView(tile, tlp);
+            }
+            if (i + 1 >= tiles.size()) {
+                LinearLayout sp = col();
+                LinearLayout.LayoutParams slp =
+                    lpM(0, 1, 16, 0, 0, 0);
+                slp.weight = 1;
+                r.addView(sp, slp);
+            }
+            box.addView(r, lpM(-1, -2, 0, 0, 0, 16));
+        }
+        return box;
+    }
+    void detailCastRefresh(DetailUi ui2, Item it) {
+        if (ui2 == null || ui2.castBox == null || it == null)
+            return;
+        LinearLayout box = ui2.castBox;
+        box.removeAllViews();
+        boolean hasCast = !nz(it.cast).isEmpty();
+        boolean hasDir = !nz(it.directors).isEmpty();
+        if (!hasCast && !hasDir) {
+            box.setVisibility(View.GONE);
+            return;
+        }
+        if (PHONE) {
+            phoneCastRefresh(box, it);
+            phoneCastPhotosAsync(ui2, it);
+            return;
+        }
+        View div = new View(this);
+        div.setBackgroundColor(0x26FFFFFF);
+        box.addView(div, lpM(-1, s(2), 0, 0, 0, 26));
+        if (hasCast) {
+            box.addView(tv("Elenco", 19, TXT, true));
+            TextView names = tv(it.cast, 15.5f, MUT, false);
+            names.setLineSpacing(s(6), 1f);
+            box.addView(names, lpM(-1, -2, 0, 10, 0, 0));
+        }
+        if (hasDir) {
+            LinearLayout dirRow = row();
+            dirRow.addView(tv("Direção  ", 15.5f, TXT, true));
+            TextView dn = tv(it.directors, 15.5f, MUT, false);
+            dn.setLineSpacing(s(6), 1f);
+            dirRow.addView(dn, lpM(0, -2, 0, 0, 0, 0));
+            ((LinearLayout.LayoutParams)
+                dn.getLayoutParams()).weight = 1;
+            box.addView(dirRow, lpM(-1, -2, 0, hasCast ? 16 : 0,
+                0, 0));
+        }
+        box.setVisibility(View.VISIBLE);
+    }
+    // Genero do titulo -> genero do catalogo Cinemeta (EN),
+    // aceitando o extra em PT (TMDB) ou EN (Cinemeta). Fora
+    // da tabela: sem relacionados, nada inventado.
+    String phoneRelatedGenre(Item it) {
+        String[][] map = {
+            {"action", "Action"}, {"ação", "Action"},
+            {"comedy", "Comedy"}, {"comédia", "Comedy"},
+            {"drama", "Drama"},
+            {"animation", "Animation"}, {"animação", "Animation"},
+            {"horror", "Horror"}, {"terror", "Horror"},
+            {"romance", "Romance"},
+            {"science fiction", "Science Fiction"},
+            {"ficção científica", "Science Fiction"},
+            {"thriller", "Thriller"}, {"suspense", "Thriller"},
+            {"crime", "Crime"},
+            {"adventure", "Adventure"}, {"aventura", "Adventure"},
+            {"family", "Family"}, {"família", "Family"},
+            {"fantasy", "Fantasy"}, {"fantasia", "Fantasy"},
+            {"documentary", "Documentary"},
+            {"documentário", "Documentary"},
+            {"mystery", "Mystery"}, {"mistério", "Mystery"},
+            {"war", "War"}, {"guerra", "War"},
+            {"western", "Western"}, {"faroeste", "Western"},
+            {"history", "History"}, {"história", "History"},
+            {"biography", "Biography"}, {"biografia", "Biography"}};
+        for (String g : nz(it.extra).split(",")) {
+            String x = g.trim().toLowerCase(Locale.ROOT);
+            for (String[] m : map)
+                if (x.equals(m[0])) return m[1];
+        }
+        return "";
+    }
+    String phoneRelatedCatKey(String genreEn) {
+        if (genreEn.equals("Horror")) return "terror";
+        if (genreEn.equals("Comedy")) return "comedia";
+        if (genreEn.equals("Action")) return "acao";
+        if (genreEn.equals("Romance")) return "romance";
+        if (genreEn.equals("Thriller")) return "suspense";
+        if (genreEn.equals("Drama")) return "drama";
+        if (genreEn.equals("Animation")) return "animacao";
+        if (genreEn.equals("Science Fiction")) return "ficcao";
+        if (genreEn.equals("Crime")) return "crime";
+        return "";
+    }
+    // "Mais como este": mesmo tipo + mesmo genero principal.
+    // Primeiro o cache de categorias ja pre-carregado (sem
+    // rede); senao uma pagina do catalogo Cinemeta do genero.
+    // Pluto/Archive ficam fora (catalogo diferente).
+    void phoneDetailRelated(final Item it, final DetailUi ui2) {
+        final String type = nz(it.kind2);
+        if (!type.equals("movie") && !type.equals("series"))
+            return;
+        final String genre = phoneRelatedGenre(it);
+        if (genre.isEmpty()) return;
+        final int gen = cineDetailGen;
+        List<Item> pool = new ArrayList<>();
+        String catKey = phoneRelatedCatKey(genre);
+        CineCatState st = catKey.isEmpty() ? null
+            : cineCatStates.get(catKey);
+        if (st != null) synchronized (st) {
+            pool.addAll(st.items);
+        }
+        List<Item> picked = phoneRelatedPick(it, pool, type);
+        if (picked.size() >= 6) {
+            phoneRelatedShow(it, ui2, gen, picked);
+            return;
+        }
+        // Pagina varia por titulo (hash) pra nao ser sempre o
+        // mesmo top do genero em todo detalhe.
+        int skip = Math.abs(nz(it.id).hashCode() % 4) * 50;
+        String url = "https://v3-cinemeta.strem.io/catalog/" + type
+            + "/top/genre=" + enc(genre) + "&skip=" + skip + ".json";
+        fetchCineCatalog(url, type, new Cb<List<Item>>() {
+            public void ok(List<Item> items) {
+                if (!cineDetailCurrent(gen, it, ui2.relatedBox))
+                    return;
+                List<Item> p = phoneRelatedPick(it, items, type);
+                if (p.size() >= 3)
+                    phoneRelatedShow(it, ui2, gen, p);
+            }});
+    }
+    List<Item> phoneRelatedPick(Item it, List<Item> pool,
+            String type) {
+        List<Item> out = new ArrayList<>();
+        if (pool == null) return out;
+        java.util.Set<String> seen = new HashSet<>();
+        String selfId = nz(it.imdbId).isEmpty() ? nz(it.id)
+            : it.imdbId;
+        seen.add(selfId); seen.add(nz(it.id));
+        String selfTitle = PtMeta.norm(cineOrigTitle(it));
+        // Embaralha estavel por titulo: relacionados mudam de
+        // obra pra obra, nao e sempre o topo do catalogo.
+        List<Item> shuffled = new ArrayList<>(pool);
+        Collections.shuffle(shuffled,
+            new java.util.Random(nz(it.id).hashCode()));
+        for (Item x : shuffled) {
+            if (out.size() >= 12) break;
+            if (x == null || !type.equals(nz(x.kind2))) continue;
+            if (nz(x.image).isEmpty() || nz(x.id).isEmpty())
+                continue;
+            if (!seen.add(nz(x.id))) continue;
+            if (!nz(x.imdbId).isEmpty()
+                    && !seen.add(x.imdbId)) continue;
+            if (PtMeta.norm(cineOrigTitle(x)).equals(selfTitle))
+                continue;
+            if (!kidsAllowed(x)) continue;
+            out.add(x);
+        }
+        return out;
+    }
+    void phoneRelatedShow(final Item it, final DetailUi ui2,
+            int gen, List<Item> items) {
+        if (!cineDetailCurrent(gen, it, ui2.relatedBox)) return;
+        LinearLayout box = ui2.relatedBox;
+        box.removeAllViews();
+        View div = new View(this);
+        div.setBackgroundColor(0x26FFFFFF);
+        box.addView(div, lpM(-1, s(2), 0, 0, 0, 26));
+        box.addView(tv(PHONE ? "T\u00edtulos semelhantes"
+            : "Mais como este", 21, TXT, true),
+            lpM(-1, -2, 0, 0, 0, 20));
+        LinearLayout rowIn = row();
+        rowIn.setClipChildren(false);
+        rowIn.setClipToPadding(false);
+        for (final Item rel : items) {
+            LinearLayout c = col();
+            c.setBackground(round(0x00000000, 20));
+            FrameLayout poster = new FrameLayout(this);
+            poster.setBackground(round(CARD2, 20));
+            clipRound(poster, 20);
+            ImageView iv = new ImageView(this);
+            iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            poster.addView(iv, new FrameLayout.LayoutParams(-1, -1));
+            loadImg(iv, rel.image, s(216));
+            View shade = new View(this);
+            shade.setBackground(new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0x00000000, 0x00000000, 0xCC000000}));
+            poster.addView(shade,
+                new FrameLayout.LayoutParams(-1, -1));
+            TextView t = tv(nz(rel.title), 15, TXT, true);
+            t.setMaxLines(2);
+            t.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            FrameLayout.LayoutParams tLp =
+                new FrameLayout.LayoutParams(-1, -2,
+                    Gravity.BOTTOM | Gravity.START);
+            tLp.setMargins(s(18), 0, s(18), s(16));
+            poster.addView(t, tLp);
+            c.addView(poster, lp(s(216), s(324)));
+            bindCineTitle(t, rel);
+            String sub = "";
+            java.util.regex.Matcher ym = java.util.regex.Pattern
+                .compile("(19|20)\\d\\d").matcher(nz(rel.sub));
+            if (ym.find()) sub = ym.group();
+            if (rel.rating > 0) sub = (sub.isEmpty() ? "" : sub
+                + "  \u2022  ") + "\u2605 " + String.format(
+                Locale.US, "%.1f", rel.rating).replace('.', ',');
+            if (!sub.isEmpty())
+                c.addView(tv(sub, 13.5f, MUT, false),
+                    lpM(s(216), -2, 2, 5, 2, 0));
+            c.setContentDescription(nz(rel.title)
+                + (sub.isEmpty() ? "" : ", " + sub
+                    .replace("\u2605 ", "nota ")));
+            focusable(c, CARD, 20);
+            c.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    phoneDetailStack.add(it);
+                    phoneDetailNav = true;
+                    showJamDetail(rel);
+                } });
+            rowIn.addView(c, lpM(-2, -2, 0, 0, 20, 0));
+        }
+        HorizontalScrollView hs = new FocusHScrollView(this, false);
+        hs.setClipChildren(false); hs.setClipToPadding(false);
+        hs.setHorizontalScrollBarEnabled(false);
+        // Sangra ate a borda da tela (fileira Netflix): o
+        // corpo tem pad 40, a fileira compensa com margem
+        // negativa e pad interno igual.
+        rowIn.setPadding(s(40), 0, s(20), 0);
+        hs.addView(rowIn, new ViewGroup.LayoutParams(-2, -2));
+        LinearLayout.LayoutParams hsLp = lpM(-1, -2, 0, 0, 0, 0);
+        hsLp.leftMargin = -s(40);
+        hsLp.rightMargin = -s(40);
+        box.addView(hs, hsLp);
+        box.setVisibility(View.VISIBLE);
+    }
+    // Episodio do celular: lista limpa estilo Netflix, sem
+    // cartao de vidro em volta de cada um.
+    View phoneEpisodeCard(String thumb, String titleLine,
+            String durLine, String overview, long saved, long dur,
+            View.OnClickListener click) {
+        return phoneEpisodeCard(thumb, null, titleLine,
+            durLine, overview, saved, dur, click);
+    }
+    View phoneEpisodeCard(String thumb, String fallback,
+            String titleLine,
+            String durLine, String overview, long saved, long dur,
+            View.OnClickListener click) {
+        // Card widescreen (referencia): still larga, gradiente,
+        // play de vidro, titulo/meta/sinopse sobre a arte e
+        // progresso fino na base.
+        FrameLayout card = new FrameLayout(this);
+        card.setBackground(round(CARD2, 28));
+        clipRound(card, 28);
+        ImageView iv = new ImageView(this);
+        iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        card.addView(iv, new FrameLayout.LayoutParams(-1, -1));
+        loadImg(iv, thumb, s(760), fallback);
+        View shade = new View(this);
+        shade.setBackground(new GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            new int[]{0x00000000, 0x59000000, 0xD9000000}));
+        card.addView(shade, new FrameLayout.LayoutParams(-1, -1));
+        TextView playIc = tv("{play}", 20, TXT, true);
+        playIc.setGravity(Gravity.CENTER);
+        playIc.setBackground(obsGlass(999));
+        FrameLayout.LayoutParams playLp =
+            new FrameLayout.LayoutParams(s(84), s(84));
+        playLp.gravity = Gravity.LEFT | Gravity.CENTER_VERTICAL;
+        playLp.setMargins(s(32), 0, 0, s(60));
+        card.addView(playIc, playLp);
+        LinearLayout tx = col();
+        pad(tx, 36, 0, 36, 30);
+        TextView name = tv(titleLine, 18, TXT, true);
+        name.setTag("epTitle");
+        name.setMaxLines(1);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        tx.addView(name);
+        if (durLine != null && !durLine.isEmpty())
+            tx.addView(tv(durLine, 14.5f, OBS_MUT, false),
+                lpM(-1, -2, 0, 7, 0, 0));
+        if (overview != null && !overview.trim().isEmpty()) {
+            TextView ov = tv(overview, 14.5f, 0xD9FFFFFF, false);
+            ov.setTag("epOverview");
+            ov.setLineSpacing(s(5), 1f);
+            ov.setMaxLines(2);
+            ov.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            tx.addView(ov, lpM(-1, -2, 0, 9, 0, 0));
+        }
+        FrameLayout.LayoutParams txLp =
+            new FrameLayout.LayoutParams(-1, -2);
+        txLp.gravity = Gravity.BOTTOM;
+        card.addView(tx, txLp);
+        if (saved > CineResumeCore.MIN_RESUME_MS && dur > 0) {
+            FrameLayout track = new FrameLayout(this);
+            track.setBackground(round(0x59FFFFFF, 6));
+            clipRound(track, 6);
+            View fill = new View(this);
+            fill.setBackground(round(0xFFFFFFFF, 6));
+            float frac = Math.max(0.03f,
+                Math.min(1f, (float) saved / (float) dur));
+            track.addView(fill, new FrameLayout.LayoutParams(0, -1));
+            obsProgress(track, fill, frac);
+            FrameLayout.LayoutParams trackLp =
+                new FrameLayout.LayoutParams(-1, s(8));
+            trackLp.gravity = Gravity.BOTTOM;
+            trackLp.setMargins(s(36), 0, s(36), s(16));
+            card.addView(track, trackLp);
+        }
+        card.setContentDescription(titleLine
+            + (durLine == null || durLine.isEmpty() ? ""
+                : ", " + durLine));
+        focusable(card, CARD, 28);
+        card.setOnClickListener(click);
+        card.setLayoutParams(lpM(-1, s(430), 0, 0, 0, 22));
+        return card;
+    }
+    // Card de temporada (celular, Obsidian): o card e so o
+    // poster 2:3 -- sem coluna de vidro atras (era ela que
+    // aparecia como faixa cinza cortada sob o poster, no
+    // espaco do rotulo) e sem anel branco opaco grosso.
+    // Ativo: borda fina 1.5dp rgba(255,255,255,.75), glow
+    // leve (elevacao com sombra clara) e opacidade cheia.
+    // Inativo: 1dp rgba(255,255,255,.08) e opacidade .65.
+    // Larguras em unidades de desenho (840 = largura da
+    // tela): 3.2/2.2 equivalem a ~1.5dp/1dp no celular.
+    void phoneSeasonCardStyle(View card, View ring,
+            TextView lab, boolean active) {
+        if (card == null) return;
+        card.setAlpha(active ? 1f : 0.65f);
+        card.setSelected(active);
+        card.setElevation(s(active ? 14 : 3));
+        if (android.os.Build.VERSION.SDK_INT >= 28) {
+            card.setOutlineAmbientShadowColor(active
+                ? 0x59FFFFFF : 0x66000000);
+            card.setOutlineSpotShadowColor(active
+                ? 0x73FFFFFF : 0x80000000);
+        }
+        if (ring != null) ring.setBackground(roundStroke(
+            0x00000000, 30,
+            active ? 0xBFFFFFFF : 0x14FFFFFF,
+            active ? 3.2f : 2.2f));
+        if (lab != null) {
+            lab.setTextColor(active ? TXT : 0xE6FFFFFF);
+            lab.setTypeface(active
+                ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+        }
+    }
+    // Selecao unica das temporadas do celular: pilula e
+    // card sempre juntos (antes o clique so mexia nas
+    // pilulas e o anel ficava preso na temporada inicial).
+    void syncPhoneSeasonSelection(List<Integer> seasons,
+            int selected, List<TextView> pills,
+            List<View> cards, List<View> rings,
+            List<TextView> labels) {
+        for (int i = 0; i < seasons.size(); i++) {
+            boolean active = seasons.get(i) == selected;
+            if (i < pills.size()) {
+                TextView pill = pills.get(i);
+                pill.setBackground(active
+                    ? obsGlassStrong(999) : obsGlass(999));
+                pill.setTextColor(active ? TXT : OBS_MUT);
+                pill.setTypeface(active
+                    ? Typeface.DEFAULT_BOLD
+                    : Typeface.DEFAULT);
+                pill.setSelected(active);
+                // Reembrulha o fundo novo no estado
+                // pressionado (trocar o fundo direto
+                // apagava o feedback de toque da pilula).
+                focusable(pill, CARD2, 999);
+            }
+            if (i < cards.size())
+                phoneSeasonCardStyle(cards.get(i),
+                    i < rings.size() ? rings.get(i) : null,
+                    i < labels.size() ? labels.get(i) : null,
+                    active);
+        }
+    }
     // Cabecalho Episodios + seletor de temporada (pilula da previa).
     LinearLayout episodesHeader(final List<Integer> seasons, int current,
             final SeasonPick cb) {
+        return episodesHeader(seasons, current, cb, null, null);
+    }
+    LinearLayout episodesHeader(final List<Integer> seasons, int current,
+            final SeasonPick cb, final List<CineEp> eps,
+            final Item seasonItem) {
+        return episodesHeader(seasons, current, cb, eps,
+            seasonItem, null);
+    }
+    LinearLayout episodesHeader(final List<Integer> seasons, int current,
+            final SeasonPick cb, final List<CineEp> eps,
+            final Item seasonItem,
+            final Map<Integer, String> seasonPosters) {
+        if (PHONE) {
+            // Temporadas em pilulas rolaveis (referencia).
+            LinearLayout wrap = col();
+            wrap.addView(tv("Epis\u00f3dios", 21, TXT, true),
+                lpM(-1, -2, 0, 36, 0, 18));
+            LinearLayout pills = row();
+            pills.setClipChildren(false);
+            pills.setClipToPadding(false);
+            final List<TextView> pillViews = new ArrayList<>();
+            final List<View> cardViews = new ArrayList<>();
+            final List<View> cardRings = new ArrayList<>();
+            final List<TextView> cardLabels = new ArrayList<>();
+            for (final Integer sn : seasons) {
+                final TextView pill = tv("Temporada " + sn,
+                    15.5f, sn == current ? TXT : OBS_MUT,
+                    sn == current);
+                pill.setSingleLine(true);
+                pad(pill, 32, 16, 32, 16);
+                pill.setBackground(sn == current
+                    ? obsGlassStrong(999) : obsGlass(999));
+                focusable(pill, CARD2, 999);
+                pill.setContentDescription("Temporada " + sn);
+                pill.setOnClickListener(new View.OnClickListener() {
+                    public void onClick(View v) {
+                        syncPhoneSeasonSelection(seasons, sn,
+                            pillViews, cardViews, cardRings,
+                            cardLabels);
+                        cb.pick(sn);
+                    } });
+                pillViews.add(pill);
+                pills.addView(pill, lpM(-2, -2,
+                    pills.getChildCount() == 0 ? 0 : 14, 0, 0, 0));
+            }
+            HorizontalScrollView hs =
+                new FocusHScrollView(this, false);
+            hs.setClipChildren(false); hs.setClipToPadding(false);
+            hs.setHorizontalScrollBarEnabled(false);
+            hs.addView(pills, new ViewGroup.LayoutParams(-2, -2));
+            wrap.addView(hs, lpM(-1, -2, 0, 0, 0, 22));
+            // Fileira de temporadas com arte: still real do
+            // 1o episodio da temporada (ou poster da serie)
+            // em 2:3 cobrindo o card inteiro, degrade suave
+            // so na base e rotulo curto sobre ele (a pilula
+            // acima ja diz "Temporada N"). Tocar sincroniza
+            // pilulas + cards e troca os episodios (cb).
+            if (eps != null && !eps.isEmpty()) {
+                LinearLayout cards = row();
+                cards.setClipChildren(false);
+                cards.setClipToPadding(false);
+                // Respiro pro glow do ativo nao cortar no
+                // topo/base da fileira rolavel.
+                cards.setPadding(0, s(8), s(8), s(10));
+                for (final Integer sn : seasons) {
+                    String seriesPoster = seasonItem == null ? ""
+                        : nz(seasonItem.image);
+                    // Poster oficial da temporada > still do
+                    // 1o episodio > poster da serie.
+                    String art = seasonPosters == null ? ""
+                        : nz(seasonPosters.get(sn));
+                    int epCount = 0;
+                    boolean haveStill = !art.isEmpty();
+                    for (CineEp ep : eps) {
+                        if (ep.season != sn) continue;
+                        epCount++;
+                        if (!haveStill
+                                && !nz(ep.thumb).isEmpty()) {
+                            art = ep.thumb;
+                            haveStill = true;
+                        }
+                    }
+                    if (art.isEmpty()) art = seriesPoster;
+                    FrameLayout c = new FrameLayout(this);
+                    // Fundo so enquanto a arte carrega (ou se
+                    // nao houver): obsidian solido, sem vidro
+                    // cinza atras do poster.
+                    c.setBackground(round(0xFF141418, 30));
+                    clipRound(c, 30);
+                    ImageView piv = new ImageView(this);
+                    piv.setScaleType(
+                        ImageView.ScaleType.CENTER_CROP);
+                    c.addView(piv,
+                        new FrameLayout.LayoutParams(-1, -1));
+                    if (!art.isEmpty())
+                        loadImg(piv, art, s(240),
+                            art.equals(seriesPoster)
+                                ? null : seriesPoster);
+                    // Degrade so na base: transparente no topo
+                    // da faixa, sem caixa/recorte duro.
+                    View veil = new View(this);
+                    GradientDrawable veilBg = new GradientDrawable(
+                        GradientDrawable.Orientation.TOP_BOTTOM,
+                        new int[]{0x00000000, 0x1A000000,
+                            0x8C000000});
+                    veilBg.setCornerRadius(s(30));
+                    veil.setBackground(veilBg);
+                    FrameLayout.LayoutParams veilLp =
+                        new FrameLayout.LayoutParams(-1, s(170));
+                    veilLp.gravity = Gravity.BOTTOM;
+                    c.addView(veil, veilLp);
+                    TextView lab = tv(epCount > 0
+                        ? "T" + sn + " \u00b7 " + epCount
+                            + (epCount == 1 ? " ep" : " eps")
+                        : "Temporada " + sn,
+                        14.5f, TXT, sn == current);
+                    lab.setSingleLine(true);
+                    lab.setEllipsize(android.text.TextUtils
+                        .TruncateAt.END);
+                    lab.setShadowLayer(s(6), 0, s(2),
+                        0xCC000000);
+                    lab.setImportantForAccessibility(
+                        View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+                    FrameLayout.LayoutParams labLp =
+                        new FrameLayout.LayoutParams(-1, -2);
+                    labLp.gravity = Gravity.BOTTOM
+                        | Gravity.START;
+                    labLp.setMargins(s(24), 0, s(20), s(22));
+                    c.addView(lab, labLp);
+                    View ring = new View(this);
+                    ring.setTag("season_ring");
+                    c.addView(ring,
+                        new FrameLayout.LayoutParams(-1, -1));
+                    c.setContentDescription("Temporada " + sn
+                        + (epCount > 0 ? ", " + epCount
+                            + (epCount == 1
+                                ? " epis\u00f3dio"
+                                : " epis\u00f3dios") : ""));
+                    // focusable com fundo preset: mantem o
+                    // encolher ao tocar sem pintar vidro
+                    // atras do card (o fundo fica sob a arte).
+                    focusable(c, 0, 30);
+                    phoneSeasonCardStyle(c, ring, lab,
+                        sn == current);
+                    c.setOnClickListener(
+                        new View.OnClickListener() {
+                        public void onClick(View v) {
+                            syncPhoneSeasonSelection(seasons,
+                                sn, pillViews, cardViews,
+                                cardRings, cardLabels);
+                            cb.pick(sn);
+                        } });
+                    cardViews.add(c);
+                    cardRings.add(ring);
+                    cardLabels.add(lab);
+                    cards.addView(c, lpM(s(240), s(360),
+                        cards.getChildCount() == 0 ? 0 : 18,
+                        0, 0, 0));
+                }
+                HorizontalScrollView chs =
+                    new FocusHScrollView(this, false);
+                chs.setClipChildren(false);
+                chs.setClipToPadding(false);
+                chs.setHorizontalScrollBarEnabled(false);
+                chs.addView(cards,
+                    new ViewGroup.LayoutParams(-2, -2));
+                wrap.addView(chs, lpM(-1, -2, 0, 0, 0, 18));
+            }
+            syncPhoneSeasonSelection(seasons, current,
+                pillViews, cardViews, cardRings, cardLabels);
+            return wrap;
+        }
         LinearLayout head = row();
         head.setGravity(Gravity.CENTER_VERTICAL);
-        TextView title = tv("Epis\u00f3dios", PHONE ? 24 : 26, TXT, true);
+        TextView title = tv("Epis\u00f3dios", PHONE ? 22 : 26, TXT, true);
         head.addView(title, lpM(0, -2, 0, 0, 0, 0));
         ((LinearLayout.LayoutParams) title.getLayoutParams()).weight = 1;
         final int[] cur = new int[]{current};
         final TextView sel = tv("Temporada " + current + "  {chevronDown}",
             16, TXT, true);
         sel.setSingleLine(true);
-        pad(sel, 30, 13, 30, 13);
+        sel.setContentDescription("Escolher temporada, atual: "
+            + current);
+        pad(sel, 30, PHONE ? 16 : 13, 30, PHONE ? 16 : 13);
         sel.setBackground(glass(40));
         focusable(sel, CARD2, 40);
         sel.setOnClickListener(new View.OnClickListener() {
@@ -43880,6 +51355,8 @@ public class MainActivity extends Activity {
                             dlg.dismiss();
                             cur[0] = sn;
                             sel.setText("Temporada " + sn + "  {chevronDown}");
+                            sel.setContentDescription(
+                                "Escolher temporada, atual: " + sn);
                             cb.pick(sn);
                         } });
                     if (isCur) focusRow = r;
@@ -43907,6 +51384,15 @@ public class MainActivity extends Activity {
     View episodeCard(String thumb, String titleLine, String durLine,
             String overview, long saved, long dur,
             View.OnClickListener click) {
+        return episodeCard(thumb, null, titleLine, durLine,
+            overview, saved, dur, click);
+    }
+    View episodeCard(String thumb, String fallback,
+            String titleLine, String durLine,
+            String overview, long saved, long dur,
+            View.OnClickListener click) {
+        if (PHONE) return phoneEpisodeCard(thumb, fallback,
+            titleLine, durLine, overview, saved, dur, click);
         LinearLayout card = col();
         card.setBackground(glassDark(28));
         if (PHONE) pad(card, 22, 20, 22, 22); else pad(card, 26, 22, 26, 24);
@@ -43920,7 +51406,7 @@ public class MainActivity extends Activity {
         ImageView iv = new ImageView(this);
         iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
         thumbFr.addView(iv, new FrameLayout.LayoutParams(-1, -1));
-        loadImg(iv, thumb, tw);
+        loadImg(iv, thumb, tw, fallback);
         TextView playIc = tv("{play}", 17, TXT, true);
         playIc.setGravity(Gravity.CENTER);
         playIc.setBackground(roundStroke(0x66000000, 100, 0xCCFFFFFF, 2));
@@ -44024,6 +51510,11 @@ public class MainActivity extends Activity {
                             } });
                 }
                 if (ui2.primary != null && primaryLabel != null) {
+                    if (PHONE) ui2.primary.setContentDescription(
+                        none ? "Sem fonte no momento, tocar para "
+                            + "verificar de novo"
+                            : primaryLabel.replaceAll(
+                                "^\\{[a-zA-Z]+\\}\\s*", ""));
                     if (none) {
                         ui2.primary.setText("Sem fonte no momento");
                         ui2.primary.setOnClickListener(
@@ -44104,7 +51595,10 @@ public class MainActivity extends Activity {
                         Collections.sort(seasonNums);
                         final int firstSeason = seasonNums.contains(sHint)
                             ? sHint : seasonNums.get(0);
-                        ui2.meta.setText(detailMeta(it, true, seasonNums.size()));
+                        if (PHONE) obsSetMeta(ui2.meta,
+                                phoneDetailMeta(it, true, seasonNums.size()));
+                        else ui2.meta.setText(
+                                detailMeta(it, true, seasonNums.size()));
                         final LinearLayout epBox = col();
                         extra.addView(episodesHeader(seasonNums, firstSeason,
                             new SeasonPick() { public void pick(int season) {
@@ -44206,6 +51700,10 @@ public class MainActivity extends Activity {
         long probeOkAt, probeDeadAt, probeMs;
         boolean verified, rejected, probeFailed;
         boolean dubbedOnly; // addon so de dublados: entra/toca sem probe
+        // preferred = ultima fonte que tocou (descritor
+        // sincronizado ou jam_src local): toca primeiro, sem
+        // corrida de sonda contra as outras.
+        boolean preferred;
         boolean triedTranscode;
         java.util.Map<String,String> headers;
         long durMs;
@@ -44370,10 +51868,19 @@ public class MainActivity extends Activity {
     }
     void cineCustomSetLists(Item it, int season, int episode,
             List<CineSource> dub, List<CineSource> leg) {
+        // Ultima fonte primeiro dentro de cada lingua (o
+        // grupo qualidade clicado continua mandando; o
+        // failover dentro dele comeca por ela).
         cineCustomDub = dub == null
-            ? new ArrayList<CineSource>() : new ArrayList<>(dub);
+            ? new ArrayList<CineSource>()
+            : cinePreferSaved(new ArrayList<>(dub), it, season,
+                episode, 0, true, false);
         cineCustomLeg = leg == null
-            ? new ArrayList<CineSource>() : new ArrayList<>(leg);
+            ? new ArrayList<CineSource>()
+            : cinePreferSaved(new ArrayList<>(leg), it, season,
+                episode, 0, true, true);
+        wpOrderCineSources(cineCustomDub);
+        wpOrderCineSources(cineCustomLeg);
         cineCustomFor = cineCustomKey(it, season, episode);
         cineTotalFound = cineCustomDub.size()
             + cineCustomLeg.size();
@@ -44401,6 +51908,9 @@ public class MainActivity extends Activity {
     }
     void cineRaceAndStart() {
         if (cineSources == null || cineSources.isEmpty()) return;
+        // Na sala: mesma origem do anfitriao/comum primeiro,
+        // falhada por ultimo (fora da sala nao mexe).
+        wpOrderCineSources(cineSources);
         // Fonte que ja falhou/morreu na sondagem vai pro fim da fila.
         long nowMs = System.currentTimeMillis();
         List<CineSource> alive = new ArrayList<>(), dead = new ArrayList<>();
@@ -44411,6 +51921,19 @@ public class MainActivity extends Activity {
             cineSources = alive; cineSources.addAll(dead);
         }
         if (cineSources.size() == 1 || externalPlayer()) { cineStartSource(0); return; }
+        // Na sala, fonte da mesma origem/comum comeca direto:
+        // corrida de sonda nao troca ela por outra origem
+        // mais rapida (watchdog/failover cobrem se morrer).
+        if (wpInRoom()
+                && wpCineSourceRank(cineSources.get(0)) <= 1) {
+            cineStartSource(0); return;
+        }
+        // Ultima fonte que tocou vai primeiro de verdade: sem
+        // corrida de sonda que troque ela por outra mais
+        // rapida. Se ela falhar, o failover testa as outras.
+        if (cineSources.get(0).preferred) {
+            cineStartSource(0); return;
+        }
         // A verificacao do detalhe ja sondou a primeira e ela
         // respondeu ha pouco: toca direto, sem sondar de novo.
         if (cineSources.get(0).probeOkAt > 0
@@ -44883,10 +52406,22 @@ public class MainActivity extends Activity {
             if (System.currentTimeMillis() - t0 > 3000
                     && left <= total / 2) {
                 boolean trusted = false;
+                List<CineSource> snap;
                 synchronized (all) {
+                    snap = new ArrayList<>(all);
                     for (CineSource x : all)
                         if (x.dubbedOnly) { trusted = true; break; }
                 }
+                // Cache da pre-busca sem a origem da ultima
+                // fonte fazia o Assistir nem procurar ela:
+                // espera ela ate 6s antes da saida antecipada.
+                if (trusted
+                        && System.currentTimeMillis() - t0 < 6000
+                        && (cineLastSourceOriginPending(snap, it,
+                                season, episode, false)
+                            || cineLastSourceOriginPending(snap,
+                                it, season, episode, true)))
+                    trusted = false;
                 if (trusted) {
                     ui.removeCallbacks(finish); finish.run();
                 }
@@ -45159,7 +52694,7 @@ public class MainActivity extends Activity {
         }
         it.id = !it.imdbId.isEmpty() ? it.imdbId : o.optString("id");
         it.kind2 = type;
-        it.title = o.optString("name");
+        it.title = PtMeta.decodeEntities(o.optString("name"));
         it.image = o.optString("poster");
         it.backdrop = o.optString("background");
         String rating = o.optString("imdbRating");
@@ -45172,10 +52707,10 @@ public class MainActivity extends Activity {
         StringBuilder g = new StringBuilder();
         if (genres != null) for (int i = 0; i < genres.length(); i++) {
             if (g.length() > 0) g.append(", ");
-            g.append(genres.optString(i));
+            g.append(PtMeta.decodeEntities(genres.optString(i)));
         }
         it.extra = g.toString();
-        it.extra2 = o.optString("description");
+        it.extra2 = PtMeta.decodeEntities(o.optString("description"));
         // Classificacao etaria quando o catalogo traz (nem
         // sempre traz): primeiro campo conhecido nao vazio.
         for (String f : new String[]{"ageRating",
@@ -45278,6 +52813,17 @@ public class MainActivity extends Activity {
     // PT conhecido e garante sinopse em PT na tela desde ja.
     void ptPrepare(Item it) {
         if (it == null || !ptIsCine(it)) return;
+        // Entidade HTML nao vai pra tela nem pra busca: nome
+        // do elenco, titulo e sinopse decodificados aqui, no
+        // ponto unico por onde todo item do Cine passa
+        // (catalogo, salvo e cache antigo incluso).
+        it.title = PtMeta.decodeEntities(nz(it.title));
+        it.origTitle = PtMeta.decodeEntities(nz(it.origTitle));
+        it.extra = PtMeta.decodeEntities(nz(it.extra));
+        it.extra2 = PtMeta.decodeEntities(nz(it.extra2));
+        it.origSyn = PtMeta.decodeEntities(nz(it.origSyn));
+        it.cast = PtMeta.decodeEntities(nz(it.cast));
+        it.directors = PtMeta.decodeEntities(nz(it.directors));
         if (nz(it.origTitle).isEmpty()) it.origTitle = nz(it.title);
         if (nz(it.origSyn).isEmpty()
                 && !PtMeta.looksPortuguese(it.extra2))
@@ -45305,13 +52851,31 @@ public class MainActivity extends Activity {
                         PtMeta.norm(cineOrigTitle(it)))
                     && !PtMeta.norm(it.title).equals(
                         PtMeta.norm(cineOrigTitle(it)))))
-            it.title = info.title;
+            it.title = PtMeta.decodeEntities(info.title);
         // detailTitle era traducao automatica de nome de obra:
         // nao aplica mais (cache antigo incluso), 21/12.
         it.ptDetailTitle = "";
-        if (!nz(info.syn).isEmpty()) it.extra2 = info.syn;
+        if (!nz(info.syn).isEmpty())
+            it.extra2 = PtMeta.decodeEntities(info.syn);
         if (nz(it.extra).isEmpty() && !nz(info.genres).isEmpty())
-            it.extra = info.genres;
+            it.extra = PtMeta.decodeEntities(info.genres);
+        if (!nz(info.cast).isEmpty()) {
+            String newCast = PtMeta.decodeEntities(info.cast);
+            // Foto alinhada por posicao: elenco novo leva as
+            // fotos dele; elenco igual so completa foto que
+            // faltava, sem apagar foto ja buscada.
+            if (!newCast.equals(it.cast)) {
+                it.cast = newCast;
+                it.castPhotos = nz(info.castPhotos);
+                it.castPhotosFor = newCast;
+            } else if (!PtMeta.hasCastPhoto(it.castPhotos)
+                    && PtMeta.hasCastPhoto(info.castPhotos)) {
+                it.castPhotos = info.castPhotos;
+                it.castPhotosFor = newCast;
+            }
+        }
+        if (!nz(info.directors).isEmpty())
+            it.directors = PtMeta.decodeEntities(info.directors);
         if (!nz(info.imdbId).isEmpty()) {
             it.imdbId = info.imdbId;
             // Item que veio do TMDB (tmdb:...) passa a usar o ID
@@ -45334,7 +52898,10 @@ public class MainActivity extends Activity {
             if (hit != null) {
                 ptApply(it, hit);
                 if (refresh != null) refresh.run();
-                if (hit.ready()) return;
+                // Detalhe (urgent) tambem quer elenco: cache
+                // antigo sem castChecked busca uma vez e grava.
+                if (hit.ready() && (!urgent || !PHONE || hit.castChecked))
+                    return;
             }
             List<Object[]> waiters = ptWaiters.get(key);
             if (waiters != null) {
@@ -45362,6 +52929,12 @@ public class MainActivity extends Activity {
                     info.detailTitle = o.optString("detailTitle");
                     info.syn = o.optString("syn");
                     info.genres = o.optString("genres");
+                    info.cast = PtMeta.decodeEntities(
+                        o.optString("cast"));
+                    info.castPhotos = o.optString("castPhotos");
+                    info.directors = PtMeta.decodeEntities(
+                        o.optString("directors"));
+                    info.castChecked = o.optBoolean("castChecked");
                     info.imdbId = o.optString("imdbId");
                     info.complete = o.optBoolean("complete");
                     info.anime = o.has("anime")
@@ -45383,11 +52956,15 @@ public class MainActivity extends Activity {
                             && info.videos == null) info = null;
                 }
             } catch (Exception ignored) { info = null; }
-            if (info == null || !info.ready()) {
+            if (info == null || !info.ready()
+                    || (urgent && PHONE && !info.castChecked)) {
                 PtMeta.Info fresh = null;
                 try { fresh = PtMeta.fetch(ptHost, it); }
                 catch (Exception ignored) {}
                 if (fresh != null) {
+                    // Buscou de verdade: mesmo sem elenco na
+                    // fonte, nao refaz a busca no proximo detalhe.
+                    fresh.castChecked = true;
                     info = PtMeta.merge(info, fresh, cineOrigTitle(it));
                     try {
                         JSONObject o = new JSONObject();
@@ -45395,6 +52972,10 @@ public class MainActivity extends Activity {
                         o.put("detailTitle", info.detailTitle);
                         o.put("syn", info.syn);
                         o.put("genres", info.genres);
+                        o.put("cast", info.cast);
+                        o.put("castPhotos", info.castPhotos);
+                        o.put("directors", info.directors);
+                        o.put("castChecked", info.castChecked);
                         o.put("imdbId", info.imdbId);
                         o.put("complete", info.complete);
                         o.put("anime", info.anime);
@@ -45577,6 +53158,8 @@ public class MainActivity extends Activity {
             }
             if (ui2.syn != null && !nz(it.extra2).isEmpty())
                 ui2.syn.setText(it.extra2);
+            if (ui2.synRefresh != null) ui2.synRefresh.run();
+            detailCastRefresh(ui2, it);
             detailShowContinue(it, ui2);
         }});
     }
@@ -45839,6 +53422,21 @@ public class MainActivity extends Activity {
         cineHeroSyn, cineHeroPlay, cineHeroList;
     LinearLayout cineHeroDots;
     LinearLayout cineHeroThumbs;
+    LinearLayout cineHeroGenres;
+    // Filtro da tela inteira do Lil Cine (celular):
+    // tudo|movie|series|anime|dorama. cineHeroAll = picks
+    // do dia sem filtro; cineHeroItems = visao filtrada
+    // (com complemento da categoria quando o pick nao tem).
+    String cineHeroFilter = "tudo";
+    List<Item> cineHeroAll;
+    View cineHeroTopBar;
+    java.util.Set<String> cineDoramaIdCache;
+    String cineDoramaIdSig = "";
+    java.util.Set<String> cineDoramaTitleCache;
+    String cineHeroSuppFilter = "";
+    long cineHeroSuppAt = 0;
+    final Map<String, List<Runnable>> cineCatRowWaiters =
+        new HashMap<>();
     // Slot fixo do Continuar na home do Lil Cine: voltar do
     // filme/detalhe redesenha so esta fileira, sem remontar
     // a tela (rolagem/foco das outras fileiras ficam).
@@ -46040,23 +53638,51 @@ public class MainActivity extends Activity {
         // sem reiniciar a rotacao do zero.
         LinearLayout page = col();
         page.setPadding(0, 0, 0, s(36));
+        // Celular: base #0A0A0C continua do degrade do hero
+        // ate as fileiras, sem costura com o fundo aurora.
+        if (PHONE) page.setBackgroundColor(OBS_BG);
         page.addView(buildJamHero());
         final LinearLayout body = col();
-        if (PHONE) pad(body, 36, 10, 36, 0); else pad(body, 64, 10, 64, 0);
+        if (PHONE) pad(body, 36, 4, 36, 0); else pad(body, 64, 10, 64, 0);
         page.addView(body);
         final ScrollView sv = new FocusScrollView(this, !PHONE);
         sv.setVerticalScrollBarEnabled(false);
-        if (!PHONE) sv.setBackgroundColor(BG2);
+        sv.setBackgroundColor(PHONE ? OBS_BG : BG2);
         sv.setFillViewport(true);
         sv.setClipChildren(true); sv.setClipToPadding(true);
         sv.addView(page, new ViewGroup.LayoutParams(-1, -2));
-        setContent(sv, "lilcine");
+        if (PHONE) {
+            // Mascara da status bar: ao rolar, titulo de
+            // fileira some no degrade antes de encostar no
+            // relogio/icones do sistema (hero full-bleed
+            // continua atras dela, como na referencia).
+            FrameLayout wrap = new FrameLayout(this);
+            wrap.setBackgroundColor(OBS_BG);
+            wrap.addView(sv, new FrameLayout.LayoutParams(-1, -1));
+            View mask = new View(this);
+            mask.setBackground(new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xF20A0A0C, 0x990A0A0C, 0x000A0A0C}));
+            mask.setClickable(false);
+            mask.setFocusable(false);
+            FrameLayout.LayoutParams maskLp =
+                new FrameLayout.LayoutParams(-1,
+                    cineInset(true) + s(36));
+            maskLp.gravity = Gravity.TOP;
+            wrap.addView(mask, maskLp);
+            setContent(wrap, "lilcine");
+        } else setContent(sv, "lilcine");
         if (heroNeedsLoad()) loadJamHero();
         if (Bloco3Core.heroCacheValid(cineHeroProfile,
-                profilePart()) && !cineHeroItems.isEmpty()) {
-            cineHeroBuildThumbs();
-            cineHeroRender(cineHeroIdx);
-            ui.postDelayed(cineHeroRotate, 9000);
+                profilePart())) {
+            // Hero ja nasce recortado pelo filtro ativo
+            // (celular); na TV o filtro e sempre "tudo".
+            if (PHONE) cineHeroRefreshFiltered();
+            if (!cineHeroItems.isEmpty()) {
+                cineHeroBuildThumbs();
+                cineHeroRender(cineHeroIdx);
+                ui.postDelayed(cineHeroRotate, 9000);
+            }
         }
         // Continuar assistindo (local) logo abaixo do destaque,
         // em slot fixo mesmo vazio: filme assistido depois
@@ -46103,7 +53729,13 @@ public class MainActivity extends Activity {
         // Personalização: fileira por gênero favorito (top 3),
         // alternando filme/série. Título honesto: o conteúdo é
         // do gênero favorito, não derivado do último assistido.
-        if (taste != null && taste.enabled() && taste.hasTaste()) {
+        // Em Animes/Doramas quem manda sao as fileiras da
+        // categoria; em Filmes/Series o tipo e forcado.
+        final boolean catFilter = PHONE
+            && (cineHeroFilter.equals("anime")
+                || cineHeroFilter.equals("dorama"));
+        if (!catFilter && taste != null && taste.enabled()
+                && taste.hasTaste()) {
             List<String> favGenres = taste.topVideoGenres(3);
             for (int gi = 0; gi < favGenres.size(); gi++) {
                 final String g = favGenres.get(gi);
@@ -46116,7 +53748,11 @@ public class MainActivity extends Activity {
                     String title = "Feito pra você · " + genrePt(en);
                     // Tipo oposto ao da fileira fixa do gênero,
                     // pra não repetir a mesma fileira embaixo.
-                    String type = en.equals("Action")
+                    String type = PHONE
+                            && (cineHeroFilter.equals("movie")
+                                || cineHeroFilter.equals("series"))
+                        ? cineHeroFilter
+                        : en.equals("Action")
                             || en.equals("Comedy") ? "series"
                         : en.equals("Drama")
                             || en.equals("Animation") ? "movie"
@@ -46125,37 +53761,145 @@ public class MainActivity extends Activity {
                 }});
             }
         }
-        rowTasks.add(new Runnable() { public void run() {
-            cineRow(body, null, "Filmes em alta", "movie", "top", null, false);
-        }});
-        rowTasks.add(new Runnable() { public void run() {
-            cineRow(body, null, "Séries em alta", "series", "top", null, false);
-        }});
-        // Gêneros fixos em ordem que gira por dia.
-        List<String[]> fixedGenres = new ArrayList<>();
-        fixedGenres.add(new String[]{"Anime", "series", "Animation"});
-        fixedGenres.add(new String[]{"Ação", "movie", "Action"});
-        fixedGenres.add(new String[]{"Comédia", "movie", "Comedy"});
-        fixedGenres.add(new String[]{"Drama", "series", "Drama"});
-        dailyShuffle(fixedGenres, "cine-fixed-rows");
-        for (final String[] fg : fixedGenres)
+        if (!PHONE || cineHeroFilter.equals("tudo")
+                || cineHeroFilter.equals("movie"))
             rowTasks.add(new Runnable() { public void run() {
-                cineRow(body, null, fg[0], fg[1], "top", fg[2], false);
+                cineRow(body, null, "Filmes em alta", "movie", "top", null, false);
             }});
-        rowTasks.add(new Runnable() { public void run() {
-            cineArchiveRow(body, "Clássicos e Desenhos Antigos",
-                ArchiveCore.CLASSICS_QUERY, "Clássico");
-        }});
-        rowTasks.add(new Runnable() { public void run() {
-            cineArchiveRow(body, "Desenhos antigos (Prelinger)",
-                ArchiveCore.CARTOONS_QUERY, "Desenho antigo");
-        }});
-        rowTasks.add(new Runnable() { public void run() {
-            plutoRows(body);
-        }});
-        rowTasks.add(new Runnable() { public void run() {
-            addonCatalogRows(body);
-        }});
+        if (!PHONE || cineHeroFilter.equals("tudo")
+                || cineHeroFilter.equals("series"))
+            rowTasks.add(new Runnable() { public void run() {
+                cineRow(body, null, "Séries em alta", "series", "top", null, false);
+            }});
+        if (catFilter && cineHeroFilter.equals("anime")) {
+            // Animes: trilhos dedicados do catalogo asiatico
+            // pre-carregado (filtro estrito em addPosterRow).
+            rowTasks.add(new Runnable() { public void run() {
+                cineCatRow(body, "Animes em alta", "anime", null);
+            }});
+            rowTasks.add(new Runnable() { public void run() {
+                cineCatRowMode(body,
+                    "Clássicos e mais famosos", "anime",
+                    null, "famosos");
+            }});
+            rowTasks.add(new Runnable() { public void run() {
+                cineCatRowMode(body, "Animes bem avaliados",
+                    "anime", null, "nota");
+            }});
+            rowTasks.add(new Runnable() { public void run() {
+                cineCatRow(body, "Ação e Shonen", "anime",
+                    new String[]{"action", "ação",
+                        "adventure", "aventura"});
+            }});
+            rowTasks.add(new Runnable() { public void run() {
+                cineCatRowMode(body, "Filmes de Anime",
+                    "anime", null, "movie");
+            }});
+            rowTasks.add(new Runnable() { public void run() {
+                cineCatRow(body, "Animes de comédia e romance",
+                    "anime", new String[]{"comedy", "comédia",
+                        "romance"});
+            }});
+            rowTasks.add(new Runnable() { public void run() {
+                cineCatRow(body, "Animes de drama e fantasia",
+                    "anime", new String[]{"drama", "fantasy",
+                        "fantasia", "sci-fi",
+                        "ficção"});
+            }});
+        } else if (catFilter) {
+            // Doramas: trilhos dedicados live-action asiatico.
+            rowTasks.add(new Runnable() { public void run() {
+                cineCatRow(body, "Doramas em alta", "dorama",
+                    null);
+            }});
+            rowTasks.add(new Runnable() { public void run() {
+                final LinearLayout slot = col();
+                body.addView(slot);
+                loadDoramaRow(slot, "K-Dramas mais famosos",
+                    DORAMAS_FAMOSOS, new Runnable() {
+                    public void run() {} });
+            }});
+            rowTasks.add(new Runnable() { public void run() {
+                cineCatRowMulti(body, "Romance asiático",
+                    new String[]{"dorama", "cdrama"},
+                    new String[]{"romance"}, null);
+            }});
+            rowTasks.add(new Runnable() { public void run() {
+                cineCatRow(body, "Suspense e ação coreana",
+                    "dorama", new String[]{"thriller",
+                        "suspense", "crime", "mystery",
+                        "mistério", "action", "ação"});
+            }});
+            rowTasks.add(new Runnable() { public void run() {
+                cineCatRow(body, "C-dramas e J-dramas",
+                    "cdrama", null);
+            }});
+            rowTasks.add(new Runnable() { public void run() {
+                cineCatRowMode(body, "Doramas bem avaliados",
+                    "dorama", null, "nota");
+            }});
+            rowTasks.add(new Runnable() { public void run() {
+                final LinearLayout slot = col();
+                body.addView(slot);
+                loadDoramaRow(slot, "Doramas da Netflix",
+                    DORAMAS_NETFLIX, new Runnable() {
+                    public void run() {} });
+            }});
+        } else {
+            // Gêneros fixos em ordem que gira por dia. Com
+            // filtro Filmes/Series, todas viram do tipo dele.
+            List<String[]> fixedGenres = new ArrayList<>();
+            fixedGenres.add(new String[]{"Anime", "series", "Animation"});
+            fixedGenres.add(new String[]{"Ação", "movie", "Action"});
+            fixedGenres.add(new String[]{"Comédia", "movie", "Comedy"});
+            fixedGenres.add(new String[]{"Drama", "series", "Drama"});
+            if (PHONE && (cineHeroFilter.equals("movie")
+                    || cineHeroFilter.equals("series"))) {
+                List<String[]> typed = new ArrayList<>();
+                for (String[] fg : fixedGenres) {
+                    if (fg[2].equals("Animation")
+                            && cineHeroFilter.equals("series"))
+                        typed.add(new String[]{"Animação",
+                            "series", "Animation"});
+                    else if (!fg[2].equals("Animation"))
+                        typed.add(new String[]{fg[0],
+                            cineHeroFilter, fg[2]});
+                    else typed.add(new String[]{
+                        "Animação para a família",
+                        "movie", "Animation"});
+                }
+                fixedGenres = typed;
+            }
+            dailyShuffle(fixedGenres, "cine-fixed-rows");
+            for (final String[] fg : fixedGenres)
+                rowTasks.add(new Runnable() { public void run() {
+                    cineRow(body, null, fg[0], fg[1], "top", fg[2], false);
+                }});
+        }
+        // Archive/Pluto nao trazem origem/genero confiavel
+        // pra recorte anime/dorama: fora nesses filtros (e
+        // Archive fora de Filmes/Series, kind2 proprio).
+        if (!PHONE || cineHeroFilter.equals("tudo")) {
+            rowTasks.add(new Runnable() { public void run() {
+                cineArchiveRow(body, "Clássicos e Desenhos Antigos",
+                    ArchiveCore.CLASSICS_QUERY, "Clássico");
+            }});
+            rowTasks.add(new Runnable() { public void run() {
+                cineArchiveRow(body, "Desenhos antigos (Prelinger)",
+                    ArchiveCore.CARTOONS_QUERY, "Desenho antigo");
+            }});
+        }
+        if (!catFilter)
+            rowTasks.add(new Runnable() { public void run() {
+                plutoRows(body);
+            }});
+        // Addons: em Animes a fileira do AnimesFHD entra
+        // (classificador segura o resto); em Doramas nao ha
+        // catalogo de addon classificavel, fica fora.
+        if (!PHONE || !cineHeroFilter.equals("dorama"))
+            rowTasks.add(new Runnable() { public void run() {
+                addonCatalogRows(body);
+            }});
         if (!PHONE) {
             // TV progressiva igual celular: 3 primeiras ja,
             // resto escalonado 90ms (slot reservado na ordem,
@@ -46227,8 +53971,16 @@ public class MainActivity extends Activity {
                     }
                     return;
                 }
+                boolean firstGroup = lastGroupAt[0] == 0;
                 lastGroupAt[0] = now;
-                for (int n = 0; n < 2
+                // Primeira leva da categoria monta logo as
+                // fileiras dela (cache em memoria = render
+                // sincrono barato; rede segue paralela nos
+                // pools proprios), sem esperar rolagem nem
+                // o freio de 450ms entre grupos.
+                int groupSize = firstGroup
+                    && !cineHeroFilter.equals("tudo") ? 7 : 2;
+                for (int n = 0; n < groupSize
                         && nextTask[0] < rowTasks.size(); n++)
                     rowTasks.get(nextTask[0]++).run();
                 // Pagina curta demais pra rolar (fileiras vazias
@@ -46294,6 +54046,14 @@ public class MainActivity extends Activity {
         @Override public boolean dispatchTouchEvent(MotionEvent e) {
             if (!PHONE || cineHeroItems.size() < 2)
                 return super.dispatchTouchEvent(e);
+            // Toque nascendo na barra de filtros/busca do topo:
+            // a rolagem horizontal das pilulas manda, sem o
+            // swipe do destaque roubar o gesto.
+            if (cineHeroTopBar != null
+                    && cineHeroTopBar.getParent() == this
+                    && e.getY() < cineHeroTopBar.getBottom()
+                        + s(8))
+                return super.dispatchTouchEvent(e);
             switch (e.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
                     downX = e.getX(); downY = e.getY();
@@ -46346,6 +54106,58 @@ public class MainActivity extends Activity {
         ui.removeCallbacks(cineHeroRotate);
         ui.postDelayed(cineHeroRotate, 9000);
     }
+    // Hero do Lil Cine no celular full-bleed: backdrop no
+    // topo absoluto, atras da status bar (transparente), sem
+    // cabecalho nem pilula de busca acima (frente de
+    // navegacao). So na tela do Lil Cine; sair dela restaura
+    // insets/status bar. TV/projetor nunca passa por aqui.
+    boolean cineHeroChromeOn = false;
+    int cineInset(boolean top) {
+        try {
+            android.view.WindowInsets in =
+                root == null ? null : root.getRootWindowInsets();
+            if (in != null) return top
+                ? in.getSystemWindowInsetTop()
+                : in.getSystemWindowInsetBottom();
+        } catch (Throwable ignored) {}
+        try {
+            int id = getResources().getIdentifier(
+                top ? "status_bar_height"
+                    : "navigation_bar_height",
+                "dimen", "android");
+            if (id > 0) return getResources()
+                .getDimensionPixelSize(id);
+        } catch (Throwable ignored) {}
+        return top ? s(56) : 0;
+    }
+    void applyCineHeroChrome(boolean on) {
+        if (!PHONE || cineHeroChromeOn == on) return;
+        cineHeroChromeOn = on;
+        if (root != null) root.setFitsSystemWindows(!on);
+        // Sem fitsSystemWindows o fundo vai atras das barras;
+        // a navegacao inferior ganha o inset dela de volta
+        // pra nao ficar sob a barra de gestos.
+        if (mainLayout != null) mainLayout.setPadding(
+            0, 0, 0, on ? cineInset(false) : 0);
+        try {
+            android.view.View decor =
+                getWindow().getDecorView();
+            int vis = decor.getSystemUiVisibility();
+            if (on) {
+                getWindow().setStatusBarColor(0x00000000);
+                decor.setSystemUiVisibility(vis
+                    | android.view.View
+                        .SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                    | android.view.View
+                        .SYSTEM_UI_FLAG_LAYOUT_STABLE);
+            } else {
+                getWindow().setStatusBarColor(0xFF050505);
+                decor.setSystemUiVisibility(vis
+                    & ~android.view.View
+                        .SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN);
+            }
+        } catch (Throwable ignored) {}
+    }
     View buildJamHero() {
         // Destaque editorial integrado (conceito 1 aprovado 16/12):
         // cartao emoldurado na grade da interface, backdrop fundido
@@ -46355,35 +54167,62 @@ public class MainActivity extends Activity {
         // no rodape, sempre visiveis.
         FrameLayout fr = new HeroFrame(false);
         cineHeroFrame = fr;
-        fr.setBackground(roundStroke(BG, 24, CARD2, 2));
+        fr.setBackground(PHONE ? round(OBS_BG, 0)
+            : roundStroke(BG, 24, CARD2, 2));
         fr.setClipChildren(true); fr.setClipToPadding(true);
-        fr.setOutlineProvider(new android.view.ViewOutlineProvider() {
-            public void getOutline(View v, android.graphics.Outline o) {
-                o.setRoundRect(0, 0, v.getWidth(), v.getHeight(), s(24));
-            }});
-        fr.setClipToOutline(true);
+        // Celular: sem margem e sem cantos no topo (full-bleed
+        // atras da status bar). TV: cartao arredondado de sempre.
+        if (!PHONE) {
+            fr.setOutlineProvider(new android.view.ViewOutlineProvider() {
+                public void getOutline(View v, android.graphics.Outline o) {
+                    o.setRoundRect(0, 0, v.getWidth(), v.getHeight(), s(24));
+                }});
+            fr.setClipToOutline(true);
+        }
         cineHeroBg = new ImageView(this);
         cineHeroBg.setScaleType(ImageView.ScaleType.CENTER_CROP);
         cineHeroBg.setAlpha(0.72f);
         fr.addView(cineHeroBg, new FrameLayout.LayoutParams(-1, -1));
         // Veu geral: backdrop claro nao destoa mais da interface
         View veilAll = new View(this);
-        veilAll.setBackgroundColor(skinAlpha(BG, 0x59));
+        veilAll.setBackgroundColor(PHONE ? 0x26000000
+            : skinAlpha(BG, 0x59));
         fr.addView(veilAll, new FrameLayout.LayoutParams(-1, -1));
         // Veu esquerdo forte (leitura do titulo/sinopse)
         View veilL = new View(this);
         veilL.setBackground(new GradientDrawable(
             GradientDrawable.Orientation.LEFT_RIGHT,
-            new int[]{skinAlpha(BG, 0xF7), skinAlpha(BG, 0xE0),
-                skinAlpha(BG, 0x73), skinAlpha(BG, 0)}));
+            PHONE ? new int[]{0x40000000, 0x00000000,
+                    0x00000000, 0x40000000}
+                : new int[]{skinAlpha(BG, 0xF7), skinAlpha(BG, 0xE0),
+                    skinAlpha(BG, 0x73), skinAlpha(BG, 0)}));
         fr.addView(veilL, new FrameLayout.LayoutParams(-1, -1));
         // Veu inferior fundindo no fundo da tela (sem faixa branca)
         View veilB = new View(this);
         veilB.setBackground(new GradientDrawable(
             GradientDrawable.Orientation.TOP_BOTTOM,
-            new int[]{skinAlpha(BG, 0), skinAlpha(BG, 0),
-                skinAlpha(BG, 0xB3), BG}));
-        fr.addView(veilB, new FrameLayout.LayoutParams(-1, -1));
+            PHONE ? new int[]{0x000A0A0C, 0x800A0A0C,
+                    OBS_BG}
+                : new int[]{skinAlpha(BG, 0), skinAlpha(BG, 0),
+                    skinAlpha(BG, 0xB3), BG}));
+        if (PHONE) {
+            FrameLayout.LayoutParams vbLp =
+                new FrameLayout.LayoutParams(-1, s(660));
+            vbLp.gravity = Gravity.BOTTOM;
+            fr.addView(veilB, vbLp);
+            // Degrade do topo: #0A0A0C atras da status bar
+            // fundindo no backdrop, sem faixa dura.
+            View veilT = new View(this);
+            veilT.setBackground(new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xCC0A0A0C, 0x660A0A0C,
+                    0x000A0A0C}));
+            FrameLayout.LayoutParams vtLp =
+                new FrameLayout.LayoutParams(-1, s(360));
+            vtLp.gravity = Gravity.TOP;
+            fr.addView(veilT, vtLp);
+        } else fr.addView(veilB,
+            new FrameLayout.LayoutParams(-1, -1));
         // Brilho verde discreto no canto inferior esquerdo
         View glow = new View(this);
         GradientDrawable gd = new GradientDrawable();
@@ -46393,41 +54232,148 @@ public class MainActivity extends Activity {
         gd.setGradientRadius(s(720));
         gd.setGradientCenter(0.12f, 1f);
         glow.setBackground(gd);
+        if (PHONE) glow.setVisibility(View.GONE);
         fr.addView(glow, new FrameLayout.LayoutParams(-1, -1));
         // Conteudo principal ancorado embaixo (foco nasce no Play)
         LinearLayout t = col();
-        t.setGravity(Gravity.BOTTOM);
-        if (PHONE) pad(t, 40, 40, 40, 40); else pad(t, 56, 40, 56, 44);
+        t.setGravity(PHONE ? Gravity.BOTTOM
+            | Gravity.CENTER_HORIZONTAL : Gravity.BOTTOM);
+        if (PHONE) pad(t, 40, 40, 40, 30); else pad(t, 56, 40, 56, 44);
         LinearLayout badges = row();
         cineHeroBadge = tv("DESTAQUE", 13, Color.BLACK, true);
         pad(cineHeroBadge, 20, 8, 20, 8);
         cineHeroBadge.setBackground(round(GREEN, 40));
         badges.addView(cineHeroBadge);
+        if (PHONE) badges.setVisibility(View.GONE);
         t.addView(badges);
+        if (PHONE) {
+            // Topo do hero full-bleed: filtros de vidro a
+            // esquerda e UM botao circular de busca a direita
+            // (abre a busca existente do Lil Cine). O backdrop
+            // comeca no topo absoluto, atras da status bar; so
+            // esta fileira respeita o inset dela. As pilulas
+            // rolam na horizontal (5 categorias nao cabem sem
+            // espremer); a busca fica fixa fora da rolagem.
+            LinearLayout topBar = row();
+            cineHeroTopBar = topBar;
+            topBar.setGravity(Gravity.CENTER_VERTICAL);
+            LinearLayout filters = row();
+            filters.setGravity(Gravity.LEFT
+                | Gravity.CENTER_VERTICAL);
+            pad(filters, 2, 4, 18, 4);
+            String[][] fdefs = {{"tudo", "Tudo"},
+                {"movie", "Filmes"}, {"series", "S\u00e9ries"},
+                {"anime", "Animes"}, {"dorama", "Doramas"}};
+            for (final String[] fd : fdefs) {
+                final TextView fp = tv(fd[1], 15,
+                    fd[0].equals(cineHeroFilter) ? TXT : OBS_MUT,
+                    fd[0].equals(cineHeroFilter));
+                fp.setSingleLine(true);
+                pad(fp, 30, 13, 30, 13);
+                fp.setBackground(fd[0].equals(cineHeroFilter)
+                    ? obsGlassStrong(999) : obsGlass(999));
+                focusable(fp, CARD2, 999);
+                fp.setContentDescription("Filtrar o Lil Cine: "
+                    + fd[1]);
+                fp.setOnClickListener(new View.OnClickListener() {
+                    public void onClick(View v) {
+                        cineHeroApplyFilter(fd[0]);
+                    } });
+                filters.addView(fp, lpM(-2, -2,
+                    filters.getChildCount() == 0 ? 0 : 10, 0, 0, 0));
+            }
+            HorizontalScrollView fScroll =
+                new HorizontalScrollView(this);
+            fScroll.setHorizontalScrollBarEnabled(false);
+            fScroll.setClipChildren(false);
+            fScroll.setClipToPadding(false);
+            fScroll.addView(filters,
+                new ViewGroup.LayoutParams(-2, -2));
+            topBar.addView(fScroll, lpM(0, -2, 0, 0, 0, 0));
+            ((LinearLayout.LayoutParams)
+                fScroll.getLayoutParams()).weight = 1;
+            // Categoria ativa fora da vista inicial (Doramas):
+            // rola ate ela pra pilula acesa nao nascer escondida.
+            final HorizontalScrollView fScrollRef = fScroll;
+            final LinearLayout filtersRef = filters;
+            fScroll.post(new Runnable() { public void run() {
+                for (int i = 0; i < filtersRef.getChildCount();
+                        i++) {
+                    View c = filtersRef.getChildAt(i);
+                    if (fdefs[i][0].equals(cineHeroFilter)
+                            && c.getRight()
+                                > fScrollRef.getWidth())
+                        fScrollRef.smoothScrollTo(
+                            c.getRight()
+                                - fScrollRef.getWidth()
+                                + s(18), 0);
+                }
+            }});
+            TextView searchBtn = tv("{search}", 24, TXT, true);
+            searchBtn.setGravity(Gravity.CENTER);
+            pad(searchBtn, 0, 0, 0, 0);
+            searchBtn.setBackground(obsGlass(999));
+            focusableLight(searchBtn, CARD2, 100);
+            searchBtn.setContentDescription("Buscar no Lil Cine");
+            searchBtn.setOnClickListener(
+                new View.OnClickListener() {
+                public void onClick(View v) {
+                    pushBack(new Runnable() {
+                        public void run() { showLilCine(); } });
+                    showSearchMode("cine");
+                } });
+            topBar.addView(searchBtn,
+                lpM(s(88), s(88), 14, 0, 0, 0));
+            FrameLayout.LayoutParams fLp =
+                new FrameLayout.LayoutParams(-1, -2);
+            fLp.gravity = Gravity.TOP;
+            fLp.setMargins(s(28),
+                cineInset(true) + s(14), s(28), 0);
+            fr.addView(topBar, fLp);
+        }
         // Titulo em slot fixo de 2 linhas, ancorado embaixo: titulo
         // de 1 ou 2 linhas nao move o resto.
         cineHeroTitle = tv("Carregando destaques…", PHONE ? 36 : 44, TXT, true);
         cineHeroTitle.setMaxLines(2);
         cineHeroTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
         cineHeroTitle.setGravity(Gravity.BOTTOM);
-        cineHeroTitle.setLineSpacing(0, 0.98f);
+        cineHeroTitle.setLineSpacing(0, PHONE ? 1.04f : 0.98f);
+        if (PHONE) {
+            cineHeroTitle.setGravity(Gravity.BOTTOM
+                | Gravity.CENTER_HORIZONTAL);
+            cineHeroTitle.setLetterSpacing(0.04f);
+            cineHeroTitle.setIncludeFontPadding(false);
+        }
         t.addView(cineHeroTitle, lpM(PHONE ? -1 : s(1050),
-            PHONE ? s(176) : s(196), 0, 16, 0, 10));
+            PHONE ? s(196) : s(196), 0, 10, 0,
+            PHONE ? 16 : 6));
+        cineHeroGenres = row();
+        cineHeroGenres.setGravity(Gravity.CENTER);
+        if (!PHONE) cineHeroGenres.setVisibility(View.GONE);
+        t.addView(cineHeroGenres, lpM(-1, -2, 0, 2, 0,
+            PHONE ? 14 : 10));
         cineHeroMeta = tv("", 15, TXT, false);
         cineHeroMeta.setMaxLines(1);
         cineHeroMeta.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        t.addView(cineHeroMeta, lpM(PHONE ? -1 : s(920), s(38), 0, 0, 0, 2));
+        if (PHONE) {
+            cineHeroMeta.setGravity(Gravity.CENTER);
+            cineHeroMeta.setTextColor(OBS_MUT);
+        }
+        t.addView(cineHeroMeta, lpM(PHONE ? -1 : s(920),
+            PHONE ? s(40) : s(38), 0, 0, 0, PHONE ? 0 : 2));
         // Motivo em verde, 1 linha em slot fixo
         cineHeroReason = tv("Destaques do seu gosto misturados com novidades.",
             15, 0xFF7BE495, false);
         cineHeroReason.setMaxLines(1);
         cineHeroReason.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        if (PHONE) cineHeroReason.setVisibility(View.GONE);
         t.addView(cineHeroReason, lpM(PHONE ? -1 : s(920), s(38), 0, 2, 0, 4));
         // Sinopse: 2 linhas com reticencias em slot fixo
         cineHeroSyn = tv("", 14, 0xFFD6D6D6, false);
         cineHeroSyn.setMaxLines(2);
         cineHeroSyn.setEllipsize(android.text.TextUtils.TruncateAt.END);
         cineHeroSyn.setLineSpacing(0, 1.05f);
+        if (PHONE) cineHeroSyn.setVisibility(View.GONE);
         t.addView(cineHeroSyn, lpM(PHONE ? -1 : s(920),
             PHONE ? s(72) : s(66), 0, 2, 0, 0));
         LinearLayout actions = row();
@@ -46473,30 +54419,53 @@ public class MainActivity extends Activity {
             public void onClick(View v) {
                 Item it = cineHeroCurrent(); if (it == null) return;
                 boolean added = cineToggleMyList(it);
-                cineHeroList.setText(added ? "{check}  Na minha lista" : "{plus} Minha lista");
+                cineHeroList.setText(PHONE
+                    ? (added ? "{check}" : "{plus}")
+                    : (added ? "{check}  Na minha lista"
+                        : "{plus} Minha lista"));
             }});
         actions.addView(cineHeroList, lpM(-2, -2, 16, 0, 0, 0));
         if (PHONE) {
-            // Celular: Assistir numa fileira, Detalhes/Fontes/
-            // Minha lista dividindo a largura na outra. Nada
-            // cortado na direita (antes Fontes saia da tela).
-            LinearLayout acts = col();
-            LinearLayout row2 = row();
+            // Celular (referencia): Ver Detalhes branco em
+            // pilula + play circular + lista circular; Fontes
+            // vira pilula quieta centrada embaixo.
             actions.removeView(details);
             actions.removeView(sources);
             actions.removeView(cineHeroList);
-            for (TextView b : new TextView[]{details, sources,
-                    cineHeroList}) {
-                b.setGravity(Gravity.CENTER);
-                pad(b, 12, 15, 12, 15);
-                LinearLayout.LayoutParams blp =
-                    lpM(0, -2, row2.getChildCount() == 0 ? 0 : 14,
-                        0, 0, 0);
-                blp.weight = 1;
-                row2.addView(b, blp);
-            }
-            acts.addView(actions);
-            acts.addView(row2, lpM(-1, -2, 0, 16, 0, 0));
+            actions.removeView(cineHeroPlay);
+            actions.setGravity(Gravity.CENTER);
+            details.setText("Ver Detalhes");
+            details.setTextColor(Color.BLACK);
+            details.setGravity(Gravity.CENTER);
+            pad(details, 48, 18, 48, 18);
+            details.setBackground(round(0xFFFFFFFF, 999));
+            focusableLight(details, 0xFFFFFFFF, 999);
+            actions.addView(details);
+            cineHeroPlay.setText("{play}");
+            cineHeroPlay.setTextColor(TXT);
+            cineHeroPlay.setGravity(Gravity.CENTER);
+            pad(cineHeroPlay, 0, 0, 0, 0);
+            cineHeroPlay.setBackground(obsGlass(999));
+            focusableLight(cineHeroPlay, CARD2, 100);
+            cineHeroPlay.setContentDescription("Assistir");
+            actions.addView(cineHeroPlay,
+                lpM(s(88), s(88), 16, 0, 0, 0));
+            cineHeroList.setText(cineHeroCurrent() != null
+                && cineInMyList(cineHeroCurrent())
+                ? "{check}" : "{plus}");
+            cineHeroList.setGravity(Gravity.CENTER);
+            pad(cineHeroList, 0, 0, 0, 0);
+            cineHeroList.setBackground(obsGlass(999));
+            focusableLight(cineHeroList, CARD2, 100);
+            cineHeroList.setContentDescription("Minha lista");
+            actions.addView(cineHeroList,
+                lpM(s(88), s(88), 16, 0, 0, 0));
+            // Referencia: so Ver Detalhes + play + lista.
+            // Fontes continua no detalhe (chip Fontes/colecao
+            // e opcoes do Assistir), sem pilula extra no hero.
+            LinearLayout acts = col();
+            acts.setGravity(Gravity.CENTER_HORIZONTAL);
+            acts.addView(actions, lpM(-1, -2, 0, 22, 0, 0));
             t.addView(acts, lpM(-1, -2, 0, 0, 0, 0));
         } else t.addView(actions);
         fr.addView(t, new FrameLayout.LayoutParams(-1, -1));
@@ -46506,9 +54475,8 @@ public class MainActivity extends Activity {
         if (PHONE) {
             // Pontinhos no fluxo, abaixo dos botoes: nunca
             // sobrepoem a sinopse (antes flutuavam sobre ela).
-            cineHeroDots.setGravity(Gravity.LEFT
-                | Gravity.CENTER_VERTICAL);
-            t.addView(cineHeroDots, lpM(-2, -2, 4, 20, 0, 0));
+            cineHeroDots.setGravity(Gravity.CENTER);
+            t.addView(cineHeroDots, lpM(-1, -2, 0, 20, 0, 0));
             cineHeroThumbs.setVisibility(View.GONE);
         } else {
             LinearLayout rot = col();
@@ -46533,10 +54501,468 @@ public class MainActivity extends Activity {
                 if (it != null) showJamDetail(it);
             }});
         fr.setContentDescription("Destaque do Lil Cine");
-        // Cartao emoldurado na grade (margens iguais as das fileiras)
-        fr.setLayoutParams(PHONE ? lpM(-1, s(780), 36, 16, 36, 14)
+        // Celular: full-bleed sem margem (topo absoluto, base
+        // fundida no #0A0A0C das fileiras). TV: cartao na grade.
+        fr.setLayoutParams(PHONE ? lpM(-1, s(1010), 0, 0, 0, 0)
                                  : lpM(-1, s(600), 64, 18, 64, 12));
         return fr;
+    }
+    // ---------- filtro da tela inteira (celular) ----------
+    // Tudo/Filmes/Series/Animes/Doramas vale pro hero E pra
+    // todas as fileiras abaixo: addPosterRow e
+    // traktPosterRow filtram na montagem (fileira que fica
+    // vazia nem aparece) e showLilCine so agenda fileiras da
+    // categoria. Series inclui anime/dorama (sao series);
+    // Animes/Doramas sao recortes dela. TV nunca sai de
+    // "tudo" (sem pilulas), entao nada muda la.
+    boolean cineFilterMatch(Item it) {
+        return cineFilterMatch(it, cineHeroFilter);
+    }
+    boolean cineFilterMatch(Item it, String filter) {
+        if (it == null || filter == null
+                || filter.equals("tudo")) return it != null;
+        if (filter.equals("movie"))
+            return "movie".equals(it.kind2);
+        if (filter.equals("series"))
+            return "series".equals(it.kind2);
+        if (filter.equals("anime"))
+            // Anime de verdade (japones/fonte de anime/nome
+            // conhecido), nao qualquer animacao ocidental.
+            return PtMeta.isStrongAnime(it);
+        if (filter.equals("dorama")) return cineIsDorama(it);
+        return true;
+    }
+    List<Item> cineFilterItems(List<Item> in) {
+        List<Item> out = new ArrayList<>();
+        if (in != null) for (Item it : in)
+            if (cineFilterMatch(it)) out.add(it);
+        return out;
+    }
+    // Dorama nao e genero nem pais no meta do Cinemeta: a
+    // classificacao usa dado real que o app ja tem -- os
+    // catalogos TMDB por idioma pre-carregados (coreano =
+    // dorama, chines = C-drama; catMetaOk ja tira reality/
+    // noticia/talk), as listas curadas e tag explicita da
+    // fonte. Titulo sem nenhum desses sinais NAO entra
+    // (some da fileira em vez de mostrar errado). TH/JP
+    // live-action sem tag/curadoria fica de fora: limite
+    // honesto, nao ha fonte TH/JP de dorama no app hoje.
+    boolean cineIsDorama(Item it) {
+        if (it == null || !"series".equals(it.kind2))
+            return false;
+        if (PtMeta.isStrongAnime(it)) return false;
+        String gg = nz(it.extra).toLowerCase(Locale.ROOT);
+        if (gg.contains("animação") || gg.contains("animation"))
+            return false; // dorama e live-action
+        String tag = (nz(it.extra) + " " + nz(it.sub))
+            .toLowerCase(Locale.ROOT);
+        if (tag.contains("dorama") || tag.contains("k-drama")
+                || tag.contains("kdrama")
+                || tag.contains("korean")
+                || tag.contains("corean")
+                || tag.contains("chinese")
+                || tag.contains("chin\u00eas")
+                || tag.contains("thai")
+                || tag.contains("tailand"))
+            return true;
+        if (cineDoramaIds().contains(catItemKey(it))
+                || cineDoramaIds().contains(
+                    "series|" + nz(it.imdbId))
+                || cineDoramaIds().contains(
+                    "series|" + nz(it.id)))
+            return true;
+        return cineDoramaTitles().contains(searchNorm(
+                nz(it.origTitle).isEmpty()
+                    ? it.title : it.origTitle))
+            || cineDoramaTitles().contains(
+                searchNorm(it.title));
+    }
+    java.util.Set<String> cineDoramaIds() {
+        CineCatState kr = cineCatState("dorama");
+        CineCatState cn = cineCatState("cdrama");
+        int krN = 0, cnN = 0;
+        if (kr != null) synchronized (kr) {
+            krN = kr.items.size(); }
+        if (cn != null) synchronized (cn) {
+            cnN = cn.items.size(); }
+        String sig = krN + "|" + cnN;
+        if (cineDoramaIdCache != null
+                && sig.equals(cineDoramaIdSig))
+            return cineDoramaIdCache;
+        java.util.Set<String> ids = new HashSet<>();
+        for (CineCatState st : new CineCatState[]{kr, cn}) {
+            if (st == null) continue;
+            synchronized (st) {
+                for (Item it : st.items) {
+                    ids.add(catItemKey(it));
+                    if (!nz(it.imdbId).isEmpty())
+                        ids.add("series|" + it.imdbId);
+                    if (!nz(it.id).isEmpty())
+                        ids.add("series|" + it.id);
+                }
+            }
+        }
+        cineDoramaIdCache = ids;
+        cineDoramaIdSig = sig;
+        return ids;
+    }
+    java.util.Set<String> cineDoramaTitles() {
+        if (cineDoramaTitleCache != null)
+            return cineDoramaTitleCache;
+        java.util.Set<String> out = new HashSet<>();
+        for (String[] list : new String[][]{DORAMAS_FAMOSOS,
+                DORAMAS_NETFLIX, DORAMAS_EXTRA, CDRAMAS})
+            for (String t : list) out.add(searchNorm(t));
+        cineDoramaTitleCache = out;
+        return out;
+    }
+    List<Item> cineCatItemsCopy(String key) {
+        CineCatState st = cineCatState(key);
+        if (st == null) return new ArrayList<>();
+        synchronized (st) {
+            return st.loaded
+                ? new ArrayList<>(st.items)
+                : new ArrayList<Item>();
+        }
+    }
+    String cineCatStream(String key) {
+        CineCatState st = cineCatState(key);
+        return st != null && st.streams.length > 0
+            ? st.streams[0] : "tmdb|series|Korean|live";
+    }
+    // Topico do Descobrir compativel com o filtro ativo.
+    boolean cineTopicMatchesFilter(String[] topic) {
+        if (!PHONE || cineHeroFilter.equals("tudo"))
+            return true;
+        String type = topic[1], spec = topic[2];
+        if (cineHeroFilter.equals("movie"))
+            return type.equals("movie");
+        if (cineHeroFilter.equals("series"))
+            return type.equals("series");
+        if (cineHeroFilter.equals("anime"))
+            return spec.equals("Animation");
+        if (cineHeroFilter.equals("dorama"))
+            return spec.startsWith("doramas:")
+                || spec.equals("search:korean")
+                || spec.equals("search:seoul");
+        return true;
+    }
+    // Hero filtrado a partir dos picks do dia; recorte
+    // anime/dorama completa com o catalogo da categoria
+    // (backdrop obrigatorio) e, se ainda faltar, busca a
+    // 1a pagina da fonte em segundo plano. Nunca mostra
+    // destaque de outra categoria pra preencher.
+    void cineHeroRefreshFiltered() {
+        if (cineHeroAll == null)
+            cineHeroAll = new ArrayList<>(cineHeroItems);
+        List<Item> out = cineFilterItems(cineHeroAll);
+        if (PHONE && out.size() < 6
+                && (cineHeroFilter.equals("anime")
+                    || cineHeroFilter.equals("dorama"))) {
+            List<Item> pool = new ArrayList<>();
+            if (cineHeroFilter.equals("anime"))
+                pool.addAll(cineCatItemsCopy("anime"));
+            else {
+                pool.addAll(cineCatItemsCopy("dorama"));
+                pool.addAll(cineCatItemsCopy("cdrama"));
+            }
+            if (pool.size() > 24) {
+                int start = dayPick("hero-cat-"
+                    + cineHeroFilter, pool.size() - 23);
+                pool = new ArrayList<>(pool.subList(start,
+                    Math.min(pool.size(), start + 48)));
+            }
+            java.util.Set<String> have = new HashSet<>();
+            for (Item it : out) have.add(nz(it.id));
+            for (Item it : pool) {
+                if (out.size() >= 6) break;
+                if (nz(it.backdrop).isEmpty()
+                        || !have.add(nz(it.id))
+                        || !cineFilterMatch(it)) continue;
+                out.add(it);
+            }
+        }
+        out = kidsFilter(out);
+        if (out.size() > 6)
+            out = new ArrayList<>(out.subList(0, 6));
+        cineHeroItems = out;
+        if (cineHeroIdx >= cineHeroItems.size())
+            cineHeroIdx = 0;
+        cineHeroTaste = new ArrayList<>();
+        for (Item it : cineHeroItems)
+            cineHeroTaste.add(taste != null && taste.enabled()
+                && taste.scoreVideo(it.title, it.extra) > 0.25);
+        if (PHONE && !cineHeroFilter.equals("tudo")
+                && cineHeroItems.size() < 3)
+            cineHeroSupplementAsync(cineHeroFilter);
+    }
+    void cineHeroSupplementAsync(final String filter) {
+        // Sem repetir a busca a cada entrada na tela se a
+        // fonte falhou/nao rendeu backdrop.
+        long now = System.currentTimeMillis();
+        if (filter.equals(cineHeroSuppFilter)
+                && now - cineHeroSuppAt < 60000) return;
+        cineHeroSuppFilter = filter;
+        cineHeroSuppAt = now;
+        final int gen = cinePhoneGen;
+        catUiNet.execute(new Runnable() { public void run() {
+            final List<Item> found = new ArrayList<>();
+            try {
+                if (filter.equals("anime")) {
+                    CatPage pg = fetchCatPage(
+                        cineCatStream("anime"), 0);
+                    if (pg.ok) {
+                        applyCatPage(cineCatState("anime"),
+                            cineCatStream("anime"), 0, pg,
+                            true, false);
+                        found.addAll(pg.items);
+                    }
+                } else if (filter.equals("dorama")) {
+                    for (String key
+                            : new String[]{"dorama", "cdrama"}) {
+                        CatPage pg = fetchCatPage(
+                            cineCatStream(key), 0);
+                        if (pg.ok) {
+                            applyCatPage(cineCatState(key),
+                                cineCatStream(key), 0, pg,
+                                true, false);
+                            found.addAll(pg.items);
+                        }
+                        if (found.size() >= 12) break;
+                    }
+                } else {
+                    found.addAll(fetchCineCatalogPage(
+                        filter, "", 0));
+                }
+            } catch (Exception ignored) {}
+            if (found.isEmpty()) return;
+            ui.post(new Runnable() { public void run() {
+                if (!filter.equals(cineHeroFilter)
+                        || !"lilcine".equals(screen)
+                        || gen != cinePhoneGen) return;
+                java.util.Set<String> have = new HashSet<>();
+                for (Item it : cineHeroItems)
+                    have.add(nz(it.id));
+                List<Item> merged =
+                    new ArrayList<>(cineHeroItems);
+                for (Item it : found) {
+                    if (merged.size() >= 6) break;
+                    if (nz(it.backdrop).isEmpty()
+                            || !have.add(nz(it.id))
+                            || !cineFilterMatch(it, filter))
+                        continue;
+                    merged.add(it);
+                }
+                merged = kidsFilter(merged);
+                if (merged.size() <= cineHeroItems.size()
+                        && !cineHeroItems.isEmpty()) return;
+                cineHeroItems = merged;
+                cineHeroTaste = new ArrayList<>();
+                for (Item it : cineHeroItems)
+                    cineHeroTaste.add(taste != null
+                        && taste.enabled() && taste.scoreVideo(
+                            it.title, it.extra) > 0.25);
+                feedMarkSeen(cineHeroItems);
+                if (!cineHeroItems.isEmpty()) {
+                    cineHeroRender(cineHeroIdx);
+                    ui.removeCallbacks(cineHeroRotate);
+                    ui.postDelayed(cineHeroRotate, 9000);
+                }
+            }});
+        }});
+    }
+    // Fileira da categoria anime/dorama a partir do cache
+    // pre-carregado (TMDB por idioma); cache vazio busca a
+    // 1a pagina e monta quando chegar. needles = generos
+    // aceitos no extra (PT/EN), null = catalogo inteiro.
+    void cineCatRow(final LinearLayout body, final String title,
+            final String catKey, final String[] needles) {
+        final LinearLayout slot = col();
+        body.addView(slot);
+        List<Item> pool = cineCatItemsCopy(catKey);
+        if (!pool.isEmpty()) {
+            cineCatRowRender(slot, title, pool, needles);
+            return;
+        }
+        final int gen = cinePhoneGen;
+        final String filter = cineHeroFilter;
+        // Skeleton imediato: titulo da categoria + fileira
+        // fantasma enquanto a 1a pagina chega (nunca as
+        // fileiras da categoria anterior na tela).
+        slot.addView(sectionTitle(title));
+        LinearLayout skel = row();
+        for (int i = 0; i < 3; i++) {
+            View ph = new View(this);
+            ph.setBackground(round(0x14FFFFFF, 24));
+            skel.addView(ph, lpM(s(220), s(330),
+                i == 0 ? 0 : 16, 0, 0, 12));
+        }
+        slot.addView(hRow(skel));
+        // 5 fileiras da mesma categoria com cache vazio nao
+        // disparam 5 buscas iguais: a 1a busca, as outras
+        // esperam e montam do cache quando ela assenta.
+        final Runnable render = new Runnable() {
+            public void run() {
+                if (!"lilcine".equals(screen)
+                        || gen != cinePhoneGen
+                        || !filter.equals(cineHeroFilter))
+                    return;
+                slot.removeAllViews();
+                cineCatRowRender(slot, title,
+                    cineCatItemsCopy(catKey), needles);
+            }};
+        synchronized (cineCatRowWaiters) {
+            List<Runnable> waiters =
+                cineCatRowWaiters.get(catKey);
+            if (waiters != null) {
+                waiters.add(render);
+                return;
+            }
+            waiters = new ArrayList<>();
+            waiters.add(render);
+            cineCatRowWaiters.put(catKey, waiters);
+        }
+        catUiNet.execute(new Runnable() { public void run() {
+            CineCatState st = cineCatState(catKey);
+            if (st != null) loadCineCat(st);
+            if (cineCatItemsCopy(catKey).isEmpty()) {
+                CatPage pg = fetchCatPage(
+                    cineCatStream(catKey), 0);
+                if (pg.ok) applyCatPage(st,
+                    cineCatStream(catKey), 0, pg, true, false);
+            }
+            final List<Runnable> waiters;
+            synchronized (cineCatRowWaiters) {
+                waiters = cineCatRowWaiters.remove(catKey);
+            }
+            if (waiters != null) ui.post(new Runnable() {
+                public void run() {
+                    for (Runnable r : waiters) r.run();
+                }});
+        }});
+    }
+    final java.util.Map<View, String> cineCatRowModes =
+        new java.util.WeakHashMap<>();
+    void cineCatRowMode(LinearLayout body, String title,
+            String catKey, String[] needles, String mode) {
+        // Reusa cineCatRow; modo lido no render pelo titulo.
+        cineCatRow(body, title, catKey, needles);
+    }
+    void cineCatRowMulti(final LinearLayout body,
+            final String title, final String[] keys,
+            final String[] needles, final String mode) {
+        final LinearLayout slot = col();
+        body.addView(slot);
+        List<Item> pool = new ArrayList<>();
+        java.util.Set<String> seen = new HashSet<>();
+        for (String k : keys)
+            for (Item it : cineCatItemsCopy(k))
+                if (seen.add(catItemKey(it))) pool.add(it);
+        if (!pool.isEmpty()) {
+            cineCatRowRender(slot, title, pool, needles);
+            return;
+        }
+        // Cache vazio: skeleton + busca 1a pagina de cada
+        // fonte em paralelo, monta quando chegar.
+        slot.addView(sectionTitle(title));
+        final int gen = cinePhoneGen;
+        final String filter = cineHeroFilter;
+        catUiNet.execute(new Runnable() { public void run() {
+            for (String k : keys) {
+                CineCatState st = cineCatState(k);
+                if (st != null) loadCineCat(st);
+                if (cineCatItemsCopy(k).isEmpty()) {
+                    CatPage pg = fetchCatPage(
+                        cineCatStream(k), 0);
+                    if (pg.ok) applyCatPage(st,
+                        cineCatStream(k), 0, pg, true, false);
+                }
+            }
+            ui.post(new Runnable() { public void run() {
+                if (!"lilcine".equals(screen)
+                        || gen != cinePhoneGen
+                        || !filter.equals(cineHeroFilter))
+                    return;
+                slot.removeAllViews();
+                List<Item> pool2 = new ArrayList<>();
+                java.util.Set<String> seen2 = new HashSet<>();
+                for (String k : keys)
+                    for (Item it : cineCatItemsCopy(k))
+                        if (seen2.add(catItemKey(it)))
+                            pool2.add(it);
+                cineCatRowRender(slot, title, pool2, needles);
+            }});
+        }});
+    }
+    void cineCatRowRender(LinearLayout slot, String title,
+            List<Item> pool, String[] needles) {
+        List<Item> cand = new ArrayList<>();
+        boolean movieOnly = title.equalsIgnoreCase(
+            "Filmes de Anime");
+        for (Item it : pool) {
+            if (movieOnly && !"movie".equals(it.kind2))
+                continue;
+            if (!movieOnly && title.startsWith("Animes")
+                    && "movie".equals(it.kind2)
+                    && !title.equals("Animes em alta"))
+                continue;
+            if (needles != null) {
+                String g = nz(it.extra)
+                    .toLowerCase(Locale.ROOT);
+                boolean ok = false;
+                for (String n : needles)
+                    if (g.contains(n)) { ok = true; break; }
+                if (!ok) continue;
+            }
+            cand.add(it);
+        }
+        // Modos dedicados (nunca renomear trilho geral):
+        // famosos = nota alta + catalogo; nota = bem
+        // avaliados; em alta = ordem de popularidade da
+        // fonte (pool ja vem assim), sem embaralhar.
+        if (title.contains("mais famosos")
+                || title.contains("bem avaliados")) {
+            List<Item> rated = new ArrayList<>();
+            for (Item it : cand)
+                if (it.rating >= 7.0) rated.add(it);
+            if (rated.size() >= 12) cand = rated;
+            java.util.Collections.sort(cand,
+                new java.util.Comparator<Item>() {
+                public int compare(Item a, Item b) {
+                    return Double.compare(b.rating, a.rating);
+                }});
+            if (cand.size() > 60)
+                cand = new ArrayList<>(cand.subList(0, 60));
+        } else if (cand.size() > 60) {
+            int start = title.contains("em alta") ? 0
+                : dayPick("cine-cat-" + title,
+                    cand.size() - 59);
+            cand = new ArrayList<>(cand.subList(start,
+                Math.min(cand.size(), start + 60)));
+        }
+        List<Item> items = feedFresh(cand, 30);
+        if (items.size() < 20) {
+            // Mesmo trilho, sem fileira "mais": completa com
+            // candidatos ja vistos em outra fileira ate 20.
+            java.util.Set<String> have = new HashSet<>();
+            for (Item x : items) have.add(nz(x.id));
+            for (Item x : cand) {
+                if (items.size() >= 20) break;
+                if (have.add(nz(x.id))) items.add(x);
+            }
+        }
+        // Trilho de catalogo nunca nasce com 1-3 titulos.
+        if (items.size() >= 15) addPosterRow(slot, title, items);
+    }
+    void cineHeroApplyFilter(String filter) {
+        if (filter == null || filter.equals(cineHeroFilter))
+            return;
+        cineHeroFilter = filter;
+        cineHeroIdx = 0;
+        // Filtro e da tela inteira: remonta o Lil Cine com
+        // hero, Continuar, Trakt, Minha lista e fileiras ja
+        // recortados (Tudo volta ao normal).
+        showLilCine();
     }
     void cineHeroRender(int idx) {
         if (!Bloco3Core.heroCacheValid(cineHeroProfile,
@@ -46563,20 +54989,67 @@ public class MainActivity extends Activity {
         cineHeroBadge.setText("DESTAQUE");
         cineHeroBadge.setBackground(round(GREEN, 40));
         cineHeroBadge.setTextColor(Color.BLACK);
-        cineHeroTitle.setText(it.title);
+        cineHeroTitle.setText(PHONE
+            ? nz(it.title).toUpperCase(Locale.ROOT) : it.title);
         String genres = cineGenresPt(it.extra);
-        cineHeroMeta.setText(it.sub + (genres.isEmpty() ? "" : "  ·  " + genres)
-            + ("series".equals(it.kind2) ? "  ·  série" : ""));
+        if (PHONE) {
+            obsSetMeta(cineHeroMeta, phoneDetailMeta(it,
+                "series".equals(it.kind2), 0));
+            if (cineHeroGenres != null) {
+                cineHeroGenres.removeAllViews();
+                List<String> pills = new ArrayList<>();
+                pills.add(cineFilterMatch(it, "anime")
+                        ? "Animes"
+                    : cineFilterMatch(it, "dorama")
+                        ? "Doramas"
+                    : "series".equals(it.kind2)
+                        ? "S\u00e9ries" : "Filmes");
+                if (!genres.isEmpty())
+                    for (String g : genres.split(", "))
+                        if (pills.size() < 2) pills.add(g);
+                // Status so com dado real: serie com intervalo
+                // de anos fechado = Finalizada (referencia).
+                if ("series".equals(it.kind2)
+                        && nz(it.sub).matches(
+                            ".*(19|20)\\d\\d\\s*[-\\u2013]\\s*"
+                            + "(19|20)\\d\\d.*")
+                        && pills.size() < 3)
+                    pills.add("Finalizada");
+                else if (!genres.isEmpty())
+                    for (String g : genres.split(", "))
+                        if (pills.size() < 3
+                                && !pills.contains(g)) pills.add(g);
+                for (int gi = 0; gi < pills.size(); gi++) {
+                    TextView gp = tv(pills.get(gi), 14, TXT, false);
+                    gp.setSingleLine(true);
+                    pad(gp, 26, 10, 26, 10);
+                    gp.setBackground(obsGlass(999));
+                    cineHeroGenres.addView(gp, lpM(-2, -2,
+                        gi == 0 ? 0 : 12, 0, 0, 0));
+                }
+            }
+        } else cineHeroMeta.setText(it.sub
+            + (genres.isEmpty() ? "" : "  \u00b7  " + genres)
+            + ("series".equals(it.kind2) ? "  \u00b7  s\u00e9rie" : ""));
         cineHeroReason.setText(fromTaste
             ? "Do seu gosto, misturado com os lançamentos novos."
             : "Em alta e lançamentos de hoje");
         cineHeroSyn.setText(it.extra2 == null ? "" : it.extra2);
         long saved = cineSavedPos(it, it.seasonHint, it.episodeHint);
         boolean legMode = prefs.getInt("set_default_mode", 0) == 1;
-        cineHeroPlay.setText(saved > CineResumeCore.MIN_RESUME_MS
-            ? (legMode ? "{play}  Continuar legendado" : "{play}  Continuar dublado")
-            : (legMode ? "{play}  Assistir legendado" : "{play}  Assistir dublado"));
-        cineHeroList.setText(cineInMyList(it) ? "{check}  Na minha lista" : "{plus} Minha lista");
+        if (PHONE) {
+            cineHeroPlay.setText("{play}");
+            cineHeroPlay.setContentDescription(
+                saved > CineResumeCore.MIN_RESUME_MS
+                    ? "Continuar assistindo" : "Assistir");
+            cineHeroList.setText(cineInMyList(it)
+                ? "{check}" : "{plus}");
+        } else {
+            cineHeroPlay.setText(saved > CineResumeCore.MIN_RESUME_MS
+                ? (legMode ? "{play}  Continuar legendado" : "{play}  Continuar dublado")
+                : (legMode ? "{play}  Assistir legendado" : "{play}  Assistir dublado"));
+            cineHeroList.setText(cineInMyList(it) ? "{check}  Na minha lista" : "{plus} Minha lista");
+        }
         updateDots(cineHeroDots, cineHeroItems.size(), idx);
         for (int i = 0; i < cineHeroThumbBorders.size(); i++)
             cineHeroThumbBorders.get(i).setVisibility(
@@ -46666,9 +55139,12 @@ public class MainActivity extends Activity {
                     ids.add(o.optString("id"));
             }
             if (ids.size() < 3) return false;
-            if (ids.size() != cineHeroItems.size()) return true;
+            List<Item> picksNow = cineHeroAll != null
+                && !cineHeroAll.isEmpty()
+                ? cineHeroAll : cineHeroItems;
+            if (ids.size() != picksNow.size()) return true;
             for (int i = 0; i < ids.size(); i++)
-                if (!ids.get(i).equals(cineHeroItems.get(i).id))
+                if (!ids.get(i).equals(picksNow.get(i).id))
                     return true;
         } catch (Exception ignored) {}
         return false;
@@ -46795,14 +55271,13 @@ public class MainActivity extends Activity {
             }
             // Destaque tambem e catalogo: no infantil so entra
             // titulo dentro do criterio (pode ficar vazio).
-            cineHeroItems = new ArrayList<>(kidsFilter(items));
-            cineHeroTaste = new ArrayList<>();
-            for (Item it : cineHeroItems)
-                cineHeroTaste.add(taste != null && taste.enabled()
-                    && taste.scoreVideo(it.title, it.extra) > 0.25);
+            // Picks do dia ficam inteiros em cineHeroAll; a
+            // visao exibida respeita o filtro ativo (celular).
+            cineHeroAll = new ArrayList<>(kidsFilter(items));
             cineHeroDay = day;
             cineHeroProfile = profile;
             cineHeroIdx = 0;
+            cineHeroRefreshFiltered();
             if (screen.equals("lilcine")) {
                 feedMarkSeen(cineHeroItems);
                 cineHeroBuildThumbs();
@@ -47149,13 +55624,23 @@ public class MainActivity extends Activity {
         }
         return out;
     }
+    // Reserva de altura de fileira async do Lil Cine. TV: mantem
+    // s(500) no slot NA ORDEM, pra fileira que chega depois nao
+    // empurrar a tela nem o foco D-pad de quem ja desceu (era o
+    // salto pro comeco). Celular: SEM reserva -- toque nao tem
+    // foco pra proteger e cada slot vazio virava ~60% da largura
+    // da tela de nada; rolando pelo vazio, o loader de grupos
+    // disparava todos os grupos e empilhava varias telas em
+    // branco antes do Descobrir (prints 26/12). No celular o
+    // slot nasce com altura 0 e cresce quando a fileira chega,
+    // sempre na posicao certa da ordem.
+    void cineReserveRowSlot(LinearLayout slot) {
+        if (!PHONE) slot.setMinimumHeight(s(500));
+    }
     void cineRow(final LinearLayout body, final LinearLayout heroSlot, final String title,
                 final String type, String catalog, String genre, final boolean hero) {
-        // Slot reservado NA ORDEM com altura de fileira: a fileira
-        // que chega depois nao empurra a tela nem o foco de quem
-        // ja esta rolando pra baixo (era o salto pro comeco).
         final LinearLayout slot = col();
-        slot.setMinimumHeight(s(500));
+        cineReserveRowSlot(slot);
         body.addView(slot);
         final List<Item> cachedSeed = new ArrayList<>();
         // Fileira de genero com cache pre-carregado: aparece de
@@ -47279,7 +55764,7 @@ public class MainActivity extends Activity {
     // no Lil Cine; catalogo com extra de busca entra na busca.
     void addonCatalogRows(final LinearLayout bodyIn) {
         final LinearLayout body = col();
-        body.setMinimumHeight(s(500));
+        cineReserveRowSlot(body);
         bodyIn.addView(body);
         // Sem addon/fileira nenhuma, o vão de 500px zera: conta
         // manifests e catálogos pendentes e, quando tudo assenta
@@ -47298,6 +55783,8 @@ public class MainActivity extends Activity {
         // Celular: metade das fileiras de addon (elas sao as
         // ultimas da tela; busca continua achando tudo).
         final int[] budget = {PHONE ? 4 : 8};
+        final java.util.Set<String> addonTitles =
+            new HashSet<>();
         final int gen = cinePhoneGen;
         final int genAcc = accountGen;
         // AnimesFHD primeiro: fileira de anime dublado nao pode
@@ -47314,6 +55801,16 @@ public class MainActivity extends Activity {
         for (JSONObject o : ordered) {
             if (!o.optBoolean("enabled", true)) continue;
             final String name = o.optString("name", "Addon");
+            // Aba Animes: trilho generico de addon (FenixFlix
+            // Series Populares etc.) fora por inteiro; so
+            // addon exclusivo de anime entra.
+            if (PHONE && cineHeroFilter.equals("anime")) {
+                String ln = name.toLowerCase(Locale.ROOT);
+                if (!ln.contains("anime") && !ln.contains("kitsu")
+                        && !ln.contains("anilist")
+                        && !ln.contains("goyabu"))
+                    continue;
+            }
             final String base = cineManifestBase(o.optString("base"));
             if (base.isEmpty()) continue;
             // Celular: nao busca manifest de todos os addons
@@ -47349,10 +55846,13 @@ public class MainActivity extends Activity {
                                     && e.optBoolean("isRequired", false)) searchOnly = true;
                         }
                         if (searchOnly) continue;
-                        added++; budget[0]--;
-                        pendingCatalogs[0]++;
                         final String rowTitle = name + " · "
                             + c.optString("name", cid);
+                        if (!addonTitles.add(rowTitle
+                                .toLowerCase(Locale.ROOT)))
+                            continue;
+                        added++; budget[0]--;
+                        pendingCatalogs[0]++;
                         final LinearLayout slot = col();
                         body.addView(slot);
                         final String catUrl = base + "/catalog/"
@@ -47390,8 +55890,16 @@ public class MainActivity extends Activity {
                                 if (PHONE && gen != cinePhoneGen) {
                                     checkAddonDone.run(); return;
                                 }
+                                boolean catRow = PHONE
+                                    && (cineHeroFilter
+                                            .equals("anime")
+                                        || cineHeroFilter
+                                            .equals("dorama"));
                                 List<Item> items = feedFresh(ranked,
-                                    PHONE ? 12 : 20);
+                                    catRow ? 20
+                                        : PHONE ? 12 : 20);
+                                if (catRow && items.size() < 15)
+                                    items = new ArrayList<>();
                                 if (!items.isEmpty()) {
                                     addPosterRow(slot, rowTitle, items);
                                     anyRow[0] = true;
@@ -47532,12 +56040,25 @@ public class MainActivity extends Activity {
     void cineArchiveRow(final LinearLayout body, final String rowTitle,
                         String query, final String label) {
         if (kidsActive() || !archiveOn()) return;
+        // Slot NA ORDEM igual as outras fileiras: sem ele, a
+        // resposta do Archive.org anexava no FIM do body no
+        // momento em que chegava -- depois do titulo/grid/
+        // "Carregando..." do Descobrir, que ja tinha sido
+        // montado (Prelinger depois do Descobrir, prints 26/12).
+        final LinearLayout slot = col();
+        cineReserveRowSlot(slot);
+        body.addView(slot);
+        final int gen = cinePhoneGen;
+        final int genAcc = accountGen;
         getJson(ArchiveCore.searchUrl(query, 15), new Cb<JSONObject>() {
             public void ok(JSONObject o) {
             try {
                 JSONArray docs = o == null || o.optJSONObject("response") == null
                     ? null : o.optJSONObject("response").optJSONArray("docs");
-                if (docs == null) return;
+                if (docs == null) {
+                    slot.setMinimumHeight(0);
+                    return;
+                }
                 List<Item> items = new ArrayList<>();
                 for (int i = 0; i < docs.length(); i++) {
                     JSONObject d = docs.optJSONObject(i);
@@ -47559,14 +56080,31 @@ public class MainActivity extends Activity {
                     ptPrepare(it);
                     if (!it.title.isEmpty()) items.add(it);
                 }
-                if (!items.isEmpty()) addPosterRow(body, rowTitle, items);
-            } catch (Exception ignored) {}
+                // Mesmas guardas do cineRow: resposta velha
+                // (troca de conta/perfil/tela) nao monta fileira.
+                if (!items.isEmpty() && genAcc == accountGen
+                        && screen.equals("lilcine")
+                        && (!PHONE || gen == cinePhoneGen)
+                        && !kidsActive() && archiveOn())
+                    addPosterRow(slot, rowTitle, items);
+            } catch (Exception ignored) {
+            } finally {
+                // Chegou, falhou ou veio vazia: reserva some
+                // (fileira montada ja tem a altura real dela).
+                slot.setMinimumHeight(0);
+            }
         }});
     }
     void addPosterRow(LinearLayout body, String title, List<Item> itemsIn) {
         // Perfil infantil: catalogo, Continuar e Minha lista
         // passam pelo mesmo filtro (KidsProfileCore).
         itemsIn = kidsFilter(itemsIn);
+        // Filtro da tela inteira (celular): toda fileira da
+        // home do Lil Cine nasce recortada; vazia nem aparece
+        // (sem titulo morto). TV sempre em "tudo".
+        if (PHONE && "lilcine".equals(screen)
+                && !cineHeroFilter.equals("tudo"))
+            itemsIn = cineFilterItems(itemsIn);
         if (itemsIn.isEmpty()) return;
         posterRowsCache = null; // fileira nova: cache do cima/baixo
         List<Item> items = new ArrayList<>(itemsIn);
@@ -47619,12 +56157,24 @@ public class MainActivity extends Activity {
             }
             items = ranked;
         }
-        // Celular: fileira comum com no maximo 12 posters
-        // (continuar/minha lista mantem tudo que a pessoa tem).
+        // Celular: fileira comum com no maximo 20 posters
+        // (categoria 30; continuar/minha lista mantem tudo).
         final boolean personal = title.startsWith("Continuar")
             || title.startsWith("Minha lista");
-        if (PHONE && !personal && items.size() > 12)
-            items = new ArrayList<>(items.subList(0, 12));
+        int rowCap = (title.startsWith("Animes")
+                || title.startsWith("Doramas")
+                || title.startsWith("K-Dramas")
+                || title.startsWith("C-dramas")
+                || title.startsWith("Clássicos e mais")
+                || title.startsWith("Ação e Shonen")
+                || title.startsWith("Filmes de Anime")
+                || title.startsWith("Anime e animação")
+                || title.startsWith("Doramas e K-dramas")
+                || title.startsWith("Romance asiático")
+                || title.startsWith("Suspense e ação"))
+            ? 30 : 20;
+        if (PHONE && !personal && items.size() > rowCap)
+            items = new ArrayList<>(items.subList(0, rowCap));
         final List<Item> rowItems = items;
         if (!personal) {
             List<String> ids = new ArrayList<>();
@@ -47683,9 +56233,11 @@ public class MainActivity extends Activity {
                     playBtn.setTag("poster_play");
                     playBtn.setContentDescription(
                         "Continuar " + it.title);
-                    playBtn.setBackground(round(GREEN, 100));
+                    playBtn.setBackground(PHONE ? obsGlass(999)
+                        : round(GREEN, 100));
                     PlayerIcon playIc = new PlayerIcon(
-                        MainActivity.this, "play", Color.BLACK);
+                        MainActivity.this, "play",
+                        PHONE ? TXT : Color.BLACK);
                     FrameLayout.LayoutParams picLp =
                         new FrameLayout.LayoutParams(s(38), s(38),
                             Gravity.CENTER);
@@ -47696,10 +56248,24 @@ public class MainActivity extends Activity {
                         public void onClick(View v) {
                             cineContinuePlay(it); } });
                     FrameLayout.LayoutParams pbLp =
-                        new FrameLayout.LayoutParams(s(68), s(68),
-                            Gravity.BOTTOM | Gravity.START);
-                    pbLp.setMargins(s(12), 0, 0, s(18));
+                        new FrameLayout.LayoutParams(
+                            PHONE ? s(92) : s(68),
+                            PHONE ? s(92) : s(68),
+                            PHONE ? Gravity.CENTER
+                                : Gravity.BOTTOM | Gravity.START);
+                    if (!PHONE) pbLp.setMargins(s(12), 0, 0, s(18));
                     coverWrap.addView(playBtn, pbLp);
+                    if (PHONE && it.watchNext) {
+                        TextView badgeNext = tv("A seguir", 13,
+                            TXT, true);
+                        pad(badgeNext, 22, 9, 22, 9);
+                        badgeNext.setBackground(obsGlass(999));
+                        FrameLayout.LayoutParams bnLp =
+                            new FrameLayout.LayoutParams(-2, -2,
+                                Gravity.TOP | Gravity.END);
+                        bnLp.setMargins(0, s(18), s(18), 0);
+                        coverWrap.addView(badgeNext, bnLp);
+                    }
                     posterCardKeys.put(playBtn,
                         posterKey(title, it));
                     if (it.continueDur > 0) {
@@ -47713,27 +56279,75 @@ public class MainActivity extends Activity {
                             (float) it.continuePos
                                 / (float) it.continueDur));
                         View fill = new View(MainActivity.this);
-                        fill.setBackground(round(GREEN, 4));
+                        fill.setBackground(round(PHONE
+                            ? 0xFFFFFFFF : GREEN, 4));
                         FrameLayout.LayoutParams fiLp =
                             new FrameLayout.LayoutParams(
-                                Math.round(s(220) * frac), s(7),
+                                0, s(7),
                                 Gravity.BOTTOM | Gravity.START);
                         coverWrap.addView(fill, fiLp);
+                        if (PHONE) {
+                            // Largura real do card, nao chute.
+                            coverWrap.addOnLayoutChangeListener(
+                                new View.OnLayoutChangeListener() {
+                                public void onLayoutChange(View v,
+                                        int l, int t, int r, int b,
+                                        int ol, int ot, int orr,
+                                        int ob) {
+                                    int w = r - l;
+                                    if (w <= 0) return;
+                                    ViewGroup.LayoutParams fl =
+                                        fill.getLayoutParams();
+                                    int want = Math.round(w * frac);
+                                    if (fl != null
+                                            && fl.width != want) {
+                                        fl.width = want;
+                                        fill.setLayoutParams(fl);
+                                    }
+                                } });
+                        } else {
+                            fiLp.width = Math.round(s(220) * frac);
+                        }
                     }
                 }
-                c.addView(coverWrap, lp(s(220), s(330)));
+                boolean wide = PHONE && contRow;
+                if (wide) clipRound(coverWrap, 26);
+                c.addView(coverWrap, lp(s(wide ? 520 : 220),
+                    s(wide ? 300 : 330)));
                 final TextView t = tv(it.title, 15, TXT, true);
                 t.setMaxLines(1);
                 t.setEllipsize(
                     android.text.TextUtils.TruncateAt.END);
-                // Altura fixa titulo/sub: troca de titulo PT ou
-                // capa nao muda a altura da fileira nem o foco.
-                c.addView(t, lpM(s(220), s(42), 4, 10, 0, 2));
-                TextView sub = tv(it.sub, 12, MUT, false);
-                sub.setMaxLines(1);
-                sub.setEllipsize(
-                    android.text.TextUtils.TruncateAt.END);
-                c.addView(sub, lpM(s(220), s(34), 4, 0, 0, 0));
+                if (wide) {
+                    // Referencia: titulo dentro do card, canto
+                    // inferior esquerdo sobre degrade; sem
+                    // titulo/sub repetidos embaixo do card.
+                    View shade = new View(MainActivity.this);
+                    shade.setBackground(new GradientDrawable(
+                        GradientDrawable.Orientation.TOP_BOTTOM,
+                        new int[]{0x00000000, 0x00000000,
+                            0xB3000000}));
+                    // Degrade logo acima da capa (indice 1):
+                    // play/badge/progresso seguem por cima.
+                    coverWrap.addView(shade, 1,
+                        new FrameLayout.LayoutParams(-1, -1));
+                    t.setTextSize(android.util.TypedValue
+                        .COMPLEX_UNIT_PX, 16 * S * 1.9f);
+                    FrameLayout.LayoutParams tLp =
+                        new FrameLayout.LayoutParams(-1, -2,
+                            Gravity.BOTTOM | Gravity.START);
+                    tLp.setMargins(s(28), 0, s(28), s(24));
+                    coverWrap.addView(t, tLp);
+                } else {
+                    // Altura fixa titulo/sub: troca de titulo PT
+                    // ou capa nao muda altura da fileira/foco.
+                    c.addView(t, lpM(s(220), s(42), 4, 10, 0, 2));
+                    TextView sub = tv(it.sub, 12, MUT, false);
+                    sub.setMaxLines(1);
+                    sub.setEllipsize(
+                        android.text.TextUtils.TruncateAt.END);
+                    c.addView(sub, lpM(s(220), s(34), 4, 0, 0, 0));
+                }
                 c.setLayoutParams(lpM(-2, -2, 0, 0, 16, 12));
                 posterCardKeys.put(c, posterKey(title, it));
                 c.setOnClickListener(new View.OnClickListener() {
@@ -47745,7 +56359,10 @@ public class MainActivity extends Activity {
                 r.addView(c);
                 final Runnable load = new Runnable() {
                     public void run() {
-                        loadImg(iv, it.image, s(220));
+                        loadImg(iv, PHONE && contRow
+                            && !nz(it.backdrop).isEmpty()
+                            ? it.backdrop : it.image,
+                            s(PHONE && contRow ? 520 : 220));
                         bindCineTitle(t, it);
                     }};
                 // Primeiros 6 (visiveis + folga) carregam ja;
@@ -47873,6 +56490,17 @@ public class MainActivity extends Activity {
             new View.OnClickListener() { public void onClick(View v) {
                 addToCollectionDialog(collItemFromItem(it));
             } }));
+        // Watch Party no detalhe, sem poluir a navegacao:
+        // criar sala deste titulo ou entrar com codigo.
+        more.add(new DetailChip("Assistir juntos", false,
+            new View.OnClickListener() { public void onClick(View v) {
+                wpOpenMenu(wpDescriptorForItem(it, sHint,
+                    eHint), "Assistir");
+            } }));
+        more.add(new DetailChip("Entrar com código", false,
+            new View.OnClickListener() { public void onClick(View v) {
+                wpJoinPrompt();
+            } }));
         final DetailUi ui2 = buildAuroraDetail(it, "LIL CINE", isSeries,
             primaryLabel, primaryClick, chips, more, true,
             "Dublado e legendado");
@@ -47920,6 +56548,19 @@ public class MainActivity extends Activity {
                             it.id = mid;
                     }
                 }
+                if (meta != null && nz(it.cast).isEmpty()) {
+                    String[] castArr = PtMeta.peopleWithPhotos(
+                        meta.optJSONArray("cast"), 10);
+                    it.cast = castArr[0];
+                    it.castPhotos = castArr[1];
+                    it.castPhotosFor = it.cast;
+                    JSONArray dirs = meta.optJSONArray("director");
+                    if (dirs == null)
+                        dirs = meta.optJSONArray("directors");
+                    if (nz(it.directors).isEmpty())
+                        it.directors = PtMeta.peopleLine(dirs, 4);
+                    if (uiCurrent) detailCastRefresh(ui2, it);
+                }
                 if (uiCurrent) detailShowContinue(it, ui2);
                 JSONArray vids = meta == null ? null : meta.optJSONArray("videos");
                 if (vids == null || vids.length() == 0) {
@@ -47945,7 +56586,10 @@ public class MainActivity extends Activity {
                     if (ep.name.isEmpty()) ep.name = v.optString("title");
                     ep.streamId = v.optString("id");
                     if (ep.season <= 0) ep.season = 1;
-                    ep.thumb = v.optString("thumbnail");
+                    ep.thumb = imgUrlNorm(v.optString("thumbnail",
+                        v.optString("still_path",
+                        v.optString("thumbnail_path",
+                        v.optString("image")))));
                     ep.overview = v.optString("overview",
                         v.optString("description"));
                     ep.durMs = v.optLong("duration",
@@ -47967,10 +56611,31 @@ public class MainActivity extends Activity {
                     ? nz(it.id) : it.imdbId;
                 if (!uiCurrent) return;
                 final List<Integer> seasonNums = new ArrayList<>(seasons);
+                // Poster oficial da temporada quando o meta
+                // traz (seasons[].poster/poster_path).
+                final Map<Integer, String> seasonPosters =
+                    new HashMap<>();
+                JSONArray seasonsArr = meta.optJSONArray("seasons");
+                if (seasonsArr != null)
+                    for (int i = 0; i < seasonsArr.length(); i++) {
+                        JSONObject so = seasonsArr.optJSONObject(i);
+                        if (so == null) continue;
+                        int sn = so.optInt("season_number",
+                            so.optInt("season", so.optInt("number")));
+                        String sp = imgUrlNorm(so.optString("poster",
+                            so.optString("poster_path",
+                            so.optString("image",
+                            so.optString("thumbnail")))));
+                        if (sn > 0 && !sp.isEmpty())
+                            seasonPosters.put(sn, sp);
+                    }
                 if (seasonNums.isEmpty()) return;
                 final int firstSeason = seasonNums.contains(sHint)
                     ? sHint : seasonNums.get(0);
-                ui2.meta.setText(detailMeta(it, true, seasonNums.size()));
+                if (PHONE) obsSetMeta(ui2.meta,
+                                phoneDetailMeta(it, true, seasonNums.size()));
+                        else ui2.meta.setText(
+                                detailMeta(it, true, seasonNums.size()));
                 ptMergeEpisodes(it, ptInfoCached(it));
                 final LinearLayout epBox = col();
                 final int[] curSeason = {firstSeason};
@@ -47979,7 +56644,7 @@ public class MainActivity extends Activity {
                         curSeason[0] = season;
                         cineEpisodeList(it, epBox, season, eps);
                         translateEpisodeTitlesAsync(it, epBox);
-                    } }));
+                    } }, eps, it, seasonPosters));
                 extra.addView(epBox);
                 cineEpisodeList(it, epBox, firstSeason, eps);
                 // Nome de episodio ainda em ingles (sem traducao
@@ -48025,7 +56690,9 @@ public class MainActivity extends Activity {
                     + ep.season + " de " + nz(it.title)
                     + ". A história continua com novos conflitos "
                     + "e reviravoltas.";
-            View card = episodeCard(ep.thumb, titleLine,
+            View card = episodeCard(ep.thumb,
+                nz(it.backdrop).isEmpty() ? it.image : it.backdrop,
+                titleLine,
                 episodeDurLine(ep.durMs, saved),
                 epSyn, saved, dur,
                 new View.OnClickListener() { public void onClick(View v) {
@@ -48260,7 +56927,9 @@ public class MainActivity extends Activity {
         String org = nz(src.origin).toLowerCase(Locale.ROOT);
         if (org.contains("king")) s += 65;
         else if (org.contains("pluto")) s += 60;
-        else if (org.contains("animesfhd")) s += 58;
+        else if (org.contains("animesfhd")
+                || org.contains("goyabu")
+                || org.contains("betteranime")) s += 58;
         else if (org.contains("kydra")) s += 50;
         if (x.contains("[rd+]") || x.contains("rd+")) s += 100;       // cache no RD: instantaneo
         if (src.compatible) s += 60;                                  // toca direto, sem transcode
@@ -48675,14 +57344,27 @@ public class MainActivity extends Activity {
     String cineEncodeUrl(String url) {
         return CineSourceCore.encodeUrl(url);
     }
-    // Fonte salva por titulo/episodio e perfil: ao continuar, a
-    // mesma fonte toca primeiro na posicao salva; se ela nao
-    // estiver mais na lista ou falhar, as outras entram sozinhas
-    // (cineOnError avanca preservando a posicao).
+    // Ultima fonte que tocou, por titulo/episodio e perfil:
+    // ao abrir em qualquer aparelho ela tenta primeiro e as
+    // outras so entram se ela falhar (cineOnError avanca
+    // preservando a posicao). Duas camadas:
+    //  - jam_src_* LOCAL deste aparelho (deviceKey): url+
+    //    headers, que expiram/podem ter credencial, nunca
+    //    sincronizam nem entram em backup.
+    //  - cine_last_source_v2 SINCRONIZADA na conta/perfil:
+    //    so o descritor (origem+nome/titulo+infoHash, sem
+    //    url/headers/base do addon), pra PC/projetor
+    //    reconhecerem a mesma fonte na lista fresca deles.
+    // Convidado grava no namespace dele e nao sincroniza;
+    // a chave vive nas prefs da identidade ativa (cofre por
+    // conta/convidado), entao troca de conta nao mistura.
     String cineSrcKey(Item it, int season, int episode) {
         String prof = taste == null ? "p1" : taste.profileId();
         return "jam_src_" + prof + "_" + nz(it == null ? "" : it.id)
             + "_" + season + "_" + episode;
+    }
+    String cineProfileId() {
+        return taste == null ? "p1" : taste.profileId();
     }
     void cineRememberSource(CineSource src) {
         if (cineItem == null || src == null || nz(src.url).isEmpty()) return;
@@ -48709,13 +57391,178 @@ public class MainActivity extends Activity {
             prefs.edit().putString(
                 cineSrcKey(cineItem, cineSeason, cineEpisode), o.toString()).apply();
         } catch (Exception ignored) {}
+        cineRememberSynced(src);
+    }
+    // Descritor sincronizado: episodio exato + origem do
+    // titulo inteiro (season=-1, pro proximo episodio tentar
+    // o mesmo addon primeiro). Teto por perfil/total igual
+    // PC; entrada de outro perfil nunca e mexida aqui.
+    void cineRememberSynced(CineSource src) {
+        try {
+            String origin = CineSourceCore.scrubSourceField(
+                src.origin, 80);
+            if (origin.isEmpty() || cineItem == null
+                    || nz(cineItem.id).isEmpty()) return;
+            long now = System.currentTimeMillis();
+            String quality = CineSourceCore.sourceQuality(
+                nz(src.name) + " " + nz(src.title));
+            JSONArray entries = new JSONArray();
+            for (int scope = 0; scope < 2; scope++) {
+                JSONObject e = new JSONObject();
+                e.put("profile", cineProfileId());
+                e.put("id", cineItem.id);
+                e.put("type", "series".equals(cineItem.kind2)
+                    ? "series" : "movie");
+                e.put("season", scope == 0 ? cineSeason : -1);
+                e.put("episode", scope == 0 ? cineEpisode : -1);
+                e.put("mode", cineLegendado ? "leg" : "dub");
+                e.put("origin", origin);
+                e.put("name", scope == 0
+                    ? CineSourceCore.scrubSourceField(src.name, 160)
+                    : "");
+                e.put("title", scope == 0
+                    ? CineSourceCore.scrubSourceField(src.title, 240)
+                    : "");
+                e.put("infoHash", scope == 0
+                        && CineSourceCore.validInfoHash(src.infoHash)
+                    ? src.infoHash.trim().toLowerCase(Locale.ROOT)
+                    : "");
+                e.put("fileIdx", scope == 0 ? src.fileIdx : -1);
+                e.put("quality", quality);
+                e.put("updatedAt", now);
+                entries.put(e);
+            }
+            java.util.Map<String, JSONObject> byKey =
+                new java.util.LinkedHashMap<>();
+            JSONArray old = cineLastSourceEntries();
+            for (int i = 0; i < old.length(); i++) {
+                JSONObject e = old.optJSONObject(i);
+                if (e != null) byKey.put(cineLastSourceKey(e), e);
+            }
+            for (int i = 0; i < entries.length(); i++) {
+                JSONObject e = entries.optJSONObject(i);
+                byKey.put(cineLastSourceKey(e), e);
+            }
+            List<JSONObject> all =
+                new ArrayList<>(byKey.values());
+            Collections.sort(all, new Comparator<JSONObject>() {
+                public int compare(JSONObject a, JSONObject b) {
+                    long d = b.optLong("updatedAt")
+                        - a.optLong("updatedAt");
+                    return d > 0 ? 1 : d < 0 ? -1 : 0;
+                } });
+            JSONArray out = new JSONArray();
+            java.util.Map<String, Integer> perProfile =
+                new HashMap<>();
+            for (JSONObject e : all) {
+                String p = e.optString("profile");
+                int n = perProfile.containsKey(p)
+                    ? perProfile.get(p) + 1 : 1;
+                perProfile.put(p, n);
+                if (n <= 80 && out.length() < 240) out.put(e);
+            }
+            // So grava se a identidade da fonte mudou (o
+            // cineCheckAudio pode repetir): sem carimbar sync
+            // a toa a cada abertura do mesmo episodio.
+            if (!cineLastSourceSame(old, out))
+                prefs.edit().putString("cine_last_source_v2",
+                    out.toString()).apply();
+        } catch (Exception ignored) {}
+    }
+    String cineLastSourceKey(JSONObject e) {
+        return e.optString("profile") + "|" + e.optString("id")
+            + "|" + e.optInt("season") + "|" + e.optInt("episode")
+            + "|" + e.optString("mode");
+    }
+    boolean cineLastSourceSame(JSONArray a, JSONArray b) {
+        if (a.length() != b.length()) return false;
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        for (int i = 0; i < a.length(); i++) {
+            JSONObject e = a.optJSONObject(i);
+            if (e == null) return false;
+            seen.add(cineLastSourceKey(e) + "|"
+                + e.optString("origin") + "|"
+                + e.optString("name") + "|"
+                + e.optString("title") + "|"
+                + e.optString("infoHash"));
+        }
+        for (int i = 0; i < b.length(); i++) {
+            JSONObject e = b.optJSONObject(i);
+            if (e == null || !seen.contains(
+                    cineLastSourceKey(e) + "|"
+                    + e.optString("origin") + "|"
+                    + e.optString("name") + "|"
+                    + e.optString("title") + "|"
+                    + e.optString("infoHash"))) return false;
+        }
+        return true;
+    }
+    JSONArray cineLastSourceEntries() {
+        try {
+            return new JSONArray(prefs.getString(
+                "cine_last_source_v2", "[]"));
+        } catch (Exception e) { return new JSONArray(); }
+    }
+    // Entradas deste perfil/obra/modo: [episodio exato,
+    // titulo inteiro] (qualquer uma pode ser null). Campo
+    // com cara de URL/credencial vindo de fora e ignorado.
+    JSONObject[] cineLastSourceFor(Item it, int season,
+            int episode, boolean legendado) {
+        JSONObject[] out = new JSONObject[2];
+        if (it == null) return out;
+        JSONArray all = cineLastSourceEntries();
+        for (int i = 0; i < all.length(); i++) {
+            JSONObject e = all.optJSONObject(i);
+            if (e == null
+                    || !cineProfileId().equals(
+                        e.optString("profile"))
+                    || !nz(it.id).equals(e.optString("id"))
+                    || !(legendado ? "leg" : "dub").equals(
+                        e.optString("mode"))
+                    || CineSourceCore.scrubSourceField(
+                        e.optString("origin"), 80).isEmpty())
+                continue;
+            if (e.optInt("season") == season
+                    && e.optInt("episode") == episode)
+                out[0] = e;
+            else if (e.optInt("season") < 0) out[1] = e;
+        }
+        return out;
+    }
+    // A origem da ultima fonte ainda nao apareceu na busca:
+    // fechar cedo cortava o addon lento que tocou no outro
+    // aparelho e sobrava so fonte que nao toca aqui.
+    boolean cineLastSourceOriginPending(List<CineSource> found,
+            Item it, int season, int episode, boolean legendado) {
+        JSONObject[] entries = cineLastSourceFor(it, season,
+            episode, legendado);
+        for (JSONObject e : entries) {
+            if (e == null) continue;
+            boolean present = false;
+            if (found != null) for (CineSource x : found)
+                if (CineSourceCore.sourceMatchRank(
+                        e.optString("origin"),
+                        e.optString("name"),
+                        e.optString("title"),
+                        e.optString("infoHash"),
+                        x.origin, x.name, x.title,
+                        x.infoHash) >= 0) {
+                    present = true; break;
+                }
+            if (!present) return true;
+        }
+        return false;
     }
     CineSource cineSavedSource(Item it, int season, int episode) {
+        return cineSavedSource(it, season, episode, cineLegendado);
+    }
+    CineSource cineSavedSource(Item it, int season, int episode,
+            boolean legendado) {
         try {
             String raw = prefs.getString(cineSrcKey(it, season, episode), "");
             if (raw.isEmpty()) return null;
             JSONObject o = new JSONObject(raw);
-            if (o.optBoolean("legendado") != cineLegendado) return null;
+            if (o.optBoolean("legendado") != legendado) return null;
             CineSource src = new CineSource();
             src.name = o.optString("name"); src.origin = o.optString("origin");
             src.title = o.optString("title"); src.url = o.optString("url");
@@ -48738,34 +57585,84 @@ public class MainActivity extends Activity {
             return src.url.isEmpty() ? null : src;
         } catch (Exception e) { return null; }
     }
-    // Poe a fonte salva na frente da lista (casando por URL ou por
-    // origem+nome quando o link foi renovado). Se ela sumiu da
-    // lista e e um continuar, tenta o endereco salvo primeiro e
-    // as outras ficam atras como reserva.
+    // Poe a ultima fonte na frente da lista: primeiro o
+    // jam_src local (mesma URL ou origem+nome+titulo), depois
+    // o descritor sincronizado (infoHash > origem+nome+
+    // titulo > origem+nome), depois a origem do titulo
+    // inteiro (proximo episodio: mesmo addon, qualidade
+    // salva primeiro dentro dele). Se so o local existe e
+    // sumiu da lista, tenta o endereco salvo primeiro mesmo
+    // sem progresso (abrir o titulo de novo) e as outras
+    // ficam atras como reserva; no seletor, so reordena.
     List<CineSource> cinePreferSaved(List<CineSource> list, Item it,
             int season, int episode, long resumeMs, boolean pickSource) {
-        CineSource saved = cineSavedSource(it, season, episode);
-        if (saved == null) return list;
-        int found = -1;
-        for (int i = 0; i < list.size(); i++)
-            if (list.get(i).url.equals(saved.url)) { found = i; break; }
-        if (found < 0) for (int i = 0; i < list.size(); i++) {
-            CineSource x = list.get(i);
-            if (!saved.origin.isEmpty() && saved.origin.equals(x.origin)
-                    && saved.name.equals(x.name)
-                    && saved.title.equals(x.title)) { found = i; break; }
-        }
+        return cinePreferSaved(list, it, season, episode,
+            resumeMs, pickSource, cineLegendado);
+    }
+    List<CineSource> cinePreferSaved(List<CineSource> list, Item it,
+            int season, int episode, long resumeMs,
+            boolean pickSource, boolean legendado) {
+        if (list == null || list.isEmpty()) return list;
         List<CineSource> out = new ArrayList<>(list);
+        CineSource saved = cineSavedSource(it, season, episode,
+            legendado);
+        int found = -1;
+        if (saved != null) {
+            for (int i = 0; i < out.size(); i++)
+                if (out.get(i).url.equals(saved.url)) {
+                    found = i; break;
+                }
+            if (found < 0) for (int i = 0; i < out.size(); i++) {
+                CineSource x = out.get(i);
+                if (CineSourceCore.sourceMatchRank(saved.origin,
+                        saved.name, saved.title, "",
+                        x.origin, x.name, x.title,
+                        x.infoHash) >= 1) { found = i; break; }
+            }
+        }
+        if (found < 0) {
+            JSONObject[] entries = cineLastSourceFor(it, season,
+                episode, legendado);
+            found = cineLastSourcePick(out, entries[0], 1);
+            if (found < 0)
+                found = cineLastSourcePick(out, entries[1], 0);
+        }
         if (found >= 0) {
             CineSource x = out.remove(found);
+            x.preferred = true;
             out.add(0, x);
-            android.util.Log.i("LilHub", "lilcine continuar na mesma fonte");
-        } else if (resumeMs > 0 && !pickSource) {
+            android.util.Log.i("LilHub",
+                "lilcine ultima fonte primeiro origem=" + x.origin);
+        } else if (saved != null && !pickSource) {
+            saved.preferred = true;
             out.add(0, saved);
             android.util.Log.i("LilHub",
                 "lilcine fonte salva fora da lista, tentando ela primeiro");
         }
         return out;
+    }
+    int cineLastSourcePick(List<CineSource> list, JSONObject e,
+            int minRank) {
+        if (e == null) return -1;
+        int best = -1, bestScore = -1;
+        for (int i = 0; i < list.size(); i++) {
+            CineSource x = list.get(i);
+            int rank = CineSourceCore.sourceMatchRank(
+                e.optString("origin"), e.optString("name"),
+                e.optString("title"), e.optString("infoHash"),
+                x.origin, x.name, x.title, x.infoHash);
+            if (rank < minRank) continue;
+            int score = rank * 10
+                + (!"other".equals(e.optString("quality"))
+                    && e.optString("quality").equals(
+                        CineSourceCore.sourceQuality(
+                            nz(x.name) + " " + nz(x.title)))
+                    ? 1 : 0);
+            if (score > bestScore) {
+                bestScore = score; best = i;
+            }
+        }
+        return best;
     }
     Runnable cineFastFinish;
     boolean cineDownloadOnly = false;
@@ -48978,6 +57875,15 @@ public class MainActivity extends Activity {
                 if (cineUsableCount(peek) == 0 && left > 0
                         && System.currentTimeMillis() - searchT0 < 8500
                         && cineSavedSource(it, season, episode) == null)
+                    return;
+                // Ultima fonte ainda sem responder: nao fecha
+                // cedo so com as rapidas (era o titulo que
+                // tocava no celular e nao tocava no PC/TV).
+                // Teto de 6s; prazo final da busca continua.
+                if (left > 0
+                        && System.currentTimeMillis() - searchT0 < 6000
+                        && cineLastSourceOriginPending(peek, it,
+                            season, episode, cineLegendado))
                     return;
             }
             synchronized (finished) {
@@ -49621,6 +58527,7 @@ public class MainActivity extends Activity {
         boolean hasTrusted = false;
         for (CineSource s2 : fast) if (s2.dubbedOnly) { hasTrusted = true; break; }
         if (hasTrusted) {
+            wpOrderCineSources(fast);
             cineSources = fast;
             android.util.Log.i("LilHub", "lilcine caminhoRapido fontes=" + fast.size()
                 + " " + cineProbeSummary());
@@ -49770,6 +58677,7 @@ public class MainActivity extends Activity {
     void cineVerifiedDone(List<CineSource> verified, boolean pickSource) {
         android.util.Log.i("LilHub", "lilcine verificadasPTBR=" + verified.size() + " " + cineProbeSummary());
         if (verified.isEmpty()) { cineNoDubbed(cineItem); return; }
+        wpOrderCineSources(verified);
         cineSources = verified;
         if (pickSource) cineSourcePicker(); else cineStartSource(0);
     }
@@ -50054,6 +58962,7 @@ public class MainActivity extends Activity {
     void cineSourcePicker() {
         hideLoading();
         final boolean custom = cineCustomActive();
+        if (!custom) wpOrderCineSources(cineSources);
         FrameLayout fr = new FrameLayout(this);
         fr.setBackgroundColor(0xF2000000);
         LinearLayout modal = col();
@@ -51400,6 +60309,7 @@ public class MainActivity extends Activity {
         items.add("Adicionar à coleção"); kinds.add("library");
         items.add("Informações"); kinds.add("info");
         if (PHONE) { items.add("Transmitir para a TV"); kinds.add("cast"); }
+        items.add("Assistir juntos"); kinds.add("party");
         if (PHONE) { items.add("Tela cheia"); kinds.add("fullscreen"); }
         items.add("Ocultar controles"); kinds.add("hide");
         showIconMenu((cineItem == null ? "Player" : cineItem.title)
@@ -51419,6 +60329,10 @@ public class MainActivity extends Activity {
                         else if (it.startsWith("Repetir trecho")) { cineToggleAB(); cineShowControls(); }
                         else if (it.equals("Travar tela")) cineSetLocked(true);
                         else if (it.startsWith("Transmitir")) openCastToTv();
+                        else if (it.equals("Assistir juntos"))
+                            wpOpenMenu(wpDescriptorForItem(
+                                cineItem, cineSeason,
+                                cineEpisode), "Assistir");
                         else if (it.startsWith("Miniatura")) cineEnterPip();
                         else if (it.equals("Capturar tela")) { cineScreenshot(); cineShowControls(); }
                         else if (it.equals("Compartilhar título"))
@@ -54229,7 +63143,7 @@ public class MainActivity extends Activity {
                         + Math.max(1, it.seasonHint) + ":E"
                         + Math.max(1, it.episodeHint)
                     : "Próximo episódio");
-                ui2.progressLabel.setVisibility(View.VISIBLE);
+                if (!PHONE) ui2.progressLabel.setVisibility(View.VISIBLE);
             }
             if (ui2.primary != null) {
                 ui2.primary.setText(it.watchNextKnown
@@ -54257,13 +63171,13 @@ public class MainActivity extends Activity {
                     + ":E" + episode
                 : "Continuar de onde parou \u2014 "
                     + fmtTime(saved));
-            ui2.progressLabel.setVisibility(View.VISIBLE);
+            if (!PHONE) ui2.progressLabel.setVisibility(View.VISIBLE);
         }
         if (ui2.progressTrack != null && ui2.progressFill != null
                 && dur > 0) {
             float frac = Math.max(0.03f,
                 Math.min(1f, (float) saved / (float) dur));
-            int trackW = PHONE ? s(688) : s(1696);
+            int trackW = PHONE ? s(760) : s(1696);
             ui2.progressFill.setLayoutParams(
                 new FrameLayout.LayoutParams(
                     Math.round(trackW * frac), -1));
@@ -54283,18 +63197,34 @@ public class MainActivity extends Activity {
         boolean created = false;
         if (ui2.primary == null) {
             ui2.primary = tv("{play}  Continuar",
-                PHONE ? 19 : 20, Color.BLACK, true);
+                PHONE ? 20 : 20, Color.BLACK, true);
             ui2.primary.setGravity(Gravity.CENTER);
             ui2.primary.setSingleLine(true);
             pad(ui2.primary, 36, 0, 36, 0);
-            ui2.primary.setBackground(round(GREEN, 48));
-            focusableLight(ui2.primary, GREEN, 48);
-            if (ui2.primarySpacer != null)
-                ui2.actionsRow.removeView(ui2.primarySpacer);
-            ui2.actionsRow.addView(ui2.primary, 0,
-                lpM(0, PHONE ? s(96) : s(100), 0, 0, 0, 0));
-            ((LinearLayout.LayoutParams)
-                ui2.primary.getLayoutParams()).weight = 1;
+            ui2.primary.setBackground(PHONE
+                ? round(0x00000000, 999) : round(GREEN, 48));
+            focusableLight(ui2.primary,
+                PHONE ? 0xFFFFFFFF : GREEN, PHONE ? 999 : 48);
+            if (PHONE) ui2.primary.setContentDescription(
+                "Continuar");
+            if (PHONE && ui2.primarySpacer != null
+                    && ui2.primarySpacer.getParent()
+                        instanceof FrameLayout) {
+                // Celular: Continuar nasce dentro da pilula
+                // branca (progresso integrado na base).
+                FrameLayout wrap = (FrameLayout)
+                    ui2.primarySpacer.getParent();
+                wrap.removeView(ui2.primarySpacer);
+                wrap.addView(ui2.primary, 0,
+                    new FrameLayout.LayoutParams(-1, -1));
+            } else {
+                if (ui2.primarySpacer != null)
+                    ui2.actionsRow.removeView(ui2.primarySpacer);
+                ui2.actionsRow.addView(ui2.primary, 0,
+                    lpM(0, PHONE ? s(104) : s(100), 0, 0, 0, 0));
+                ((LinearLayout.LayoutParams)
+                    ui2.primary.getLayoutParams()).weight = 1;
+            }
             created = true;
         } else if (!String.valueOf(ui2.primary.getText())
                 .contains("Continuar")) {
@@ -54531,8 +63461,14 @@ public class MainActivity extends Activity {
                 && cinePlayNextEpisode(true)) return;
         toast("Fim. Voltando ao título.");
         cinePlayerOpen = false;
+        // Acabou e nao emendou outro: midia fechada na sala.
+        wpOnLocalPlayerClosed("cine");
+        stopVideoPlayback();
         closeOverlay();
-        if (cineItem != null) showJamDetail(cineItem); else showLilCine();
+        if (cineItem != null) {
+            if (PHONE) phoneDetailNav = true;
+            showJamDetail(cineItem);
+        } else showLilCine();
     }
 
 
@@ -54714,6 +63650,10 @@ public class MainActivity extends Activity {
     }
     // ---------- teclas ----------
     @Override public boolean dispatchTouchEvent(MotionEvent e) {
+        // Carregamento central na tela: gesto inteiro morre
+        // aqui (ver loadingSwallowTouch), antes de descanso,
+        // portao de login e gestos do player.
+        if (loadingSwallowTouch(e)) return true;
         // Descanso de tela: toque acorda e morre aqui (nao
         // pausa/toca nem abre controles por gesto); o gesto
         // inteiro e engolido pra nao virar tap no player.
@@ -54754,6 +63694,12 @@ public class MainActivity extends Activity {
             cineCtrlNoteInteraction(mouse
                 && e.getAction() == MotionEvent.ACTION_DOWN);
         }
+        if (e.getActionMasked() == MotionEvent.ACTION_DOWN)
+            touchDownDelivered = true;
+        else if (e.getActionMasked() == MotionEvent.ACTION_UP
+                || e.getActionMasked()
+                    == MotionEvent.ACTION_CANCEL)
+            touchDownDelivered = false;
         return super.dispatchTouchEvent(e);
     }
     int volumeRemoteKey = 0;
@@ -54762,6 +63708,9 @@ public class MainActivity extends Activity {
     // segue o volume normal do aparelho.
     @Override public boolean dispatchGenericMotionEvent(
             MotionEvent e) {
+        // Carregamento central: rolar/hover/ponteiro nao
+        // age atras da animacao (nem acorda descanso).
+        if (loadingBlocksInput()) return true;
         // Mouse/controle com ponteiro: movimento acorda o
         // descanso igual tecla, sem executar nada.
         if (cineSaverShown
@@ -54783,6 +63732,14 @@ public class MainActivity extends Activity {
         return super.dispatchGenericMotionEvent(e);
     }
     @Override public boolean dispatchKeyEvent(KeyEvent e) {
+        // Carregamento central na tela: tecla de acao morre
+        // aqui (ver loadingSwallowKey); Voltar e volume
+        // seguem o caminho normal logo abaixo.
+        if (loadingSwallowKey(e)) return true;
+        if (e.getAction() == KeyEvent.ACTION_DOWN)
+            keyDownDelivered.add(e.getKeyCode());
+        else if (e.getAction() == KeyEvent.ACTION_UP)
+            keyDownDelivered.remove(e.getKeyCode());
         // Descanso de tela: qualquer tecla acorda e morre
         // aqui (inclusive volume/Voltar); interagindo com
         // o player pausado, a contagem de 1 min recomeca.

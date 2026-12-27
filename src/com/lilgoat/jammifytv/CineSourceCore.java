@@ -470,6 +470,98 @@ final class CineSourceCore {
     }
 
 
+    /**
+     * Ultima fonte que tocou (cine_last_source_v2, sincronizada
+     * na conta/perfil): descritor SEM url e SEM headers -- o
+     * link da stream expira, pode carregar credencial e e do
+     * aparelho; o que viaja e a identidade da fonte (origem do
+     * addon + nome/titulo do rotulo + infoHash quando existe),
+     * pra o outro aparelho reconhecer a MESMA fonte na lista
+     * fresca dele e tentar ela primeiro. Campo com cara de URL
+     * ou credencial e descartado na gravacao e na leitura.
+     */
+    static String scrubSourceField(String v, int cap) {
+        if (v == null) return "";
+        String x = v.replaceAll("\\s+", " ").trim();
+        String low = x.toLowerCase(Locale.ROOT);
+        if (low.contains("http://") || low.contains("https://")
+                || low.contains("stremio://")
+                || low.contains("magnet:")
+                || hasSensitiveQuery(x)
+                || low.contains("token=") || low.contains("api_key")
+                || low.contains("password") || low.contains("bearer "))
+            return "";
+        return x.length() > cap ? x.substring(0, cap).trim() : x;
+    }
+
+    /** Origem comparavel: "Torrentio/RD" (PC) == "Torrentio". */
+    static String normOrigin(String origin) {
+        String x = normLabel(origin);
+        if (x.endsWith(" rd")) x = x.substring(0, x.length() - 3);
+        return x.trim();
+    }
+
+    /** Nome sem o prefixo "Origem · " que o Android poe. */
+    static String bareSourceName(String origin, String name) {
+        String n = name == null ? "" : name.trim();
+        String o = origin == null ? "" : origin.trim();
+        if (!o.isEmpty() && n.toLowerCase(Locale.ROOT)
+                .startsWith(o.toLowerCase(Locale.ROOT)))
+            n = n.substring(o.length())
+                .replaceFirst("^\\s*[·\\-:]\\s*", "");
+        // Sufixo que so o Android acrescenta ao rotulo.
+        n = n.replaceAll("(?i)\\s*·\\s*português \\(provável\\)\\s*$",
+            "");
+        n = n.replaceAll("(?i)\\s*·\\s*portugues \\(provavel\\)\\s*$",
+            "");
+        return n.trim();
+    }
+
+    /** Qualidade canonica do descritor (mesma regra do PC). */
+    static String sourceQuality(String label) {
+        String x = " " + normLabel(label) + " ";
+        if (x.contains(" 2160p ") || x.contains(" 2160 ")
+                || x.contains(" 4k ") || x.contains(" uhd "))
+            return "4K";
+        if (x.contains(" 1080p ") || x.contains(" 1080 ")
+                || x.contains(" full hd ") || x.contains(" fhd "))
+            return "1080p";
+        if (x.contains(" 720p ") || x.contains(" 720 "))
+            return "720p";
+        if (x.contains(" 480p ") || x.contains(" 480 ")
+                || x.contains(" 360p ") || x.contains(" 360 ")
+                || x.contains(" sd "))
+            return "480p";
+        return "other";
+    }
+
+    /**
+     * Quanto a candidata e a fonte salva: 3=mesmo infoHash,
+     * 2=mesma origem+nome+titulo, 1=mesma origem+nome,
+     * 0=so mesma origem (addon), -1=outra origem. Titulo do
+     * Android traz "\n"+filename; o do PC idem (app.js guarda
+     * name/title separados do label da tela).
+     */
+    static int sourceMatchRank(String savedOrigin, String savedName,
+            String savedTitle, String savedHash, String candOrigin,
+            String candName, String candTitle, String candHash) {
+        String sh = savedHash == null ? ""
+            : savedHash.trim().toLowerCase(Locale.ROOT);
+        String ch = candHash == null ? ""
+            : candHash.trim().toLowerCase(Locale.ROOT);
+        if (validInfoHash(sh) && sh.equals(ch)) return 3;
+        String so = normOrigin(savedOrigin);
+        if (so.isEmpty() || !so.equals(normOrigin(candOrigin)))
+            return -1;
+        String sn = normLabel(bareSourceName(savedOrigin, savedName));
+        String cn = normLabel(bareSourceName(candOrigin, candName));
+        if (sn.isEmpty() || !sn.equals(cn)) return 0;
+        String st = normLabel(savedTitle);
+        String ct = normLabel(candTitle);
+        if (!st.isEmpty() && st.equals(ct)) return 2;
+        return 1;
+    }
+
     /** Edicao Segura: http publico sobe pra https dentro da
      *  sonda tambem (nao so no chamador); rede local fica. */
     static String secureProbeUrl(String url, boolean secureOnly) {

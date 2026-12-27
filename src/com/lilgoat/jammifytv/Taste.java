@@ -501,6 +501,24 @@ public class Taste {
                     "set_sub_default"};
                 for (String b : subBases)
                     ed.remove(b + "_" + id);
+                // Ultima fonte do perfil apagado sai junto
+                // (o merge tambem poda pela lapide).
+                try {
+                    org.json.JSONArray lastSrc =
+                        new org.json.JSONArray(prefs.getString(
+                            "cine_last_source_v2", "[]"));
+                    org.json.JSONArray kept =
+                        new org.json.JSONArray();
+                    for (int j = 0; j < lastSrc.length(); j++) {
+                        org.json.JSONObject e =
+                            lastSrc.optJSONObject(j);
+                        if (e != null && !id.equals(
+                                e.optString("profile")))
+                            kept.put(e);
+                    }
+                    ed.putString("cine_last_source_v2",
+                        kept.toString());
+                } catch (Exception ignored2) {}
                 ed.apply();
             } catch (Exception ignored) {}
         }
