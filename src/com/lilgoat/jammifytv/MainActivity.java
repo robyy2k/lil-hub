@@ -68,7 +68,7 @@ import java.util.concurrent.Executors;
 import javax.crypto.Cipher;
 import javax.crypto.spec.SecretKeySpec;
 
-/** Lil Hub v1 — cliente nativo p/ TV/projetor, fontes públicas diretas, sem conta. */
+/** Droppi v1 — cliente nativo p/ TV/projetor, fontes públicas diretas, sem conta. */
 public class MainActivity extends Activity {
     // Tokens de cor da interface (item 7): um lugar so de onde
     // fundo/card/texto/destaque saem. Skin e cor de destaque
@@ -216,9 +216,19 @@ public class MainActivity extends Activity {
 
     float S;
     int s(float v) { return Math.round(v * S); }
+    // Largura maxima da pilula/mini player: no tablet a
+    // navegacao nao estica de ponta a ponta, fica centrada
+    // na largura de desenho do celular.
+    int dockWidthPx() {
+        int w = getResources().getDisplayMetrics().widthPixels;
+        return Math.min(s(840), w - 2 * s(PHONE_PILL_SIDE));
+    }
     // Celular: mesmo app/funcoes, interface touch. Detectado pela
     // ausencia de leanback (TV/projetor tem) ou tela pequena.
     boolean PHONE = false;
+    // Tablet (menor lado >= 600dp, sem leanback): mesma
+    // interface touch, escala e respiros proprios.
+    boolean TABLET = false;
     // Aparelho fraco (HY320: low_ram, 961MB, heap 128MB):
     // perfil unico que corta paralelismo, capa HQ, warm-up
     // de WebView e pre-cargas. Logs 26/12: ANR por pressao
@@ -326,7 +336,7 @@ public class MainActivity extends Activity {
     // Logout/troca/guest incrementa; callback assincrono de
     // catalogo/fileira da conta anterior nao monta tela nova.
     volatile int accountGen = 0;
-    // Catalogo Lil Cine: pool curto proprio (TV 3, celular 3)
+    // Catalogo Droppi Cine: pool curto proprio (TV 3, celular 3)
     // em vez de disputar o net(12) com play/busca/fontes;
     // dedupe em voo + cache memoria curto por URL publica.
     ExecutorService cineNet = Executors.newFixedThreadPool(3);
@@ -435,7 +445,7 @@ public class MainActivity extends Activity {
         return nz(rowTitle) + "|" + nz(it.kind2) + "|" + id;
     }
     Runnable cineLoadMoreHook;
-    // Celular: geracao da tela do Lil Cine (invalida fileiras/
+    // Celular: geracao da tela do Droppi Cine (invalida fileiras/
     // levas de cards de uma entrada anterior) e instante ate o
     // qual a rolagem esta ativa (destaque nao gira no meio dela).
     int cinePhoneGen = 0;
@@ -552,6 +562,13 @@ public class MainActivity extends Activity {
     // ou encerrar a sessao.
     final PlayerGuardCore.SeekGuard cineSeekGuard =
         new PlayerGuardCore.SeekGuard();
+    // Estabilidade da fonte que ja tocou (PlayerGuardCore):
+    // erro transitorio/stall nao abandona a fonte na hora,
+    // retenta a mesma na mesma posicao antes de procurar
+    // outra. Fonte nova zera (failover rapido se nunca
+    // tocar); retry na mesma fonte nao zera.
+    final PlayerGuardCore.SourceGuard cineSourceGuard =
+        new PlayerGuardCore.SourceGuard();
     final Runnable tvHideChrome = new Runnable() { public void run() {
         tvSetChromeVisible(false, false);
     }};
@@ -1030,8 +1047,11 @@ public class MainActivity extends Activity {
             else if (nowKind.equals("music")) onStreamFailed();
             else if (nowKind.equals("cine")) {
                 // Erro transitorio logo apos seek retenta a
-                // mesma fonte; o resto e failover como sempre.
-                if (!cineSeekRetry(e)) cineOnError();
+                // mesma fonte; fonte que ja tocou tambem
+                // retenta a mesma antes de procurar outra.
+                // O resto e failover como sempre.
+                if (!cineSeekRetry(e)
+                        && !cineSourceRetry(e)) cineOnError();
             }
             else if (nowKind.equals("tv")) {
                 hideLoading();
@@ -1160,9 +1180,18 @@ public class MainActivity extends Activity {
         boolean leanback = getPackageManager().hasSystemFeature(
             android.content.pm.PackageManager.FEATURE_LEANBACK);
         PHONE = !leanback || dm.widthPixels / dm.density < 600;
-        // TV: desenho em 1920. Celular: desenho em 840 (retrato),
-        // usando o menor lado pra paisagem nao estourar a escala.
-        S = PHONE ? Math.min(dm.widthPixels, dm.heightPixels) / 840f
+        TABLET = PHONE && !leanback
+            && Math.min(dm.widthPixels, dm.heightPixels)
+                / dm.density >= 600;
+        // TV: desenho em 1920. Celular/tablet: desenho em 840
+        // de largura, MAS a altura tambem manda: tablet 16:10
+        // so pela largura ficava sem altura de desenho e o
+        // player cortava a fileira de baixo (print 28/12).
+        // Teto de altura 1700 unidades: celular alto nao muda,
+        // tablet/tela curta encolhe a escala ate caber inteiro.
+        S = PHONE ? Math.min(
+                Math.min(dm.widthPixels, dm.heightPixels) / 840f,
+                Math.max(dm.widthPixels, dm.heightPixels) / 1700f)
                   : dm.widthPixels / 1920f;
         if (S <= 0) S = 1f;
         try {
@@ -1325,9 +1354,9 @@ public class MainActivity extends Activity {
         root.setBackgroundColor(
             PHONE && SKIN == 0 ? OBS_BG : BG);
         // Celular: a antiga tela Inicio nao e mais destino;
-        // o app abre no Lil Cine (apos login/perfil).
+        // o app abre no Droppi Cine (apos login/perfil).
         if (PHONE) screen = "lilcine";
-        // Reformulacao aprovada (grade editorial): cabecalho LIL HUB +
+        // Reformulacao aprovada (grade editorial): cabecalho DROPPI +
         // relogio/data + navegacao em pilulas no topo, em todas as telas.
         mainLayout = new LinearLayout(this);
         // TV/projetor: lateral fixa a esquerda (menu de
@@ -1399,8 +1428,9 @@ public class MainActivity extends Activity {
             bottomNav = buildBottomNav();
             // Navegacao em pilula de vidro flutuante (Obsidian).
             LinearLayout.LayoutParams navLp =
-                new LinearLayout.LayoutParams(-1,
+                new LinearLayout.LayoutParams(dockWidthPx(),
                     s(PHONE_PILL_H));
+            navLp.gravity = Gravity.CENTER_HORIZONTAL;
             navLp.setMargins(s(PHONE_PILL_SIDE),
                 s(PHONE_PILL_TOP), s(PHONE_PILL_SIDE),
                 s(PHONE_PILL_BOTTOM));
@@ -1620,7 +1650,7 @@ public class MainActivity extends Activity {
         updater = new UpdateChecker(this);
         updater.checkOnOpen();
         debugRemoteInit();
-        // Categorias do Lil Cine pre-carregadas em segundo plano
+        // Categorias do Droppi Cine pre-carregadas em segundo plano
         // (cache no aparelho; ver CINE_CAT_DEFS). Atraso curto
         // pra nao competir com o destaque da abertura.
         ui.postDelayed(new Runnable() { public void run() {
@@ -1930,7 +1960,7 @@ public class MainActivity extends Activity {
             System.currentTimeMillis()).apply();
         new android.app.AlertDialog.Builder(this)
             .setTitle("Música em segundo plano")
-            .setMessage("O celular está fechando o Lil Hub em segundo plano "
+            .setMessage("O celular está fechando o Droppi em segundo plano "
                 + "e a música para junto. Permitir que ele ignore a economia "
                 + "de bateria resolve: a música segue tocando com a tela apagada.")
             .setPositiveButton("Permitir", new android.content.DialogInterface.OnClickListener() {
@@ -2305,6 +2335,14 @@ public class MainActivity extends Activity {
             cineVerifyPendingSeek(playing
                 || player.getPlaybackState() == Player.STATE_READY);
         if (nowKind.equals("cine") && playing && ++cineSaveCounter >= 5) { cineSaveCounter = 0; cineSaveProgress(); }
+        // Fonte ja tocou de verdade (posicao avancando)?
+        // Alimenta a estabilidade pos-erro/stall; seek nao
+        // conta como avanco (PlayerGuardCore.SourceGuard).
+        if (nowKind.equals("cine") && cineSessionActive
+                && playing)
+            cineSourceGuard.onPlayingTick(
+                System.currentTimeMillis(),
+                cineEffectivePos());
         // Posicao da musica salva a cada 15s: pausou no projetor,
         // abre no celular no mesmo ponto (fila+posicao sincronizam).
         if (nowKind.equals("music") && currentSong() != null
@@ -2320,24 +2358,83 @@ public class MainActivity extends Activity {
             else if (nowKind.equals("cine")) {
                 // Pos-seek, buffering/reconexao ganha a janela
                 // de graca do SeekGuard antes de degrau de
-                // qualidade ou troca de fonte; fora de seek, os
-                // tempos sao os de sempre. Feedback e so a
-                // pilula discreta de carregando (showLoading).
+                // qualidade ou troca de fonte. Fonte que ja
+                // tocou e fora de seek ganha o watchdog
+                // tolerante do SourceGuard (buffer avancando
+                // segura, retenta a mesma fonte antes de
+                // procurar outra). Fonte que nunca tocou mantem
+                // os tempos de sempre: espelho morto cai
+                // rapido. Feedback e so a pilula discreta de
+                // carregando (showLoading).
                 long nowMs = System.currentTimeMillis();
-                int decision = cineSeekGuard.onBuffering(nowMs,
-                    cineBufferingSince,
-                    Bloco2Core.weakStallMs(
-                        cineEffectivePos() > 10000 ? 4500 : 7000,
-                        weakNet()),
-                    Bloco2Core.weakStallMs(
-                        cineEffectivePos() <= 10000 ? 9000 : 12000,
-                        weakNet()));
+                boolean played = cineSourceGuard.played();
+                int decision;
+                if (played && !cineSeekGuard.armed()) {
+                    long buffered =
+                        player.getBufferedPosition()
+                        + (cineTranscoded
+                            ? cinePosOffset : 0);
+                    decision = cineSourceGuard
+                        .onBufferingTick(nowMs,
+                            cineBufferingSince, buffered,
+                            Bloco2Core.weakStallMs(
+                                PlayerGuardCore.SourceGuard
+                                    .STALL_BASE_MS,
+                                weakNet() || WEAK));
+                } else {
+                    decision = cineSeekGuard.onBuffering(nowMs,
+                        cineBufferingSince,
+                        Bloco2Core.weakStallMs(
+                            cineEffectivePos() > 10000
+                                ? 4500 : 7000,
+                            weakNet()),
+                        Bloco2Core.weakStallMs(
+                            cineEffectivePos() <= 10000
+                                ? 9000 : 12000,
+                            weakNet()));
+                    // Stall pos-seek estourou a graca mas a
+                    // fonte ja tinha tocado: retenta a mesma
+                    // no alvo do seek antes de outra fonte.
+                    if (decision
+                            == PlayerGuardCore.FAILOVER
+                            && played
+                            && cineSourceGuard
+                                .consumeStallRetry())
+                        decision = PlayerGuardCore.RETRY;
+                }
+                // Degrau de qualidade em arquivo unico TROCA
+                // de fonte: com a fonte ja tocada isso era o
+                // "cai do nada e procura outra" em 4,5s de
+                // buffering. So degrau adaptativo (sem trocar
+                // de fonte) vale aqui; arquivo espera o
+                // retry/failover do watchdog tolerante.
+                if (decision == PlayerGuardCore.QUALITY
+                        && played) {
+                    CineSource curQ = cineSourceIdx >= 0
+                            && cineSourceIdx
+                                < cineSources.size()
+                        ? cineSources.get(cineSourceIdx)
+                        : null;
+                    if (!cineSourceAdaptive(curQ))
+                        decision = PlayerGuardCore.WAIT;
+                }
                 if (decision == PlayerGuardCore.QUALITY
                         && cineAutoQualityStep("stall")) {
                     // Qualidade caiu um degrau: da tempo da nova
                     // qualidade carregar antes do watchdog trocar
                     // a fonte.
                     cineBufferingSince = nowMs;
+                } else if (decision
+                        == PlayerGuardCore.RETRY) {
+                    cineBufferingSince = 0;
+                    // Posicao (ou alvo do seek) preservada na
+                    // mesma fonte; se nao der pra retentar,
+                    // failover normal.
+                    if (cineSeekGuard.armed())
+                        cineArmPendingSeek(
+                            cineSeekGuard.targetMs());
+                    if (!cineRetrySameSource("stall", 0))
+                        cineOnError();
                 } else if (decision == PlayerGuardCore.FAILOVER) {
                     cineBufferingSince = 0;
                     // Posicao do seek preservada na proxima fonte.
@@ -2364,7 +2461,13 @@ public class MainActivity extends Activity {
                         : tvLastFailReason);
                 }
             }
-        } else cineBufferingSince = 0;
+        } else {
+            cineBufferingSince = 0;
+            // Saiu do buffering (tocando/pausado/outro
+            // modo): o incidente de stall nao fica velho
+            // pra disparar na proxima entrada.
+            cineSourceGuard.clearBuffering();
+        }
         // Fila infinita: vigia a reposicao a cada segundo enquanto
         // ha musica na fila (tocando, pulando ou esperando no fim).
         // ensureRelated tem trava de busca em andamento, alvo de
@@ -3185,7 +3288,7 @@ public class MainActivity extends Activity {
             : new LinearLayout.LayoutParams(s(356), -1));
         headerRoot = fresh;
         // Celular: cabecalho remontado respeita a tela atual
-        // (oculto em Ajustes/Lil Cine, sem duplicar no topo).
+        // (oculto em Ajustes/Droppi Cine, sem duplicar no topo).
         updatePhoneHeaderVisibility();
         // TV: barra fina do palco remonta junto (relogio,
         // mini player e tema nao vazam do perfil anterior).
@@ -4097,15 +4200,18 @@ public class MainActivity extends Activity {
         }
     }
     // Animacao de carregamento (pedido dele 16/12): enquanto carrega
-    // ou troca de fonte, spinner/pulso no visual Lil Hub em vez de
+    // ou troca de fonte, spinner/pulso no visual Droppi em vez de
     // texto tipo "fonte falhou". Falha de fonte e transicao
     // silenciosa; erro so aparece se TODAS as fontes falharem.
     //
-    // Com a animacao central NA TELA (inclusive fade de
-    // entrada/saida), nenhuma entrada causa acao atras
-    // dela: toque/clique/arrastar/rolar e tecla de
+    // A animacao central so TRAVA a entrada dentro do
+    // player em tela cheia (filme ou musica expandida,
+    // pedido dele 28/12): ali nenhuma entrada causa acao
+    // atras dela -- toque/clique/arrastar/rolar e tecla de
     // navegacao/OK/midia/digitacao morrem no dispatch da
     // Activity (vale TV, celular e Segura, mesmo codigo).
+    // Fora do player ela e so o icone: a pessoa navega,
+    // troca de tela e escolhe outra coisa enquanto carrega.
     // Excecoes seguras: Voltar segue a regra em camadas de
     // sempre (cancela busca, fecha player/painel, nunca sai
     // de primeira) e volume continua do aparelho/Connect.
@@ -4115,9 +4221,13 @@ public class MainActivity extends Activity {
     // Linhas de carregamento dentro de lista (loadingRow)
     // e a pilula de download nao sao a animacao central e
     // nao travam a tela.
+    boolean fullscreenPlayerOpen() {
+        return cinePlayerOpen || expandedOpen;
+    }
     boolean loadingBlocksInput() {
         return loadingHost != null
-            && loadingHost.getVisibility() == View.VISIBLE;
+            && loadingHost.getVisibility() == View.VISIBLE
+            && fullscreenPlayerOpen();
     }
     boolean loadingKeyAllowed(int code) {
         return code == KeyEvent.KEYCODE_BACK
@@ -4215,11 +4325,10 @@ public class MainActivity extends Activity {
         // orbita. Sem texto, sem pilula, sem spinner.
         loadingHost = new FrameLayout(this);
         loadingHost.setVisibility(View.GONE);
-        // Clicavel (sem foco, pra nao roubar o D-pad): o
-        // host em tela cheia consome o toque como segunda
-        // barreira; a primeira e o dispatch da Activity,
-        // que tambem barra tecla e gesto ja comecado.
-        loadingHost.setClickable(true); loadingHost.setFocusable(false);
+        // Nao clicavel: quem barra e o dispatch da Activity,
+        // e so no player em tela cheia. Fora dele o toque
+        // atravessa o icone e a tela continua usavel.
+        loadingHost.setClickable(false); loadingHost.setFocusable(false);
         // Sem blur/fundo de tela: aparece apenas o icone
         // animado no centro (pedido dele 26/12).
         loadingHost.setBackgroundColor(0x00000000);
@@ -4302,7 +4411,7 @@ public class MainActivity extends Activity {
         }
         loadingHost.setVisibility(View.VISIBLE);
         loadingHost.bringToFront();
-        loadingInputTurnedOn();
+        if (fullscreenPlayerOpen()) loadingInputTurnedOn();
         loadingHost.setAlpha(0f);
         loadingHost.animate().alpha(1f)
             .setDuration(200)
@@ -4491,7 +4600,7 @@ public class MainActivity extends Activity {
             prefs.edit().remove("last_crash")
                 .putString("last_crash_saved", c).apply();
             String first = c.split("\n")[0];
-            Toast.makeText(this, "O Lil Hub fechou da última vez: " + first
+            Toast.makeText(this, "O Droppi fechou da última vez: " + first
                 + " (detalhe em Ajustes → Avançado → Diagnóstico)", Toast.LENGTH_LONG).show();
         } catch (Throwable ignored) {}
     }
@@ -8690,7 +8799,7 @@ public class MainActivity extends Activity {
         boolean wasSettings = "settings".equals(screen);
         screen = scr;
         updatePhoneHeaderVisibility();
-        // Lil Cine (celular): hero full-bleed no topo absoluto,
+        // Droppi Cine (celular): hero full-bleed no topo absoluto,
         // atras da status bar.
         if (PHONE) applyCineHeroChrome(scr.equals("lilcine")
             || (obsMusicDetail() && obsMusicScreen(scr)));
@@ -8825,7 +8934,7 @@ public class MainActivity extends Activity {
     // estava; sem memoria valida, primeiro item visivel
     // do conteudo (nunca mini player por acidente).
     boolean focusStageFromRail() {
-        // Musica/Lil Cine: entrar pelo comeco (destaque /
+        // Musica/Droppi Cine: entrar pelo comeco (destaque /
         // primeira musica), nao pela memoria no fim da
         // fileira -- apertar pro lado carregando ia parar
         // la no final (video dele 26/12).
@@ -8900,11 +9009,11 @@ public class MainActivity extends Activity {
                 hub.googleAuthCancel = true;
                 hub.cancelQrLogin();
                 hub.showLoginModal(false);
-            } else toast("Entre pra usar o Lil Hub.");
+            } else toast("Entre pra usar o Droppi.");
             return;
         }
         // Voltar NUNCA sai do app de primeira: player -> detalhe ->
-        // Lil Cine -> home -> confirmacao de saida.
+        // Droppi Cine -> home -> confirmacao de saida.
         if (cinePlayerOpen) { cineBackPressed(); return; }
         if (overlayHost.getVisibility() == View.VISIBLE) {
             if (tvPanelOpen()) {
@@ -9008,7 +9117,7 @@ public class MainActivity extends Activity {
             showSettings(); return;
         }
         if (!backStack.isEmpty()) { backStack.remove(backStack.size() - 1).run(); return; }
-        // Celular: Lil Cine e a raiz (Inicio); Voltar nele
+        // Celular: Droppi Cine e a raiz (Inicio); Voltar nele
         // confirma a saida, nao remonta a mesma tela.
         if (PHONE && screen.equals("lilcine")) {
             confirmExit(); return;
@@ -9042,7 +9151,7 @@ public class MainActivity extends Activity {
         title.setGravity(Gravity.CENTER);
         box.addView(title);
         TextView sub = tv("Segure o botão abaixo para "
-            + "desbloquear dentro do Lil Hub. Voltar e "
+            + "desbloquear dentro do Droppi. Voltar e "
             + "toques fora do botão não saem daqui.",
             17, MUT, false);
         sub.setGravity(Gravity.CENTER);
@@ -9142,7 +9251,7 @@ public class MainActivity extends Activity {
         LinearLayout modal = col();
         modal.setBackground(round(CARD, 16));
         pad(modal, 44, 36, 44, 36);
-        modal.addView(tv("Sair do Lil Hub?", 28, TXT, true));
+        modal.addView(tv("Sair do Droppi?", 28, TXT, true));
         LinearLayout actions = row();
         actions.setLayoutParams(lpM(-2, -2, 0, 24, 0, 0));
         TextView stay = tv("Ficar", 18, Color.BLACK, true);
@@ -9469,7 +9578,7 @@ public class MainActivity extends Activity {
         logoRow.setGravity(Gravity.CENTER_VERTICAL);
         logoRow.setClipChildren(false);
         logoRow.setClipToPadding(false);
-        TextView logo = tv("LIL HUB", 28, TXT, true);
+        TextView logo = tv("DROPPI", 28, TXT, true);
         logo.setSingleLine(true);
         logo.setIncludeFontPadding(true);
         logoRow.addView(logo);
@@ -9507,7 +9616,7 @@ public class MainActivity extends Activity {
             {"home", "In\u00edcio", "home"},
             {"note", "M\u00fasica", "music"},
             {"search", "Buscar", "search"},
-            {"film", "Lil Cine", "lilcine"},
+            {"film", "Droppi Cine", "lilcine"},
             {"tv", "TV ao vivo", "tv"},
             {"library", "Biblioteca", "library"},
             {"radio", "R\u00e1dio", "radio"},
@@ -9608,8 +9717,8 @@ public class MainActivity extends Activity {
         return top;
     }
     // ---------- celular: cabecalho compacto + navegacao inferior ----------
-    // Celular: home do Lil Cine, Musica e Perfil/Ajustes
-    // nao tem cabecalho superior (LIL HUB/busca
+    // Celular: home do Droppi Cine, Musica e Perfil/Ajustes
+    // nao tem cabecalho superior (DROPPI/busca
     // duplicada/avatar): hero e titulo da tela mandam
     // (Musica tem rotulo/saudacao/lupa proprios). Outras
     // telas mantem o topo compacto. TV nao passa aqui.
@@ -9619,7 +9728,7 @@ public class MainActivity extends Activity {
             || screen.equals("music")
             || screen.equals("settings")
             // Playlist/Album/Artista (Obsidian): topo proprio
-            // (voltar/... em vidro), sem LIL HUB duplicado.
+            // (voltar/... em vidro), sem DROPPI duplicado.
             || (obsMusicDetail() && obsMusicScreen(screen))
             // Busca de musica/cine: cabecalho proprio
             // (voltar de vidro + titulo), sem duplicar.
@@ -9646,7 +9755,7 @@ public class MainActivity extends Activity {
         pad(head, 36, 20, 36, 10);
         LinearLayout top = row();
         top.setGravity(Gravity.CENTER_VERTICAL);
-        top.addView(tv("LIL HUB", 27, TXT, true));
+        top.addView(tv("DROPPI", 27, TXT, true));
         headerDot = tv("{dot}", 14, kidsAccent(), true);
         top.addView(headerDot, lpM(-2, -2, 6, -8, 0, 0));
         headerKidsBadge = null;
@@ -9701,7 +9810,7 @@ public class MainActivity extends Activity {
         nav.setGravity(Gravity.CENTER_VERTICAL);
         pad(nav, 14, 10, 14, 14);
         // Pilula adaptativa: exatamente 4 abas. Inicio abre
-        // o Lil Cine (a antiga tela Inicio saiu do celular);
+        // o Droppi Cine (a antiga tela Inicio saiu do celular);
         // Perfil abre os Ajustes. TV ao vivo segue acessivel
         // pela Biblioteca, fora da pilula.
         String[][] items = {
@@ -9742,7 +9851,7 @@ public class MainActivity extends Activity {
     void updateBottomNav() {
         if (!PHONE || bottomNav == null) return;
         // Pilula so nas telas principais das 4 abas: Inicio
-        // (Lil Cine), Musica, Biblioteca e Perfil principal
+        // (Droppi Cine), Musica, Biblioteca e Perfil principal
         // (Ajustes sem subtela aberta). Subtela interna de
         // Ajustes, detalhe de filme/serie (overlay), busca
         // e demais telas ficam imersivos, sem pilula.
@@ -10164,7 +10273,7 @@ public class MainActivity extends Activity {
         }});
         return c;
     }
-    // ---------- renovação diária (Fase 2: home Música/Lil Cine) ----------
+    // ---------- renovação diária (Fase 2: home Música/Droppi Cine) ----------
     // Semente do dia por perfil: a ordem das fileiras e as
     // sementes mudam de um dia pro outro, mas ficam estáveis
     // dentro do mesmo dia (reabrir o app não embaralha tudo).
@@ -10200,7 +10309,7 @@ public class MainActivity extends Activity {
         for (Item it : items) if (kidsAllowed(it)) out.add(it);
         return out;
     }
-    // Musica no infantil: mesmo lado seguro do Lil Cine.
+    // Musica no infantil: mesmo lado seguro do Droppi Cine.
     // Explicito com sinal bloqueia sempre; sem sinal
     // infantil/familia conhecido nao entra (metadado musical
     // raramente traz classificacao estruturada).
@@ -11207,6 +11316,8 @@ public class MainActivity extends Activity {
             List<Integer> order = new ArrayList<>();
             for (int i = 0; i < cineSources.size(); i++)
                 if (i != cineSourceIdx) order.add(i);
+            final long wpNowMs =
+                System.currentTimeMillis();
             Collections.sort(order,
                 new Comparator<Integer>() {
                     public int compare(Integer a,
@@ -11215,7 +11326,16 @@ public class MainActivity extends Activity {
                             cineSources.get(a));
                         int rb = wpCineSourceRank(
                             cineSources.get(b));
-                        return ra != rb ? ra - rb : a - b;
+                        if (ra != rb) return ra - rb;
+                        CineSource sa = cineSources.get(a);
+                        CineSource sb = cineSources.get(b);
+                        int pa = CineSourceCore
+                            .probeStateRank(sa.probeOkAt,
+                                sa.probeDeadAt, wpNowMs);
+                        int pb = CineSourceCore
+                            .probeStateRank(sb.probeOkAt,
+                                sb.probeDeadAt, wpNowMs);
+                        return pa != pb ? pa - pb : a - b;
                     } });
             // Primeiro sem cap falhado/tentado; so no fim
             // outra fonte de origem ja falhada.
@@ -11389,6 +11509,11 @@ public class MainActivity extends Activity {
         long pos = wpLocalPositionMs();
         if (!"music".equals(wpDescriptor.kind)) {
             if (cineSources == null) return;
+            // Mesma origem do anfitriao, mirror que ja
+            // respondeu na sonda primeiro (morta conhecida
+            // so se nao houver outra da origem).
+            int bestI = -1, bestState = Integer.MAX_VALUE;
+            long followNowMs = System.currentTimeMillis();
             for (int i = 0; i < cineSources.size(); i++) {
                 CineSource src = cineSources.get(i);
                 if (i == cineSourceIdx || src.failed
@@ -11396,17 +11521,24 @@ public class MainActivity extends Activity {
                         || !wpSourceCap.equals(
                             wpCapForOrigin(src.origin)))
                     continue;
+                int state = CineSourceCore.probeStateRank(
+                    src.probeOkAt, src.probeDeadAt,
+                    followNowMs);
+                if (state < bestState) {
+                    bestState = state; bestI = i;
+                }
+            }
+            if (bestI >= 0) {
                 wpFollowSig = sig;
                 cineArmPendingSeek(pos);
                 wpForceReadyFalse();
                 wpLoadSinceMs =
                     System.currentTimeMillis();
                 wpLoadCap = "";
-                cineStartSource(i);
+                cineStartSource(bestI);
                 wpStatus = "Seguindo a fonte do "
                     + "anfitri\u00e3o\u2026";
                 wpRefreshUi();
-                return;
             }
             return;
         }
@@ -14995,7 +15127,7 @@ public class MainActivity extends Activity {
     void showHome() {
         // Celular: antiga tela Inicio nao existe mais como
         // destino; qualquer rota "home" (abertura, login,
-        // troca de perfil, Voltar) cai no Lil Cine. A home
+        // troca de perfil, Voltar) cai no Droppi Cine. A home
         // da TV segue intacta abaixo.
         if (PHONE) { showLilCine(); return; }
         screen = "home";
@@ -15030,7 +15162,7 @@ public class MainActivity extends Activity {
             page.addView(sp, lpM(-1, -2, 0, 0, 0, 22));
             LinearLayout chips = row();
             String[][] chipDefs = {{"Tudo", "home"}, {"Música", "music"},
-                {"Lil Cine", "lilcine"}, {"TV ao vivo", "tv"}, {"Rádio", "radio"}};
+                {"Droppi Cine", "lilcine"}, {"TV ao vivo", "tv"}, {"Rádio", "radio"}};
             for (int ci = 0; ci < chipDefs.length; ci++) {
                 final String dest = chipDefs[ci][1];
                 TextView chip = tv(chipDefs[ci][0], 15,
@@ -15062,11 +15194,11 @@ public class MainActivity extends Activity {
             page.addView(greetBox, lpM(-1, s(134), 0, 6, 0, 18));
         }
         LinearLayout grid = PHONE ? col() : row();
-        // Destaque Lil Cine (esquerda, grande)
+        // Destaque Droppi Cine (esquerda, grande)
         final FrameLayout heroSlot = new HeroFrame(true);
         heroSlot.setBackground(grad(CARD2, BG2, 24));
         heroSlot.setClipChildren(true); heroSlot.setClipToPadding(true);
-        // Mesmo destaque da aba Lil Cine, sincronizado: backdrop,
+        // Mesmo destaque da aba Droppi Cine, sincronizado: backdrop,
         // titulo e bolinhas mudam junto com a rotacao de la.
         homeHeroBg = new ImageView(this);
         homeHeroBg.setAdjustViewBounds(false);
@@ -15081,7 +15213,7 @@ public class MainActivity extends Activity {
         LinearLayout heroTxt = col();
         heroTxt.setGravity(Gravity.BOTTOM);
         pad(heroTxt, 44, 36, 44, 40);
-        heroTxt.addView(tv(kidsActive() ? "DESTAQUE INFANTIL" : "DESTAQUE DO LIL CINE", 15, kidsAccent(), true));
+        heroTxt.addView(tv(kidsActive() ? "DESTAQUE INFANTIL" : "DESTAQUE DO DROPPI CINE", 15, kidsAccent(), true));
         homeHeroTitle = tv(kidsActive() ? "Perfil infantil" : "Carregando destaque…", 40, TXT, true);
         homeHeroTitle.setLines(2);
         homeHeroTitle.setEllipsize(
@@ -15097,7 +15229,7 @@ public class MainActivity extends Activity {
         heroTxt.addView(homeHeroDots, lpM(-1, s(30), 0, 8, 0, 0));
         heroSlot.addView(heroTxt, new FrameLayout.LayoutParams(-1, -1));
         focusable(heroSlot, BG2, 24);
-        heroSlot.setContentDescription("Destaque do Lil Cine");
+        heroSlot.setContentDescription("Destaque do Droppi Cine");
         heroSlot.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) { go("lilcine"); } });
         if (PHONE) grid.addView(heroSlot, lpM(-1, s(520), 0, 0, 0, 20));
@@ -15154,7 +15286,7 @@ public class MainActivity extends Activity {
         sv.setClipChildren(true); sv.setClipToPadding(true);
         sv.addView(page, new ViewGroup.LayoutParams(-1, -2));
         setContent(sv, "home");
-        // Destaque sincronizado com o Lil Cine: se a lista ja
+        // Destaque sincronizado com o Droppi Cine: se a lista ja
         // existe, mostra o atual na hora e segue a mesma
         // rotacao; se nao, carrega a lista compartilhada.
         ui.removeCallbacks(cineHeroRotate);
@@ -16633,7 +16765,7 @@ public class MainActivity extends Activity {
         // Topo da referencia: rotulo MÚSICA + saudacao por
         // horario com o nome real do perfil e lupa de vidro
         // a direita abrindo a busca de musica. Sem
-        // cabecalho LIL HUB/avatar (some em
+        // cabecalho DROPPI/avatar (some em
         // updatePhoneHeaderVisibility), sem card Tocando
         // agora (o miniplayer acima da pilula ja mostra) e
         // sem busca larga duplicada.
@@ -17289,19 +17421,19 @@ public class MainActivity extends Activity {
             0x668B5CF6, 2));
         pad(panel, PHONE ? 38 : 52, PHONE ? 30 : 36,
             PHONE ? 38 : 52, PHONE ? 26 : 32);
-        // Hero: Lil Goat recortado (transparente, sem o
-        // quadrado verde de cantos brancos) sobre anel
-        // premium, flutuando de leve.
+        // Hero: mascote Droppi recortado de verdade
+        // (PNG transparente, sem quadrado) sobre anel
+        // premium, respirando e balancando de leve.
         Bitmap goat = null;
         try {
             InputStream gin = getAssets().open(
-                "avatars/preset-goat-cutout.png");
+                "avatars/droppi-mascote.png");
             goat = decodeSampled(gin, null, 512);
             gin.close();
         } catch (Throwable ignored) {}
-        if (goat == null) goat = avatarBitmap("preset:goat");
-        final android.animation.ObjectAnimator[] floatAnim =
-            new android.animation.ObjectAnimator[1];
+        
+        final android.animation.Animator[] floatAnim =
+            new android.animation.Animator[1];
         if (goat != null) {
             FrameLayout hero = new FrameLayout(this);
             int heroSz = s(PHONE ? 196 : 216);
@@ -17318,7 +17450,7 @@ public class MainActivity extends Activity {
             img.setImageBitmap(goat);
             img.setScaleType(
                 ImageView.ScaleType.FIT_CENTER);
-            img.setContentDescription("Lil Goat");
+            img.setContentDescription("Droppi");
             int imgSz = s(PHONE ? 168 : 186);
             hero.addView(img, new FrameLayout.LayoutParams(
                 imgSz, imgSz, Gravity.CENTER));
@@ -17326,20 +17458,49 @@ public class MainActivity extends Activity {
                 new LinearLayout.LayoutParams(-1, heroSz);
             hp.gravity = Gravity.CENTER_HORIZONTAL;
             panel.addView(hero, hp);
-            floatAnim[0] =
+            // Respiracao de polvo: achata/estica a partir
+            // da base, balanca de leve e flutua -- nada de
+            // PNG so subindo e descendo.
+            img.setPivotX(imgSz / 2f);
+            img.setPivotY(imgSz * 0.92f);
+            android.animation.ObjectAnimator breathX =
                 android.animation.ObjectAnimator.ofFloat(
-                    img, "translationY", 0f, -s(10));
-            floatAnim[0].setDuration(1500);
-            floatAnim[0].setRepeatCount(
-                android.animation.ValueAnimator.INFINITE);
-            floatAnim[0].setRepeatMode(
-                android.animation.ValueAnimator.REVERSE);
-            floatAnim[0].setInterpolator(
-                new android.view.animation
+                    img, "scaleX", 1f, 1.035f);
+            android.animation.ObjectAnimator breathY =
+                android.animation.ObjectAnimator.ofFloat(
+                    img, "scaleY", 1f, 0.965f);
+            android.animation.ObjectAnimator sway =
+                android.animation.ObjectAnimator.ofFloat(
+                    img, "rotation", -1.6f, 1.6f);
+            android.animation.ObjectAnimator bob =
+                android.animation.ObjectAnimator.ofFloat(
+                    img, "translationY", 0f, -s(7));
+            android.animation.ObjectAnimator ringPulse =
+                android.animation.ObjectAnimator.ofFloat(
+                    ring, "alpha", 0.75f, 1f);
+            android.animation.Animator[] parts =
+                {breathX, breathY, sway, bob, ringPulse};
+            long[] durs = {1600, 1600, 2600, 2100, 1600};
+            android.animation.AnimatorSet set =
+                new android.animation.AnimatorSet();
+            for (int i = 0; i < parts.length; i++) {
+                android.animation.ObjectAnimator oa =
+                    (android.animation.ObjectAnimator)
+                        parts[i];
+                oa.setDuration(durs[i]);
+                oa.setRepeatCount(android.animation
+                    .ValueAnimator.INFINITE);
+                oa.setRepeatMode(android.animation
+                    .ValueAnimator.REVERSE);
+                oa.setInterpolator(new android.view
+                    .animation
                     .AccelerateDecelerateInterpolator());
-            floatAnim[0].start();
+            }
+            set.playTogether(parts);
+            floatAnim[0] = set;
+            set.start();
         }
-        TextView eyebrow = tv("LIL HUB "
+        TextView eyebrow = tv("DROPPI "
             + PatchNotesCore.cleanVersion(installed),
             13, 0xFFA78BFA, true);
         eyebrow.setGravity(Gravity.CENTER);
@@ -17384,14 +17545,28 @@ public class MainActivity extends Activity {
                 .start();
             delay += 110;
         }
-        // Altura pelo conteudo com teto: 2 itens nao abrem
-        // aquele vazio enorme; muitos itens rolam.
+        // Altura MEDIDA do conteudo real (estimativa cortava
+        // o texto do card quando ele quebrava em 3 linhas),
+        // com teto pra muitos itens rolarem em vez de
+        // estourar a tela.
         ScrollView sv = new FocusScrollView(this, !PHONE);
         sv.setVerticalScrollBarEnabled(false);
         sv.addView(items, new ViewGroup.LayoutParams(-1, -2));
-        int est = notes.items.size() * s(PHONE ? 148 : 132);
-        int cap = s(PHONE ? 560 : 470);
-        panel.addView(sv, lp(-1, Math.min(est, cap)));
+        int screenW = getResources().getDisplayMetrics()
+            .widthPixels;
+        int screenH = getResources().getDisplayMetrics()
+            .heightPixels;
+        int panelW = PHONE ? screenW - s(44) : s(1020);
+        int itemsW = panelW - s(PHONE ? 76 : 104);
+        items.measure(
+            View.MeasureSpec.makeMeasureSpec(itemsW,
+                View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(0,
+                View.MeasureSpec.UNSPECIFIED));
+        int cap = Math.min(s(PHONE ? 560 : 470),
+            (int) (screenH * 0.42f));
+        panel.addView(sv, lp(-1,
+            Math.min(items.getMeasuredHeight(), cap)));
         TextView go = tv("{play}  Continuar",
             18, Color.BLACK, true);
         go.setGravity(Gravity.CENTER);
@@ -20000,7 +20175,8 @@ public class MainActivity extends Activity {
     int settingsCategory = 0;
     boolean settingsDetailOpen = false;
     String settingsFocusTag = null;
-    // Linhas dentro de um cartao de grupo (Lil Cine) nascem
+    boolean addonsUpdatingAll = false;
+    // Linhas dentro de um cartao de grupo (Droppi Cine) nascem
     // planas, separadas por divisoria, sem cartao dentro de
     // cartao. Quem abre o grupo liga e desliga ao redor das
     // linhas dele (inclusive as que o HubFeatures adiciona).
@@ -20559,7 +20735,7 @@ public class MainActivity extends Activity {
             pad(app, 22, 18, 22, 18);
             LinearLayout top = row();
             top.setGravity(Gravity.CENTER_VERTICAL);
-            TextView brand = tv("Lil Hub", 20, tok[3], true);
+            TextView brand = tv("Droppi", 20, tok[3], true);
             top.addView(brand, lpM(0, -2, 0, 0, 12, 0));
             ((LinearLayout.LayoutParams)
                 brand.getLayoutParams()).weight = 1;
@@ -21270,6 +21446,65 @@ public class MainActivity extends Activity {
                 }
             }});
     }
+    // Atualizar todos os addons da pessoa de uma vez: confere
+    // o manifest de cada um (paralelo), grava versao/catalogos
+    // novos e resume quantos responderam. Quem nao responde
+    // fica como estava; nada e removido nem desativado.
+    void updateAllAddons() {
+        if (addonsUpdatingAll) {
+            toast("Já estou atualizando seus addons…");
+            return;
+        }
+        final JSONArray stored = addonsStored();
+        final List<Integer> targets = new ArrayList<>();
+        for (int i = 0; i < stored.length(); i++) {
+            JSONObject o = stored.optJSONObject(i);
+            if (o != null && !o.optBoolean("builtin", false)
+                    && !o.optString("base").isEmpty())
+                targets.add(i);
+        }
+        if (targets.isEmpty()) {
+            toast("Nenhum addon seu pra atualizar.");
+            return;
+        }
+        addonsUpdatingAll = true;
+        toast("Atualizando " + targets.size()
+            + (targets.size() == 1 ? " addon…" : " addons…"));
+        final int[] done = {0};
+        final int[] okCount = {0};
+        for (final int idx : targets) {
+            JSONObject a = stored.optJSONObject(idx);
+            addonValidate(a == null ? "" : a.optString("base"),
+                new Cb<JSONObject>() { public void ok(JSONObject info) {
+                    if (info != null) {
+                        try {
+                            JSONObject cur = stored.optJSONObject(idx);
+                            if (cur != null) {
+                                addonStoreInfo(cur, info);
+                                addonTouch(cur);
+                                okCount[0]++;
+                            }
+                        } catch (Exception ignored) {}
+                    }
+                    done[0]++;
+                    if (done[0] >= targets.size()) {
+                        addonsUpdatingAll = false;
+                        addonsSave(stored);
+                        int failed = targets.size() - okCount[0];
+                        toast(failed == 0
+                            ? "Todos os addons atualizados ("
+                                + okCount[0] + ")."
+                            : okCount[0] + " de " + targets.size()
+                                + " addons atualizados · " + failed
+                                + (failed == 1
+                                    ? " não respondeu agora."
+                                    : " não responderam agora."));
+                        settingsFocusTag = "set_addon_update_all";
+                        showSettings();
+                    }
+                }});
+        }
+    }
     void addonsSettingsPage(LinearLayout page) {
         settingsHeader(page, "Addons",
             "Fontes de filmes, séries e TV ao vivo. Addon com canais entra na grade sozinho.");
@@ -21374,6 +21609,16 @@ public class MainActivity extends Activity {
         settingsSection(page, "Seus addons · " + visible.size());
         page.addView(tv("Só os que você adicionou. As fontes que já vêm no app entram sozinhas e não aparecem aqui.",
             14, setMut(), false), lpM(-1, -2, 4, 0, 0, 14));
+        if (!visible.isEmpty())
+            addSettingsRow(page, settingsValueRow(
+                "set_addon_update_all", "{repeat} Atualizar todos",
+                visible.size() + (visible.size() == 1
+                    ? " addon" : " addons"),
+                "Confere todos os seus addons de uma vez e traz a versão e os catálogos novos de cada um.",
+                new View.OnClickListener() {
+                    public void onClick(View v) {
+                        updateAllAddons();
+                    }}));
         if (visible.isEmpty())
             addSettingsRow(page, settingsInfo("Nenhum addon seu ainda",
                 "Cole um link pessoal acima ou instale um addon pelo link."));
@@ -21684,7 +21929,7 @@ public class MainActivity extends Activity {
     }
     List<String> diagLines() {
         List<String> lines = new ArrayList<>();
-        lines.add("Versão: Lil Hub v" + appVersionName()
+        lines.add("Versão: Droppi v" + appVersionName()
             + (PHONE ? " (celular)" : " (TV/projetor)")
             + (Edition.SECURE_ONLY ? ", edição Segura" : ""));
         lines.add("Aparelho: " + android.os.Build.MANUFACTURER
@@ -21752,7 +21997,7 @@ public class MainActivity extends Activity {
         return lines;
     }
     String diagSummaryText() {
-        return DiagCore.summary("Diagnóstico do Lil Hub",
+        return DiagCore.summary("Diagnóstico do Droppi",
             diagLines());
     }
     void debugRemoteInit() {
@@ -21887,7 +22132,7 @@ public class MainActivity extends Activity {
                         (android.content.ClipboardManager)
                         getSystemService(CLIPBOARD_SERVICE);
                     cm.setPrimaryClip(android.content.ClipData
-                        .newPlainText("Diagnóstico do Lil Hub",
+                        .newPlainText("Diagnóstico do Droppi",
                             diagSummaryText()));
                     toast("Resumo copiado");
                 } catch (Exception e) {
@@ -21905,7 +22150,7 @@ public class MainActivity extends Activity {
                     send.setType("text/plain");
                     send.putExtra(
                         android.content.Intent.EXTRA_SUBJECT,
-                        "Diagnóstico do Lil Hub");
+                        "Diagnóstico do Droppi");
                     send.putExtra(
                         android.content.Intent.EXTRA_TEXT,
                         diagSummaryText());
@@ -22224,7 +22469,7 @@ public class MainActivity extends Activity {
                     settingsFocusTag = "set_clear"; showSettings();
                 }}));
         } else if (cat == 1) {
-            settingsHeader(page, "Lil Cine",
+            settingsHeader(page, "Droppi Cine",
                 "Ajustes de filmes, séries e exibição");
             LinearLayout cinePlay = settingsGroupCard(page,
                 "play", "Reprodução");
@@ -22253,7 +22498,7 @@ public class MainActivity extends Activity {
                 "film", "Catálogo");
             settingsFlatRows = true;
             addSettingsRow(cineCatalog, toggleRow("set_pluto_cine",
-                "Pluto TV no Lil Cine", "pluto_cine",
+                "Pluto TV no Droppi Cine", "pluto_cine",
                 "Fileiras e fontes gratuitas integradas, dublado PT "
                 + "(com anúncios do serviço), sem conta. "
                 + "Os canais ficam em Assistir > TV ao vivo.", true));
@@ -22284,7 +22529,7 @@ public class MainActivity extends Activity {
                 "Suas contas e bibliotecas viram fontes no "
                 + "detalhe do filme. Tokens ficam cifrados "
                 + "neste aparelho e sincronizam na sua conta "
-                + "do Lil Hub.");
+                + "do Droppi.");
             settingsSection(page, "Premium");
             addSettingsRow(page, settingsRow("Real-Debrid (token)", "rd_token", true,
                 "Cole o token de real-debrid.com/apitoken",
@@ -22806,12 +23051,12 @@ public class MainActivity extends Activity {
                 batteryExempt()
                     ? "O celular deixa a música tocar com a tela apagada. "
                       + "Se ainda parar no Samsung: Configurações > "
-                      + "Aplicativos > Lil Hub > Bateria > Sem restrições, "
-                      + "e tire o Lil Hub de Bateria > Limites de uso em "
+                      + "Aplicativos > Droppi > Bateria > Sem restrições, "
+                      + "e tire o Droppi de Bateria > Limites de uso em "
                       + "segundo plano > Nunca em suspensão."
                     : "Toque para permitir: sem isso o celular fecha o app "
                       + "em segundo plano e a música para junto. No Samsung, "
-                      + "depois confira Aplicativos > Lil Hub > Bateria > "
+                      + "depois confira Aplicativos > Droppi > Bateria > "
                       + "Sem restrições.",
                 new View.OnClickListener() { public void onClick(View v) {
                     if (!batteryExempt()) openBatteryExemption();
@@ -22986,8 +23231,8 @@ public class MainActivity extends Activity {
             if (hub != null) hub.addTvRows(page);
         } else if (cat == 8) {
             settingsHeader(page, "Sobre e atualização",
-                PHONE ? "Lil Hub para celular, feito para o toque."
-                : "Lil Hub para TV e projetor, feito para o controle.");
+                PHONE ? "Droppi para celular, feito para o toque."
+                : "Droppi para TV e projetor, feito para o controle.");
             settingsSection(page, "Atualização");
             final String pendingUpdate = updater != null ? updater.pendingVersion() : "";
             final boolean updateReady = updater != null && updater.hasDownloadedUpdate();
@@ -23005,7 +23250,7 @@ public class MainActivity extends Activity {
                     ? "A nova versão está baixando em segundo plano. "
                       + "Toque para ver o andamento."
                     : pendingUpdate.isEmpty()
-                    ? "O Lil Hub avisa aqui dentro quando sair uma versão nova. "
+                    ? "O Droppi avisa aqui dentro quando sair uma versão nova. "
                       + "Toque para procurar agora."
                     : "Tem uma versão nova esperando. Toque para baixar dentro "
                       + "do app e instalar por cima, sem perder suas coisas.",
@@ -23015,8 +23260,8 @@ public class MainActivity extends Activity {
                     if (updater != null) updater.checkManual();
                 }}));
             settingsSection(page, "Sobre");
-            addSettingsRow(page, settingsInfo("Lil Hub v" + appVersionName(),
-                "Música, Lil Cine, TV ao vivo e rádio num lugar só, sem anúncios."));
+            addSettingsRow(page, settingsInfo("Droppi v" + appVersionName(),
+                "Música, Droppi Cine, TV ao vivo e rádio num lugar só, sem anúncios."));
             addSettingsRow(page, settingsInfo("Seus dados",
                 "Sem conta, tudo fica neste aparelho. Com conta, perfis, "
                 + "curtidas, playlists e onde você parou sincronizam entre "
@@ -23025,9 +23270,9 @@ public class MainActivity extends Activity {
                 settingsSection(page, "Neste aparelho");
                 addSettingsRow(page, toggleRow("set_boot_start", "Abrir ao iniciar",
                     "set_boot_start",
-                    "Ligou a TV ou o projetor, o Lil Hub abre sozinho e vira "
+                    "Ligou a TV ou o projetor, o Droppi abre sozinho e vira "
                     + "a tela da casa. Se o aparelho bloquear a abertura no "
-                    + "boot, defina o Lil Hub como tela inicial padrão nos "
+                    + "boot, defina o Droppi como tela inicial padrão nos "
                     + "Ajustes do sistema.", false));
             }
         } else if (cat == 11) {
@@ -23392,7 +23637,7 @@ public class MainActivity extends Activity {
         String[] icons = {"user", "film", "puzzle", "key",
             "play", "subs", "note", "tv", "info", "devices",
             "download", "grid", "gear", "library"};
-        String[] names = {"Perfil", "Lil Cine", "Addons",
+        String[] names = {"Perfil", "Droppi Cine", "Addons",
             "Contas premium", "Player", "Legendas", "Música",
             "TV ao vivo", "Sobre e atualização", "Conta",
             "Downloads e backup", "Personalização",
@@ -23926,7 +24171,7 @@ public class MainActivity extends Activity {
         else pad(modal, 48, 36, 48, 32);
         LinearLayout top = row();
         top.setGravity(Gravity.CENTER_VERTICAL);
-        // Celular: subtela interna sem eyebrow LIL HUB e com
+        // Celular: subtela interna sem eyebrow DROPPI e com
         // voltar "<" a esquerda (sem pilula inferior). TV
         // mantem eyebrow + X a direita, como sempre.
         TextView close = tv(PHONE ? "{chevronLeft}" : "{close}",
@@ -23943,7 +24188,7 @@ public class MainActivity extends Activity {
             public void onClick(View v) { closeSettingsMenu(); } });
         if (PHONE) top.addView(close, lp(s(76), s(76)));
         else {
-            TextView eyebrow = tv("• LIL HUB •", 13, setAccent(), true);
+            TextView eyebrow = tv("• DROPPI •", 13, setAccent(), true);
             eyebrow.setLetterSpacing(0.12f);
             top.addView(eyebrow);
         }
@@ -24004,7 +24249,7 @@ public class MainActivity extends Activity {
 
     // ---------- player ----------
 
-    // Preferencias do Lil Hub, com migracao do nome antigo: se a
+    // Preferencias do Droppi, com migracao do nome antigo: se a
     // nova estiver vazia e a antiga tiver dados, copia tudo uma vez
     // (token, addons, perfis, historico) sem apagar a antiga.
     SharedPreferences openPrefs() {
@@ -25780,7 +26025,7 @@ public class MainActivity extends Activity {
         Runnable back = null;
         if (screen.equals("lilcine") && !PHONE) {
             // Celular: sem o input "Buscar filme ou serie" na
-            // home do Lil Cine (busca duplicada); a busca
+            // home do Droppi Cine (busca duplicada); a busca
             // unificada segue nas outras telas. TV mantem.
             label = "{search}  Buscar filme ou s\u00e9rie"; mode = "cine";
             back = new Runnable() { public void run() { showLilCine(); } };
@@ -26193,7 +26438,7 @@ public class MainActivity extends Activity {
     void showRemoteControl() {
         if (hub == null || !hub.connectCanCommandUi()) {
             toast("Nenhum aparelho tocando neste perfil agora. "
-                + "Abra o Lil Hub no outro aparelho, na mesma "
+                + "Abra o Droppi no outro aparelho, na mesma "
                 + "conta e no mesmo perfil.");
             return;
         }
@@ -26733,7 +26978,8 @@ public class MainActivity extends Activity {
         bar.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) { openNowPlaying(); }});
         host.removeAllViews();
-        FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(-1, -1);
+        FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(
+            dockWidthPx(), -1, Gravity.CENTER_HORIZONTAL);
         // Laterais alinhadas com a pilula (referencia).
         blp.setMargins(s(PHONE_PILL_SIDE),
             s(PHONE_MINI_BAR_INSET), s(PHONE_PILL_SIDE),
@@ -26831,7 +27077,10 @@ public class MainActivity extends Activity {
         miniSeek.setSplitTrack(false);
         bar.addView(miniSeek, lpM(-1, s(28), 2, 2, 2, 0));
         host.removeAllViews();
-        FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(-1, -1);
+        FrameLayout.LayoutParams blp = PHONE
+            ? new FrameLayout.LayoutParams(dockWidthPx(), -1,
+                Gravity.CENTER_HORIZONTAL)
+            : new FrameLayout.LayoutParams(-1, -1);
         if (PHONE) blp.setMargins(s(PHONE_PILL_SIDE),
             s(PHONE_MINI_BAR_INSET), s(PHONE_PILL_SIDE),
             s(PHONE_MINI_BAR_INSET));
@@ -30026,14 +30275,30 @@ public class MainActivity extends Activity {
                 && PersonalizationCore.SPLIT.equals(
                     presetSpec.preset))
             pad(page, 54, 24, 54, 28);
-        else if (landscape) page.setPadding(
-            presetSpec.flowArt ? s(54)
-                : Math.round(dm.widthPixels * 0.50f),
-            s(24), s(54), s(28));
-        else pad(page, presetSpec.sidePad,
-            orbClassic || orbVidro || orbSereno
-                || orbVinil || orbDeck ? 108 : 20,
-            presetSpec.sidePad, orbVidro ? 56 : 42);
+        else if (landscape) {
+            float designW = dm.widthPixels / Math.max(0.01f, S);
+            float side = TABLET && presetSpec.flowArt
+                ? Math.max(54f, (designW - 1150f) / 2f) : 54f;
+            page.setPadding(
+                presetSpec.flowArt ? s(side)
+                    : Math.round(dm.widthPixels * 0.50f),
+                s(24), s(side), s(28) + (TABLET ? s(24) : 0));
+        }
+        else {
+            // Tablet retrato: coluna do player centrada na
+            // largura de desenho do celular (840), com respiro
+            // dos lados e embaixo pra fileira nao colar na
+            // barra de navegacao.
+            float designW = dm.widthPixels / Math.max(0.01f, S);
+            float side = TABLET
+                ? Math.max(presetSpec.sidePad,
+                    (designW - 840f) / 2f + presetSpec.sidePad)
+                : presetSpec.sidePad;
+            pad(page, side,
+                orbClassic || orbVidro || orbSereno
+                    || orbVinil || orbDeck ? 108 : 20,
+                side, (orbVidro ? 56 : 42) + (TABLET ? 36 : 0));
+        }
         orbFsPage = page;
 
         FrameLayout artTouch = new FrameLayout(this);
@@ -35139,7 +35404,7 @@ public class MainActivity extends Activity {
         LinearLayout head = row();
         head.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout headL = col();
-        headL.addView(tv("LIL HUB {dot}", 24, TXT, true));
+        headL.addView(tv("DROPPI {dot}", 24, TXT, true));
         headL.addView(tv("Música · tela cheia", 14, MUT, false), lpM(-2, -2, 0, 2, 0, 0));
         head.addView(headL);
         LinearLayout spacer = col();
@@ -35911,7 +36176,7 @@ public class MainActivity extends Activity {
         return PHONE && "music".equals(searchMode)
             && "search-music".equals(screen);
     }
-    int cineSearchFilter = 0; // 0 todos 1 filmes 2 series 3 animes 4 doramas (busca Lil Cine)
+    int cineSearchFilter = 0; // 0 todos 1 filmes 2 series 3 animes 4 doramas (busca Droppi Cine)
     final List<TextView> cineFilterBtns = new ArrayList<>();
     // Teclado estilo YouTube TV: some ao buscar/descer pros resultados
     // (resultados ganham a tela) e volta ao subir alem da 1a fileira,
@@ -36100,7 +36365,7 @@ public class MainActivity extends Activity {
         LinearLayout split = row();
         LinearLayout left = col();
         String title = mode.equals("music") ? "Buscar música"
-            : mode.equals("cine") ? "Buscar no Lil Cine"
+            : mode.equals("cine") ? "Buscar no Droppi Cine"
             : mode.equals("tv") ? "Buscar canal"
             : "Buscar em tudo";
         left.addView(tv(title, 26, TXT, true));
@@ -36185,7 +36450,7 @@ public class MainActivity extends Activity {
     void showSearchPhone(final String mode) {
         final boolean music = mode.equals("music");
         final boolean cine = mode.equals("cine");
-        // Musica e Lil Cine (celular, referencias): mesmo
+        // Musica e Droppi Cine (celular, referencias): mesmo
         // desenho Obsidian -- voltar de vidro + titulo,
         // barra pilula de vidro com lupa e x, filtros.
         final boolean obs = music || cine;
@@ -36657,7 +36922,7 @@ public class MainActivity extends Activity {
     }
     // Sugestoes locais (instantaneas, sem rede): buscas recentes,
     // artistas/musicas do historico e curtidas, generos/doramas
-    // no Lil Cine e canais na TV.
+    // no Droppi Cine e canais na TV.
     List<String> localSuggestions(String q) {
         List<String> out = new ArrayList<>();
         java.util.Set<String> seen = new HashSet<>();
@@ -36748,7 +37013,7 @@ public class MainActivity extends Activity {
         }
         // Rede em corrida: completions do YouTube (suggestqueries,
         // ds=yt) x sugestoes do YouTube Music. Primeira que voltar
-        // com algo vence; no Lil Cine so o YouTube, filtrado do
+        // com algo vence; no Droppi Cine so o YouTube, filtrado do
         // ruido de video (trailer/review...).
         final boolean[] done = {false};
         final Cb<List<String>> leg = new Cb<List<String>>() {
@@ -37053,7 +37318,7 @@ public class MainActivity extends Activity {
                 : cineSearchFilter == 2 ? "Explorar séries"
                 : cineSearchFilter == 3 ? "Explorar animes"
                 : cineSearchFilter == 4 ? "Explorar doramas"
-                : "Explorar no Lil Cine"));
+                : "Explorar no Droppi Cine"));
             if (PHONE && !kidsActive()) {
                 // Estado inicial (referencia): grade 2 col
                 // de cards de vidro tinto por categoria, com
@@ -37399,7 +37664,7 @@ public class MainActivity extends Activity {
             else body.addView(r);
         }
     }
-    // Grade de posters (busca Lil Cine), 3 por fileira na coluna.
+    // Grade de posters (busca Droppi Cine), 3 por fileira na coluna.
     void addPosterGrid(LinearLayout body, List<Item> items) {
         // Busca/categoria no perfil infantil: mesmo filtro.
         items = kidsFilter(items);
@@ -38546,7 +38811,7 @@ public class MainActivity extends Activity {
         slot.addView(hRow(r));
     }
 
-    // ---------- busca inteligente Lil Cine (v2.31.0) ----------
+    // ---------- busca inteligente Droppi Cine (v2.31.0) ----------
     // Pedido dele 16/12: lenta e mostrando coisa nada a ver.
     // Agora: genero reconhecido (terror, comedia, dorama...) busca
     // direto no catalogo DO genero, so aquele genero; titulo busca
@@ -38804,7 +39069,7 @@ public class MainActivity extends Activity {
         for (String g : genres) if (!itemHasGenre(it, g)) return false;
         return true;
     }
-    // Cache da busca do Lil Cine (memoria + disco 12h): repetir
+    // Cache da busca do Droppi Cine (memoria + disco 12h): repetir
     // genero/titulo abre na hora, sem rede.
     final Map<String, List<Item>> cineSearchMem = new HashMap<>();
     JSONObject cineItemToJson(Item it) {
@@ -39321,7 +39586,7 @@ public class MainActivity extends Activity {
             }
         }});
     }
-    // Prefetch so ocioso na Tela Inicial (Lil Cine em
+    // Prefetch so ocioso na Tela Inicial (Droppi Cine em
     // "Tudo", sem rolar, sem overlay, nada tocando).
     // Navegar pra Musica/detalhe pausa na hora: a pagina
     // em voo termina (timeout da fonte) e a proxima so
@@ -40301,7 +40566,7 @@ public class MainActivity extends Activity {
                             else if (w == 3)
                                 obsDownloadAll(use);
                             else shareTextIntent(
-                                title + " — Lil Hub",
+                                title + " — Droppi",
                                 "Compartilhar");
                         }});
             }}));
@@ -42023,7 +42288,7 @@ public class MainActivity extends Activity {
                                             ? data.image
                                             : it.image);
                                 else shareTextIntent(
-                                    it.title + " — Lil Hub",
+                                    it.title + " — Droppi",
                                     "Compartilhar");
                             }});
                 }}));
@@ -42555,7 +42820,7 @@ public class MainActivity extends Activity {
         page.addView(r);
         LinearLayout r2 = row();
         r2.setLayoutParams(lpM(-1, -2, 0, 18, 0, 0));
-        r2.addView(libCard("play", "Continuar assistindo", cineContinueItems().size() + " títulos no Lil Cine", 0xFF7F1D1D, "lilcine"), lpM(0, libH, 0, 0, 18, 0));
+        r2.addView(libCard("play", "Continuar assistindo", cineContinueItems().size() + " títulos no Droppi Cine", 0xFF7F1D1D, "lilcine"), lpM(0, libH, 0, 0, 18, 0));
         ((LinearLayout.LayoutParams) r2.getChildAt(0).getLayoutParams()).weight = 1;
         r2.addView(libCard("plus", "Minha lista", kidsFilter(cineMyList()).size() + " filmes e séries salvos", CARD, "lilcine"), lpM(0, libH, 0, 0, 18, 0));
         ((LinearLayout.LayoutParams) r2.getChildAt(1).getLayoutParams()).weight = 1;
@@ -42747,7 +43012,7 @@ public class MainActivity extends Activity {
         if (PHONE) page.addView(phoneBackButton(),
             lpM(s(76), s(76), 0, 0, 0, 14));
         if (!PHONE) {
-            TextView eyebrow = tv("• LIL HUB •", 13, setAccent(), true);
+            TextView eyebrow = tv("• DROPPI •", 13, setAccent(), true);
             eyebrow.setLetterSpacing(0.12f);
             page.addView(eyebrow, lpM(-1, -2, 0, 0, 0, 10));
         }
@@ -43460,7 +43725,7 @@ public class MainActivity extends Activity {
                     showDownloadsHub();
             }}, 800);
         } else {
-            toast("Abra o título no Lil Cine e escolha "
+            toast("Abra o título no Droppi Cine e escolha "
                 + "Baixar de novo. O endereço da fonte não "
                 + "fica guardado no aparelho.");
         }
@@ -44341,7 +44606,7 @@ public class MainActivity extends Activity {
         new ArrayList<>();
     List<ImportTraktCore.TraktItem> traktListItems =
         new ArrayList<>();
-    // Home do Lil Cine (Trakt ativo): recomendados/em alta
+    // Home do Droppi Cine (Trakt ativo): recomendados/em alta
     // por tipo + itens de cada lista pessoal, na ordem das
     // listas. Vem do mesmo cache por perfil (offline vale).
     List<ImportTraktCore.TraktItem> traktRecMovies =
@@ -45087,7 +45352,7 @@ public class MainActivity extends Activity {
             List<ImportTraktCore.TraktItem> items) {
         traktPosterRow(body, title, items, false);
     }
-    // hideIfEmpty (home do Lil Cine): fileira vazia nem
+    // hideIfEmpty (home do Droppi Cine): fileira vazia nem
     // aparece, sem titulo morto nem parada de foco no D-pad.
     // Na Biblioteca o aviso "nada aqui ainda" continua.
     void traktPosterRow(LinearLayout body, String title,
@@ -45235,7 +45500,7 @@ public class MainActivity extends Activity {
         }
         return b.toString();
     }
-    // Fileiras da home do Lil Cine vindas do Trakt, nesta
+    // Fileiras da home do Droppi Cine vindas do Trakt, nesta
     // ordem: recomendados (filmes/series), em alta
     // (filmes/series), watchlist, uma fileira por lista
     // pessoal com itens, historico -- sem rotulo da fonte
@@ -45659,7 +45924,7 @@ public class MainActivity extends Activity {
     // ---------- Login Trakt por codigo/QR (broker) ----------
     // Igual ao Nuvio: a pessoa nunca cria app nem cola
     // token. O broker (mesmo servidor do login Google)
-    // guarda o client_id/segredo do app "Lil Hub" do
+    // guarda o client_id/segredo do app "Droppi" do
     // Trakt; aqui so chega codigo + QR e, no fim, os
     // tokens deste perfil (cifrados/sincronizados como os
     // outros segredos). Sem broker ativado, aviso honesto.
@@ -46070,7 +46335,7 @@ public class MainActivity extends Activity {
         settingsHeader(page, "Trakt",
             "O Trakt é um site grátis onde você marca os "
             + "filmes e séries que quer ver e os que já viu. "
-            + "Conectando aqui, essa lista aparece no Lil Hub.");
+            + "Conectando aqui, essa lista aparece no Droppi.");
         ImportTraktCore.TraktCache cache = traktCacheLoad();
         int watchCount = ImportTraktCore.parseTraktItems(
             cache.watchlistMovies, 500).size()
@@ -46122,7 +46387,7 @@ public class MainActivity extends Activity {
             ? ImportTraktCore.traktNotice(
                 ImportTraktCore.TRAKT_KIDS)
             : "Se você já usa o Trakt, conecte sua conta "
-                + "e o Lil Hub mostra aqui os filmes que você "
+                + "e o Droppi mostra aqui os filmes que você "
                 + "separou pra ver depois, onde você parou e "
                 + "o que já assistiu. Quando você assistir "
                 + "algo aqui, o Trakt fica sabendo também. "
@@ -46199,7 +46464,7 @@ public class MainActivity extends Activity {
                         + "código que está na TV."},
             {"3", "Volte pra cá e pronto",
                 "É só isso. Sua lista do Trakt aparece no "
-                + "Lil Hub sozinha, sem você fazer mais nada."}};
+                + "Droppi sozinha, sem você fazer mais nada."}};
         if (PHONE) {
             for (String[] step : steps)
                 page.addView(traktStepCard(step[0], step[1],
@@ -48773,7 +49038,7 @@ public class MainActivity extends Activity {
                 android.view.WindowManager.LayoutParams.FLAG_FULLSCREEN);
             decor.setSystemUiVisibility(
                 android.view.View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
-            // Voltou pro Lil Cine: hero continua full-bleed
+            // Voltou pro Droppi Cine: hero continua full-bleed
             // atras da status bar.
             if (PHONE && screen.equals("lilcine")
                     && cineHeroChromeOn) {
@@ -49169,7 +49434,7 @@ public class MainActivity extends Activity {
         ptPrepare(it);
         return it;
     }
-    // Fileiras do catalogo VOD no Lil Cine (primeiras categorias).
+    // Fileiras do catalogo VOD no Droppi Cine (primeiras categorias).
     void plutoRows(final LinearLayout body) {
         if (!plutoCineEnabled()) return;
         final LinearLayout slot = col();
@@ -49184,7 +49449,7 @@ public class MainActivity extends Activity {
                 final List<String> titles = new ArrayList<>();
                 final List<List<Item>> rows = new ArrayList<>();
                 // Celular: 3 fileiras Pluto bastam na home do
-                // Lil Cine (o resto segue na busca).
+                // Droppi Cine (o resto segue na busca).
                 for (int i = 0; cats != null && i < cats.length()
                         && rows.size() < (PHONE ? 3 : 6); i++) {
                     JSONObject c = cats.optJSONObject(i);
@@ -49232,7 +49497,7 @@ public class MainActivity extends Activity {
             }
         }});
     }
-    // Busca do Pluto dentro da busca do Lil Cine.
+    // Busca do Pluto dentro da busca do Droppi Cine.
     void plutoCatalogSearch(final LinearLayout slot, final String q, final int filter) {
         if (!plutoCineEnabled()) return;
         net.execute(new Runnable() { public void run() {
@@ -50100,7 +50365,7 @@ public class MainActivity extends Activity {
         // Safe area igual a sticky: com o hero full-bleed
         // atras da status bar (cineHeroChromeOn), voltar/
         // favorito descem o inset dela + respiro; fora do
-        // Lil Cine a raiz ja nasce abaixo dela e fica so o
+        // Droppi Cine a raiz ja nasce abaixo dela e fica so o
         // respiro normal (sem inset dobrado). So celular:
         // buildPhoneDetail so e chamado com PHONE e
         // cineHeroChromeOn so liga no celular.
@@ -50424,7 +50689,7 @@ public class MainActivity extends Activity {
         // da status bar (cineHeroChromeOn, fits desligado),
         // entao o topo da barra reserva a altura real da
         // status bar (cineInset) + respiro; sem isso voltar/
-        // titulo/+ invadiam a status bar. Fora do Lil Cine a
+        // titulo/+ invadiam a status bar. Fora do Droppi Cine a
         // raiz ja nasce abaixo dela e o respiro normal basta.
         final LinearLayout sticky = row();
         sticky.setGravity(Gravity.CENTER_VERTICAL);
@@ -51559,7 +51824,7 @@ public class MainActivity extends Activity {
             }
             chips.addAll(genreChips(it));
         }
-        final DetailUi ui2 = buildAuroraDetail(it, "LIL CINE \u00b7 PLUTO TV",
+        final DetailUi ui2 = buildAuroraDetail(it, "DROPPI CINE \u00b7 PLUTO TV",
             isSeries, primaryLabel, primaryClick, chips,
             new ArrayList<DetailChip>(), true,
             "Dublado \u00b7 gr\u00e1tis com an\u00fancios");
@@ -51679,7 +51944,7 @@ public class MainActivity extends Activity {
                 lpM(-2, -2, 0, 16, 0, 0));
     }
 
-    // ---------- Lil Cine (Cinemeta + Torrentio/Real-Debrid + Jellyfin + Archive.org) ----------
+    // ---------- Droppi Cine (Cinemeta + Torrentio/Real-Debrid + Jellyfin + Archive.org) ----------
     // Catalogo publico sem chave: Cinemeta (Stremio). Reproducao:
     //  - Real-Debrid com token DO USUARIO (Ajustes): Torrentio devolve
     //    links diretos ja resolvidos no RD; nada de token embutido.
@@ -51743,7 +52008,7 @@ public class MainActivity extends Activity {
         java.util.Collections.newSetFromMap(
             new java.util.concurrent.ConcurrentHashMap<String, Boolean>());
     // Acervo livre (Wikimedia Commons) e Archive.org nas
-    // fontes: ligaveis em Ajustes > Lil Cine, ligados por
+    // fontes: ligaveis em Ajustes > Droppi Cine, ligados por
     // padrao (mesmo padrao do PC). Fora do perfil infantil:
     // arquivo sem classificacao etaria confiavel nao entra.
     boolean commonsOn() {
@@ -51781,19 +52046,38 @@ public class MainActivity extends Activity {
         }
         return alive;
     }
+    int cineOriginCount(List<CineSource> list) {
+        java.util.Set<String> origins = new java.util.HashSet<>();
+        if (list != null) for (CineSource x : list)
+            if (x != null && !nz(x.origin).isEmpty())
+                origins.add(x.origin.toLowerCase(Locale.ROOT));
+        return origins.size();
+    }
     void cineCachePut(Item it, int season, int episode, boolean leg,
                       List<CineSource> list) {
         if (it == null || list == null || list.isEmpty()) return;
         String k = cineCacheKey(it, season, episode, leg);
         cineSrcCache.put(k, new ArrayList<>(list));
-        cineSrcCacheAt.put(k, System.currentTimeMillis());
+        // Busca cortada cedo com uma origem so (ex.: FenixFlix
+        // rapido e os outros addons ainda respondendo) nao pode
+        // envenenar o cache por 20 min: vale ~1 min e a proxima
+        // abertura busca de novo em todos os addons.
+        long at = System.currentTimeMillis();
+        if (cineOriginCount(list) < 2) at -= 19 * 60 * 1000L;
+        cineSrcCacheAt.put(k, at);
     }
-    // Corrida entre as 3 primeiras fontes: sonda Range em paralelo
-    // (teto ~1,4s, sai cedo se a melhor responder rapido) e toca a
-    // que responder primeiro/melhor. Fonte morta nao segura 12-20s.
+    // Corrida responsiva (cineRaceAndStart): sonda Range em
+    // paralelo nas 6 primeiras fontes do grupo/lista (lotes
+    // seguintes se nenhuma responder) e toca a primeira que
+    // responder, com penalidade por ordem. Mirror morto
+    // (timeout/403/HTML) nao segura o play nem o failover.
     int cinePlayGen = 0;
+    // Geracao da corrida de fontes em andamento (-1 =
+    // nenhuma): sonda de fundo nao reconstroi o seletor
+    // (roubando o foco do D-pad) enquanto ela decide.
+    volatile int cineRaceGen = -1;
     int cineSearchRetryGen = -1; // 1 repeticao automatica por busca
-    // Sessao de reproducao do Lil Cine (feedback 19/12: filme nao
+    // Sessao de reproducao do Droppi Cine (feedback 19/12: filme nao
     // carregou, saiu e o "Carregando" ficou preso). cineSessionActive
     // so e verdade entre apertar Assistir e sair/falhar de vez;
     // erro, watchdog e busca atrasada so agem com sessao ativa.
@@ -51808,6 +52092,7 @@ public class MainActivity extends Activity {
         cineSeekTarget = -1; cineSeekHolding = false;
         cinePendingSeek = 0; cineReseeks = 0;
         cineSeekGuard.disarm();
+        cineSourceGuard.onNewSource();
         hideLoading();
         if (stopPlayer && (wasActive || cinePlayerOpen)
                 && nowKind.equals("cine") && player != null) {
@@ -51906,111 +52191,380 @@ public class MainActivity extends Activity {
         cineSourcePicker();
         return true;
     }
-    void cineRaceAndStart() {
+    void cineRaceAndStart() { cineRaceAndStart(null); }
+    // Fonte tocavel pelo gate do cineStartSource (idioma
+    // verificado/confiavel, url presente, compativel no
+    // celular): corrida e failover nao escolhem fonte que o
+    // start barraria e pularia pra seguinte sem sondar.
+    boolean cineSourcePlayable(CineSource src) {
+        if (src == null || nz(src.url).isEmpty()) return false;
+        boolean archive = cineItem != null
+            && "archive".equals(cineItem.kind2);
+        boolean exempt = cineLegendado || src.dubbedOnly
+            || src.dubbed || archive
+            || "Jellyfin".equals(src.origin);
+        if (!src.verified && !exempt) return false;
+        if (PHONE && src.incompatible && !archive) return false;
+        return true;
+    }
+    boolean cineSameMirror(CineSource a, CineSource b) {
+        return a != null && b != null && CineSourceCore
+            .sameOriginQuality(a.origin, cineQualityOf(a),
+                b.origin, cineQualityOf(b));
+    }
+    // Selecao responsiva de verdade (Harry Potter/FenixFlix:
+    // 6 mirrors dublados, uns timeout/403/HTML, outros 206).
+    // Sonda em paralelo as 6 primeiras fontes da lista/grupo
+    // -- e os lotes seguintes, ate 18, se nenhuma responder
+    // -- e toca a primeira que responder com penalidade por
+    // ordem (CineSourceCore.raceDecided): a ordem ja carrega
+    // lingua, qualidade, ultima fonte e, na sala, a origem
+    // comum. Nenhum atalho comeca direto sem sondar: nem
+    // addon confiavel, nem preferred, nem origem da sala --
+    // elas ganham penalidade/graca, mas so tocam se
+    // responderem; mortas na sonda sao marcadas
+    // (probeDeadAt) e vao pro fim da fila do failover.
+    // clicked != null = clique manual: a clicada e os
+    // mirrors dela (mesma origem/qualidade, ja na frente da
+    // lista) tem prioridade sobre o resto. Fonte unica toca
+    // direto; nenhuma respondendo, comeca pela primeira
+    // ainda nao provada morta (sonda bloqueada nao prova
+    // que o player nao toca) e o failover segue a fila.
+    void cineRaceAndStart(final CineSource clicked) {
         if (cineSources == null || cineSources.isEmpty()) return;
-        // Na sala: mesma origem do anfitriao/comum primeiro,
-        // falhada por ultimo (fora da sala nao mexe).
-        wpOrderCineSources(cineSources);
-        // Fonte que ja falhou/morreu na sondagem vai pro fim da fila.
-        long nowMs = System.currentTimeMillis();
-        List<CineSource> alive = new ArrayList<>(), dead = new ArrayList<>();
-        for (CineSource x : cineSources)
-            if (x.failed || (x.probeDeadAt > 0 && nowMs - x.probeDeadAt < 120000))
-                dead.add(x); else alive.add(x);
-        if (!dead.isEmpty() && !alive.isEmpty()) {
-            cineSources = alive; cineSources.addAll(dead);
+        if (clicked == null) {
+            // Na sala: mesma origem do anfitriao/comum
+            // primeiro, falhada por ultimo (fora da sala nao
+            // mexe). Fonte que ja falhou/morreu na sondagem
+            // vai pro fim -- menos a preferred, que ganha
+            // nova sonda: se responder, toca ela.
+            wpOrderCineSources(cineSources);
+            long nowMs = System.currentTimeMillis();
+            List<CineSource> alive = new ArrayList<>(),
+                dead = new ArrayList<>();
+            for (CineSource x : cineSources)
+                if (x.failed || (!x.preferred
+                        && x.probeDeadAt > 0
+                        && nowMs - x.probeDeadAt < 120000))
+                    dead.add(x); else alive.add(x);
+            if (!dead.isEmpty() && !alive.isEmpty()) {
+                cineSources = alive; cineSources.addAll(dead);
+            }
         }
-        if (cineSources.size() == 1 || externalPlayer()) { cineStartSource(0); return; }
-        // Na sala, fonte da mesma origem/comum comeca direto:
-        // corrida de sonda nao troca ela por outra origem
-        // mais rapida (watchdog/failover cobrem se morrer).
-        if (wpInRoom()
-                && wpCineSourceRank(cineSources.get(0)) <= 1) {
-            cineStartSource(0); return;
+        if (cineSources.size() == 1) { cineStartSource(0); return; }
+        final List<CineSource> listRef = cineSources;
+        final List<CineSource> priority =
+            new ArrayList<>(listRef);
+        final int size = priority.size();
+        final boolean inRoom = wpInRoom();
+        final long[] penalty = new long[size];
+        final int[] wpRank = new int[size];
+        final boolean[] mirror = new boolean[size];
+        for (int i = 0; i < size; i++) {
+            CineSource x = priority.get(i);
+            wpRank[i] = inRoom ? wpCineSourceRank(x) : 0;
+            mirror[i] = clicked != null && x != clicked
+                && cineSameMirror(clicked, x);
+            if (clicked != null)
+                penalty[i] = x == clicked ? 0
+                    : mirror[i]
+                        ? i * CineSourceCore.RACE_POS_PENALTY_MS
+                        : 8000 + i
+                            * CineSourceCore.RACE_POS_PENALTY_MS
+                            + (inRoom ? wpRank[i] * 1000L : 0);
+            else
+                penalty[i] = (inRoom ? wpRank[i] * 100000L : 0)
+                    + i * CineSourceCore.RACE_POS_PENALTY_MS
+                    - (x.preferred ? 400 : 0);
         }
-        // Ultima fonte que tocou vai primeiro de verdade: sem
-        // corrida de sonda que troque ela por outra mais
-        // rapida. Se ela falhar, o failover testa as outras.
-        if (cineSources.get(0).preferred) {
-            cineStartSource(0); return;
+        // lat: >=0 respondeu (ms), -1 morta/barrada, -2
+        // sondando ou ainda nao sondada. Resposta/morte
+        // recente da verificacao do detalhe entra sem
+        // sondar de novo -- menos clicada/preferred morta,
+        // que ganham nova chance.
+        final long[] lat = new long[size];
+        java.util.Arrays.fill(lat, -2);
+        final boolean[] settled = new boolean[size];
+        final Object lock = new Object();
+        long seedNow = System.currentTimeMillis();
+        for (int i = 0; i < size; i++) {
+            CineSource x = priority.get(i);
+            if (x.failed || !cineSourcePlayable(x)) {
+                lat[i] = -1; settled[i] = true;
+            } else if (x.probeOkAt > 0
+                    && seedNow - x.probeOkAt < 90000) {
+                // Respondeu ha pouco: latencia antiga nao
+                // segura a corrida nem perde pra desconhecida
+                // so por ter sido lenta na verificacao.
+                lat[i] = Math.max(1,
+                    Math.min(x.probeMs, 450));
+                settled[i] = true;
+            } else if (x != clicked && !x.preferred
+                    && x.probeDeadAt > 0
+                    && seedNow - x.probeDeadAt < 30000) {
+                lat[i] = -1; settled[i] = true;
+            }
         }
-        // A verificacao do detalhe ja sondou a primeira e ela
-        // respondeu ha pouco: toca direto, sem sondar de novo.
-        if (cineSources.get(0).probeOkAt > 0
-                && nowMs - cineSources.get(0).probeOkAt < 90000) {
-            cineStartSource(0); return;
-        }
-        final List<CineSource> list = cineSources;
         final int genAt = cinePlayGen;
-        final String itemIdAt = cineItem == null ? "" : nz(cineItem.id);
-        final int seasonAt = cineSeason, episodeAt = cineEpisode;
+        final String itemIdAt = cineItem == null ? ""
+            : nz(cineItem.id);
+        final int seasonAt = cineSeason,
+            episodeAt = cineEpisode;
+        final boolean legendadoAt = cineLegendado;
+        cineRaceGen = genAt;
         showLoading();
         cineProbePool.execute(new Runnable() { public void run() {
-            final int n = Math.min(3, list.size());
-            final long[] lat = new long[n];
-            final boolean[] ok = new boolean[n];
-            java.util.Arrays.fill(lat, Long.MAX_VALUE);
-            final java.util.concurrent.CountDownLatch latch =
-                new java.util.concurrent.CountDownLatch(n);
-            for (int i = 0; i < n; i++) {
-                final int idx = i;
-                cineProbePool.execute(new Runnable() { public void run() {
-                    long t0 = System.currentTimeMillis();
-                    long ms = cineProbeOne(list.get(idx));
-                    if (ms >= 0) { ok[idx] = true;
-                        lat[idx] = System.currentTimeMillis() - t0; }
-                    latch.countDown();
-                }});
+            long raceT0 = System.currentTimeMillis();
+            int winner = -1, probed = 0;
+            for (int batchStart = 0;
+                    batchStart < size
+                    && batchStart
+                        < CineSourceCore.RACE_MAX_PROBE
+                    && winner < 0;
+                    batchStart += CineSourceCore.RACE_BATCH) {
+                if (batchStart > 0
+                        && System.currentTimeMillis() - raceT0
+                            > 7000)
+                    break;
+                final int from = batchStart;
+                final int to = Math.min(size,
+                    from + CineSourceCore.RACE_BATCH);
+                for (int i = from; i < to; i++) {
+                    synchronized (lock) {
+                        if (settled[i]) continue;
+                    }
+                    probed++;
+                    final int idx = i;
+                    cineProbePool.execute(new Runnable() {
+                        public void run() {
+                            // markDead: 403/HTML/timeout na
+                            // sonda marca a fonte morta pro
+                            // failover nao tentar ela de novo
+                            // na frente das vivas.
+                            long ms = cineProbeOne(
+                                priority.get(idx),
+                                1000, 1300, true);
+                            synchronized (lock) {
+                                lat[idx] = ms >= 0 ? ms : -1;
+                                settled[idx] = true;
+                            }
+                        } });
+                }
+                long deadline = from == 0 ? 2400 : 2000;
+                long batchT0 = System.currentTimeMillis();
+                long firstOkAt = -1;
+                while (true) {
+                    long elapsed =
+                        System.currentTimeMillis() - batchT0;
+                    long[] batchLat = new long[to - from];
+                    long[] batchPen = new long[to - from];
+                    synchronized (lock) {
+                        System.arraycopy(lat, from, batchLat,
+                            0, to - from);
+                    }
+                    System.arraycopy(penalty, from, batchPen,
+                        0, to - from);
+                    int bestLocal = CineSourceCore
+                        .raceBestIndex(batchLat, batchPen);
+                    if (bestLocal >= 0 && firstOkAt < 0)
+                        firstOkAt = elapsed;
+                    // Graca curta depois da primeira
+                    // resposta pra quem esta na frente na
+                    // ordem; fonte protegida pendente
+                    // (clicada, mirror dela, preferred)
+                    // ganha ate 1,4s do lote, e origem da
+                    // sala ganha o lote inteiro: sincronia
+                    // vale mais que comecar 1s antes numa
+                    // origem que o outro lado nao tem.
+                    long waitUntil = firstOkAt < 0 ? deadline
+                        : firstOkAt + 800;
+                    if (bestLocal >= 0) {
+                        int bestPos = from + bestLocal;
+                        for (int i = from; i < to; i++) {
+                            if (batchLat[i - from] != -2
+                                    || penalty[i]
+                                        >= penalty[bestPos])
+                                continue;
+                            CineSource x = priority.get(i);
+                            if (clicked == null && inRoom
+                                    && wpRank[i] <= 1
+                                    && wpRank[bestPos]
+                                        > wpRank[i])
+                                waitUntil = deadline;
+                            else if (x.preferred
+                                    || x == clicked
+                                    || mirror[i])
+                                waitUntil = Math.max(waitUntil,
+                                    Math.min(deadline, 1400));
+                        }
+                    }
+                    if (CineSourceCore.raceDecided(batchLat,
+                            batchPen, elapsed, deadline,
+                            waitUntil)) {
+                        if (bestLocal >= 0)
+                            winner = from + bestLocal;
+                        break;
+                    }
+                    try { Thread.sleep(40); }
+                    catch (Exception ignored) { break; }
+                }
             }
-            long deadline = System.currentTimeMillis() + 1400;
-            while (System.currentTimeMillis() < deadline) {
-                if (ok[0] && lat[0] < 450) break; // melhor ja respondeu
-                int okCount = 0; for (boolean b : ok) if (b) okCount++;
-                if (okCount >= 2) break;
-                if (latch.getCount() == 0) break;
-                try { latch.await(60, java.util.concurrent.TimeUnit.MILLISECONDS); }
-                catch (Exception ignored) { break; }
-            }
+            final int winnerAt = winner;
+            final int probedAt = probed;
+            final long raceMs =
+                System.currentTimeMillis() - raceT0;
             ui.post(new Runnable() { public void run() {
-                if (genAt != cinePlayGen || cineSources != list
+                if (cineRaceGen == genAt) cineRaceGen = -1;
+                if (genAt != cinePlayGen || !cineSessionActive
+                        || cineSources != listRef
                         || cineItem == null
                         || !nz(cineItem.id).equals(itemIdAt)
                         || cineSeason != seasonAt
-                        || cineEpisode != episodeAt) return;
-                int best = -1; long bestLat = Long.MAX_VALUE;
-                for (int i = 0; i < n; i++)
-                    if (ok[i] && lat[i] + i * 250 < bestLat) {
-                        bestLat = lat[i] + i * 250; best = i; }
-                android.util.Log.i("LilHub", "corrida fontes best=" + best
-                    + " lat=" + java.util.Arrays.toString(lat));
-                if (best > 0) {
-                    CineSource w = list.remove(best); list.add(0, w);
-                } else if (best < 0 && list.size() > n) {
-                    // As 3 primeiras nao responderam: comeca pela
-                    // proxima, que ainda nao foi sondada.
-                    android.util.Log.i("LilHub",
-                        "corrida: 3 primeiras mortas, indo pra fonte " + n);
-                    cineStartSource(n);
+                        || cineEpisode != episodeAt
+                        || cineLegendado != legendadoAt)
                     return;
+                long[] latCopy;
+                synchronized (lock) { latCopy = lat.clone(); }
+                int head = winnerAt;
+                if (head < 0)
+                    // Resposta tardia de lote anterior.
+                    head = CineSourceCore.raceBestIndex(
+                        latCopy, penalty);
+                boolean fallback = head < 0;
+                if (fallback) {
+                    // Nenhuma respondeu: comeca pela
+                    // primeira ainda nao provada morta
+                    // (pendente ou alem do teto de sonda);
+                    // sem ela, pela primeira tocavel na
+                    // ordem (clicada/preferred na frente).
+                    for (int i = 0; i < size && head < 0; i++)
+                        if (latCopy[i] == -2
+                                && !priority.get(i).failed
+                                && cineSourcePlayable(
+                                    priority.get(i)))
+                            head = i;
+                    for (int i = 0; i < size && head < 0; i++)
+                        if (!priority.get(i).failed
+                                && cineSourcePlayable(
+                                    priority.get(i)))
+                            head = i;
+                    if (head < 0) head = 0;
                 }
+                // Fila do failover: vencedora, outras que
+                // responderam (por latencia+penalidade),
+                // desconhecidas na ordem, mortas na sonda,
+                // falhadas por ultimo. Fontes acrescentadas
+                // durante a corrida (sonda de fundo) ficam
+                // atras, sem sumir.
+                List<CineSource> ordered = new ArrayList<>();
+                boolean[] added = new boolean[size];
+                ordered.add(priority.get(head));
+                added[head] = true;
+                List<Integer> okIdx = new ArrayList<>();
+                for (int i = 0; i < size; i++)
+                    if (!added[i] && latCopy[i] >= 0)
+                        okIdx.add(i);
+                Collections.sort(okIdx,
+                    new Comparator<Integer>() {
+                        public int compare(Integer a,
+                                Integer b) {
+                            long sa = latCopy[a] + penalty[a];
+                            long sb = latCopy[b] + penalty[b];
+                            return sa != sb
+                                ? (sa < sb ? -1 : 1) : a - b;
+                        } });
+                for (int i : okIdx) {
+                    ordered.add(priority.get(i));
+                    added[i] = true;
+                }
+                for (int pass = 0; pass < 3; pass++)
+                    for (int i = 0; i < size; i++) {
+                        if (added[i]) continue;
+                        boolean inPass = pass == 0
+                            ? latCopy[i] == -2
+                            : pass == 1
+                                ? latCopy[i] == -1
+                                    && !priority.get(i).failed
+                                : priority.get(i).failed;
+                        if (inPass) {
+                            ordered.add(priority.get(i));
+                            added[i] = true;
+                        }
+                    }
+                for (int i = 0; i < size; i++)
+                    if (!added[i]) ordered.add(priority.get(i));
+                for (CineSource x : listRef)
+                    if (!ordered.contains(x)) ordered.add(x);
+                listRef.clear();
+                listRef.addAll(ordered);
+                int okCount = 0;
+                for (long l : latCopy) if (l >= 0) okCount++;
+                android.util.Log.i("LilHub",
+                    "corrida fontes " + (fallback
+                        ? "sem resposta, fallback" : "vencedora")
+                    + " pos=" + head
+                    + " origem=" + priority.get(head).origin
+                    + " sondadas=" + probedAt
+                    + " responderam=" + okCount
+                    + " manual=" + (clicked != null)
+                    + " ms=" + raceMs);
                 cineStartSource(0);
             }});
         }});
+    }
+    // Clique manual numa fonte da lista (fora do
+    // Personalizado): tenta a clicada, mas sondando ela e
+    // os mirrors dela (mesma origem/qualidade) em paralelo
+    // -- clicada morta cai pro mirror vivo antes de
+    // desistir ou cair pra outra origem/qualidade.
+    void cineManualStart(int idx) {
+        if (cineSources == null || idx < 0
+                || idx >= cineSources.size()) return;
+        CineSource clicked = cineSources.get(idx);
+        clicked.failed = false;
+        List<String> origins = new ArrayList<>();
+        List<String> qualities = new ArrayList<>();
+        boolean[] failed = new boolean[cineSources.size()];
+        for (int i = 0; i < cineSources.size(); i++) {
+            CineSource x = cineSources.get(i);
+            origins.add(x.origin);
+            qualities.add(cineQualityOf(x));
+            failed[i] = x.failed;
+        }
+        List<CineSource> ordered = new ArrayList<>();
+        for (int i : CineSourceCore.manualTryOrder(
+                origins, qualities, failed, idx))
+            ordered.add(cineSources.get(i));
+        cineSources = ordered;
+        cineTries = 0;
+        cineSessionActive = true; cineStarted = false;
+        cineArmSessionDeadline(++cinePlayGen);
+        android.util.Log.i("LilHub", "manual fonte origem="
+            + clicked.origin + " qualidade="
+            + cineQualityOf(clicked)
+            + " fontes=" + ordered.size());
+        cineRaceAndStart(clicked);
     }
     // Pre-busca das fontes dubladas ao abrir o detalhe (so addons,
     // sem tocar em nada): quando apertar Assistir, cache quente.
     // ID que os addons entendem: serie comum e tt...:T:E; item do
     // AnimesFHD (afhd:) usa o ID proprio do episodio vindo do meta.
     String cineStreamId(Item it, int season, int episode) {
-        if (!"series".equals(it.kind2)) return it.id;
         if (it.id.startsWith("afhd:")) {
+            if (!"series".equals(it.kind2)) return it.id;
             for (CineEp ep : cineEpisodes)
                 if (ep.season == season && ep.episode == episode
                         && ep.streamId != null && !ep.streamId.isEmpty())
                     return ep.streamId;
             return null;
         }
-        return it.id + ":" + season + ":" + episode;
+        // IMDb manda (addon devolve mais fontes pelo tt);
+        // sem ele, tmdb interno normalizado (tmdb:671).
+        String base = nz(it.imdbId).startsWith("tt")
+            ? it.imdbId
+            : CineSourceCore.normalizeStreamId(it.id);
+        if (!"series".equals(it.kind2)) return base;
+        return base + ":" + season + ":" + episode;
     }
     // ---------- disponibilidade verificada antes de assistir ----------
     // Feedback de usuario real (19/12): apertou num filme, nao
@@ -52405,6 +52959,15 @@ public class MainActivity extends Activity {
             // ja respondeu depois de 3s -- nao espera addon lento.
             if (System.currentTimeMillis() - t0 > 3000
                     && left <= total / 2) {
+                // Uma origem so nao encerra: FenixFlix respondia
+                // rapido, a busca fechava e HdHub/Torrentio/etc.
+                // (mais lentos) nunca apareciam. Espera segunda
+                // origem ou 7s de busca.
+                List<CineSource> snap0;
+                synchronized (all) { snap0 = new ArrayList<>(all); }
+                if (cineOriginCount(snap0) < 2
+                        && System.currentTimeMillis() - t0 < 7000)
+                    return;
                 boolean trusted = false;
                 List<CineSource> snap;
                 synchronized (all) {
@@ -52508,16 +53071,20 @@ public class MainActivity extends Activity {
         }
         return -1;
     }
-    // Sonda as primeiras fontes (5 dubladas + 3 legendadas) em
-    // paralelo, teto de 3,5s, sai cedo se a melhor dublada ja
-    // respondeu. Reordena: respondeu primeiro, morta por ultimo --
-    // o Assistir comeca pela que ja provou que responde.
+    // Sonda as primeiras fontes (6 dubladas + 6 legendadas,
+    // mesmo lote da corrida do Assistir) em paralelo, teto
+    // de 3,5s, sai cedo se a melhor dublada ja respondeu.
+    // Reordena: respondeu primeiro, morta por ultimo -- o
+    // Assistir comeca pela que ja provou que responde, e a
+    // corrida reusa resposta/morte recente sem sondar de novo.
     void cineProbeResponsive(final List<CineSource> dub,
             final List<CineSource> leg, final Runnable done) {
         final List<CineSource> pick = new ArrayList<>();
-        for (int i = 0; i < Math.min(5, dub.size()); i++)
+        for (int i = 0; i < Math.min(
+                CineSourceCore.RACE_BATCH, dub.size()); i++)
             pick.add(dub.get(i));
-        for (int i = 0; i < Math.min(3, leg.size()); i++)
+        for (int i = 0; i < Math.min(
+                CineSourceCore.RACE_BATCH, leg.size()); i++)
             if (!pick.contains(leg.get(i))) pick.add(leg.get(i));
         if (pick.isEmpty()) { done.run(); return; }
         cineProbePool.execute(new Runnable() { public void run() {
@@ -53412,7 +53979,7 @@ public class MainActivity extends Activity {
             }
         }});
     }
-    // Destaque rotativo do Lil Cine (previa aprovada, aproveitando
+    // Destaque rotativo do Droppi Cine (previa aprovada, aproveitando
     // a tela de forma premium): mistura gosto da pessoa + novidades.
     List<Item> cineHeroItems = new ArrayList<>();
     List<Boolean> cineHeroTaste = new ArrayList<>();
@@ -53423,7 +53990,7 @@ public class MainActivity extends Activity {
     LinearLayout cineHeroDots;
     LinearLayout cineHeroThumbs;
     LinearLayout cineHeroGenres;
-    // Filtro da tela inteira do Lil Cine (celular):
+    // Filtro da tela inteira do Droppi Cine (celular):
     // tudo|movie|series|anime|dorama. cineHeroAll = picks
     // do dia sem filtro; cineHeroItems = visao filtrada
     // (com complemento da categoria quando o pick nao tem).
@@ -53437,14 +54004,14 @@ public class MainActivity extends Activity {
     long cineHeroSuppAt = 0;
     final Map<String, List<Runnable>> cineCatRowWaiters =
         new HashMap<>();
-    // Slot fixo do Continuar na home do Lil Cine: voltar do
+    // Slot fixo do Continuar na home do Droppi Cine: voltar do
     // filme/detalhe redesenha so esta fileira, sem remontar
     // a tela (rolagem/foco das outras fileiras ficam).
     LinearLayout cineContinueSlot;
     String cineContinueSig;
     List<View> cineHeroThumbBorders = new ArrayList<>();
     // Destaque sincronizado (pedido dele 17/12): a tela inicial
-    // e a aba Lil Cine usam a MESMA lista, o MESMO indice e a
+    // e a aba Droppi Cine usam a MESMA lista, o MESMO indice e a
     // mesma rotacao de 9s. Mudou numa, e o mesmo destaque na
     // outra; voltar pra inicial nao reinicia a rotacao.
     boolean heroLoading = false;
@@ -53634,7 +54201,7 @@ public class MainActivity extends Activity {
         if (PHONE) cinePhoneGen++;
         ui.removeCallbacks(cineHeroRotate);
         // Lista/indice do destaque sao compartilhados com a tela
-        // inicial: entrar no Lil Cine mostra o destaque atual,
+        // inicial: entrar no Droppi Cine mostra o destaque atual,
         // sem reiniciar a rotacao do zero.
         LinearLayout page = col();
         page.setPadding(0, 0, 0, s(36));
@@ -54012,7 +54579,7 @@ public class MainActivity extends Activity {
         }
         // Sem fileira de classicos em ingles: so filme dublado PT.
     }
-    // Destaque do Lil Cine no celular: passar o dedo para o
+    // Destaque do Droppi Cine no celular: passar o dedo para o
     // lado troca na hora, sem esperar a rotacao automatica.
     // So gesto bem horizontal consome o toque; rolagem vertical
     // e toque nos botoes seguem como sempre.
@@ -54024,7 +54591,7 @@ public class MainActivity extends Activity {
             super(MainActivity.this);
             this.homeHero = homeHero;
         }
-        // O destaque do Lil Cine nao e clicavel fora dos botoes:
+        // O destaque do Droppi Cine nao e clicavel fora dos botoes:
         // sem consumir o DOWN, o Android nao entrega os MOVEs
         // seguintes a este frame (a rolagem da tela vira a dona
         // do gesto) e o swipe so funcionava comecando em cima
@@ -54034,7 +54601,7 @@ public class MainActivity extends Activity {
         // podendo interceptar gesto vertical e manda CANCEL.
         @Override public boolean onTouchEvent(MotionEvent e) {
             // super primeiro: e ele que dispara o clique
-            // (home abre o Lil Cine, destaque abre detalhes).
+            // (home abre o Droppi Cine, destaque abre detalhes).
             // Consumir sem super matava o clique com 2+ itens
             // carregados. Se o super nao consumiu (destaque
             // sem clique proprio), consome pra continuar
@@ -54106,10 +54673,10 @@ public class MainActivity extends Activity {
         ui.removeCallbacks(cineHeroRotate);
         ui.postDelayed(cineHeroRotate, 9000);
     }
-    // Hero do Lil Cine no celular full-bleed: backdrop no
+    // Hero do Droppi Cine no celular full-bleed: backdrop no
     // topo absoluto, atras da status bar (transparente), sem
     // cabecalho nem pilula de busca acima (frente de
-    // navegacao). So na tela do Lil Cine; sair dela restaura
+    // navegacao). So na tela do Droppi Cine; sair dela restaura
     // insets/status bar. TV/projetor nunca passa por aqui.
     boolean cineHeroChromeOn = false;
     int cineInset(boolean top) {
@@ -54249,7 +54816,7 @@ public class MainActivity extends Activity {
         if (PHONE) {
             // Topo do hero full-bleed: filtros de vidro a
             // esquerda e UM botao circular de busca a direita
-            // (abre a busca existente do Lil Cine). O backdrop
+            // (abre a busca existente do Droppi Cine). O backdrop
             // comeca no topo absoluto, atras da status bar; so
             // esta fileira respeita o inset dela. As pilulas
             // rolam na horizontal (5 categorias nao cabem sem
@@ -54273,7 +54840,7 @@ public class MainActivity extends Activity {
                 fp.setBackground(fd[0].equals(cineHeroFilter)
                     ? obsGlassStrong(999) : obsGlass(999));
                 focusable(fp, CARD2, 999);
-                fp.setContentDescription("Filtrar o Lil Cine: "
+                fp.setContentDescription("Filtrar o Droppi Cine: "
                     + fd[1]);
                 fp.setOnClickListener(new View.OnClickListener() {
                     public void onClick(View v) {
@@ -54314,7 +54881,7 @@ public class MainActivity extends Activity {
             pad(searchBtn, 0, 0, 0, 0);
             searchBtn.setBackground(obsGlass(999));
             focusableLight(searchBtn, CARD2, 100);
-            searchBtn.setContentDescription("Buscar no Lil Cine");
+            searchBtn.setContentDescription("Buscar no Droppi Cine");
             searchBtn.setOnClickListener(
                 new View.OnClickListener() {
                 public void onClick(View v) {
@@ -54500,7 +55067,7 @@ public class MainActivity extends Activity {
                 Item it = cineHeroCurrent();
                 if (it != null) showJamDetail(it);
             }});
-        fr.setContentDescription("Destaque do Lil Cine");
+        fr.setContentDescription("Destaque do Droppi Cine");
         // Celular: full-bleed sem margem (topo absoluto, base
         // fundida no #0A0A0C das fileiras). TV: cartao na grade.
         fr.setLayoutParams(PHONE ? lpM(-1, s(1010), 0, 0, 0, 0)
@@ -54959,7 +55526,7 @@ public class MainActivity extends Activity {
             return;
         cineHeroFilter = filter;
         cineHeroIdx = 0;
-        // Filtro e da tela inteira: remonta o Lil Cine com
+        // Filtro e da tela inteira: remonta o Droppi Cine com
         // hero, Continuar, Trakt, Minha lista e fileiras ja
         // recortados (Tudo volta ao normal).
         showLilCine();
@@ -55532,7 +56099,7 @@ public class MainActivity extends Activity {
         if (jobs.isEmpty()) ui.post(done);
     }
 
-    // ---------- variedade infantil do Lil Cine ----------
+    // ---------- variedade infantil do Droppi Cine ----------
     // Uma pagina do catalogo (genero, em alta ou busca),
     // sincrona: chamar fora da UI. Genero exige o exato na
     // lista do meta, igual ao cineRow adulto.
@@ -55624,7 +56191,7 @@ public class MainActivity extends Activity {
         }
         return out;
     }
-    // Reserva de altura de fileira async do Lil Cine. TV: mantem
+    // Reserva de altura de fileira async do Droppi Cine. TV: mantem
     // s(500) no slot NA ORDEM, pra fileira que chega depois nao
     // empurrar a tela nem o foco D-pad de quem ja desceu (era o
     // salto pro comeco). Celular: SEM reserva -- toque nao tem
@@ -55761,7 +56328,7 @@ public class MainActivity extends Activity {
     }
 
     // Catalogos dos addons do usuario (movie/series) viram fileiras
-    // no Lil Cine; catalogo com extra de busca entra na busca.
+    // no Droppi Cine; catalogo com extra de busca entra na busca.
     void addonCatalogRows(final LinearLayout bodyIn) {
         final LinearLayout body = col();
         cineReserveRowSlot(body);
@@ -56100,7 +56667,7 @@ public class MainActivity extends Activity {
         // passam pelo mesmo filtro (KidsProfileCore).
         itemsIn = kidsFilter(itemsIn);
         // Filtro da tela inteira (celular): toda fileira da
-        // home do Lil Cine nasce recortada; vazia nem aparece
+        // home do Droppi Cine nasce recortada; vazia nem aparece
         // (sem titulo morto). TV sempre em "tudo".
         if (PHONE && "lilcine".equals(screen)
                 && !cineHeroFilter.equals("tudo"))
@@ -56396,7 +56963,7 @@ public class MainActivity extends Activity {
         // Prefetch (25/12): os proximos cards da fileira
         // (capa + titulo PT) entram em segundo plano logo
         // depois da 1a leva, pra D-pad/rolagem nao cair em
-        // placeholder. So se a tela continua no Lil Cine;
+        // placeholder. So se a tela continua no Droppi Cine;
         // infantil ja veio filtrado em kidsFilter acima.
         ui.postDelayed(new Runnable() { public void run() {
             if (!screen.equals("lilcine")) return;
@@ -56501,7 +57068,7 @@ public class MainActivity extends Activity {
             new View.OnClickListener() { public void onClick(View v) {
                 wpJoinPrompt();
             } }));
-        final DetailUi ui2 = buildAuroraDetail(it, "LIL CINE", isSeries,
+        final DetailUi ui2 = buildAuroraDetail(it, "DROPPI CINE", isSeries,
             primaryLabel, primaryClick, chips, more, true,
             "Dublado e legendado");
         localizeDetail(it, ui2);
@@ -57885,6 +58452,13 @@ public class MainActivity extends Activity {
                         && cineLastSourceOriginPending(peek, it,
                             season, episode, cineLegendado))
                     return;
+                // Idem: fonte utilizavel de uma origem so (Fenix)
+                // nao fecha a busca antes dos outros addons;
+                // espera segunda origem, todos responderem ou 7s.
+                if (left > 0 && cineUsableCount(peek) > 0
+                        && cineOriginCount(peek) < 2
+                        && System.currentTimeMillis() - searchT0 < 7000)
+                    return;
             }
             synchronized (finished) {
                 if (finished[0]) return; finished[0] = true;
@@ -57895,7 +58469,14 @@ public class MainActivity extends Activity {
             List<CineSource> dedup = new ArrayList<>();
             for (CineSource s2 : sorted) if (seen.add(s2.url)) dedup.add(s2);
             Collections.sort(dedup, new Comparator<CineSource>() {
-                public int compare(CineSource a, CineSource b) { return b.score - a.score; }
+                public int compare(CineSource a, CineSource b) {
+                    int ga = a.probeOkAt > 0 ? 0
+                        : a.probeDeadAt > 0 ? 2 : 1;
+                    int gb = b.probeOkAt > 0 ? 0
+                        : b.probeDeadAt > 0 ? 2 : 1;
+                    if (ga != gb) return ga - gb;
+                    return b.score - a.score;
+                }
             });
             int labeled = 0;
             for (CineSource s2 : dedup) if (s2.dubbed) labeled++;
@@ -58044,8 +58625,13 @@ public class MainActivity extends Activity {
                             || orgLow.contains("king") || orgLow.contains("kydra"))) {
                     List<CineSource> snap;
                     synchronized (all) { snap = new ArrayList<>(all); }
-                    if (cineUsableCount(snap) > 0)
+                    if (cineUsableCount(snap) > 0) {
                         ui.postDelayed(finish, 400);
+                        long wait7 = 7000 - (System.currentTimeMillis()
+                            - searchT0);
+                        if (wait7 > 400)
+                            ui.postDelayed(finish, wait7);
+                    }
                 }
                 synchronized (remaining) {
                     if (--remaining[0] > 0) return;
@@ -58064,7 +58650,11 @@ public class MainActivity extends Activity {
             finish.run();
         }};
         cineFastFinish = new Runnable() { public void run() {
-            if (!pickSource) ui.postDelayed(finish, 400);
+            if (pickSource) return;
+            ui.postDelayed(finish, 400);
+            long wait7 = 7000 - (System.currentTimeMillis()
+                - searchT0);
+            if (wait7 > 400) ui.postDelayed(finish, wait7);
         }};
         cineExtraArchive(it, season, episode, all, extraDone);
         cineExtraCommons(it, season, episode, all, extraDone);
@@ -58519,7 +59109,10 @@ public class MainActivity extends Activity {
         android.util.Log.i("LilHub", "lilcine candidatasSonda=" + cands.size()
             + " de " + cineTotalFound + " fontes");
         // CAMINHO RAPIDO: addon so de dublados (FrostStream/Fenix/
-        // FastCine/Brazuca) aparece e toca JA, sem probe bloqueante.
+        // FastCine/Brazuca) nao espera a sonda de idioma das
+        // genericas, mas tambem nao comeca direto na primeira:
+        // a corrida sonda os mirrors em paralelo e toca o
+        // primeiro que responder (mirror morto nao trava).
         // A trava de idioma continua no player: faixa selecionada em
         // idioma conhecido != PT pula pra proxima. Genericas sondam
         // em segundo plano p/ virar fallback/lista completa.
@@ -58531,7 +59124,8 @@ public class MainActivity extends Activity {
             cineSources = fast;
             android.util.Log.i("LilHub", "lilcine caminhoRapido fontes=" + fast.size()
                 + " " + cineProbeSummary());
-            if (pickSource) cineSourcePicker(); else cineStartSource(0);
+            if (pickSource) cineSourcePicker();
+            else cineRaceAndStart();
             cineProbeBackground();
             return;
         }
@@ -58663,7 +59257,8 @@ public class MainActivity extends Activity {
             for (CineSource s2 : cineVerifiedList())
                 if (!cineSources.contains(s2)) cineSources.add(s2);
             android.util.Log.i("LilHub", "lilcine sondaFundo fim " + cineProbeSummary());
-            if ("cineSources".equals(overlayKind)) cineSourcePicker();
+            if ("cineSources".equals(overlayKind)
+                    && cineRaceGen < 0) cineSourcePicker();
             return;
         }
         final int[] left = {batch.size()};
@@ -58679,7 +59274,8 @@ public class MainActivity extends Activity {
         if (verified.isEmpty()) { cineNoDubbed(cineItem); return; }
         wpOrderCineSources(verified);
         cineSources = verified;
-        if (pickSource) cineSourcePicker(); else cineStartSource(0);
+        if (pickSource) cineSourcePicker();
+        else cineRaceAndStart();
     }
     // Sonda faixas via resolvedor; so verifica PT-BR de verdade:
     // lang por/pt/pt-BR/pob ou titulo portugues/brazil/brasil.
@@ -58854,7 +59450,7 @@ public class MainActivity extends Activity {
             closeOverlay(); if (cineItem != null) showJamDetail(cineItem);
         }});
         actions.addView(back);
-        TextView home = tv("Lil Cine", 16, TXT, true);
+        TextView home = tv("Droppi Cine", 16, TXT, true);
         pad(home, 28, 14, 28, 14); focusable(home, CARD2, 8);
         home.setOnClickListener(new View.OnClickListener() { public void onClick(View v) {
             closeOverlay(); showLilCine();
@@ -58876,7 +59472,7 @@ public class MainActivity extends Activity {
         modal.setBackground(round(CARD, 16));
         pad(modal, 44, 36, 44, 36);
         modal.addView(tv("Falta configurar a fonte", 30, TXT, true));
-        modal.addView(tv("Para assistir filmes e séries, o Lil Cine usa a sua conta Real-Debrid " +
+        modal.addView(tv("Para assistir filmes e séries, o Droppi Cine usa a sua conta Real-Debrid " +
             "(igual ao Stremio/Nuvio): cole o seu token em Ajustes → Biblioteca e fontes → Contas premium. " +
             "O token fica só neste aparelho e não vai embutido no app.\n\n" +
             "Sem token, os Clássicos grátis do Archive.org já tocam, e se você tiver Jellyfin " +
@@ -58919,7 +59515,10 @@ public class MainActivity extends Activity {
                 || !cineCustomLeg.isEmpty());
     }
     // Apertou uma fonte no Personalizado: tenta so o grupo
-    // lingua+qualidade dela, ela primeiro.
+    // lingua+qualidade dela, ela primeiro e os mirrors dela
+    // (mesma origem/qualidade) logo atras, sondando o grupo
+    // em paralelo -- clicada morta cai pro mirror vivo do
+    // mesmo grupo, nunca pra outra qualidade/lingua.
     void cineCustomStart(List<CineSource> group,
                          CineSource clicked, boolean legendado) {
         List<String> qualities = new ArrayList<>();
@@ -58936,6 +59535,18 @@ public class MainActivity extends Activity {
             x.failed = false;
             only.add(x);
         }
+        List<String> origins = new ArrayList<>();
+        List<String> onlyQualities = new ArrayList<>();
+        for (CineSource x : only) {
+            origins.add(x.origin);
+            onlyQualities.add(cineQualityOf(x));
+        }
+        List<CineSource> ordered = new ArrayList<>();
+        for (int i : CineSourceCore.manualTryOrder(
+                origins, onlyQualities,
+                new boolean[only.size()], 0))
+            ordered.add(only.get(i));
+        only = ordered;
         cineLegendado = legendado;
         cineCustomLegendado = legendado;
         cineCustomQuality = qualities.get(clickedIdx);
@@ -58947,7 +59558,7 @@ public class MainActivity extends Activity {
         android.util.Log.i("LilHub", "personalizado grupo="
             + (legendado ? "leg" : "dub") + " "
             + cineCustomQuality + " fontes=" + only.size());
-        cineStartSource(0);
+        cineRaceAndStart(clicked);
     }
     // Grupo inteiro falhou: mensagem clara e volta ao
     // seletor, sem cair pra outra qualidade sozinho.
@@ -58996,19 +59607,14 @@ public class MainActivity extends Activity {
                 list.addView(tv("Nenhuma fonte agora.",
                     16, MUT, false));
         } else {
-            int n = Math.min(15, cineSources.size());
+            int n = Math.min(40, cineSources.size());
             for (int i = 0; i < n; i++) {
                 final int idx = i;
                 CineSource src = cineSources.get(i);
                 View r = cineSourceRow(src, cineLegendado, i == 0);
                 r.setOnClickListener(new View.OnClickListener() {
                     public void onClick(View v) {
-                        cineSources.get(idx).failed = false;
-                        cineTries = 0;
-                        cineSessionActive = true;
-                        cineStarted = false;
-                        cineArmSessionDeadline(++cinePlayGen);
-                        cineStartSource(idx);
+                        cineManualStart(idx);
                     } });
                 list.addView(r);
                 if (first == null) first = r;
@@ -59720,7 +60326,10 @@ public class MainActivity extends Activity {
         // graca pos-seek era da fonte anterior. O retry na
         // mesma fonte nao passa por aqui (cinePlayDirect/
         // cinePlayTranscoded direto), entao nao se desarma.
+        // A estabilidade tambem zera: fonte nova ainda nao
+        // tocou, entao espelho morto segue caindo rapido.
         cineSeekGuard.disarm();
+        cineSourceGuard.onNewSource();
         cineBufferingSince = 0;
         // Fonte que ja falhou nesta sessao nao tenta de novo no
         // automatico (escolher ela na lista limpa a marca).
@@ -59872,18 +60481,13 @@ public class MainActivity extends Activity {
         showLoading();
         cineOnError();
     }
-    // Erro logo apos seek: rede/timeout dentro da graca
-    // retenta a MESMA fonte na posicao pedida (sem marcar a
-    // fonte como morta nem avancar pra proxima). Erro fatal
-    // (decoder/formato/HTTP morto), graca vencida ou
-    // tentativas esgotadas devolvem false e o failover normal
-    // assume, com a posicao do seek preservada.
-    boolean cineSeekRetry(androidx.media3.common.PlaybackException e) {
-        if (!cineSessionActive || !cinePlayerOpen
-                || !cineSeekGuard.armed()) return false;
+    // Erro transitorio de rede: a mesma fonte pode voltar
+    // reconectando. Decoder/formato/HTTP morto nao entra:
+    // retentar a mesma URL nao conserta e atrasa o failover.
+    boolean cineTransientError(
+            androidx.media3.common.PlaybackException e) {
         int code = e == null ? -1 : e.errorCode;
-        boolean transientError =
-            code == androidx.media3.common.PlaybackException
+        return code == androidx.media3.common.PlaybackException
                 .ERROR_CODE_IO_NETWORK_CONNECTION_FAILED
             || code == androidx.media3.common.PlaybackException
                 .ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT
@@ -59893,6 +60497,82 @@ public class MainActivity extends Activity {
                 .ERROR_CODE_TIMEOUT
             || code == androidx.media3.common.PlaybackException
                 .ERROR_CODE_DISCONNECTED;
+    }
+    // Retenta a MESMA fonte na posicao atual (ou no alvo do
+    // seek armado durante a espera), sem marcar a fonte como
+    // morta nem procurar outra. A posicao fica armada em
+    // cinePendingSeek: se a retentativa falhar de vez, o
+    // failover entra no mesmo minuto. Watch Party: volta
+    // como buffering comum, a barreira ready segura os dois
+    // lados igual ao retry pos-seek. Log so com motivo e
+    // contadores, sem endereco da fonte.
+    boolean cineRetrySameSource(String reason, long delayMs) {
+        if (!cineSessionActive || !cinePlayerOpen
+                || externalPlayer()) return false;
+        final CineSource cur = cineSourceIdx >= 0
+                && cineSourceIdx < cineSources.size()
+            ? cineSources.get(cineSourceIdx) : null;
+        if (cur == null) return false;
+        final long target = cineSavePos();
+        final int srcIdx = cineSourceIdx;
+        final int genAt = cinePlayGen;
+        final int seq = cineSourceGuard.nextRetrySeq();
+        final boolean transcoded = cineTranscoded;
+        cineBufferingSince = 0;
+        cineArmPendingSeek(target);
+        showLoading();
+        android.util.Log.i("LilHub",
+            "lilcine mesma fonte (" + reason + ") erro="
+                + cineSourceGuard.errorRetries() + " stall="
+                + cineSourceGuard.stallRetries());
+        ui.postDelayed(new Runnable() { public void run() {
+            // Saiu do player, trocou de fonte/sessao ou outra
+            // retentativa assumiu no meio da espera: nao
+            // reaplica por cima do estado novo. Se ja voltou
+            // a tocar sozinho, nao interrompe.
+            if (!cineSessionActive || !cinePlayerOpen
+                    || !nowKind.equals("cine")
+                    || cinePlayGen != genAt
+                    || cineSourceIdx != srcIdx
+                    || cineSourceGuard.retrySeq() != seq
+                    || (player != null && player.isPlaying()))
+                return;
+            // Seek pedido durante a espera manda no alvo.
+            long at = cineSeekGuard.armed()
+                ? cineSeekGuard.targetMs() : target;
+            if (transcoded) cinePlayTranscoded(cur, at);
+            else cinePlayDirect(cur, at);
+        }}, Math.max(0, delayMs));
+        return true;
+    }
+    // Erro fora de seek numa fonte que ja tocou: transitorio
+    // retenta a mesma fonte com backoff antes de procurar
+    // outra (era failover imediato marcando a fonte morta).
+    // Fonte que nunca tocou, erro fatal ou teto atingido
+    // devolvem false e o failover normal assume.
+    boolean cineSourceRetry(
+            androidx.media3.common.PlaybackException e) {
+        if (!cineSessionActive || !cinePlayerOpen
+                || externalPlayer()) return false;
+        CineSource cur = cineSourceIdx >= 0
+                && cineSourceIdx < cineSources.size()
+            ? cineSources.get(cineSourceIdx) : null;
+        if (cur == null) return false;
+        if (cineSourceGuard.onError(cineTransientError(e))
+                != PlayerGuardCore.RETRY) return false;
+        return cineRetrySameSource("erro transitorio",
+            cineSourceGuard.errorRetryDelayMs());
+    }
+    // Erro logo apos seek: rede/timeout dentro da graca
+    // retenta a MESMA fonte na posicao pedida (sem marcar a
+    // fonte como morta nem avancar pra proxima). Erro fatal
+    // (decoder/formato/HTTP morto), graca vencida ou
+    // tentativas esgotadas devolvem false e o failover normal
+    // assume, com a posicao do seek preservada.
+    boolean cineSeekRetry(androidx.media3.common.PlaybackException e) {
+        if (!cineSessionActive || !cinePlayerOpen
+                || !cineSeekGuard.armed()) return false;
+        boolean transientError = cineTransientError(e);
         int decision = cineSeekGuard.onError(
             System.currentTimeMillis(), transientError);
         if (decision != PlayerGuardCore.RETRY) {
@@ -59928,6 +60608,28 @@ public class MainActivity extends Activity {
         }}, cineSeekGuard.retryDelayMs());
         return true;
     }
+    int cineFailoverIdx() {
+        if (cineSources == null || cineSources.isEmpty())
+            return -1;
+        long nowMs = System.currentTimeMillis();
+        boolean inRoom = wpInRoom();
+        int best = -1;
+        long bestKey = Long.MAX_VALUE;
+        for (int i = 0; i < cineSources.size(); i++) {
+            if (i == cineSourceIdx) continue;
+            CineSource x = cineSources.get(i);
+            if (x.failed || !cineSourcePlayable(x)) continue;
+            long key = (inRoom
+                    ? wpCineSourceRank(x) * 1000000L : 0)
+                + CineSourceCore.probeStateRank(
+                    x.probeOkAt, x.probeDeadAt, nowMs)
+                    * 100000L
+                + (i > cineSourceIdx
+                    ? i : i + cineSources.size());
+            if (key < bestKey) { bestKey = key; best = i; }
+        }
+        return best;
+    }
     void cineOnError() {
         // Erro atrasado depois de sair/cancelar nao reabre player,
         // nao avanca fonte e nao deixa carregamento preso.
@@ -59944,13 +60646,11 @@ public class MainActivity extends Activity {
             cur.probeDeadAt = System.currentTimeMillis();
             cur.probeOkAt = 0;
         }
-        int nextIdx = cineSourceIdx + 1;
-        while (nextIdx < cineSources.size()
-                && cineSources.get(nextIdx).failed) nextIdx++;
+        int nextIdx = cineFailoverIdx();
         if ((cineCustomActive()
                 || prefs.getBoolean("set_auto_source", true))
                 && cineTries < Math.max(8, cineSources.size())
-                && nextIdx < cineSources.size()) {
+                && nextIdx >= 0) {
             cineTries++;
             cineArmPendingSeek(cineSavePos());
             showLoading();
@@ -60212,7 +60912,7 @@ public class MainActivity extends Activity {
     // Topo: voltar + titulo a esquerda, menu a direita. Meio limpo.
     // Embaixo: barra fina com bolinha, tempos nas pontas e fileira
     // de icones espacados com play/pause circular no centro, nas
-    // cores do Lil Hub (verde no progresso e no play). Os botoes
+    // cores do Droppi (verde no progresso e no play). Os botoes
     // sao os mesmos do player atual, adaptados ao desenho.
     // Play/pause desenhado (sem emote), preto sobre o verde.
     PlayerIcon playerPlayIcon(int bg, float radius) {
@@ -60747,7 +61447,7 @@ public class MainActivity extends Activity {
             topBar.setGravity(Gravity.CENTER_VERTICAL);
             topBar.setBackgroundColor(0xCC0A0A0A);
             pad(topBar, 48, 22, 48, 22);
-            TextView tb1 = tv("{play}  LIL CINE · IPTV", 18, GREEN, true);
+            TextView tb1 = tv("{play}  DROPPI CINE · IPTV", 18, GREEN, true);
             topBar.addView(tb1, lpM(0, -2, 0, 0, 24, 0));
             ((LinearLayout.LayoutParams) tb1.getLayoutParams()).weight = 1;
             topBar.addView(tv(cineSourceLabel(), 15, MUT, false));
@@ -60765,7 +61465,7 @@ public class MainActivity extends Activity {
         cineCtrlTitle = tv(pStyle == 1
             ? (cineItem == null ? "" : cinePlayerTitleText().replaceAll("  ·  T\\d+:E\\d+$", "") +
                 ("series".equals(cineItem.kind2) ? "  ·  T" + cineSeason + ":E" + cineEpisode : ""))
-            : "LIL CINE\n" + (cineItem == null ? "" : cinePlayerTitleText().replaceAll("  ·  T\\d+:E\\d+$", "") +
+            : "DROPPI CINE\n" + (cineItem == null ? "" : cinePlayerTitleText().replaceAll("  ·  T\\d+:E\\d+$", "") +
                 ("series".equals(cineItem.kind2) ? "  ·  T" + cineSeason + ":E" + cineEpisode : ""))
                 + "  ·  PT-BR", pStyle == 1 ? 30 : 26, TXT, true);
         if (pStyle != 3) cineControls.addView(cineCtrlTitle);
@@ -61225,7 +61925,7 @@ public class MainActivity extends Activity {
         LinearLayout box = col();
         if (PHONE) pad(box, 40, 0, 40, 64);
         else pad(box, 84, 0, 84, 72);
-        TextView eye = tv("LIL CINE", 14, GREEN, true);
+        TextView eye = tv("DROPPI CINE", 14, GREEN, true);
         eye.setLetterSpacing(0.22f);
         box.addView(eye);
         TextView title = tv(nz(cineItem.title),
@@ -62544,9 +63244,25 @@ public class MainActivity extends Activity {
             long ahead = player.getBufferedPosition()
                 - player.getCurrentPosition();
             if (ahead >= 0 && ahead < 3500 && cineCurrentHeight() >= 720) {
+                // Tick de 250ms: 12 = 3s. Degrau adaptativo
+                // nao interrompe, vale em 3s; em arquivo
+                // unico o degrau TROCA de fonte tocando, e
+                // 3s de buffer curto (espelho lento mas vivo)
+                // derrubava o filme do nada. Arquivo so troca
+                // com 30s sustentados de buffer secando; se
+                // travar antes, o watchdog tolerante segura a
+                // mesma fonte.
                 if (++cineLowBufferTicks >= 12) {
-                    cineLowBufferTicks = 0;
-                    cineAutoQualityStep("buffer baixo");
+                    CineSource curLb = cineSourceIdx >= 0
+                            && cineSourceIdx
+                                < cineSources.size()
+                        ? cineSources.get(cineSourceIdx)
+                        : null;
+                    if (cineSourceAdaptive(curLb)
+                            || cineLowBufferTicks >= 120) {
+                        cineLowBufferTicks = 0;
+                        cineAutoQualityStep("buffer baixo");
+                    }
                 }
             } else cineLowBufferTicks = 0;
         } else cineLowBufferTicks = 0;
@@ -63747,7 +64463,7 @@ public class MainActivity extends Activity {
                 && cineSaverNoteActivity())
             return true;
         int code = e.getKeyCode();
-        // Espaco de teclado fisico no player do Lil Cine:
+        // Espaco de teclado fisico no player do Droppi Cine:
         // pausar/despausar (inclusive controles escondidos),
         // sem repeat e sem ativar o botao focado no UP. Fora
         // daqui continua valendo o de sempre: menu/legenda/
@@ -64142,7 +64858,7 @@ public class MainActivity extends Activity {
                 if (focusActiveSidebar()) return true;
             }
         }
-        // Fileiras (Lil Cine, Musica, Inicio, Biblioteca):
+        // Fileiras (Droppi Cine, Musica, Inicio, Biblioteca):
         // navegacao fixa e previsivel -- descer/subir cai
         // no PRIMEIRO item da fileira vizinha, nunca na
         // mesma coluna (regra dele 25/12; na Musica nao
@@ -64194,7 +64910,7 @@ public class MainActivity extends Activity {
             showKeyboard(true);
             return true;
         }
-        // Lil Cine deterministico: busca <-> destaque <-> fileiras,
+        // Droppi Cine deterministico: busca <-> destaque <-> fileiras,
         // um toque por degrau. Sem isto o focusSearch as vezes pulava
         // o destaque (botoes baixos/miniaturas a direita) e exigia
         // dois cimas pra chegar na busca.
