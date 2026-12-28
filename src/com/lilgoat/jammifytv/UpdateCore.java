@@ -249,18 +249,27 @@ final class UpdateCore {
      */
     static Asset pickAssetForPackage(Manifest m, String pkg) {
         if (m == null) return null;
-        String exact = expectedAssetNameForPackage(pkg);
-        if (exact.isEmpty()) return null;
-        Asset found = null;
-        for (Asset asset : m.assets) {
-            if (asset == null || asset.url == null
-                    || asset.url.isEmpty()) continue;
-            if (!exact.equals(asset.name.toLowerCase(Locale.ROOT)))
-                continue;
-            if (found != null) return null; // duplicado: ambiguo
-            found = asset;
+        String legacy = expectedAssetNameForPackage(pkg);
+        if (legacy.isEmpty()) return null;
+        // Transicao de nome: Droppi-*.apk preferido, mas o
+        // nome antigo continua aceito (release de transicao
+        // publica os dois; app antigo so enxerga o antigo).
+        String[] names = { legacy.replace("lilhub-", "droppi-"),
+            legacy };
+        for (String exact : names) {
+            Asset found = null;
+            for (Asset asset : m.assets) {
+                if (asset == null || asset.url == null
+                        || asset.url.isEmpty()) continue;
+                if (!exact.equals(
+                        asset.name.toLowerCase(Locale.ROOT)))
+                    continue;
+                if (found != null) return null; // duplicado
+                found = asset;
+            }
+            if (found != null) return found;
         }
-        return found;
+        return null;
     }
     static Asset pickAsset(Manifest m, boolean secureOnly, boolean phone) {
         return pickAssetForPackage(m, secureOnly

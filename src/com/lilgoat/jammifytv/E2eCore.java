@@ -191,7 +191,7 @@ final class E2eCore {
             case ST_UNSUPPORTED:
                 return "Suas coisas na nuvem estão num formato "
                     + "mais novo que esta versão entende. "
-                    + "Atualize o Lil Hub neste aparelho. Nada "
+                    + "Atualize o Droppi neste aparelho. Nada "
                     + "foi apagado nem enviado.";
             case ST_WRITE_BLOCKED:
                 return "Suas coisas protegidas foram lidas "

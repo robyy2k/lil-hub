@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Build do Lil Hub ANDROID TV SEGURA: edicao especifica pra
+# Build do Droppi ANDROID TV SEGURA: edicao especifica pra
 # Android TV com scanner de seguranca alertando sobre trafego
 # sem criptografia. Pacote proprio (.androidtv), cleartext
 # desligado + NetGuard forcando HTTPS fora da rede local.
 # NAO substitui a versao TV normal (build.sh).
-# Saida: build/LilHub-AndroidTV-Segura.apk
+# Saida: build/Droppi-AndroidTV-Segura.apk
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -85,7 +85,7 @@ AJ="$SDK/platforms/android-30/android.jar"
 
 VERSION_CODE=$(grep -oP 'android:versionCode="\K[0-9]+' AndroidManifest-androidtv-segura.xml)
 VERSION_NAME=$(grep -oP 'android:versionName="\K[^"]+' AndroidManifest-androidtv-segura.xml)
-echo "Lil Hub Android TV Segura v$VERSION_NAME (versionCode $VERSION_CODE)"
+echo "Droppi Android TV Segura v$VERSION_NAME (versionCode $VERSION_CODE)"
 rm -rf build && mkdir -p build/gen build/classes build/dex
 
 # Edicao segura: NetGuard ligado (HTTPS fora da rede local).
@@ -166,7 +166,7 @@ with zipfile.ZipFile('build/unsigned.apk', 'a', zipfile.ZIP_DEFLATED) as z:
                 f'lib/{abi}/libffmpegJNI.so', compress_type=zipfile.ZIP_STORED)
 EOF
 
-OUT_APK="build/LilHub-AndroidTV-Segura.apk"
+OUT_APK="build/Droppi-AndroidTV-Segura.apk"
 SIGN_TMP="build/.signing-tmp.apk"
 rm -f "$SIGN_TMP" "$OUT_APK"
 "$BT/zipalign" -p -f 4 build/unsigned.apk build/aligned.apk

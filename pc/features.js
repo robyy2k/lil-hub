@@ -31,7 +31,7 @@
   /* Resumo copiavel/exportavel: so secoes e linhas ja
      montadas pelo app, tudo sanitizado de novo na saida. */
   function diagText(sections) {
-    const out = ['Lil Hub PC - diagnostico sanitizado'];
+    const out = ['Droppi PC - diagnostico sanitizado'];
     (Array.isArray(sections) ? sections : []).forEach(sec => {
       if (!sec || !sec.title) return;
       out.push('', sanitizeText(sec.title, 80));
@@ -441,6 +441,17 @@
      player fareja pelo proxy antes de desistir; DASH e
      detectado pra pular com aviso honesto (PC nao tem
      player DASH nem CDM de DRM). */
+  /* ID que addon entende: interno tmdb:movie:671 vira
+     tmdb:671 (FenixFlix devolve vazio pro formato interno;
+     era o Harry Potter sem fonte com fonte no Nuvio). */
+  function normalizeStreamId(id) {
+    const x = String(id || '').trim();
+    if (x.startsWith('tmdb:movie:'))
+      return 'tmdb:' + x.slice('tmdb:movie:'.length);
+    if (x.startsWith('tmdb:series:'))
+      return 'tmdb:' + x.slice('tmdb:series:'.length);
+    return x;
+  }
   function streamKind(url, label, filename) {
     const text = (String(label || '') + ' '
       + String(filename || '')).toLowerCase();
@@ -452,6 +463,16 @@
     } catch (e) {
       path = String(url || '').toLowerCase();
     }
+    /* HEVC/H.265 (qualquer conteiner: MP4, HLS, sem
+       extensao): o Chromium do Electron no Linux nao
+       decodifica HEVC no <video>, entao vai pro mesmo
+       caminho de conversao do MKV (ffmpeg -> H.264/AAC
+       HLS no main) em vez de ir direto e ficar preto.
+       DASH fica fora: sem player DASH/DRM no PC. */
+    if (!/\.mpd(?:$|[/?#])/.test(path)
+        && /(?:^|[^a-z0-9])(?:hevc|h\.?265|x265|hev1|hvc1)(?:[^a-z0-9]|$)/
+          .test(text + ' ' + path))
+      return 'mkv';
     if (/\.m3u8?(?:$|[/?#])/.test(path) || /\/m3u8\//.test(path)
         || /[?&](?:format|type|output|ext)=(?:m3u8?|hls)\b/
           .test(query)
@@ -462,27 +483,100 @@
           .test(query)
         || /\.mpd\b/.test(text) || /\bdash\b/.test(text))
       return 'dash';
-    if (/\.(?:mp4|mkv|webm|mov|m4v|ts|avi|mp3|m4a|aac|ogg|opus|flac|wav)(?:$|[/?#])/
+    /* MKV: Chromium/Electron nao abre o conteiner
+       Matroska no <video> (e muito MKV vem HEVC/AC3/DTS).
+       Tipo proprio: o player manda pro proxy do main,
+       que remuxa/transcodifica pra HLS com ffmpeg. */
+    if (/\.mkv(?:$|[/?#])/.test(path)
+        || /\.mkv\b/.test(text)
+        || /matroska/.test(text))
+      return 'mkv';
+    if (/\.(?:mp4|webm|mov|m4v|ts|avi|mp3|m4a|aac|ogg|opus|flac|wav)(?:$|[/?#])/
         .test(path)
-        || /\.(?:mp4|mkv|webm|mov|m4v)\b/.test(text))
+        || /\.(?:mp4|webm|mov|m4v)\b/.test(text))
       return 'file';
     return 'unknown';
   }
   /* Farejo pelo conteudo (proxy): playlist HLS, manifesto
      DASH ou arquivo, pelo content-type e/ou primeiros
-     bytes. Sem prova, 'unknown'. */
+     bytes. Mirror sem extensao (FenixFlix) responde MP4
+     H264/AAC com filename so "1080p": quem prova e a
+     assinatura ftyp nos bytes, nao o rotulo. Pagina de
+     erro (HTML/texto/JSON) e 'dead', nunca arquivo: tocar
+     isso no <video> so prendia no watchdog/conversao.
+     Sem prova nenhuma, 'unknown' (quem chama o probe
+     decide; ver probeDecision). head pode ser texto ou
+     bytes (Uint8Array/Array): byte vira caractere de
+     mesmo codigo, assinatura ASCII sobrevive intacta. */
   function playlistKindFromContent(contentType, head) {
     const ct = String(contentType || '').toLowerCase();
-    const text = String(head || '').replace(/^\ufeff/, '')
-      .trimStart();
-    if (ct.includes('mpegurl') || text.startsWith('#EXTM3U'))
-      return 'hls';
-    if (ct.includes('dash+xml')
-        || /^<\?xml[\s\S]{0,512}?<MPD[\s>]/.test(text)
+    let raw = '';
+    if (head && typeof head !== 'string'
+        && typeof head.length === 'number') {
+      const n = Math.min(head.length, 8192);
+      for (let i = 0; i < n; i++)
+        raw += String.fromCharCode(head[i] & 0xff);
+    } else raw = String(head || '');
+    const text = raw.replace(/^\ufeff/, '').trimStart();
+    if (text.startsWith('#EXTM3U')) return 'hls';
+    if (/^<\?xml[\s\S]{0,512}?<MPD[\s>]/.test(text)
         || text.startsWith('<MPD'))
       return 'dash';
+    /* Erro em HTML nao vira video nem com content-type
+       de video/playlist mentindo por cima. */
+    if (/^(?:<!doctype\s+html|<html[\s>])/i.test(text)
+        || ct.includes('text/html')
+        || ct.includes('application/xhtml'))
+      return 'dead';
+    /* Assinaturas de conteiner: EBML (MKV/WebM converte),
+       ftyp/styp (MP4/MOV/M4V direto), RIFF/Ogg/ID3 e
+       MPEG-TS (sync 0x47 repetido a cada 188 bytes). */
+    if (raw.length >= 4 && raw.charCodeAt(0) === 0x1a
+        && raw.charCodeAt(1) === 0x45
+        && raw.charCodeAt(2) === 0xdf
+        && raw.charCodeAt(3) === 0xa3)
+      return 'mkv';
+    if (raw.slice(4, 8) === 'ftyp'
+        || raw.slice(4, 8) === 'styp')
+      return 'file';
+    if (raw.startsWith('RIFF') || raw.startsWith('OggS')
+        || raw.startsWith('ID3'))
+      return 'file';
+    if (raw.length > 188 && raw.charCodeAt(0) === 0x47
+        && raw.charCodeAt(188) === 0x47)
+      return 'file';
+    if (ct.includes('mpegurl')) return 'hls';
+    if (ct.includes('dash+xml')) return 'dash';
+    if (ct.includes('matroska') || ct.includes('x-mkv'))
+      return 'mkv';
     if (/^(?:video|audio)\//.test(ct)) return 'file';
+    /* Texto/JSON/XML que nao e playlist nem manifesto e
+       pagina de erro da fonte, nao midia. */
+    if (/^(?:text\/|application\/(?:json|xml))/.test(ct)
+        || /^[\[{]/.test(text))
+      return 'dead';
     return 'unknown';
+  }
+  /* Decisao do probe de fonte sem extensao: so toca com
+     prova (kind tocavel + HTTP 2xx). 403/404/5xx, timeout
+     (status 0), HTML e inconclusivo sao fonte morta e o
+     player pula na hora pro proximo mirror, em vez de
+     abrir o arquivo ruim e esperar watchdog/conversao.
+     RD baixando (409/202), DRM (flag/451) e DASH mantem
+     motivo proprio e a mensagem honesta de sempre. */
+  function probeDecision(probe) {
+    const p = probe || {};
+    const status = Number(p.status) || 0;
+    const kind = String(p.kind || '');
+    if (status === 409 || status === 202)
+      return { action: 'rd-downloading' };
+    if (p.drm || status === 451) return { action: 'drm' };
+    if (kind === 'dash' && status >= 200 && status < 300)
+      return { action: 'dash' };
+    if ((kind === 'hls' || kind === 'file' || kind === 'mkv')
+        && status >= 200 && status < 300)
+      return { action: 'play', kind };
+    return { action: 'dead' };
   }
   /* DRM que o PC nao toca: HLS SAMPLE-AES/FairPlay (AES-128
      comum o hls.js abre com a chave) e DASH com
@@ -517,7 +611,7 @@
       + encodeURIComponent(String(url || ''));
     if (clean)
       out += '&h=' + encodeURIComponent(JSON.stringify(clean));
-    if (kind === 'hls' || kind === 'probe')
+    if (kind === 'hls' || kind === 'probe' || kind === 'mkv')
       out += '&k=' + kind;
     if (allowSensitive && clean
         && (clean.Cookie || clean.Authorization))
@@ -943,11 +1037,97 @@
       return true;
     } catch (e) { return false; }
   }
+  /* ---------- Real-Debrid: pendente e link vencido ----------
+     Fonte so com infoHash que o RD ainda esta baixando nao
+     some da lista: entra pendente (sem url, rdPending) e o
+     clique resolve de novo. Link ja resolvido via RD vence
+     rapido (o cache de fontes guarda 20 min): depois de
+     RD_FRESH_MS o clique resolve fresco em vez de tocar a
+     URL velha. Fonte direta com infoHash mas sem marcador
+     RD nao e sequestrada: so pendente ou rdResolvedAt
+     vencido pedem resolucao nova. */
+  const RD_FRESH_MS = 120000;
+  function rdPendingSource(s) {
+    return !!(s && !s.url && s.rdPending
+      && validInfoHash(s.infoHash));
+  }
+  /* Entra na lista (detalhe, Personalizado, dropdown):
+     tem URL ou e pendente do RD resolvivel no clique. */
+  function sourceListed(s) {
+    return !!(s && (s.url || rdPendingSource(s)));
+  }
+  function rdNeedsResolve(s, nowMs) {
+    if (!s || !validInfoHash(s.infoHash)) return false;
+    if (rdPendingSource(s)) return true;
+    const at = Number(s.rdResolvedAt) || 0;
+    if (!(at > 0)) return false;
+    const now = Number(nowMs) || Date.now();
+    return now - at > RD_FRESH_MS;
+  }
+  /* Rotulo/origem com cara de RD (Torrentio/RD, RD+,
+     Real-Debrid): com infoHash, o link veio do RD na hora
+     da busca e merece rdResolvedAt pra vencer no clique. */
+  function rdOriginLike(s) {
+    if (!s) return false;
+    const text = String(s.origin || '') + ' '
+      + String(s.name || '') + ' ' + String(s.label || '');
+    return /(?:^|[\s\[\(])rd\+|real[-\s]?debrid|torrentio\/rd/i
+      .test(text);
+  }
+  /* Chave de dedupe das fontes: mesma URL com headers
+     diferentes e fonte diferente; pendente do RD nao tem
+     URL, entao a identidade e infoHash+arquivo -- duas
+     pendentes distintas nunca colapsam numa so. */
+  function sourceDedupKey(s) {
+    if (s && s.url)
+      return s.url + '|' + JSON.stringify(s.headers || {});
+    if (rdPendingSource(s))
+      return 'rd:' + String(s.infoHash).trim().toLowerCase()
+        + '|' + (Number.isInteger(s.fileIdx) ? s.fileIdx : -1);
+    return 'sem-url:' + String((s && s.origin) || '')
+      + '|' + String((s && s.label) || '');
+  }
+  /* MKV convertido no main demora pra virar playlist (a
+     conversao segura a resposta do manifesto): timeout de
+     manifesto/nivel bem maior que o normal, com retries, e
+     fragmento com folga. Outra fonte usa o perfil como veio
+     (internet fraca continua valendo por baixo). */
+  function hlsConfigForKind(kind, base) {
+    const cfg = Object.assign({}, base || {});
+    if (kind !== 'mkv') return cfg;
+    const atLeast = (v, min) => Math.max(Number(v) || 0, min);
+    cfg.manifestLoadingTimeOut =
+      atLeast(cfg.manifestLoadingTimeOut, 90000);
+    cfg.levelLoadingTimeOut =
+      atLeast(cfg.levelLoadingTimeOut, 90000);
+    cfg.fragLoadingTimeOut =
+      atLeast(cfg.fragLoadingTimeOut, 60000);
+    cfg.manifestLoadingMaxRetry =
+      atLeast(cfg.manifestLoadingMaxRetry, 3);
+    cfg.levelLoadingMaxRetry =
+      atLeast(cfg.levelLoadingMaxRetry, 4);
+    cfg.fragLoadingMaxRetry =
+      atLeast(cfg.fragLoadingMaxRetry, 6);
+    cfg.manifestLoadingRetryDelay =
+      atLeast(cfg.manifestLoadingRetryDelay, 2000);
+    cfg.levelLoadingRetryDelay =
+      atLeast(cfg.levelLoadingRetryDelay, 2000);
+    return cfg;
+  }
+  /* Stall do comeco: MKV convertendo nao e fonte morta.
+     O limite passa do timeout do manifesto (90s) pra quem
+     decidir ser o erro do hls.js, nao o watchdog no meio
+     da conversao. */
+  function stallStartMsFor(kind, baseMs) {
+    const base = Number(baseMs) || 12000;
+    return kind === 'mkv' ? Math.max(base, 95000) : base;
+  }
   function movieSourceRows(type, sources) {
     if (type !== 'movie') return [];
     return (Array.isArray(sources) ? sources : [])
       .map((s, index) => ({ s, index }))
-      .filter(({ s }) => s && s.url && !spanishOnlySource(s))
+      .filter(({ s }) => sourceListed(s)
+        && !spanishOnlySource(s))
       .map(({ s, index }) => ({
         index,
         origin: sanitizeText(s.origin || 'Fonte', 60)
@@ -961,6 +1141,7 @@
               ? 'Áudio original · Archive.org'
               : (s.subbed ? 'Legendado' : 'Áudio original'))),
         label: sanitizeText(s.label || '', 90),
+        pending: rdPendingSource(s),
       }));
   }
 
@@ -1007,7 +1188,7 @@
     ];
     const byKey = {};
     list.forEach((source, index) => {
-      if (!source || !source.url
+      if (!sourceListed(source)
           || spanishOnlySource(source)) return;
       const lang = sourceLangBucket(source);
       const quality = qualityBucket(source);
@@ -1034,7 +1215,7 @@
     const list = Array.isArray(sources) ? sources : [];
     const picked = typeof first === 'number'
       ? list[first] : first;
-    const group = list.filter(s => s && s.url
+    const group = list.filter(s => sourceListed(s)
       && !spanishOnlySource(s)
       && sourceLangBucket(s) === lang
       && qualityBucket(s) === quality);
@@ -1194,6 +1375,47 @@
       + 'na lista — não troquei sozinho pra não mudar '
       + 'a qualidade nem o idioma que você escolheu.';
   }
+  /* Probe provou fonte morta (403/HTML/timeout): proxima
+     tentativa e outro mirror da MESMA origem, qualidade
+     e idioma, mesmo que o clique explicito tenha sido
+     num mirror do meio/fim da lista (busca pra frente e
+     depois volta pro comeco). Fonte ja tentada/morta/
+     DASH/DRM/RD-baixando nao repete. Sem mirror, segue
+     pra frente como o failover normal; voltar pra uma
+     fonte qualquer anterior so quando allowWrapAny (ja
+     houve salto pra mirror pulando fonte nao tentada, e
+     ela nao pode ficar esquecida no fim da lista).
+     -1 = nada utilizavel, quem chama mostra o aviso. */
+  function deadProbeNextIndex(sources, at, opts) {
+    const list = Array.isArray(sources) ? sources : [];
+    const cur = list[at];
+    if (!cur) return -1;
+    const usable = s => !!(s && s !== cur
+      && sourceListed(s) && !spanishOnlySource(s)
+      && !s.probeDead && !s.sourceTried
+      && !['dead', 'dash', 'drm', 'rd-downloading', 'mkv']
+        .includes(s.failReason || ''));
+    const origin = normOrigin(cur.origin);
+    const mirror = s => usable(s) && !!origin
+      && normOrigin(s.origin) === origin
+      && qualityBucket(s) === qualityBucket(cur)
+      && sourceLangBucket(s) === sourceLangBucket(cur);
+    const fwd = [], back = [];
+    list.forEach((s, i) => {
+      if (i > at) fwd.push(i);
+      else if (i < at) back.push(i);
+    });
+    const pick = (idxs, test) => {
+      const hit = idxs.find(i => test(list[i]));
+      return hit === undefined ? -1 : hit;
+    };
+    let next = pick(fwd, mirror);
+    if (next < 0) next = pick(back, mirror);
+    if (next < 0) next = pick(fwd, usable);
+    if (next < 0 && opts && opts.allowWrapAny)
+      next = pick(back, usable);
+    return next;
+  }
 
   /* ---------- patch notes / aviso de atualizacao ----------
      Notas so na primeira abertura DEPOIS de atualizar pra
@@ -1266,6 +1488,67 @@
     if (Number.isFinite(ms) && ms < tol)
       return { action: 'wait', reason: 'seek-tolerance' };
     return { action: 'failover', reason: 'tolerance-expired' };
+  }
+
+  /* ---------- recuperacao da fonte que ja tocou ----------
+     Fonte que ja avancou de verdade nesta tentativa nao
+     cai pra outra no primeiro erro fatal/stall: recupera
+     a MESMA fonte na mesma posicao, com backoff, ate
+     PLAYBACK_MAX_RECOVERIES vezes (a ultima e recarregar
+     a fonte inteira -- MKV religa na sessao ffmpeg viva
+     ou recomeca a conversao morta no main). So com as
+     recuperacoes esgotadas procura outra fonte. Antes de
+     tocar (espelho morto, probe, manifesto) nada muda:
+     failover rapido como sempre. Avancar de verdade depois
+     de uma recuperacao devolve o orcamento: filme longo
+     com quedas transitorias espacadas nao acumula ate
+     trocar de fonte sozinho. */
+  const PLAYED_MIN_ADVANCE_SEC = 3;
+  const PLAYBACK_MAX_RECOVERIES = 3;
+  const PLAYBACK_RECOVERY_RESET_SEC = 15;
+  function playbackRecoveryDecision(opts) {
+    const o = opts || {};
+    if (!o.hasPlayed)
+      return { action: 'failover', reason: 'not-played' };
+    if (o.recovering)
+      return { action: 'wait', reason: 'recovery-pending' };
+    const maxRec = Number(o.maxRecoveries) > 0
+      ? Number(o.maxRecoveries) : PLAYBACK_MAX_RECOVERIES;
+    let rec = Math.max(0, Number(o.recoveries) || 0);
+    if (rec > 0
+        && (Number(o.advancedSinceRecoverySec) || 0)
+          >= PLAYBACK_RECOVERY_RESET_SEC)
+      rec = 0;
+    if (rec >= maxRec)
+      return { action: 'failover',
+        reason: 'recoveries-exhausted', recoveries: rec };
+    const attempt = rec + 1;
+    return { action: 'recover', reason: 'played-source',
+      attempt, recoveries: attempt,
+      delayMs: [800, 2000, 4000][Math.min(attempt - 1, 2)],
+      reload: attempt >= maxRec,
+      /* Janela pos-recuperacao passa do timeout de
+         fragmento (20s no perfil normal, com retry interno
+         do hls.js) e da espera da playlist convertida no
+         main (45s): watchdog nao queima a proxima
+         tentativa enquanto a atual ainda pode voltar. */
+      graceMs: o.kind === 'mkv' ? 45000 : 15000 };
+  }
+  /* Limite do watchdog de stall: antes de tocar vale o
+     limite de comeco (MKV convertendo passa do timeout do
+     manifesto) MESMO com retomada em posicao alta -- antes
+     currentTime>=1 caia no limite do meio (10s) e matava
+     conversao/retomada que ainda nao tinha tocado. Depois
+     que tocou, stall transitorio ganha tolerancia maior
+     (fragmento lento, cabeca da conversao ffmpeg) antes
+     de qualquer recuperacao/troca. */
+  function stallLimitMs(opts) {
+    const o = opts || {};
+    const start = Number(o.stallStartMs) || 12000;
+    const mid = Number(o.stallMidMs) || 10000;
+    if (!o.hasPlayed) return stallStartMsFor(o.kind, start);
+    if (o.kind === 'mkv') return Math.max(30000, mid + 12000);
+    return Math.max(18000, mid + 8000);
   }
 
   /* ---------- retomada de filme/serie (Continuar) ----------
@@ -1979,7 +2262,7 @@
     cine: 'Buscar filme, série ou dorama…',
     music: 'Buscar música, artista ou álbum…',
     tv: 'Buscar canal…',
-    library: 'Buscar na biblioteca e no Lil Hub…',
+    library: 'Buscar na biblioteca e no Droppi…',
     downloads: 'Buscar filme, série ou música…',
     settings: 'Buscar filme, série, dorama, música ou canal…',
     search: 'Buscar de novo…',
@@ -2153,7 +2436,7 @@
       const more = Math.max(0,
         (Array.isArray(p.items) ? p.items.length : 0)
           - items.length);
-      return 'Coleção "' + name + '" no Lil Hub'
+      return 'Coleção "' + name + '" no Droppi'
         + (items.length ? ':\n- ' + items.join('\n- ') : '')
         + (more ? '\n- e mais ' + more : '');
     }
@@ -2164,7 +2447,7 @@
       const album = cleanShareText(p.album, 90);
       return title + (artist ? ' — ' + artist : '')
         + (album ? ' (álbum ' + album + ')' : '')
-        + ' · no Lil Hub';
+        + ' · no Droppi';
     }
     const title = cleanShareText(p.title, 140);
     if (!title) return '';
@@ -2177,7 +2460,7 @@
       ? 'https://www.imdb.com/title/' + p.imdbId + '/' : '';
     return title + (year ? ' (' + year + ')' : '')
       + (genres.length ? ' · ' + genres.join(', ') : '')
-      + ' · no Lil Hub' + (imdb ? '\n' + imdb : '');
+      + ' · no Droppi' + (imdb ? '\n' + imdb : '');
   }
 
   /* ---------- colecoes por perfil ---------- */
@@ -2879,7 +3162,7 @@
        so entra se nao houver outra fonte). */
     const kind = streamKind(u, x);
     let rank = kind === 'hls' ? 0 : kind === 'unknown' ? 2
-      : kind === 'file' ? 4 : 10;
+      : kind === 'file' ? 4 : kind === 'mkv' ? 6 : 10;
     if (/4k|2160|1080|fhd/.test(x)) rank -= 1;
     if (/backup|reserva/.test(x)) rank += 2;
     return rank;
@@ -2898,12 +3181,22 @@
       return 'Este canal só veio em formato DASH/protegido, '
         + 'que o PC ainda não toca. Tenta outro canal '
         + 'ou outra fonte.';
+    if (reasons.includes('rd-downloading'))
+      return 'Ainda baixando no Real-Debrid: o arquivo '
+        + 'não terminou de baixar lá. Espera um pouco e '
+        + 'tenta de novo, ou escolhe outra fonte na lista '
+        + 'acima.';
     if (reasons.includes('drm') || reasons.includes('dash'))
       return 'Nenhuma fonte tocou aqui (alguma era '
         + 'DASH/protegida, que o PC não abre). '
         + 'Tenta outra na lista acima.';
+    if (reasons.includes('mkv'))
+      return 'Nenhuma fonte tocou aqui. A fonte MKV/HEVC '
+        + 'precisa do ffmpeg instalado no PC pra converter '
+        + 'na hora; sem ele, escolhe uma fonte MP4/HLS '
+        + 'na lista acima.';
     return 'Nenhuma fonte tocou aqui. Tenta outra na lista '
-      + 'acima (fonte HEVC/MKV pode não tocar no PC).';
+      + 'acima.';
   }
   function addonTvPrograms(meta, nowMs) {
     if (!meta || typeof meta !== 'object') return [];
@@ -4761,14 +5054,14 @@
     if (!h.startsWith('/') || /[\r\n"]/.test(h)) return '';
     return '[Desktop Entry]\n'
       + 'Type=Application\n'
-      + 'Name=Lil Hub\n'
+      + 'Name=Droppi\n'
       + 'Comment=Filmes, séries, música e TV ao vivo\n'
-      + 'Exec="' + h + '/.local/opt/lil-hub/LilHub"\n'
+      + 'Exec="' + h + '/.local/opt/lil-hub/Droppi"\n'
       + 'Icon=' + (withIcon ? 'lil-hub'
         : 'applications-multimedia') + '\n'
       + 'Terminal=false\n'
       + 'Categories=AudioVideo;Player;\n'
-      + 'StartupWMClass=Lil Hub\n';
+      + 'StartupWMClass=Droppi\n';
   }
   function linuxInstallCommand() {
     return 'mkdir -p "$HOME/.local/opt" '
@@ -4777,39 +5070,39 @@
       + '"$HOME/.local/opt/lil-hub.old" '
       + '&& mkdir -p "$HOME/.local/opt/lil-hub.new" '
       + '&& tar --no-same-owner '
-      + '-xzf "$HOME/Downloads/LilHub-PC-Linux.tar.gz" '
+      + '-xzf "$HOME/Downloads/Droppi-PC-Linux.tar.gz" '
       + '-C "$HOME/.local/opt/lil-hub.new" '
       + '&& test -x '
-      + '"$HOME/.local/opt/lil-hub.new/LilHub-linux-x64/LilHub" '
+      + '"$HOME/.local/opt/lil-hub.new/Droppi-linux-x64/Droppi" '
       + '&& { [ ! -d "$HOME/.local/opt/lil-hub" ] '
       + '|| mv "$HOME/.local/opt/lil-hub" '
       + '"$HOME/.local/opt/lil-hub.old"; } '
-      + '&& mv "$HOME/.local/opt/lil-hub.new/LilHub-linux-x64" '
+      + '&& mv "$HOME/.local/opt/lil-hub.new/Droppi-linux-x64" '
       + '"$HOME/.local/opt/lil-hub" '
       + '&& rm -rf "$HOME/.local/opt/lil-hub.new" '
       + '"$HOME/.local/opt/lil-hub.old" '
       + '&& printf \'%s\\n\' \'[Desktop Entry]\' '
-      + '\'Type=Application\' \'Name=Lil Hub\' '
+      + '\'Type=Application\' \'Name=Droppi\' '
       + '\'Comment=Filmes, séries, música e TV ao vivo\' '
-      + '"Exec=\\"$HOME/.local/opt/lil-hub/LilHub\\"" '
+      + '"Exec=\\"$HOME/.local/opt/lil-hub/Droppi\\"" '
       + '\'Icon=applications-multimedia\' \'Terminal=false\' '
       + '\'Categories=AudioVideo;Player;\' '
-      + '\'StartupWMClass=Lil Hub\' '
+      + '\'StartupWMClass=Droppi\' '
       + '> "$HOME/.local/share/applications/lil-hub.desktop" '
       + '&& chmod +x '
       + '"$HOME/.local/share/applications/lil-hub.desktop" '
-      + '"$HOME/.local/opt/lil-hub/LilHub" '
+      + '"$HOME/.local/opt/lil-hub/Droppi" '
       + '&& { update-desktop-database '
       + '"$HOME/.local/share/applications" 2>/dev/null || true; }';
   }
   /* Resto de download da atualizacao do PC: so o parcial
-     do proprio Lil Hub (LilHub-PC-*.part) e o temporario da
+     do proprio Droppi (LilHub-PC-*.part) e o temporario da
      entrega final conferida (.lilhub-tmp-*). O arquivo final
      em Downloads e .part de outro programa nunca entram:
      e esse parcial orfao em Downloads que fazia a barra do
      sistema mostrar download eterno apos cancelar/fechar. */
   function isStaleUpdatePart(name) {
-    return /^lilhub-pc-[^/\\]*\.(part|lilhub-tmp-[^/\\]*)$/i
+    return /^(droppi|lilhub)-pc-[^/\\]*\.(part|lilhub-tmp-[^/\\]*)$/i
       .test(String(name || ''));
   }
   /* Pré-cache silencioso: atual primeiro, depois as
@@ -4919,12 +5212,12 @@
     if (kind !== 'music' && kind !== 'cine')
       return { ok: false, action: 'none', reason: 'live-tv',
         message: 'Canal ao vivo ainda não transmite pra TV '
-          + 'pelo Lil Hub. Abra o mesmo canal na TV, no '
+          + 'pelo Droppi. Abra o mesmo canal na TV, no '
           + 'mesmo perfil.' };
     if (!targets.length)
       return { ok: false, action: 'none', reason: 'no-tv',
         message: 'Nenhuma TV ou projetor online neste perfil '
-          + 'agora. Abra o Lil Hub na TV com o mesmo perfil '
+          + 'agora. Abra o Droppi na TV com o mesmo perfil '
           + 'e tente de novo.' };
     if (kind === 'music')
       return { ok: true, action: 'transfer-music',
@@ -4936,7 +5229,7 @@
           + 'Este PC fica livre.' };
     return { ok: false, action: 'none', reason: 'live-tv',
       message: 'Canal ao vivo ainda não transmite pra TV '
-        + 'pelo Lil Hub. Abra o mesmo canal na TV, no '
+        + 'pelo Droppi. Abra o mesmo canal na TV, no '
         + 'mesmo perfil.' };
   }
   const CAST_TIMEOUT_MS = 20000;
@@ -5204,7 +5497,7 @@
       + 'upnp-org:metadata-1-0/upnp/">'
       + '<item id="0" parentID="-1" restricted="1">'
       + '<dc:title>' + xmlEscape(
-        String(o.title || 'Lil Hub').slice(0, 200))
+        String(o.title || 'Droppi').slice(0, 200))
       + '</dc:title>'
       + '<upnp:class>object.item.videoItem.movie'
       + '</upnp:class>'
@@ -5285,19 +5578,19 @@
           + 'sem o app (download offline fica neste PC).' };
     return { ok: true, action: 'cast-dlna',
       reason: 'dlna',
-      message: 'TV na mesma rede, sem precisar do Lil Hub '
+      message: 'TV na mesma rede, sem precisar do Droppi '
         + 'nela. O PC precisa ficar ligado tocando o '
         + 'proxy local.' };
   }
   /* Espelhar tela x Enviar pra TV (escolha do icone cast):
-     "Enviar" e o que o Lil Hub faz (Connect/DLNA, so o
+     "Enviar" e o que o Droppi faz (Connect/DLNA, so o
      filme vai). "Espelhar" quem faz e o sistema do PC
      (Miracast/AirPlay/Chromecast sao protocolos fechados
      sem SDK aqui): o app so explica o caminho honesto,
      sem fingir que espelha por conta propria. */
   function castMirrorGuide(platform) {
     const p = String(platform || '').toLowerCase();
-    const honest = 'O Lil Hub não espelha a tela por '
+    const honest = 'O Droppi não espelha a tela por '
       + 'conta própria: quem espelha é o sistema do PC. '
       + 'Se a TV não aparecer na lista do sistema, ela '
       + 'pode não ter esse recurso ou estar em outra rede '
@@ -5318,7 +5611,7 @@
           + 'Chromecast não aparece no Win+K e AirPlay '
           + 'não existe no Windows: pra Chromecast, o '
           + 'caminho é o botão Transmitir do Chrome, fora '
-          + 'do Lil Hub. ' + honest };
+          + 'do Droppi. ' + honest };
     if (p === 'darwin' || p === 'macos')
       return { platform: 'darwin',
         title: 'Espelhar pelo Mac (AirPlay)',
@@ -5342,7 +5635,7 @@
           + 'escolha sua TV.',
         'Chromecast: abra o Chrome, menu de três pontos '
           + '> Transmitir, e escolha o Chromecast '
-          + '(espelha a aba ou a tela, fora do Lil Hub).',
+          + '(espelha a aba ou a tela, fora do Droppi).',
         'A TV mostra tudo que aparece neste PC, e o '
           + 'filme continua tocando aqui.',
       ],
@@ -5580,15 +5873,21 @@
     QUALITY_BUCKETS, QUALITY_LABELS, qualityBucket,
     sourceLangBucket, groupCustomSources,
     customGroupSources, customFailMessage,
+    deadProbeNextIndex,
     scrubSourceField, normOrigin, bareSourceName,
     sourceMatchRank, lastSourceEntry, upsertLastSource,
     preferLastSource,
     shouldShowPatchNotes, shortUpdateSummary,
     sourceLang, cleanAddonBase, cleanStreamHeaders,
     streamHeadersOf, resolveStreamUrl, streamKind,
-    playlistKindFromContent, hlsDrmKind, dashDrmKind,
+    normalizeStreamId,
+    playlistKindFromContent, probeDecision,
+    hlsDrmKind, dashDrmKind,
     mediaProxyUrl, parseMediaProxyHeaders,
     rewriteHlsPlaylist: dlnaRewriteHls, sourceFailMessage,
+    RD_FRESH_MS, rdPendingSource, sourceListed,
+    rdNeedsResolve, rdOriginLike, sourceDedupKey,
+    hlsConfigForKind, stallStartMsFor,
     parseExtinf, commonsSources,
     archiveCandidates, archiveSource, ARCHIVE_UA,
     ARCHIVE_CLASSICS_QUERY, ARCHIVE_CARTOONS_QUERY,
@@ -5597,6 +5896,9 @@
     packUrlError, subtitleState, subtitleBytesOk, SUB_MAX_BYTES,
     seekErrorDecision, seekStallDecision,
     SEEK_TOLERANCE_MS, SEEK_MAX_RECOVERIES,
+    playbackRecoveryDecision, stallLimitMs,
+    PLAYED_MIN_ADVANCE_SEC, PLAYBACK_MAX_RECOVERIES,
+    PLAYBACK_RECOVERY_RESET_SEC,
     RESUME_MIN_SEC, resumeTargetSec, pendingResumeDecision,
     progressSaveAllowed, capturedResume, rangeSlicePlan,
     nextEpisode, FINISH_RATIO, NEAR_RATIO, NEAR_LEFT_MS,

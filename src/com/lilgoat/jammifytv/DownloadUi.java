@@ -22,7 +22,7 @@ class DownloadUi {
                 NotificationChannel ch = new NotificationChannel(
                     "lilhub_downloads", "Downloads",
                     NotificationManager.IMPORTANCE_LOW);
-                ch.setDescription("Progresso dos downloads do Lil Hub");
+                ch.setDescription("Progresso dos downloads do Droppi");
                 m.createNotificationChannel(ch);
             }
             return m;

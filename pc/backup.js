@@ -1,5 +1,5 @@
 'use strict';
-/* Backup cifrado do Lil Hub: PC e Android falam o MESMO
+/* Backup cifrado do Droppi: PC e Android falam o MESMO
    formato (BackupCryptoCore.java + bundle v2 do
    UpdateCore.parseBackup / HubFeatures.exportBundle).
    Envelope: JSON {format, version, kdf, iterations, salt,

@@ -41,8 +41,94 @@ button { font-family: inherit; cursor: pointer; }
 }
 .logo { font-size: 26px; font-weight: 800; padding: 2px 10px 20px;
   display: flex; align-items: center; gap: 9px; }
-.logo-dot { width: 13px; height: 13px; border-radius: 50%;
-  background: var(--green); box-shadow: 0 0 14px var(--green); }
+/* Logo vivo premium do Droppi (so PC): o polvo magenta
+   FORMA o D do nome. Animacao em droppi-logo.js com
+   GSAP completo (MorphSVG, DrawSVG, MotionPath,
+   CustomBounce/Wiggle, EasePack, Physics2D); aqui so o
+   visual parado. Estados: idle, peek, ink, adjust, grab,
+   squish, wave, yawn + groove com musica tocando. */
+.droppi-logo { padding: 0 6px 10px; gap: 1px; cursor: pointer;
+  user-select: none; -webkit-user-select: none; }
+.droppi-svg { width: 64px; height: 70px; flex: none;
+  overflow: visible; }
+.roppi-text { font-size: 34px; font-weight: 800; line-height: 1;
+  letter-spacing: -.5px; color: var(--txt);
+  transform: translate(-5px, 12px); display: inline-block; }
+.roppi-text .rl { display: inline-block; will-change: transform; }
+.droppi-logo .ground-shadow { fill: #000; opacity: .38;
+  filter: url(#droppi-soft); }
+.droppi-logo .d-letter { fill: url(#droppi-grad); }
+.droppi-logo .d-highlight { fill: none; stroke: #ff9ede;
+  stroke-width: 2.4; stroke-linecap: round; opacity: .55; }
+.droppi-logo .d-counter-shadow { fill: #000; opacity: .16; }
+.droppi-logo .head { fill: url(#droppi-head-grad); }
+.droppi-logo .head-rim { fill: none; stroke: #ff8fd8;
+  stroke-width: 2.6; stroke-linecap: round; opacity: .7; }
+.droppi-logo .spots circle { fill: #c2188f; opacity: .45; }
+.droppi-logo .gloss { fill: url(#droppi-gloss); }
+.droppi-logo .tent { fill: none; stroke: url(#droppi-tent-grad);
+  stroke-width: 8; stroke-linecap: round; }
+.droppi-logo .tent-right { stroke-width: 10.5; }
+.droppi-logo .tent-back-l, .droppi-logo .tent-back-r {
+  stroke: #a8127d; stroke-width: 7; }
+.droppi-logo .tent-foot-l, .droppi-logo .tent-foot-r {
+  stroke-width: 6; }
+.droppi-logo .suckers circle, .droppi-logo .grab-cups circle,
+.droppi-logo .adjust-cup circle { fill: #f78fd2;
+  stroke: #b31285; stroke-width: 1.1; }
+.droppi-logo .sucker-in { fill: #d6339f !important;
+  stroke: none !important; }
+.droppi-logo .cheek { fill: url(#droppi-cheek-grad);
+  opacity: .5; }
+.droppi-logo .phones-band { fill: none; stroke: #6d28d9;
+  stroke-width: 5.4; stroke-linecap: round; }
+.droppi-logo .phones-band-hi { fill: none; stroke: #c4b5fd;
+  stroke-width: 1.8; stroke-linecap: round; opacity: .8; }
+.droppi-logo .phone-cup { fill: url(#droppi-phone-grad);
+  stroke: #4c1d95; stroke-width: 1.5; }
+.droppi-logo .phone-pad { fill: #a78bfa; }
+.droppi-logo .phone-hi { fill: none; stroke: #ddd6fe;
+  stroke-width: 1.7; stroke-linecap: round; opacity: .85; }
+.droppi-logo .eye ellipse { fill: #fff; }
+.droppi-logo .pupil { fill: #24102e; }
+.droppi-logo .spark { fill: #fff; }
+.droppi-logo .lids { fill: none; stroke: #8f0f6e;
+  stroke-width: 3.6; stroke-linecap: round; }
+.droppi-logo .mouth { fill: none; stroke: #6d0a52;
+  stroke-width: 2.5; stroke-linecap: round; }
+.droppi-logo .mouth-open { fill: #5c0844; opacity: 0; }
+.droppi-logo .lens { stroke: #f4f4f6; stroke-width: 2.8; }
+.droppi-logo .lens-red { fill: url(#droppi-lens-red); }
+.droppi-logo .lens-cyan { fill: url(#droppi-lens-cyan); }
+.droppi-logo .glasses-bridge, .droppi-logo .glasses-arm {
+  fill: none; stroke: #f4f4f6; stroke-width: 2.8;
+  stroke-linecap: round; }
+.droppi-logo .glasses-shine { fill: none; stroke: #fff;
+  stroke-width: 2.4; stroke-linecap: round; opacity: .8; }
+.droppi-logo .glasses-sweep { fill: #fff; opacity: 0; }
+.droppi-logo .tent-adjust, .droppi-logo .tent-grab,
+.droppi-logo .tent-wave {
+  stroke: #ff5cc8; stroke-width: 6.5; opacity: 0;
+  filter: drop-shadow(0 1.5px 0 #7a0c5c); }
+.droppi-logo .adjust-cup, .droppi-logo .grab-cups circle {
+  opacity: 0; }
+.droppi-logo .ink-drop { fill: #c2188f; }
+.droppi-logo .ink-cloud { fill: #a8127d; opacity: 0;
+  filter: url(#droppi-soft); }
+.droppi-logo .sparkle { fill: #ffd7f2; opacity: 0;
+  transform-origin: center; transform-box: fill-box; }
+.droppi-logo .bubble { fill: none; stroke: #f9a8dd;
+  stroke-width: 1.2; opacity: 0; }
+.droppi-logo .note-g { opacity: 0; }
+.droppi-logo .note { fill: none; stroke: #c4b5fd;
+  stroke-width: 2.4; stroke-linecap: round; }
+.droppi-logo .note-head { fill: #c4b5fd; }
+.droppi-logo .zzz { fill: #c4b5fd; font-weight: 800;
+  font-size: 11px; opacity: 0; }
+.droppi-logo .zzz.z2 { font-size: 14px; }
+.droppi-logo .zzz.z3 { font-size: 17px; }
+@media (prefers-reduced-motion: reduce) {
+  .droppi-logo { cursor: default; } }
 .nav {
   display: block; width: 100%; text-align: left; border: 0;
   background: transparent; color: var(--mut); font-size: 16px;
@@ -445,7 +531,7 @@ html[data-kids="1"] #top-avatar { border-color: #ffb020; }
 #player-msg { position: absolute; left: 22px; bottom: 104px; z-index: 5;
   color: #ddd; font-size: 13px; text-shadow: 0 1px 6px #000;
   transition: opacity .25s; }
-/* Carregamento proprio do Lil Hub: somente as 7 barras
+/* Carregamento proprio do Droppi: somente as 7 barras
    animadas no centro, sem disco, orbita/bolinha ou fundo. */
 #player-buffering, #music-loading {
   position: fixed; left: 50%; top: 50%;
@@ -953,7 +1039,7 @@ select.set-sel { background: var(--card); color: var(--txt);
 .row-wrap:focus-within.can-left .hscroll-arrow.left,
 .row-wrap:focus-within.can-right .hscroll-arrow.right {
   opacity: 1; pointer-events: auto; }
-/* Categorias do Lil Cine: uma linha so, lupa fixa no canto. */
+/* Categorias do Droppi Cine: uma linha so, lupa fixa no canto. */
 .chips-wrap { display: flex; align-items: center; gap: 9px;
   margin: 6px 0 4px; }
 .chips-scroll-wrap { flex: 1; min-width: 0; }
@@ -1273,7 +1359,7 @@ select.set-sel { background: var(--card); color: var(--txt);
   .msearch kbd { display: none; }
 }
 
-/* ---------- v2.0.6: Musica identica ao Spotify + busca do Lil Cine ----------
+/* ---------- v2.0.6: Musica identica ao Spotify + busca do Droppi Cine ----------
    Grade uniforme: toda coluna igual, card nao expande pelo titulo
    nem pela capa (minmax(0,1fr) + min-width:0 em tudo). */
 #view { padding-left: 32px; padding-right: 32px; }
@@ -1328,7 +1414,7 @@ select.set-sel { background: var(--card); color: var(--txt);
   .mrow, .mgrid { grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 14px; } }
 
-/* menu de busca proprio do Lil Cine */
+/* menu de busca proprio do Droppi Cine */
 .cine-search-head { position: relative; max-width: 760px; }
 .cs-title { font-size: 34px; font-weight: 800; margin: 6px 0 16px; }
 .cs-box { display: flex; align-items: center; gap: 12px;
@@ -1622,7 +1708,7 @@ input[type="range"]:focus-visible {
 .card .t, .card .s { line-height: 1.35; padding-bottom: 1px; }
 .mcard .mt { line-height: 22px; height: 22px; }
 
-/* Saudacao da tela inicial (Lil Cine abre direto no PC;
+/* Saudacao da tela inicial (Droppi Cine abre direto no PC;
    mesma saudacao na Musica, com frase propria). */
 .home-greet { margin: 6px 0 14px; }
 .home-greet h1 { font-size: 30px; line-height: 1.15;
@@ -1827,7 +1913,7 @@ html[data-textsize="large"] .chip { font-size: 15px; }
 
 /* ---------- Ajustes reformulados (referencias aprovadas
    21/12): fundo #111018, cartoes #1B1926 raio 16-20,
-   acento violeta #8B5CF6, eyebrow LIL HUB, secoes caixa
+   acento violeta #8B5CF6, eyebrow DROPPI, secoes caixa
    alta, icone SVG violeta em chip, pills curtas e toggles
    violeta/cinza. So cor solida e borda: zero desfoque novo (Intel HD 4600). Escopo fechado
    (.set-scope, #sub-panel): o resto do app nao muda e o

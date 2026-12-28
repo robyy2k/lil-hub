@@ -1,5 +1,5 @@
 'use strict';
-/* Lil Hub PC v2.0.19 - Windows/Linux, no nivel do Android.
+/* Droppi PC v2.0.19 - Windows/Linux, no nivel do Android.
    Mesma conta/perfis/curtidas/playlists/continuar/fila do
    celular e do projetor (sync.js + merge.js), titulo/sinopse
    PT-BR, fontes dubladas, musica com radio do YouTube Music,
@@ -1249,7 +1249,7 @@ function fallbackSyn(it) {
   if (it.rating > 0)
     s += 'Nota ' + it.rating.toFixed(1).replace('.', ',')
       + ' no catálogo. ';
-  return s + 'Disponível dublado e legendado no Lil Cine.';
+  return s + 'Disponível dublado e legendado no Droppi Cine.';
 }
 let ptCache = {};
 try {
@@ -1601,7 +1601,7 @@ function gridHtml(title, items) {
     + '</div>';
 }
 /* ---------- rolagem lateral sem pilula (20/12) ----------
-   Categorias e fileiras do Lil Cine: nada de arrastar a barra
+   Categorias e fileiras do Droppi Cine: nada de arrastar a barra
    de rolagem embaixo. Seta nas pontas (so quando ha mais pro
    lado), arrastar direto nela e setas do teclado com ela
    focada. A rodinha rola a pagina na vertical. A barra some
@@ -1730,7 +1730,7 @@ function bindHScroll(scroller) {
 }
 
 /* ---------- guarda da rolagem vertical (20/12) ----------
-   Pedido dele: rolando no Lil Cine, a tela voltava pro inicio
+   Pedido dele: rolando no Droppi Cine, a tela voltava pro inicio
    sozinha. Causas eliminadas nas telas (destaque de altura
    fixa que nao redesenha fora da vista, refresh que preserva
    a posicao); esta guarda e a rede de seguranca: salto
@@ -2967,7 +2967,7 @@ function homeEditorModal() {
     const shortcutIds = kidsActive()
       ? F.HOME_SHORTCUTS_KIDS : F.HOME_SHORTCUT_IDS;
     openModal('<div class="set-scope">'
-      + '<div class="set-eyebrow">Lil Hub</div>'
+      + '<div class="set-eyebrow">Droppi</div>'
       + '<h1 class="set-modal-title">Personalizar início</h1>'
       + '<p class="sub set-modal-sub">Ordem e '
       + 'visibilidade das seções deste perfil neste PC. '
@@ -3134,7 +3134,7 @@ async function renderCine(el, restoreTop, keepLefts) {
     + '<div class="chips-scroll-wrap hscroll-wrap">'
     + hscrollArrowsHtml('categorias')
     + '<div class="chips cine-cats hscroll" tabindex="0" '
-    + 'aria-label="Categorias do Lil Cine">'
+    + 'aria-label="Categorias do Droppi Cine">'
     + (kidsActive()
       ? ['Animação', 'Comédia', '4K']
       : ['4K', 'Dorama', 'Anime', 'Terror', 'Comédia', 'Ação',
@@ -3585,7 +3585,7 @@ function renderLibrary(el) {
     const maxCat = sum.categories.length
       ? Math.max(1, sum.categories[0].sec) : 1;
     out.innerHTML = '<div class="set-scope stats-wrap">'
-      + '<div class="set-eyebrow">Lil Hub</div>'
+      + '<div class="set-eyebrow">Droppi</div>'
       + '<h2 class="sec set-page-title">Estatísticas</h2>'
       + '<p class="muted set-page-sub">Tempo assistido e ouvido por este '
       + 'perfil, só neste PC'
@@ -3652,7 +3652,7 @@ function renderLibrary(el) {
   if (favIds.length && !kids) {
     out.insertAdjacentHTML('afterbegin',
       '<p class="muted">' + favIds.length
-      + ' título(s) favoritado(s) no Lil Cine.</p>');
+      + ' título(s) favoritado(s) no Droppi Cine.</p>');
   }
 }
 
@@ -3958,7 +3958,10 @@ async function downloadTitle(it, season, episode) {
   const curTitle = downloadIndex('movie')
     .find(x => x.id === id && x.profile === prof);
   if (!curTitle || curTitle.state !== 'downloading') return;
-  const files = sources.filter(s => !/\.m3u8(\?|$)/i.test(s.url)
+  /* Pendente do RD (sem URL) nao baixa como arquivo:
+     so fonte com URL de verdade entra no download. */
+  const files = sources.filter(s => s.url
+    && !/\.m3u8(\?|$)/i.test(s.url)
     && !s.url.includes('/m3u8/'));
   if (!files.length) {
     upsertDownload('movie', Object.assign({}, baseEntry,
@@ -4924,7 +4927,7 @@ const cineSearchCats = () => kidsActive()
 function cineSearchHead(q) {
   return '<div class="cine-search-head">'
     + '<button class="mback" id="cs-back">' + icon('back')
-    + ' Lil Cine</button>'
+    + ' Droppi Cine</button>'
     + '<h1 class="cs-title">Buscar</h1>'
     + '<div class="cs-box">' + icon('search')
     + '<input id="cs-q" type="text" autocomplete="off" value="'
@@ -5748,10 +5751,10 @@ async function preloadCategories() {
 function catHeadHtml(title, sub, count) {
   return '<div class="cat-head">'
     + '<button class="cat-back" id="cat-back" title="Voltar '
-    + 'para o Lil Cine">' + icon('back')
+    + 'para o Droppi Cine">' + icon('back')
     + '<span>Voltar</span></button>'
     + '<div class="cat-head-info">'
-    + '<div class="cat-tag">Lil Cine</div>'
+    + '<div class="cat-tag">Droppi Cine</div>'
     + '<h1>' + esc(title) + '</h1>'
     + '<p>' + esc(sub || '') + '</p></div>'
     + '<div class="cat-count"><b>' + count + '</b><span>'
@@ -5906,7 +5909,7 @@ function save4kCache() {
 }
 const has4kJobs = new Map();
 function has4k(it) {
-  const id = it.imdbId || it.id;
+  const id = it.imdbId || F.normalizeStreamId(it.id);
   if (has4kJobs.has(id)) return has4kJobs.get(id);
   const job = has4kOnce(it, id).finally(() => {
     if (has4kJobs.get(id) === job) has4kJobs.delete(id);
@@ -6096,7 +6099,8 @@ async function openDetail(it, autoplay) {
         '<button class="src-row" data-src="' + r.index + '">'
         + '<span class="src-main">' + esc(r.origin)
         + (r.quality ? ' · ' + esc(r.quality) : '')
-        + ' · ' + esc(r.lang) + '</span>'
+        + ' · ' + esc(r.lang)
+        + (r.pending ? ' · Real-Debrid' : '') + '</span>'
         + (r.label && r.label !== r.origin
           ? '<small>' + esc(r.label) + '</small>' : '')
         + '</button>').join('') + '</div>';
@@ -6533,9 +6537,57 @@ async function installAddonLink(raw, forced) {
     ? ' atualizado com seu novo link' : ' instalado'));
   return true;
 }
+/* Atualizar todos os addons da pessoa de uma vez: confere
+   o manifest de cada um em paralelo, grava versao/catalogos
+   novos preservando ligado/desligado e so dublados, e resume
+   quantos responderam. Quem nao responde fica como estava. */
+let addonsUpdatingAll = false;
+async function updateAllAddons() {
+  if (addonsUpdatingAll) {
+    toast('Já estou atualizando seus addons…');
+    return false;
+  }
+  const list = P.getJson('addons_v2', []);
+  const arr = Array.isArray(list) ? list : [];
+  const targets = arr.filter(a => a && !a.builtin && a.base);
+  if (!targets.length) {
+    toast('Nenhum addon seu pra atualizar.');
+    return false;
+  }
+  addonsUpdatingAll = true;
+  toast('Atualizando ' + targets.length
+    + (targets.length === 1 ? ' addon…' : ' addons…'));
+  let ok = 0;
+  try {
+    await Promise.all(targets.map(async a => {
+      const base = validAddonBase(a.base);
+      if (!base) return;
+      const m = await getJson(base + '/manifest.json', 20000)
+        .catch(() => null);
+      if (!m || !m.name) return;
+      a.version = m.version || a.version || '';
+      a.catalogs = (m.catalogs || []).length;
+      a.types = (m.types || []).join(',');
+      a.logo = m.logo || a.logo || '';
+      a.updatedAt = Date.now();
+      ok++;
+    }));
+  } finally { addonsUpdatingAll = false; }
+  P.set('addons_v2', arr);
+  const failed = targets.length - ok;
+  toast(failed === 0
+    ? 'Todos os addons atualizados (' + ok + ').'
+    : ok + ' de ' + targets.length
+      + ' addons atualizados · ' + failed
+      + (failed === 1 ? ' não respondeu agora.'
+        : ' não responderam agora.'));
+  return true;
+}
 function sourceInfo(st, addon) {
   const rawLabel = (st.name || '') + ' ' + (st.title || '')
-    + ' ' + (st.description || '');
+    + ' ' + (st.description || '') + ' '
+    + ((st.behaviorHints && st.behaviorHints.filename)
+      || '');
   const label = norm(rawLabel);
   /* Idioma em features.js: espanhol nunca e dublagem,
      nem com legenda em portugues no rotulo. */
@@ -6549,8 +6601,13 @@ function sourceInfo(st, addon) {
   if (/2160|4k/.test(label)) s += 12;
   else if (/1080/.test(label)) s += 16;
   else if (/720/.test(label)) s += 8;
+  /* HEVC converte (ffmpeg->H.264), mas H.264 direto
+     comeca mais rapido: continua atras no ranking. */
   if (/hevc|x265|h265/.test(label)) s -= 25;
-  if (/\.mkv/.test(label)) s -= 10;
+  /* MKV agora converte no main (ffmpeg->HLS), mas
+     MP4/HLS direto continua na frente: sem conversao,
+     comeca mais rapido e busca melhor. */
+  if (/\.mkv/.test(label)) s -= 35;
   if (/\.mp4/.test(label)) s += 6;
   if (/\.m3u8|hls/.test(label)) s += 6;
   /* DASH o PC nao toca: so como ultima reserva. */
@@ -6583,8 +6640,11 @@ function streamToSource(st, addon) {
   const headers = F.streamHeadersOf(st);
   const filename = st.behaviorHints
     && st.behaviorHints.filename || '';
-  const kind = url ? F.streamKind(url,
-    (st.name || '') + ' ' + (st.title || ''), filename) : '';
+  /* Sem URL (so infoHash): o kind vem do rotulo/nome do
+     arquivo, pra fonte pendente do RD ja entrar na lista
+     sabendo que e MKV/MP4 quando o clique resolver. */
+  const kind = F.streamKind(url,
+    (st.name || '') + ' ' + (st.title || ''), filename);
   return { url, origin: addon.name, kind,
     /* name/title separados do label da tela: e a identidade
        da fonte no descritor sincronizado (ultima fonte),
@@ -6651,21 +6711,59 @@ async function rdResolveHash(src) {
     const link = info && info.links && info.links[0];
     if (!link) return null;
     const un = await post('/unrestrict/link', { link });
-    return un && un.download ? { ...src, url: un.download } : null;
+    if (!un || !un.download) return null;
+    const fname = String(un.filename || '');
+    let kind = F.streamKind(un.download,
+      (src.label || '') + ' ' + fname, fname);
+    /* URL opaca do RD: vale o kind do rotulo (pendente
+       MKV continua MKV) e o mime Matroska confirma. */
+    if (kind === 'unknown' && src.kind
+        && src.kind !== 'unknown') kind = src.kind;
+    if (kind === 'unknown' && /matroska/i
+        .test(String(un.mimeType || ''))) kind = 'mkv';
+    const title = String(src.title || '');
+    return { ...src, url: un.download, kind,
+      /* Resolvida agora: sai de pendente e o relogio do
+         link recomeca (clique depois de ~2 min resolve
+         fresco em vez de tocar URL vencida do cache). */
+      rdPending: false, rdResolvedAt: Date.now(),
+      failReason: '',
+      title: fname && !title.split('\n').includes(fname)
+        ? title + '\n' + fname : title };
   } catch (e) { return null; }
 }
 async function streamsToSources(o, addon) {
   const list = ((o && o.streams) || [])
     .map(st => streamToSource(st, addon)).filter(Boolean)
     .sort((a, b) => b.score - a.score);
+  const hasRd = !!String(P.get('rd_token', '') || '').trim();
   const out = [];
-  let resolved = 0;
+  let hashSeen = 0;
   for (const src of list) {
-    if (src.url) { out.push(src); continue; }
-    if (resolved >= 10) continue;
-    resolved++;
-    const r = await rdResolveHash(src);
-    if (r) out.push(r);
+    if (src.url) {
+      /* Link RD+ ja resolvido pelo addon, com infoHash:
+         marca a hora pra o clique re-resolver se o cache
+         de fontes (20 min) segurar URL velha. */
+      if (hasRd && src.infoHash && F.rdOriginLike(src)
+          && !src.rdResolvedAt)
+        src.rdResolvedAt = Date.now();
+      out.push(src);
+      continue;
+    }
+    /* So infoHash: sem token RD nao ha como resolver nem
+       no clique, entao sai como antes. Com token, tenta
+       resolver ja; se ainda esta baixando no RD, a fonte
+       NAO some: entra pendente (sem URL) e o clique pra
+       assistir resolve fresco. Teto de 10 fontes de hash
+       por addon, igual ao teto de resolucoes de antes. */
+    if (!hasRd || hashSeen >= 10) continue;
+    hashSeen++;
+    /* Nao resolve inline: resolver hash em serie segurava o
+       addon inteiro (HdHub/Torrentio sumiam da busca). Entra
+       pendente e o clique resolve fresco. */
+    out.push({ ...src, url: '', rdPending: true,
+      kind: src.kind
+        || F.streamKind('', src.label || '') });
   }
   return out;
 }
@@ -6818,7 +6916,8 @@ function fetchSources(it, season, episode, mode) {
   const hit = sourcesCache.get(key);
   if (hit) {
     if (hit.promise) return hit.promise;
-    const ttl = hit.sources.length ? 20 * 60 * 1000 : 60 * 1000;
+    const ttl = hit.ttl != null ? hit.ttl
+      : hit.sources.length ? 20 * 60 * 1000 : 60 * 1000;
     if (Date.now() - hit.at < ttl)
       return Promise.resolve(hit.sources.map(s => ({ ...s })));
     sourcesCache.delete(key);
@@ -6828,7 +6927,12 @@ function fetchSources(it, season, episode, mode) {
       /* Fonte de addon da identidade anterior nao entra no
          cache da nova. */
       if (gen !== window.Account.generation()) return [];
-      sourcesCache.set(key, { at: Date.now(), sources });
+      /* Origem unica (busca cortada cedo, ex. so FenixFlix):
+         cache curto, senao os outros addons somem por 20 min. */
+      const origins = new Set(sources.map(x => x.origin));
+      sourcesCache.set(key, { at: Date.now(), sources,
+        ttl: sources.length && origins.size < 2
+          ? 60 * 1000 : undefined });
       if (sourcesCache.size > 120)
         sourcesCache.delete(sourcesCache.keys().next().value);
       return sources.map(s => ({ ...s }));
@@ -6858,7 +6962,7 @@ async function fetchSourcesOnce(it, season, episode, mode) {
   if (!it.imdbId)
     await Promise.race([loc,
       new Promise(r => setTimeout(r, 1200))]);
-  const id = it.imdbId || it.id;
+  const id = it.imdbId || F.normalizeStreamId(it.id);
   const streamId = it.type === 'series'
     ? id + ':' + season + ':' + episode : id;
   const ctl = new AbortController();
@@ -6872,7 +6976,10 @@ async function fetchSourcesOnce(it, season, episode, mode) {
     let all = collected.slice();
     if (mode === 'dubbed') {
       const d = all.filter(s => s.dubbed);
-      if (d.length) all = d;
+      /* Nao-dublada vira cauda de failover, nao some: se o
+         dublado (Fenix) nao tocar, ainda ha pra onde cair. */
+      if (d.length) all = d.concat(
+        all.filter(s => !s.dubbed));
     } else if (mode === 'subbed') {
       const s2 = all.filter(s => s.subbed && !s.dubbed);
       if (s2.length) all = s2;
@@ -6885,10 +6992,29 @@ async function fetchSourcesOnce(it, season, episode, mode) {
     /* Ultima fonte na frente ANTES do corte de 40: fonte
        boa de nota baixa nao pode ser cortada da lista. */
     all = preferLastSourceFor(all, it, season, episode, mode);
-    const deduped = all.filter(s => {
-      const k = s.url + '|' + JSON.stringify(s.headers || {});
+    const dedupAll = all.filter(s => {
+      /* Pendente do RD nao tem URL: a chave e o infoHash
+         (features.js), senao todas colapsavam numa so. */
+      const k = F.sourceDedupKey(s);
       return !seen.has(k) && seen.add(k);
-    }).slice(0, 40);
+    });
+    /* Teto por origem no corte de 40: espelhos de um addon
+       so (FenixFlix) nao expulsam os outros da lista. */
+    const perOrigin = new Map();
+    const deduped = [];
+    for (const s of dedupAll) {
+      const n = perOrigin.get(s.origin) || 0;
+      if (n >= 15) continue;
+      perOrigin.set(s.origin, n + 1);
+      deduped.push(s);
+      if (deduped.length >= 40) break;
+    }
+    if (deduped.length < 40)
+      for (const s of dedupAll) {
+        if (deduped.includes(s)) continue;
+        deduped.push(s);
+        if (deduped.length >= 40) break;
+      }
     /* Internet fraca: leve conhecida primeiro, sem fingir
        qualidade de fonte sem rotulo. A ultima fonte continua
        primeira: ela ja provou que toca neste titulo. */
@@ -6909,7 +7035,11 @@ async function fetchSourcesOnce(it, season, episode, mode) {
       const trusted = mode !== 'dubbed'
         || good.some(s => TRUSTED_DUBBED.has(s.origin)
           || s.score >= 120);
+      /* Uma origem so nao encerra: FenixFlix rapido fechava a
+         busca e HdHub/Torrentio/etc. nunca apareciam. */
+      const origins = new Set(good.map(x => x.origin)).size;
       if (good.length && trusted
+          && (origins >= 2 || elapsed >= 6000)
           && (answered >= 3
             || elapsed >= (weakNetOn() ? 4000 : 2500))
           && !(elapsed < 6000 && lastSourceOriginPending(
@@ -6918,6 +7048,9 @@ async function fetchSourcesOnce(it, season, episode, mode) {
         done();
       }
     };
+    /* Recheck aos 6s: origem unica libera sem esperar o
+       deadline inteiro se os outros addons travarem. */
+    setTimeout(maybeEarly, 6100);
     /* AnimesFHD sai da lista generica: ele entra uma vez so,
        pelo caminho proprio (casa por titulo). Antes rodava
        duplicado (BUILTIN + job dedicado). */
@@ -6968,9 +7101,10 @@ let tvPlayGen = 0;
    erro fatal do HLS chamavam nextSource direto, mesmo no
    meio do seek (o watchdog ja ignorava v.seeking). */
 let seekGuard = null, seekGuardTimer = 0;
-/* Trava de entrada do carregamento central: com as 7
-   barras na tela (buffering do video ou carregamento da
-   musica), nenhum clique/toque/arrastar/rolar nem tecla
+/* Trava de entrada do carregamento central, SO dentro
+   do player em tela cheia (video aberto ou musica
+   expandida, pedido dele 28/12): ali nenhum
+   clique/toque/arrastar/rolar nem tecla
    de navegacao/atalho/digitacao causa acao atras dela --
    captura no document, antes de qualquer handler da
    tela. Gesto/tecla que cruza a animacao morre inteiro:
@@ -6991,8 +7125,14 @@ let loadingPointerSwallow = false;
 let pointerDownDelivered = false;
 const loadingKeySwallow = new Set();
 const keyDownDelivered = new Set();
+function fullscreenPlayerOpen() {
+  const p = $('#player'), np = $('#nowplaying');
+  return !!((p && !p.classList.contains('hidden'))
+    || (np && !np.classList.contains('hidden')));
+}
 function centralLoadingOn() {
-  return bufferingShown || musicShown;
+  return (bufferingShown || musicShown)
+    && fullscreenPlayerOpen();
 }
 /* Animacao acabou de aparecer: dedo/tecla ja apertados
    entram na trava, pra soltar depois nao agir. */
@@ -7207,7 +7347,9 @@ function markSeek(target) {
         recordPlayError('video',
           'Seek nao assentou direto, tentando pelo proxy ('
           + (s.origin || 'fonte') + ')');
-        playSourceAt(playCtx.at, { forceProxy: true });
+        playSourceAt(playCtx.at, { forceProxy: true,
+          explicit: !!playCtx.sourceExplicit,
+          internal: true });
         return;
       }
       nextSource(g.gen);
@@ -7356,7 +7498,7 @@ function drawSubPanel() {
     : s.size >= 130 ? 'Grande' : 'Normal';
   const posName = s.line >= 88 ? 'Embaixo'
     : s.line <= 66 ? 'Topo' : 'Meio';
-  panel.innerHTML = '<div class="set-eyebrow">Lil Hub</div>'
+  panel.innerHTML = '<div class="set-eyebrow">Droppi</div>'
     + '<div class="sub-head"><span><b>Legendas</b>'
     + '<small>Ajustes visuais das legendas para o perfil '
     + esc(prof ? prof.name : 'atual') + '</small></span>'
@@ -7631,7 +7773,7 @@ function saverShow() {
   const left = F.saverRemainingLabel(v.currentTime, v.duration);
   const frac = F.saverProgressFrac(v.currentTime, v.duration);
   el.innerHTML = '<div class="saver-box">'
-    + '<div class="saver-eye">LIL CINE</div>'
+    + '<div class="saver-eye">DROPPI CINE</div>'
     + '<h2>' + esc(it.title) + '</h2>'
     + (epLine ? '<div class="saver-ep">' + esc(epLine)
         + '</div>' : '')
@@ -7694,6 +7836,7 @@ function stopVideo() {
     v.onloadedmetadata = null;
     v.ondurationchange = null;
     v.onwaiting = null;
+    v.onstalled = null;
     v.onseeking = null;
     v.onplaying = null;
     v.oncanplay = null;
@@ -7808,8 +7951,13 @@ function toggleVideoPlay() {
   pokePlayerUi();
 }
 /* Fareja fonte sem extensao pelo proxy (headers aplicados,
-   so o comeco do corpo): HLS de addon de TV costuma vir
-   assim e antes caia no <video> direto e morria. */
+   Range curto e timeout total no main): HLS de addon de
+   TV e mirror MP4 sem extensao (FenixFlix) costumam vir
+   assim e antes caiam no <video> direto e morriam.
+   Status que vale e o do upstream (206 do mirror bom,
+   403/409/451 do ruim), nao o 200 do farejo. Timeout
+   daqui (6s) fica acima do total do main (5s) pra ele
+   responder dead; estourar aqui tambem e fonte morta. */
 async function probeSourceKind(s) {
   const ctl = new AbortController();
   const to = setTimeout(() => ctl.abort(), 6000);
@@ -7819,9 +7967,11 @@ async function probeSourceKind(s) {
       { signal: ctl.signal });
     return { kind: r.headers.get('x-lil-kind') || '',
       drm: !!r.headers.get('x-lil-drm'),
-      status: r.status };
-  } catch (e) { return { kind: '', drm: false, status: 0 }; }
-  finally { clearTimeout(to); }
+      status: Number(r.headers.get('x-lil-upstream-status'))
+        || r.status };
+  } catch (e) {
+    return { kind: 'dead', drm: false, status: 0 };
+  } finally { clearTimeout(to); }
 }
 function playSourceAt(at, opts) {
   if (!playCtx || !playCtx.sources[at]) return;
@@ -7846,24 +7996,87 @@ function playSourceAt(at, opts) {
   playCtx.viaProxy = false;
   stopVideo();
   $('#player-src').value = String(at);
-  $('#player-msg').textContent = 'Fonte: ' + s.origin
-    + (s.dubbed ? ' · dublado' : '') + ' · se travar, troca a fonte acima.';
+  const sourceMsg = 'Fonte: ' + s.origin
+    + (s.dubbed ? ' · dublado' : '')
+    + ' · se travar, troca a fonte acima.';
+  $('#player-msg').textContent = sourceMsg;
   const gen = videoGen;
+  const ctx = playCtx;
   const forceProxy = !!(opts && opts.forceProxy);
+  /* Clique explicito nesta fonte (dropdown, lista do
+     detalhe, seletor Personalizado): fonte RD ainda
+     baixando ou 409 do proxy nao pula sozinha pra outra;
+     fica na tela com o motivo e botao de tentar de novo.
+     Failover automatico nao marca explicit. Excecao: probe
+     provando fonte morta (403/HTML/timeout) cai pra outro
+     mirror da mesma origem/qualidade mesmo no clique
+     explicito, sem ficar preso na fonte ruim. Clique novo
+     limpa as marcas de tentada/morta desta fonte e o
+     salto pra mirror da cadeia anterior. */
+  const explicit = !!(opts && opts.explicit);
+  /* Recarregamento interno da MESMA fonte (proxy, conversao,
+     recuperacao depois de tocar): preserva quanto ela ja
+     tocou e o orcamento de recuperacao, senao cada reload
+     zerava a conta e a fonte caida entrava em loop. Tentativa
+     nova de verdade (clique, failover, sala) comeca limpa:
+     "ja tocou" vale so pra esta tentativa. */
+  const internal = !!(opts && opts.internal);
+  const recoveryReload = !!(opts && opts.recoveryReload);
+  playCtx.sourceExplicit = explicit;
+  if (!internal) {
+    s._playedSec = 0;
+    s._recoveries = 0;
+    s._recoveryPos = null;
+  }
+  if (explicit && !internal) {
+    s.probeDead = false;
+    s.sourceTried = false;
+    s.failReason = '';
+    playCtx.mirrorJumped = false;
+  }
+  const stillCurrent = () => gen === videoGen
+    && playCtx === ctx && playCtx.sources[playCtx.at] === s;
+  const stayWithMessage = msg => {
+    showBuffering(false);
+    const el = $('#player-msg');
+    el.textContent = msg + ' ';
+    const btn = document.createElement('button');
+    btn.className = 'btn';
+    btn.textContent = 'Tentar de novo';
+    btn.onclick = () => {
+      if (playCtx === ctx)
+        playSourceAt(at, { explicit: true });
+    };
+    el.appendChild(btn);
+    pokePlayerUi();
+  };
   /* Comeca de verdade sabendo o tipo: headers sempre pelo
      proxy lhmedia (main aplica Referer/Origin/UA e
      reescreve os filhos da playlist); sem headers, HLS/
      arquivo conhecido vai direto como sempre, e falha
      direta tenta uma vez pelo proxy antes de trocar. */
   const start = (kind, viaProxyHint) => {
-  const isHls = kind === 'hls';
-  const viaProxy = forceProxy || !!s.headers || !!viaProxyHint;
+  /* MKV vira HLS no proxy do main (ffmpeg remuxa o
+     conteiner e passa o audio pra AAC): pro hls.js e
+     HLS normal, mas a URL pede k=mkv. */
+  const isMkv = kind === 'mkv';
+  const isHls = kind === 'hls' || isMkv;
+  const viaProxy = forceProxy || !!s.headers || !!viaProxyHint
+    || isMkv;
   const playUrl = viaProxy
-    ? F.mediaProxyUrl(s.url, s.headers, isHls ? 'hls' : '', !!s.live)
+    ? F.mediaProxyUrl(s.url, s.headers,
+        isMkv ? 'mkv' : isHls ? 'hls' : '', !!s.live)
     : s.url;
   playCtx.playUrl = playUrl;
   playCtx.playKind = kind;
   playCtx.viaProxy = viaProxy;
+  if (isMkv) {
+    /* Conversao no main segura a playlist: avisa em vez
+       de parecer travado (buffering + mensagem). */
+    $('#player-msg').textContent =
+      'Convertendo o vídeo… pode levar alguns segundos.';
+    showBuffering(true);
+  }
   const retryViaProxy = () => {
     if (viaProxy || s.proxyTried || gen !== videoGen
         || !playCtx
@@ -7875,18 +8088,120 @@ function playSourceAt(at, opts) {
     /* Recarregar pelo proxy retoma onde estava tocando (ou
        no alvo pendente), nao na posicao de abertura. */
     capturePlayPosition();
-    playSourceAt(at, { forceProxy: true });
+    playSourceAt(at, { forceProxy: true, explicit,
+      internal: true });
     return true;
+  };
+  /* Fonte sem rotulo HEVC (MP4/HLS com HEVC ou audio
+     AC3/DTS por dentro) falha no Chromium: uma tentativa
+     convertida (ffmpeg->H.264/AAC) nesta mesma fonte
+     antes de pular pra proxima. Ao vivo nao converte. */
+  const retryViaConvert = () => {
+    if (isMkv || s.convertTried || s.live || !playCtx.it
+        || gen !== videoGen || !playCtx
+        || playCtx.sources[playCtx.at] !== s) return false;
+    s.convertTried = true;
+    s.kind = 'mkv';
+    recordPlayError('video',
+      'Fonte nao tocou direto, tentando convertida ('
+      + (s.origin || 'fonte') + ')');
+    capturePlayPosition();
+    playSourceAt(at, { explicit, internal: true });
+    return true;
+  };
+  /* Recuperacao da fonte que ja tocou (filme/serie): erro
+     fatal do HLS, erro do elemento ou stall longo no meio
+     nao procuram outra fonte na hora. Recupera a mesma na
+     mesma posicao (hls.js recoverMediaError/startLoad,
+     arquivo recarrega no ponto, ultima tentativa recarrega
+     a fonte inteira -- MKV religa na sessao ffmpeg viva ou
+     recomeca a conversao morta), com backoff e teto; so
+     esgotado o orcamento cai pro failover de sempre. Antes
+     de tocar nada muda: espelho morto pula rapido. Dentro
+     da guarda de seek quem manda continua sendo ela. TV ao
+     vivo mantem o comportamento antigo. */
+  let lastPos = -1, lastAdvanceAt = Date.now();
+  let recoveryTimer = 0;
+  /* Janela pos-recuperacao sem avancar: watchdog espera ela
+     inteira antes da proxima tentativa/troca. Reload de
+     recuperacao ganha janela maior (manifesto/conversao). */
+  let recoveryStallLimit = recoveryReload
+    ? (isMkv ? 60000 : 20000) : 0;
+  const hasPlayed = () =>
+    (Number(s._playedSec) || 0) >= F.PLAYED_MIN_ADVANCE_SEC;
+  const tryRecoverPlayed = kindErr => {
+    if (gen !== videoGen || !playCtx || !playCtx.it)
+      return false;
+    if (seekGuard && seekGuard.gen === gen) return false;
+    const d = F.playbackRecoveryDecision({
+      hasPlayed: hasPlayed(), recovering: !!recoveryTimer,
+      recoveries: s._recoveries || 0,
+      advancedSinceRecoverySec: s._recoveryPos != null
+        ? v.currentTime - s._recoveryPos : 0,
+      kind });
+    if (d.action === 'wait') {
+      showBuffering(true);
+      return true;
+    }
+    if (d.action !== 'recover') return false;
+    s._recoveries = d.recoveries;
+    s._recoveryPos = v.currentTime;
+    capturePlayPosition();
+    showBuffering(true);
+    recordPlayError('video',
+      'Fonte caiu depois de tocar, recuperando a mesma ('
+      + d.attempt + '/' + F.PLAYBACK_MAX_RECOVERIES + ', '
+      + (s.origin || 'fonte') + ')');
+    const wasPaused = v.paused;
+    lastPos = v.currentTime;
+    lastAdvanceAt = Date.now() + d.delayMs;
+    recoveryStallLimit = d.graceMs;
+    recoveryTimer = setTimeout(() => {
+      recoveryTimer = 0;
+      if (gen !== videoGen || !playCtx
+          || playCtx.sources[playCtx.at] !== s) return;
+      try {
+        if (d.reload) {
+          playSourceAt(at, { explicit,
+            forceProxy: viaProxy, internal: true,
+            recoveryReload: true });
+          return;
+        }
+        if (hls) {
+          if (kindErr === 'media' && hls.recoverMediaError)
+            hls.recoverMediaError();
+          else if (hls.startLoad) hls.startLoad();
+        } else {
+          /* Arquivo: mesma URL que estava tocando (proxy com
+             headers quando houver), retomando no ponto. */
+          if (playCtx.resume > 0)
+            playCtx.pendingResume = {
+              target: playCtx.resume, at: Date.now() };
+          v.src = playUrl;
+          v.load();
+        }
+        if (!wasPaused) v.play().catch(() => {});
+      } catch (e) { /* watchdog decide a proxima */ }
+    }, d.delayMs);
+    return true;
+  };
+  const handleSourceError = kindErr => {
+    if (gen !== videoGen) return;
+    if (tryRecoverPlayed(kindErr)) return;
+    sourceError(gen, kindErr);
   };
   if (isHls && window.Hls && Hls.isSupported()) {
     hls = new Hls(Object.assign({ enableWorker: true,
       capLevelToPlayerSize: true,
       startPosition: resumeAt > 0 ? resumeAt : -1 },
-      weakNet().hls));
+      /* MKV: manifesto/nivel com timeout de conversao
+         (~90s) e retries; resto segue o perfil de rede. */
+      F.hlsConfigForKind(kind, weakNet().hls)));
     hls.loadSource(playUrl);
     hls.attachMedia(v);
     hls.on(Hls.Events.MANIFEST_PARSED, () => {
       if (gen !== videoGen) return;
+      if (isMkv) $('#player-msg').textContent = sourceMsg;
       /* Internet fraca: teto no nivel leve que a fonte
          realmente oferece (sem nivel leve, o menor). */
       if (weakNetOn() && hls.levels && hls.levels.length) {
@@ -7900,22 +8215,47 @@ function playSourceAt(at, opts) {
       v.play().catch(() => {});
     });
     hls.on(Hls.Events.ERROR, (_e, data) => {
+      /* Erro tardio de instancia/fonte anterior nao derruba
+         a atual; nao-fatal o hls.js resolve sozinho (retry
+         de fragmento) e stall sem erro e do watchdog. */
+      if (gen !== videoGen) return;
       if (data && data.fatal) {
         const code = data.response && data.response.code;
         if (code === 451) s.failReason = 'drm';
+        if (code === 501) s.failReason = 'mkv';
+        /* 409 do proxy: arquivo ainda baixando no RD (ou
+           placeholder). Motivo proprio, mensagem honesta;
+           clique explicito nao pula sozinho. */
+        if (code === 409) s.failReason = 'rd-downloading';
         recordPlayError('video', 'HLS fatal: '
           + F.sanitizeText(data.type, 40) + '/'
           + F.sanitizeText(data.details, 80)
           + (code ? ' HTTP ' + code : ''));
+        if (code === 409 && stillCurrent()) {
+          if (explicit
+              || playCtx.at + 1 >= playCtx.sources.length) {
+            stayWithMessage(
+              F.sourceFailMessage([s]));
+            return;
+          }
+          nextSource(gen, 'rd-downloading');
+          return;
+        }
         /* Direto falhou (403 de UA/Referer, CORS, http):
            uma tentativa pelo proxy antes de desistir.
            DRM nao adianta repetir. */
-        if (s.failReason !== 'drm'
+        if (s.failReason !== 'drm' && s.failReason !== 'mkv'
+            && s.failReason !== 'rd-downloading'
             && data.type !== Hls.ErrorTypes.MEDIA_ERROR
             && retryViaProxy()) return;
-        /* No meio de um seek, sourceError tenta recuperar
-           nesta fonte antes de trocar. */
-        sourceError(gen,
+        /* Erro de midia no HLS (HEVC sem rotulo e o
+           classico): converte esta fonte antes de trocar. */
+        if (data.type === Hls.ErrorTypes.MEDIA_ERROR
+            && retryViaConvert()) return;
+        /* Ja tocou: recupera esta fonte na posicao antes de
+           procurar outra. No meio de um seek, a guarda de
+           seek tenta recuperar. Sem tocar ainda, troca. */
+        handleSourceError(
           data.type === Hls.ErrorTypes.MEDIA_ERROR
             ? 'media' : 'network');
       }
@@ -7949,6 +8289,9 @@ function playSourceAt(at, opts) {
     }
     if (d.action === 'wait') return false;
     if (d.action === 'giveup') {
+      /* MKV convertido: a duracao e so o trecho ja
+         convertido e cresce; nunca desiste/pula por ela. */
+      if (isMkv) return false;
       /* Duracao inicial pode ser parcial (playlist EVENT):
          so desiste/pula quando ja da pra tocar. */
       if (v.readyState < 3) return false;
@@ -7995,12 +8338,17 @@ function playSourceAt(at, opts) {
   };
   v.ondurationchange = () => { applyPendingResume(); };
   v.onerror = () => {
+    if (gen !== videoGen) return;
     if (!isHls && retryViaProxy()) return;
-    sourceError(gen, 'media');
+    if (!isHls && retryViaConvert()) return;
+    handleSourceError('media');
   };
   /* Feedback discreto de carregamento: aparece no buffering
-     (inclusive pos-seek) e some quando volta a tocar. */
+     (inclusive pos-seek) e some quando volta a tocar.
+     waiting/stalled so mostram o icone: quem decide troca
+     de fonte e o watchdog, com tolerancia de quem ja tocou. */
   v.onwaiting = () => { if (!v.paused) showBuffering(true); };
+  v.onstalled = v.onwaiting;
   v.onseeking = () => { if (!v.paused) showBuffering(true); };
   v.onplaying = () => {
     if (gen !== videoGen) return;
@@ -8019,6 +8367,7 @@ function playSourceAt(at, opts) {
   v.oncanplay = () => {
     if (gen !== videoGen) return;
     if (!v.seeking) showBuffering(false);
+    if (isMkv) $('#player-msg').textContent = sourceMsg;
     applyPendingResume();
   };
   v.onseeked = () => {
@@ -8026,10 +8375,14 @@ function playSourceAt(at, opts) {
     if (gen === videoGen && v.readyState >= 3)
       clearSeekGuard(true);
   };
-  /* Watchdog de stall: fonte que nao comeca em 12s ou congela
-     por 10s no meio cai pra proxima (retomando a posicao). */
+  /* Watchdog de stall: fonte que nao comeca no limite de
+     comeco (12s; MKV convertendo passa do timeout do
+     manifesto, mesmo retomando em posicao alta) cai pra
+     proxima. Depois que tocou de verdade o limite do meio
+     e tolerante (F.stallLimitMs) e o estouro recupera a
+     MESMA fonte na posicao antes de procurar outra; so
+     com as recuperacoes esgotadas troca, retomando o ponto. */
   clearInterval(videoWatchdog);
-  let lastPos = -1, lastAdvanceAt = Date.now();
   videoWatchdog = setInterval(() => {
     if (gen !== videoGen || !playCtx) {
       clearInterval(videoWatchdog); return;
@@ -8040,6 +8393,21 @@ function playSourceAt(at, opts) {
       return;
     }
     if (v.currentTime > lastPos + 0.25) {
+      /* Avanco real nesta fonte (salto de seek nao conta:
+         seeking/pausado resetam lastPos acima). E a prova
+         de "ja tocou" que libera a recuperacao, e avancar
+         bem depois de recuperar devolve o orcamento. */
+      const delta = lastPos >= 0
+        ? v.currentTime - lastPos : 0;
+      if (delta > 0 && delta < 5)
+        s._playedSec = (Number(s._playedSec) || 0) + delta;
+      if (s._recoveries && s._recoveryPos != null
+          && v.currentTime >= s._recoveryPos
+            + F.PLAYBACK_RECOVERY_RESET_SEC) {
+        s._recoveries = 0;
+        s._recoveryPos = null;
+      }
+      recoveryStallLimit = 0;
       lastPos = v.currentTime;
       lastAdvanceAt = Date.now();
       return;
@@ -8056,15 +8424,26 @@ function playSourceAt(at, opts) {
         return;
       }
     }
-    const limit = v.currentTime < 1
-      ? weakNet().stallStartMs : weakNet().stallMidMs;
+    const limit = recoveryStallLimit
+      || F.stallLimitMs({ kind, hasPlayed: hasPlayed(),
+        stallStartMs: weakNet().stallStartMs,
+        stallMidMs: weakNet().stallMidMs });
     if (Date.now() - lastAdvanceAt > limit) {
-      clearInterval(videoWatchdog);
       /* Travou com retomada pendente em fonte direta: a
          mesma fonte pelo proxy (Range no main) antes de
          desistir dela; posicao capturada nos dois caminhos. */
       if (pendingResumeTarget() > 0 && retryViaProxy())
         return;
+      /* Nao comecou e nao e erro de rede claro: pode ser
+         HEVC sem rotulo (metadata abre, frame nao vem).
+         Converte esta fonte uma vez antes de pular. */
+      if (!hasPlayed() && v.currentTime < 1
+          && retryViaConvert()) return;
+      /* Ja tocou: recupera a mesma fonte na posicao (o
+         watchdog segue vivo pra janela da recuperacao e
+         pras proximas tentativas). Esgotado, troca. */
+      if (tryRecoverPlayed('stall')) return;
+      clearInterval(videoWatchdog);
       nextSource(gen);
     }
   }, 1000);
@@ -8074,7 +8453,14 @@ function playSourceAt(at, opts) {
     videoTick();
   }, 1000);
   };
-  const kind0 = s.kind || F.streamKind(s.url, s.label);
+  const begin = () => {
+  let kind0 = s.kind || F.streamKind(s.url, s.label);
+  /* Cache de fontes antigo pode ter guardado HEVC como
+     arquivo/HLS: o rotulo manda e converte. */
+  if (kind0 !== 'dash'
+      && F.streamKind(s.url,
+        (s.label || '') + ' ' + (s.title || '')) === 'mkv')
+    kind0 = 'mkv';
   s.kind = kind0;
   if (kind0 === 'dash') {
     /* PC nao tem player DASH: pula na hora com motivo,
@@ -8085,43 +8471,144 @@ function playSourceAt(at, opts) {
     nextSource(gen, 'dash');
     return;
   }
-  if (kind0 !== 'unknown') { start(kind0); return; }
-  /* Sem extensao: fareja pelo proxy. HLS confirmado toca
-     pelo proxy (filhos reescritos + headers); DASH/DRM
-     pula com motivo; farejo inconclusivo tenta HLS no
-     ao vivo e arquivo em filme/serie, como antes. */
+  if (kind0 !== 'unknown') {
+    /* Kind provado em probe anterior toca pelo proxy de
+       novo (mirror bom ja passou por ele; direto pode
+       tomar 403 de UA/Referer e so depois cair no proxy). */
+    start(kind0, !!s.probeViaProxy);
+    return;
+  }
+  /* Sem extensao: fareja pelo proxy com Range curto.
+     So toca com prova (HLS/ftyp/EBML + 2xx) e pelo proxy
+     (headers/UA/filhos ja provados nesse caminho).
+     DASH/DRM/RD-baixando pulam com o motivo de sempre;
+     403/HTML/timeout/inconclusivo e fonte morta: pula
+     na hora pro outro mirror da mesma origem/qualidade
+     (mesmo no clique explicito), sem abrir o arquivo
+     ruim e esperar watchdog/conversao. */
   showBuffering(true);
   probeSourceKind(s).then(probe => {
-    if (gen !== videoGen || !playCtx
-        || playCtx.sources[playCtx.at] !== s) return;
+    if (!stillCurrent()) return;
     showBuffering(false);
-    if (probe.drm) {
+    const decision = F.probeDecision(probe);
+    if (decision.action === 'rd-downloading') {
+      /* Placeholder do RD ainda baixando, farejado. */
+      s.failReason = 'rd-downloading';
+      recordPlayError('video',
+        'Fonte ainda baixando no Real-Debrid ('
+        + (s.origin || 'fonte') + ')');
+      if (explicit
+          || playCtx.at + 1 >= playCtx.sources.length)
+        stayWithMessage(F.sourceFailMessage([s]));
+      else nextSource(gen, 'rd-downloading');
+      return;
+    }
+    if (decision.action === 'drm') {
       s.failReason = 'drm';
       recordPlayError('video', 'Fonte protegida por DRM ('
         + (s.origin || 'fonte') + ')');
       nextSource(gen, 'drm');
       return;
     }
-    if (probe.kind === 'dash') {
+    if (decision.action === 'dash') {
       s.kind = 'dash';
       s.failReason = 'dash';
       nextSource(gen, 'dash');
       return;
     }
-    if (probe.kind === 'hls' || probe.kind === 'file') {
-      s.kind = probe.kind;
-      /* Farejo passou pelo proxy: toca por ele tambem
-         (headers/UA/filhos ja provados nesse caminho). */
-      start(probe.kind, true);
+    if (decision.action === 'play') {
+      s.kind = decision.kind;
+      s.probeViaProxy = true;
+      start(decision.kind, true);
       return;
     }
-    start(!playCtx.it || s.live ? 'hls' : 'file');
+    s.probeDead = true;
+    s.failReason = 'dead';
+    recordPlayError('video', 'Fonte morta no probe ('
+      + (s.origin || 'fonte') + ')'
+      + (probe.status ? ' HTTP ' + probe.status : ''));
+    nextSource(gen, 'dead',
+      F.deadProbeNextIndex(playCtx.sources, playCtx.at,
+        { allowWrapAny: !!playCtx.mirrorJumped }));
   });
+  };
+  /* Clique pra assistir resolve fresco: fonte pendente do
+     RD (ainda baixando na busca) ou link RD resolvido ha
+     mais de ~2 min (cache de fontes guarda URL velha)
+     resolve de novo antes de tocar, com buffering na tela.
+     Guarda de geracao/fonte: resposta velha nao abre por
+     cima de outra fonte, outro titulo ou player fechado. */
+  if (F.rdNeedsResolve(s, Date.now())) {
+    showBuffering(true);
+    $('#player-msg').textContent = F.rdPendingSource(s)
+      ? 'Conferindo no Real-Debrid…'
+      : 'Renovando o link do Real-Debrid…';
+    rdResolveHash(s).then(r => {
+      if (!stillCurrent()) return;
+      showBuffering(false);
+      if (r && r.url) {
+        Object.assign(s, r);
+        /* Saiu de pendente: dropdown perde o marcador. */
+        fillPlayerSrc(playCtx.sources);
+        $('#player-src').value = String(at);
+        $('#player-msg').textContent = sourceMsg;
+        begin();
+        return;
+      }
+      if (s.url) {
+        /* Link vencido nao renovou (rede/token): tenta o
+           que ja tinha em vez de travar; se for placeholder,
+           o 409 do proxy avisa com o motivo certo. */
+        $('#player-msg').textContent = sourceMsg;
+        begin();
+        return;
+      }
+      /* Ainda baixando: nao finge tocar. Automatico com
+         outra fonte pula com toast; clique explicito, ou
+         unica/ultima fonte, fica na tela com a mensagem. */
+      s.failReason = 'rd-downloading';
+      recordPlayError('video',
+        'Fonte ainda baixando no Real-Debrid ('
+        + (s.origin || 'fonte') + ')');
+      const hasRd = !!String(P.get('rd_token', '') || '')
+        .trim();
+      const msg = hasRd
+        ? 'Ainda baixando no Real-Debrid… espera um pouco '
+          + 'e tenta de novo, ou escolhe outra fonte acima.'
+        : 'Esta fonte precisa do Real-Debrid conectado em '
+          + 'Ajustes > Biblioteca e fontes.';
+      if (!explicit
+          && playCtx.at + 1 < playCtx.sources.length) {
+        nextSource(gen, 'rd-downloading');
+        return;
+      }
+      stayWithMessage(msg);
+    }).catch(() => {
+      if (!stillCurrent()) return;
+      showBuffering(false);
+      if (s.url) { begin(); return; }
+      s.failReason = 'rd-downloading';
+      stayWithMessage('Ainda baixando no Real-Debrid… '
+        + 'espera um pouco e tenta de novo, ou escolhe '
+        + 'outra fonte acima.');
+    });
+    return;
+  }
+  begin();
 }
-function nextSource(gen, reason) {
+/* Failover: targetAt explicito e o mirror escolhido pelo
+   probe morto (deadProbeNextIndex, pode voltar na lista);
+   sem alvo, proxima fonte ainda nao tentada pra frente.
+   Fonte que falhou fica marcada (sourceTried) pra cadeia
+   nao repetir nem entrar em loop voltando pra mirror;
+   clique explicito nela limpa a marca. Se ja houve salto
+   pra mirror pulando fonte nao tentada e a lista pra
+   frente acabou, volta pra ela antes de desistir. */
+function nextSource(gen, reason, targetAt) {
   if (gen !== undefined && gen !== videoGen) return;
   if (!playCtx || !playCtx.sources) return;
   const failed = playCtx.sources[playCtx.at];
+  if (failed) failed.sourceTried = true;
   recordPlayError('video', 'Fonte falhou'
     + (failed && failed.origin
       ? ' (' + failed.origin + ')' : '')
@@ -8130,7 +8617,17 @@ function nextSource(gen, reason) {
      elemento esta; sem pendencia, vale onde estava tocando
      (exato, mesmo abaixo do limiar). */
   capturePlayPosition();
-  if (playCtx.at + 1 >= playCtx.sources.length) {
+  const untried = s => !!(s && s !== failed
+    && !s.probeDead && !s.sourceTried);
+  let nextAt = Number.isInteger(targetAt) ? targetAt : -1;
+  if (!Number.isInteger(targetAt)) {
+    nextAt = playCtx.sources.findIndex(
+      (s, i) => i > playCtx.at && untried(s));
+    if (nextAt < 0 && playCtx.mirrorJumped)
+      nextAt = playCtx.sources.findIndex(untried);
+  }
+  if (nextAt < 0 || nextAt >= playCtx.sources.length
+      || nextAt === playCtx.at) {
     /* Personalizado: acabou o grupo lingua+qualidade.
        Nunca cai pra outra qualidade/lingua sozinho:
        avisa claro e reabre o seletor pra pessoa escolher. */
@@ -8138,7 +8635,9 @@ function nextSource(gen, reason) {
       const allDashDrm = playCtx.sources.length
         && playCtx.sources.every(s =>
           s.failReason === 'dash' || s.failReason === 'drm');
-      const msg = allDashDrm
+      const rdDownloading = playCtx.sources.some(s =>
+        s.failReason === 'rd-downloading');
+      const msg = allDashDrm || rdDownloading
         ? F.sourceFailMessage(playCtx.sources)
         : F.customFailMessage(playCtx.custom.lang,
           playCtx.custom.quality);
@@ -8151,12 +8650,18 @@ function nextSource(gen, reason) {
       F.sourceFailMessage(playCtx.sources);
     return;
   }
+  if (nextAt !== playCtx.at + 1)
+    playCtx.mirrorJumped = true;
   toast(reason === 'dash'
     ? 'Fonte em DASH (PC não toca), tentando a próxima…'
     : reason === 'drm'
       ? 'Fonte protegida por DRM, tentando a próxima…'
-      : 'Fonte falhou, tentando a próxima…');
-  playSourceAt(playCtx.at + 1);
+      : reason === 'rd-downloading'
+        ? 'Ainda baixando no Real-Debrid, tentando a próxima…'
+        : reason === 'dead'
+          ? 'Fonte não respondeu, tentando outra…'
+          : 'Fonte falhou, tentando a próxima…');
+  playSourceAt(nextAt);
 }
 function saveVideoProgress() {
   if (!playCtx || !playCtx.it) return;
@@ -8620,7 +9125,7 @@ async function playTitle(it, season, episode, mode, preSources,
     if (direct) {
       const chosen = sources[startAt];
       startCustomGroup(F.sourceLangBucket(chosen),
-        F.qualityBucket(chosen), startAt);
+        F.qualityBucket(chosen), startAt, true);
       return;
     }
     if (customPick && customPick.lang
@@ -8658,7 +9163,9 @@ async function playTitle(it, season, episode, mode, preSources,
     sources = wpOrderVideoSources(sources);
   playCtx.sources = sources;
   fillPlayerSrc(sources);
-  playSourceAt(direct ? startAt : 0);
+  /* Fonte clicada na lista do detalhe = explicita. */
+  playSourceAt(direct ? startAt : 0,
+    direct ? { explicit: true } : undefined);
 }
 /* Dropdown do player: so as fontes que o failover pode
    tentar (no Personalizado, so o grupo escolhido).
@@ -8668,13 +9175,17 @@ function fillPlayerSrc(sources) {
     .map((s, i) =>
       '<option value="' + i + '">'
       + esc(F.sanitizeText(s.origin || 'Fonte', 60))
-      + (s.dubbed ? ' · dublado' : ' · legendado') + ' · '
-      + esc(F.sanitizeText(s.label || '', 90))
+      + (s.dubbed ? ' · dublado' : ' · legendado')
+      + (F.rdPendingSource(s) ? ' · Real-Debrid' : '')
+      + ' · ' + esc(F.sanitizeText(s.label || '', 90))
       + '</option>').join('');
 }
 /* Comeca (ou recomeca) um grupo do Personalizado:
-   clicada primeiro, failover so dentro do grupo. */
-function startCustomGroup(lang, quality, firstIndex) {
+   clicada primeiro, failover so dentro do grupo.
+   explicit: a pessoa clicou nesta fonte (seletor ou
+   detalhe), nao so no grupo lingua+qualidade. */
+function startCustomGroup(lang, quality, firstIndex,
+    explicit) {
   if (!playCtx || !playCtx.custom) return;
   let group = F.customGroupSources(
     playCtx.custom.allSources, lang, quality, firstIndex);
@@ -8702,7 +9213,7 @@ function startCustomGroup(lang, quality, firstIndex) {
   fillPlayerSrc(group);
   closeModal();
   wpHostMediaOpened('video');
-  playSourceAt(0);
+  playSourceAt(0, explicit ? { explicit: true } : undefined);
 }
 /* Seletor do Personalizado: Dublado PT-BR e Legendado
    em secoes separadas, dentro de cada uma os grupos
@@ -8733,7 +9244,9 @@ function openCustomPicker(notice) {
             + esc(F.sanitizeText(
                 source.origin || 'Fonte', 60))
             + ' · ' + esc(q.label) + ' · '
-            + esc(sec.label) + '</span>'
+            + esc(sec.label)
+            + (F.rdPendingSource(source)
+              ? ' · Real-Debrid' : '') + '</span>'
             + (source.label
               ? '<small>' + esc(F.sanitizeText(
                   source.label, 90)) + '</small>' : '')
@@ -8759,7 +9272,7 @@ function openCustomPicker(notice) {
   document.querySelectorAll('#modal .custom-src')
     .forEach(b => {
       b.onclick = () => startCustomGroup(b.dataset.lang,
-        b.dataset.quality, Number(b.dataset.index));
+        b.dataset.quality, Number(b.dataset.index), true);
     });
   $('#custom-cancel').onclick = () => {
     closeModal();
@@ -11011,7 +11524,7 @@ async function runPlaylistImport(opts) {
     entry.song = match ? match.song : null;
     progress();
   });
-  setStatus('Casando faixas nas fontes do Lil Hub…');
+  setStatus('Casando faixas nas fontes do Droppi…');
   if (opts.onProgress) opts.onProgress(0);
   await runLimited(tasks, weakNetOn() ? 2 : 4);
   if (opts.onProgress) opts.onProgress(100);
@@ -11276,7 +11789,7 @@ function importYoutubeModal() {
   let busy = false, parsed = null, found = null;
   let preview = null;
   openModal('<div class="set-scope yt-import">'
-    + '<div class="set-eyebrow">Lil Hub</div>'
+    + '<div class="set-eyebrow">Droppi</div>'
     + '<h1 class="set-modal-title">Importar do YouTube</h1>'
     + '<p class="sub set-modal-sub">Cole o link de uma '
     + 'playlist pública ou não listada do YouTube ou do '
@@ -11990,7 +12503,7 @@ function traktProgressHook(it, season, episode,
 
 /* Login Trakt por codigo (device flow via broker): a
    pessoa nunca cria app nem cola token. O broker guarda
-   o client_id/segredo do app "Lil Hub" do Trakt; aqui
+   o client_id/segredo do app "Droppi" do Trakt; aqui
    chegam so o codigo e, no fim, os tokens deste perfil.
    Sem broker ativado (503), aviso honesto e o caminho
    avancado manual continua disponivel. */
@@ -12259,7 +12772,7 @@ function traktSettingsHtml() {
     + '<span class="trakt-mark">' + icon('library')
     + '</span><div class="grow"><span class="trakt-eyebrow">'
     + 'Biblioteca conectada</span>'
-    + '<h3>Sua lista do Trakt aqui no Lil Hub</h3>'
+    + '<h3>Sua lista do Trakt aqui no Droppi</h3>'
     + '<p>O Trakt é um site grátis onde você marca os '
     + 'filmes e séries que quer ver e os que já viu. '
     + 'Conectando sua conta, essa lista aparece aqui, e '
@@ -12285,7 +12798,7 @@ function traktSettingsHtml() {
         + 'senha do Trakt (ou crie a conta grátis) e '
         + 'digite o código.')
     + step('3', 'Volte pra cá e pronto',
-        'É só isso. Sua lista do Trakt aparece no Lil Hub '
+        'É só isso. Sua lista do Trakt aparece no Droppi '
         + 'sozinha, sem você fazer mais nada.')
     + '</ol>'
     + '<div class="trakt-actions">'
@@ -12371,7 +12884,7 @@ function bindTraktSettings(el, rerender) {
         : 'Ligado, mas ainda não conectado neste '
           + 'perfil. Toque em Entrar com Trakt.')
       : 'Desligado neste perfil. Nada do Trakt aparece '
-        + 'no Lil Hub e nenhum progresso sai deste PC.';
+        + 'no Droppi e nenhum progresso sai deste PC.';
     if (!cfg.enabled && traktReadyNow())
       traktSyncNow({ force: true }).catch(() => {});
   };
@@ -12488,7 +13001,7 @@ function traktCardHtml(it, actions) {
     + '</div><div class="t">' + esc(it.title) + '</div>'
     + '<div class="s">' + esc(sub) + '</div></div>';
 }
-/* Home do Lil Cine com Trakt conectado: recomendados,
+/* Home do Droppi Cine com Trakt conectado: recomendados,
    em alta, watchlist, listas e historico, sem cabecalho
    nem rotulo da fonte nos titulos; Continuar
    assistindo dela abre a home;
@@ -14165,7 +14678,7 @@ function cnCheckHandoffAndCommandTimeout() {
         || 'O outro aparelho';
       cnPendingHandoff = null;
       toast(name + ' não confirmou a transferência. '
-        + 'Confira se o Lil Hub está aberto lá, no mesmo '
+        + 'Confira se o Droppi está aberto lá, no mesmo '
         + 'perfil, e tente de novo.');
       msPoll();
       updateMusicUi();
@@ -15440,11 +15953,11 @@ function openDevicesModal(mode, opts) {
         + 'ouvir em outro aparelho. Neste PC toca só aqui.';
   else if (!online.length)
     note = 'Nenhum outro aparelho online neste perfil agora. '
-      + 'Abra o Lil Hub no celular ou na TV com o mesmo '
+      + 'Abra o Droppi no celular ou na TV com o mesmo '
       + 'perfil pra transferir.';
   openModal((o.back ? npMenuBackHtml('Aparelhos', '') : '')
     + '<div class="set-scope">'
-    + '<div class="set-eyebrow">Lil Hub</div>'
+    + '<div class="set-eyebrow">Droppi</div>'
     + '<h1 class="set-modal-title">'
     + (conflict ? 'Onde você quer ouvir?' : 'Aparelhos')
     + '</h1>'
@@ -15683,7 +16196,7 @@ async function castToDlna(renderer, ctx, profileId, gen) {
     const r = await window.lilhub.dlnaCast({
       rendererId: renderer.id, url: source.url,
       headers: source.headers || null,
-      title: ctx.title || 'Lil Hub',
+      title: ctx.title || 'Droppi',
       poster: F.castSafeImage(ctx.it
         ? (ctx.it.poster || ctx.it.image || '') : ''),
       posSec: Math.max(0, v.currentTime || 0),
@@ -15714,7 +16227,7 @@ async function castToDlna(renderer, ctx, profileId, gen) {
   } finally { castBusy = false; }
 }
 /* Escolha do icone cast, em linguagem leiga: Enviar
-   (so o filme vai pra TV, pelo Lil Hub Connect/DLNA)
+   (so o filme vai pra TV, pelo Droppi Connect/DLNA)
    ou Espelhar (TV vira monitor, quem faz e o sistema
    do PC -- guia honesto em features.js, sem fingir
    Miracast/AirPlay/Chromecast dentro do app). */
@@ -15724,7 +16237,7 @@ function openCastChoiceModal() {
     document.exitFullscreen().catch(() => {});
   const profile = activeProfileSafe();
   openModal('<div class="set-scope">'
-    + '<div class="set-eyebrow">Lil Hub</div>'
+    + '<div class="set-eyebrow">Droppi</div>'
     + '<h1 class="set-modal-title">Mostrar na TV</h1>'
     + '<p class="sub set-modal-sub">Como você quer '
     + 'assistir na TV?</p>'
@@ -15738,7 +16251,7 @@ function openCastChoiceModal() {
     + icon('cast') + '<span>Enviar para TV '
     + '<small>Só o filme vai pra TV e você continua '
     + 'usando o PC normalmente. Funciona em TV com o '
-    + 'Lil Hub aberto nela ou TV DLNA na mesma rede, '
+    + 'Droppi aberto nela ou TV DLNA na mesma rede, '
     + 'sem precisar de nada instalado nela.</small>'
     + '</span></button>'
     + '<button class="choice" id="cast-choice-mirror">'
@@ -15746,7 +16259,7 @@ function openCastChoiceModal() {
     + '<small>A TV mostra tudo que aparece neste PC, '
     + 'igual a um monitor. O filme continua tocando '
     + 'aqui e quem espelha é o sistema do PC, não o '
-    + 'Lil Hub.</small></span></button>'
+    + 'Droppi.</small></span></button>'
     + '</div>'
     + (profile && profile.kids
       ? '<p class="sub set-modal-sub">No perfil '
@@ -15779,7 +16292,7 @@ function openMirrorGuideModal() {
     + '<div class="choice-list">'
     + '<button class="choice" id="mirror-to-send">'
     + icon('cast') + '<span>Enviar para TV em vez disso'
-    + '<small>Só o filme vai pra TV, pelo Lil Hub.'
+    + '<small>Só o filme vai pra TV, pelo Droppi.'
     + '</small></span></button></div>'
     + '<button class="link" id="mirror-back">Voltar'
     + '</button>'
@@ -15827,12 +16340,12 @@ async function openCastModal() {
     + esc(cnUniqueDisplay(d, targets))
     + '<small>' + esc(cnDeviceSubtitle(d,
         (d.isPlaying ? 'Tocando agora · ' : '')
-        + 'Online neste perfil · com o Lil Hub'))
+        + 'Online neste perfil · com o Droppi'))
     + '</small>'
     + '</span></button>').join('')
     : '';
   openModal('<div class="set-scope">'
-    + '<div class="set-eyebrow">Lil Hub</div>'
+    + '<div class="set-eyebrow">Droppi</div>'
     + '<h1 class="set-modal-title">Transmitir pra TV</h1>'
     + '<p class="sub set-modal-sub">'
     + esc((decision.ok
@@ -15957,7 +16470,7 @@ async function castToTv(target, ctx, profileId, gen) {
   if (!castTvTargets(profileId)
       .some(d => d.deviceId === target.deviceId)) {
     toast(cnDisplayName(target) + ' não está mais online '
-      + 'neste perfil. Confira o Lil Hub na TV e tente '
+      + 'neste perfil. Confira o Droppi na TV e tente '
       + 'de novo.');
     return;
   }
@@ -21368,7 +21881,7 @@ async function fillE2eSection(el, rerender) {
   if (cloud.error) lines.push(cloud.error);
   lines.push('Perder a senha da chave, o código de recuperação '
     + 'e todos os aparelhos autorizados deixa a nuvem '
-    + 'cifrada ilegível pra todo mundo — nem o Lil Hub '
+    + 'cifrada ilegível pra todo mundo — nem o Droppi '
     + 'recupera. Redefinir a senha da conta não apaga seus '
     + 'dados locais nem a chave.');
   box.innerHTML = lines.map(line =>
@@ -21655,7 +22168,7 @@ function backupExportModal(plaintext, captured) {
     + '<p class="sub" style="text-align:left">O arquivo sai '
     + 'cifrado com a senha que você escolher agora. Guarde '
     + 'essa senha: sem ela o backup não abre, e ninguém '
-    + 'consegue recuperar — nem o Lil Hub. Este backup não '
+    + 'consegue recuperar — nem o Droppi. Este backup não '
     + 'leva senhas, tokens nem addons de link pessoal.</p>'
     + '<label>Senha do backup (mínimo 8 caracteres)</label>'
     + '<input type="password" id="bk-pass" '
@@ -21842,7 +22355,7 @@ function accountProfileModal() {
   }
   const account = window.Account.state();
   openModal('<div class="set-scope">'
-    + '<div class="set-eyebrow">Lil Hub</div>'
+    + '<div class="set-eyebrow">Droppi</div>'
     + '<h1 class="set-modal-title">Conta e perfil</h1>'
     + '<p class="sub set-modal-sub">Perfil '
     + esc(p ? p.name : 'atual')
@@ -21981,8 +22494,8 @@ function showPatchNotes(notes) {
     + '<div class="patch-hero">'
     + '<span class="patch-goat-wrap">'
     + '<img class="patch-goat" '
-    + 'src="avatars/preset-goat.png" alt="Lil Goat"></span>'
-    + '<div><div class="patch-eyebrow">Lil Hub PC v'
+    + 'src="avatars/preset-droppi.png" alt="Droppi"></span>'
+    + '<div><div class="patch-eyebrow">Droppi PC v'
     + esc(notes.version) + '</div>'
     + '<h1>' + esc(notes.title || 'O que mudou')
     + '</h1>'
@@ -22167,7 +22680,7 @@ function profilesModal() {
   const list = window.Profiles.list();
   const active = window.Profiles.active();
   openModal('<div class="set-scope">'
-    + '<div class="set-eyebrow">Lil Hub</div>'
+    + '<div class="set-eyebrow">Droppi</div>'
     + '<h1 class="set-modal-title">Quem está usando?</h1>'
     + '<p class="sub set-modal-sub">Cada perfil tem seu gosto '
     + 'e seu continuar assistindo. Os perfis sincronizam com '
@@ -22266,7 +22779,7 @@ function editProfileModal(id) {
   let kidsOn = !!p.kids;
   let kidsAge = F.kidsMaxAge(p);
   openModal('<div class="set-scope">'
-    + '<div class="set-eyebrow">Lil Hub</div>'
+    + '<div class="set-eyebrow">Droppi</div>'
     + '<h1 class="set-modal-title">Editar perfil</h1>'
     + '<label>Nome</label>'
     + '<input type="text" id="pf-name" value="' + esc(p.name) + '">'
@@ -22564,7 +23077,7 @@ function deleteAccountModal(pinDone) {
   const gen = window.Account.generation();
   const profileId = cnProfileId();
   openModal('<div class="set-scope">'
-    + '<div class="set-eyebrow">Lil Hub</div>'
+    + '<div class="set-eyebrow">Droppi</div>'
     + '<h1 class="set-modal-title">Excluir minha conta</h1>'
     + '<p class="sub set-modal-sub">Isso apaga sua conta '
     + 'e limpa os dados dela na nuvem e neste PC: perfis, '
@@ -22650,7 +23163,7 @@ function deleteAccountModal(pinDone) {
         ? 'Conta excluída, mas downloads ou pré-cache '
           + 'desta conta não puderam ser apagados neste PC '
           + 'agora. Feche o app e apague a pasta de '
-          + 'downloads do Lil Hub se quiser limpar tudo.'
+          + 'downloads do Droppi se quiser limpar tudo.'
         : result.cloudScrubbed
           ? 'Conta excluída e dados limpos. Documentos '
             + 'vazios podem restar na nuvem porque as '
@@ -22852,7 +23365,7 @@ function accountModal() {
       }
       loginGateActive = false;
       closeModal();
-      toast(register ? 'Conta criada. Bem-vindo ao Lil Hub!'
+      toast(register ? 'Conta criada. Bem-vindo ao Droppi!'
         : 'Você entrou. Buscando suas coisas…');
       await window.Account.afterLogin();
       loginGateActive = false;
@@ -24029,7 +24542,7 @@ function soundModal(opts) {
     ? mprisState().volume : volumeLevel) * 100);
   openModal((o.back ? npMenuBackHtml('Som', '') : '')
     + '<div class="set-scope">'
-    + '<div class="set-eyebrow">Lil Hub</div>'
+    + '<div class="set-eyebrow">Droppi</div>'
     + '<h1 class="set-modal-title">Som</h1>'
     + '<p class="sub set-modal-sub">Crossfade de '
     + (fade ? fade + 's' : 'desligado')
@@ -24100,7 +24613,7 @@ function lyricModal(song, opts) {
       + Math.abs(off).toFixed(2).replace('.', ',') + 's';
   openModal((o.back ? npMenuBackHtml('Letra', '') : '')
     + '<div class="set-scope">'
-    + '<div class="set-eyebrow">Lil Hub</div>'
+    + '<div class="set-eyebrow">Droppi</div>'
     + '<h1 class="set-modal-title">Letra</h1>'
     + '<p class="sub set-modal-sub">Karaokê '
     + (on ? 'ligado' : 'desligado') + ' · sincronia '
@@ -24149,7 +24662,7 @@ function sleepModal(opts) {
     [90, '1 hora e meia']];
   openModal((o.back ? npMenuBackHtml('Dormir', '') : '')
     + '<div class="set-scope">'
-    + '<div class="set-eyebrow">Lil Hub</div>'
+    + '<div class="set-eyebrow">Droppi</div>'
     + '<h1 class="set-modal-title">Sleep timer</h1>'
     + '<p class="sub set-modal-sub">'
     + 'Pausa a música (e o vídeo) sozinho, com o som abaixando '
@@ -24506,7 +25019,7 @@ function pzPreviewHtml(mode) {
     return '<div id="pz-preview" class="pz-preview '
       + 'pz-mode-app" style="' + style + '">' + tabs
       + '<div class="pz-app"><div class="pz-app-top">'
-      + '<b>Lil Hub</b><span class="pz-app-chip">Início'
+      + '<b>Droppi</b><span class="pz-app-chip">Início'
       + '</span></div><h5>Para você</h5>'
       + '<div class="pz-app-cards" style="gap:'
       + PZ.previewCardGap(th.density) + 'px">' + cards
@@ -24591,7 +25104,7 @@ function renderSettings(el) {
   if (activeProf && activeProf.kids && pinRecord(activeProf.id)
       && kidsUnlockedFor !== activeProf.id) {
     el.innerHTML = '<div class="settings-wrap set-scope">'
-      + '<div class="set-eyebrow">Lil Hub</div>'
+      + '<div class="set-eyebrow">Droppi</div>'
       + '<h2 class="sec set-page-title">Ajustes</h2>'
       + '<p class="muted set-page-sub">Perfil infantil ativo. '
       + 'Um adulto '
@@ -24648,7 +25161,7 @@ function renderSettings(el) {
     + '</span></div>';
   el.innerHTML = '<div class="settings-wrap set-scope">'
     + '<div class="view-head settings-title"><div>'
-    + '<div class="set-eyebrow">Lil Hub</div>'
+    + '<div class="set-eyebrow">Droppi</div>'
     + '<h2 class="sec set-page-title">Ajustes</h2>'
     + '<p class="muted set-page-sub">Conta, player, aparência, '
     + 'fontes e downloads, cada um no seu lugar.</p></div>'
@@ -24695,7 +25208,7 @@ function renderSettings(el) {
     + '<section class="set-row set-wide set-update" data-set-tab="sobre">'
     + setHead('info', 'Sobre e atualização',
       'Versão nova sem sair do app · Windows e Linux')
-    + '<p id="set-update-status">Lil Hub PC v'
+    + '<p id="set-update-status">Droppi PC v'
     + '<span id="set-update-ver">…</span>. '
     + 'Verifique se tem versão nova e baixe o instalador '
     + 'certo deste sistema sem sair do app.</p>'
@@ -24714,15 +25227,15 @@ function renderSettings(el) {
         + 'ou atualizado em '
         + '<b>~/.local/share/applications/lil-hub.desktop</b> '
         + 'e o cache da gaveta é atualizado.</li>'
-        + '<li><b>Feche e abra</b> o Lil Hub pra usar a '
+        + '<li><b>Feche e abra</b> o Droppi pra usar a '
         + 'versão nova.</li></ol>'
         + setDetails('<p>Manual, se o instalador não '
-          + 'concluir: baixe o LilHub-PC-Linux.tar.gz pra '
+          + 'concluir: baixe o Droppi-PC-Linux.tar.gz pra '
           + 'pasta Downloads e rode o comando único abaixo '
           + 'no terminal. Ele só mexe nas suas pastas '
           + '~/.local/opt e ~/.local/share/applications, '
           + 'sem sudo e sem baixar nada da rede. Se preferir '
-          + 'na mão: extraia o tar, abra o LilHub de dentro '
+          + 'na mão: extraia o tar, abra o Droppi de dentro '
           + 'e crie o arquivo lil-hub.desktop em '
           + '~/.local/share/applications apontando pra ele.'
           + '</p>'
@@ -24834,7 +25347,7 @@ function renderSettings(el) {
     + '<div class="set-line"><div class="grow">'
     + '<b>Personalizar início</b>'
     + '<p>Ordem e visibilidade das seções e fileiras do '
-    + 'Lil Cine e atalhos fixados deste perfil.</p></div>'
+    + 'Droppi Cine e atalhos fixados deste perfil.</p></div>'
     + '<button class="btn" id="set-home-customize">Abrir'
     + '</button></div></section>'
     + '<section class="set-row" data-set-tab="biblioteca">'
@@ -24914,7 +25427,9 @@ function renderSettings(el) {
       + 'link pessoal, quando você está logado, fica '
       + 'guardado só na sua conta, igual no Android.</p>')
     + '<button class="btn" id="set-addon-add">+ Instalar addon'
-    + '</button> <button class="btn" id="set-addon-pack">'
+    + '</button> <button class="btn" id="set-addon-update-all">'
+    + 'Atualizar todos</button> '
+    + '<button class="btn" id="set-addon-pack">'
     + 'Importar pacote JSON</button>'
     + '<p class="muted">' + esc(F.subtitleState(
         P.get('opensubtitles_key', ''))) + '</p>'
@@ -25490,7 +26005,7 @@ function renderSettings(el) {
             + 'em ~/.local/opt/lil-hub, com atalho da gaveta '
             + 'atualizado em '
             + '~/.local/share/applications/lil-hub.desktop. '
-            + 'Feche e abra o Lil Hub pra usar.';
+            + 'Feche e abra o Droppi pra usar.';
         } else if (r && r.ok) {
           updBtn.textContent = 'Instalador aberto';
           if (st) st.textContent = 'Instalador baixado e '
@@ -25570,6 +26085,13 @@ function renderSettings(el) {
     const show = input.type === 'password';
     input.type = show ? 'text' : 'password';
     rdShow.textContent = show ? 'Ocultar' : 'Mostrar';
+  };
+  const updAllBtn = $('#set-addon-update-all');
+  if (updAllBtn) updAllBtn.onclick = async () => {
+    updAllBtn.disabled = true;
+    updAllBtn.textContent = 'Atualizando…';
+    await updateAllAddons();
+    rerenderPreservingScroll(el, () => renderSettings(el));
   };
   $('#set-addon-add').onclick = () => promptModal(
     'Link do addon', 'Cole o link do addon', async v => {
@@ -25698,7 +26220,7 @@ function renderSettings(el) {
         toast('Backup importado e mesclado.');
         rerenderPreservingScroll(el, () => renderSettings(el));
       } catch (err) {
-        toast('Esse arquivo não é um backup do Lil Hub.');
+        toast('Esse arquivo não é um backup do Droppi.');
       }
     };
     try {
@@ -25713,7 +26235,7 @@ function renderSettings(el) {
       }
       apply(parsed);
     } catch (err) {
-      toast('Esse arquivo não é um backup do Lil Hub.');
+      toast('Esse arquivo não é um backup do Droppi.');
     }
   };
   $('#set-clear').onclick = () => {
@@ -26072,7 +26594,7 @@ function bindEvents() {
      no alvo pendente), nao do comeco nem da abertura. */
   $('#player-src').onchange = e => {
     capturePlayPosition();
-    playSourceAt(Number(e.target.value));
+    playSourceAt(Number(e.target.value), { explicit: true });
   };
   const v = $('#video');
   v.onclick = toggleVideoPlay;

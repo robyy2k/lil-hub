@@ -73,7 +73,7 @@ public class MusicService extends Service {
     public static volatile boolean running = false;
 
     MediaSession session;
-    String curTitle = "Lil Hub", curArtist = "", curAlbum = "", curImage = "";
+    String curTitle = "Droppi", curArtist = "", curAlbum = "", curImage = "";
     boolean curPlaying = true, curBuffering = false;
     boolean hasSong = false, stoppedByUser = false;
     boolean curShuffle = false, curLiked = false;
@@ -353,7 +353,7 @@ public class MusicService extends Service {
                     stopSelf();
                     return START_NOT_STICKY;
                 }
-                curTitle = sp.getString("sync_svc_title", "Lil Hub");
+                curTitle = sp.getString("sync_svc_title", "Droppi");
                 curArtist = sp.getString("sync_svc_artist", "");
                 curAlbum = sp.getString("sync_svc_album", "");
                 curPos = Math.max(0, sp.getLong("sync_svc_pos", 0));

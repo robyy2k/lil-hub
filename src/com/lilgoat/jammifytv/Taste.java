@@ -16,7 +16,7 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Motor local de recomendação do Lil Hub.
+ * Motor local de recomendação do Droppi.
  *
  * Tudo fica no aparelho, em SharedPreferences, separado por perfil
  * (chave "taste_&lt;profileId&gt;"). Nada sai daqui: só pesos agregados de

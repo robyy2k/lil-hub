@@ -9,7 +9,7 @@ import android.view.Choreographer;
 import android.view.View;
 
 /**
- * Carregamento proprio do Lil Hub: apenas a waveform
+ * Carregamento proprio do Droppi: apenas a waveform
  * de 7 barras dancando em onda, sem disco, sem orbita/
  * bolinha girando, sem fundo, sem spinner generico,
  * sem texto e sem emoji.

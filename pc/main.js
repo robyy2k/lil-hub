@@ -1,5 +1,5 @@
 'use strict';
-/* Lil Hub PC (Windows/Linux) - processo principal Electron.
+/* Droppi PC (Windows/Linux) - processo principal Electron.
    Conta/sync (Firebase), YouTube Music, downloads offline e
    proxy de midia vivem aqui; a interface (app.js) so conversa
    pela ponte do preload.js. Configuracao do projeto fica em
@@ -28,6 +28,14 @@ const { MprisService } = require('./mpris');
 const { Ytm, UA } = require('./ytm');
 const LilFeatures = require('./features');
 const DebugRemote = require('./debug-remote');
+/* Rebrand Droppi sem perder sessao/dados: a pasta de dados
+   continua a antiga (era o productName anterior). */
+try {
+  /* Linux: pasta antiga era o name do package (lil-hub-pc);
+     Windows: era o productName (Lil Hub). */
+  app.setPath('userData', path.join(app.getPath('appData'),
+    process.platform === 'linux' ? 'lil-hub-pc' : 'Lil Hub'));
+} catch (e) {}
 
 /* Linux: quem publica MPRIS e o servico proprio (mpris.js,
    estado local E seguidor); o MediaSession do Chromium
@@ -713,11 +721,17 @@ function pickInstaller(assets) {
   /* Asset exato do sistema, sem fallback por semelhanca:
      sem exatamente um arquivo com esse nome, nada baixa
      (mesma regra do atualizador Android). */
-  const exact = process.platform === 'win32'
-    ? 'lilhub-pc-windows.zip' : 'lilhub-pc-linux.tar.gz';
-  const list = (assets || []).map(validAsset).filter(Boolean)
-    .filter(a => a.name.toLowerCase() === exact);
-  return list.length === 1 ? list[0] : null;
+  const names = process.platform === 'win32'
+    ? ['droppi-pc-windows.zip', 'lilhub-pc-windows.zip']
+    : ['droppi-pc-linux.tar.gz', 'lilhub-pc-linux.tar.gz'];
+  const valid = (assets || []).map(validAsset).filter(Boolean);
+  for (const exact of names) {
+    const list = valid.filter(
+      a => a.name.toLowerCase() === exact);
+    if (list.length === 1) return list[0];
+    if (list.length > 1) return null;
+  }
+  return null;
 }
 /* Instalador Linux: extrai o tar já conferido (tamanho e
    sha256) sem shell, valida os caminhos, troca a pasta em
@@ -752,7 +766,9 @@ async function installLinuxUpdate(dest) {
   if (!entries.length || entries.length > 5000
       || entries.some(name => name.startsWith('/')
         || name.split('/').includes('..')
-        || !(name === 'LilHub-linux-x64'
+        || !(name === 'Droppi-linux-x64'
+          || name.startsWith('Droppi-linux-x64/')
+          || name === 'LilHub-linux-x64'
           || name.startsWith('LilHub-linux-x64/'))))
     throw new Error('tar entries');
   const verbose = await execFileQuiet('tar',
@@ -767,8 +783,13 @@ async function installLinuxUpdate(dest) {
       ['--no-same-owner', '-xzf', dest, '-C', staging],
       180000);
     if (!extracted.ok) throw new Error('tar extract');
-    const unpacked = path.join(staging, 'LilHub-linux-x64');
-    const exe = path.join(unpacked, 'LilHub');
+    const unpacked = fs.existsSync(
+      path.join(staging, 'Droppi-linux-x64'))
+      ? path.join(staging, 'Droppi-linux-x64')
+      : path.join(staging, 'LilHub-linux-x64');
+    const exe = fs.existsSync(path.join(unpacked, 'Droppi'))
+      ? path.join(unpacked, 'Droppi')
+      : path.join(unpacked, 'LilHub');
     if (!fs.statSync(exe).isFile())
       throw new Error('sem executavel');
     fs.chmodSync(exe, 0o755);
@@ -823,7 +844,8 @@ async function checkUpdate() {
     const asset = pickInstaller(rel.assets);
     let pcVersion = '';
     const manifest = (rel.assets || []).find(a =>
-      a.name === 'lil-hub-pc-update.json');
+      a.name === 'droppi-pc-update.json'
+      || a.name === 'lil-hub-pc-update.json');
     const manifestUrl = manifest && parseHttpUrl(
       manifest.browser_download_url,
       { httpsOnly: true, hosts: GITHUB_HOSTS });
@@ -882,7 +904,7 @@ function cleanStaleUpdateParts() {
       } catch (e) {}
     }
   };
-  /* Legado em Downloads: so parcial do proprio Lil Hub,
+  /* Legado em Downloads: so parcial do proprio Droppi,
      nunca .part de outro programa nem o arquivo final. */
   try {
     sweep(app.getPath('downloads'),
@@ -966,7 +988,7 @@ async function downloadUpdate() {
       buttons: [linux ? 'Instalar agora' : 'Abrir instalador',
         'Agora não'],
       defaultId: 1, cancelId: 1,
-      title: 'Atualização do Lil Hub',
+      title: 'Atualização do Droppi',
       message: (linux ? 'Instalar a versão '
         : 'Abrir o instalador da versão ')
         + updateCache.pcVersion + '?',
@@ -977,7 +999,7 @@ async function downloadUpdate() {
             + 'sem sudo, e o atalho da gaveta é criado ou '
             + 'atualizado em '
             + '~/.local/share/applications/lil-hub.desktop. '
-            + 'Feche e abra o Lil Hub pra usar a versão nova.'
+            + 'Feche e abra o Droppi pra usar a versão nova.'
           : ' Ele fica em ' + dest),
     });
     if (choice.response !== 0)
@@ -1504,7 +1526,7 @@ async function dlnaCastStart(input) {
       + session.port + '/t/' + session.token
       + '/media' + ext;
     const didl = LilFeatures.dlnaDidl({
-      title: String(o.title || 'Lil Hub').slice(0, 200),
+      title: String(o.title || 'Droppi').slice(0, 200),
       url: mediaUrl, mime,
       durationSec: Number(o.durationSec) || 0,
       poster: String(o.poster || '').slice(0, 600) });
@@ -2112,7 +2134,8 @@ async function debugRemoteRefresh(force) {
     const rel = await r.json();
     if (rel.draft || rel.prerelease) return debugRemotePatch(st);
     const asset = (rel.assets || []).find(a =>
-      a.name === 'lil-hub-remote-config.json');
+      a.name === 'droppi-remote-config.json'
+      || a.name === 'lil-hub-remote-config.json');
     const url = asset && parseHttpUrl(asset.browser_download_url,
       { httpsOnly: true, hosts: GITHUB_HOSTS });
     if (!url || !(asset.size > 0) || asset.size > 65536
@@ -2293,7 +2316,11 @@ const mpris = new MprisService(cmd => {
    proxy com os mesmos headers, resolvidos contra a URL
    final (pos-redirect). Playlist ao vivo nunca cacheia.
    k=probe fareja o tipo (HLS sem extensao/DASH/arquivo)
-   lendo so o comeco; k=hls exige playlist de verdade e
+   com Range curto (bytes=0-8191) e timeout total de 5s
+   incluindo a leitura do corpo: mirror morto (timeout/
+   403/HTML) vira X-Lil-Kind dead pro player pular na
+   hora, sem baixar o arquivo inteiro no farejo.
+   k=hls exige playlist de verdade e
    barra DRM SAMPLE-AES/FairPlay com 451 honesto.
    Servidor que ignora Range (200 com o arquivo inteiro)
    fazia o Chromium voltar pro comeco no seek e na
@@ -2339,6 +2366,214 @@ function sliceMediaStream(body, plan) {
     },
   });
 }
+/* ---------- MKV no PC: ffmpeg -> HLS local ----------
+   O Chromium do Electron nao abre o conteiner Matroska
+   no <video> (e o audio AC3/DTS e o video HEVC de muito
+   MKV tambem nao tocam). Fonte .mkv nao vai mais direto
+   pro elemento: o main roda o ffmpeg do sistema, remuxa
+   o video (transcodifica so se nao for H.264), passa o
+   audio pra AAC e serve HLS local pelo lhmedia. Sem
+   ffmpeg no PC, responde 501 e o player pula pra outra
+   fonte com aviso honesto. URL/headers da fonte nunca
+   vao pra tela/log; sessao e hash opaco. */
+const { spawn } = require('child_process');
+const mkvSessions = new Map();
+let ffmpegPathCache = null;
+async function findFfmpeg() {
+  if (ffmpegPathCache !== null) return ffmpegPathCache;
+  const names = process.platform === 'win32'
+    ? ['ffmpeg.exe', 'ffmpeg'] : ['ffmpeg'];
+  for (const n of names) {
+    const r = await execFileQuiet(n, ['-version'], 5000);
+    if (r.ok) { ffmpegPathCache = n; return n; }
+  }
+  ffmpegPathCache = '';
+  return '';
+}
+function mkvKill(sess) {
+  if (sess && sess.proc && !sess.proc.killed) {
+    try { sess.proc.kill('SIGKILL'); } catch (e) {}
+  }
+  if (sess && sess.dir) {
+    try {
+      fs.rmSync(sess.dir, { recursive: true, force: true });
+    } catch (e) {}
+  }
+}
+/* Opcoes de entrada HTTP do ffmpeg/ffprobe: a fonte RD+
+   redireciona (Torrentio -> Real-Debrid) e a conexao pode
+   cair no meio; reconnect + rw_timeout evitam a conversao
+   morrer calada esperando rede pra sempre. */
+const MKV_HTTP_INPUT = ['-reconnect', '1',
+  '-reconnect_streamed', '1', '-reconnect_delay_max', '5',
+  '-rw_timeout', '15000000'];
+async function mkvProbeCodecs(target, headers) {
+  /* ffprobe decide copy x transcode; sem ffprobe, assume
+     o pior (transcodifica video, audio AAC): toca igual,
+     so usa mais CPU. Analise limitada (2s/2MiB) e timeout
+     de 12s: no padrao o probe remoto comia ate 20s antes
+     de o ffmpeg comecar e a playlist estourava o timeout
+     do player. */
+  const hdr = Object.entries(headers)
+    .map(([k, v]) => k + ': '
+      + String(v).replace(/[\r\n]/g, '')).join('\r\n');
+  const args = ['-v', 'error', '-protocol_whitelist',
+    'http,https,tcp,tls,crypto',
+    '-analyzeduration', '2000000',
+    '-probesize', '2097152', ...MKV_HTTP_INPUT];
+  if (hdr) args.push('-headers', hdr + '\r\n');
+  args.push('-show_entries',
+    'stream=codec_type,codec_name,pix_fmt,profile',
+    '-of', 'json=c=1', target);
+  const r = await execFileQuiet(
+    process.platform === 'win32' ? 'ffprobe.exe' : 'ffprobe',
+    args, 12000);
+  const out = { video: '', audio: '', pixFmt: '',
+    profile: '' };
+  if (!r.ok) return out;
+  try {
+    const streams = JSON.parse(r.stdout).streams || [];
+    for (const s of streams) {
+      if (s.codec_type === 'video' && !out.video) {
+        out.video = String(s.codec_name || '');
+        out.pixFmt = String(s.pix_fmt || '');
+        out.profile = String(s.profile || '');
+      } else if (s.codec_type === 'audio' && !out.audio) {
+        out.audio = String(s.codec_name || '');
+      }
+    }
+  } catch (e) {}
+  return out;
+}
+/* Preflight da fonte MKV: GET de 1 byte seguindo o redirect
+   (Torrentio -> RD) pra descobrir a URL final e se o que
+   vem e video de verdade, antes de gastar probe+ffmpeg.
+   Erro HTTP ou pagina de erro (texto/html/json) vira erro
+   claro; arquivo de video minusculo e o placeholder de
+   "ainda baixando" do debrid (409). Falha de rede no
+   preflight nao quebra fonte que funcionava: cai pra URL
+   original e o ffmpeg tenta do jeito antigo. URL/headers
+   nunca vao pra log/tela. */
+async function mkvPreflight(target, asked, ua) {
+  const headers = { 'User-Agent': ua || UA, ...(asked || {}),
+    Range: 'bytes=0-0' };
+  const ctl = new AbortController();
+  const to = setTimeout(() => ctl.abort(), 15000);
+  let r;
+  try {
+    r = await netFetch(target, { headers,
+      redirect: 'follow', signal: ctl.signal });
+  } catch (e) {
+    return { url: target, fallback: true };
+  } finally { clearTimeout(to); }
+  const type = String(r.headers.get('content-type') || '')
+    .toLowerCase();
+  /* Tamanho total: Content-Range no 206; Content-Length so
+     vale no 200 (Range ignorado, arquivo inteiro). */
+  let total = NaN;
+  const cr = /\/(\d+)\s*$/
+    .exec(String(r.headers.get('content-range') || ''));
+  if (cr) total = Number(cr[1]);
+  else if (r.status === 200)
+    total = Number(r.headers.get('content-length'));
+  try { await r.body?.cancel(); } catch (e) {}
+  if (r.status === 202)
+    return { status: 409, body: 'ainda baixando' };
+  if (!r.ok) return { status: 502, body: 'fonte indisponivel' };
+  if (/^(text\/|application\/json)/.test(type)
+      && !/mpegurl/.test(type))
+    return { status: 502, body: 'fonte nao e video' };
+  /* Playlist HLS (HEVC) e pequena por natureza: nao e
+     placeholder de debrid. */
+  const looksPlaylist = /mpegurl/.test(type)
+    || /\.m3u8?(?:$|[?#])/.test(
+      String(r.url || target).toLowerCase());
+  if (!looksPlaylist
+      && Number.isFinite(total) && total < 8 * 1024 * 1024)
+    return { status: 409, body: 'ainda baixando' };
+  const finalUrl = r.url ? parseHttpUrl(r.url) : null;
+  if (r.url && !finalUrl)
+    return { status: 502, body: 'fonte invalida' };
+  return { url: finalUrl ? finalUrl.href : target };
+}
+function mkvKey(target, asked) {
+  return crypto.createHash('sha256')
+    .update(target + '\n' + JSON.stringify(asked || {}))
+    .digest('hex').slice(0, 24);
+}
+async function mkvSession(target, asked, ua, inputUrl, opts) {
+  /* A chave e da URL pedida (estavel entre retries do
+     player); a entrada do ffmpeg pode ser a URL final do
+     redirect resolvida no preflight. */
+  const key = mkvKey(target, asked);
+  const old = mkvSessions.get(key);
+  if (old && !old.dead && !(opts && opts.fresh)) {
+    old.usedAt = Date.now(); return old;
+  }
+  if (old) { mkvKill(old); mkvSessions.delete(key); }
+  const ffmpeg = await findFfmpeg();
+  if (!ffmpeg) return null;
+  /* No maximo 2 conversoes vivas: a mais antiga morre. */
+  while (mkvSessions.size >= 2) {
+    const first = mkvSessions.entries().next().value;
+    mkvKill(first[1]);
+    mkvSessions.delete(first[0]);
+  }
+  const dir = path.join(app.getPath('userData'),
+    'mkv-hls', key);
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.mkdirSync(dir, { recursive: true });
+  const headers = { 'User-Agent': ua || UA, ...(asked || {}) };
+  const input = inputUrl || target;
+  const codecs = await mkvProbeCodecs(input, headers);
+  const hdr = Object.entries(headers)
+    .map(([k, v]) => k + ': '
+      + String(v).replace(/[\r\n]/g, '')).join('\r\n');
+  const args = ['-hide_banner', '-loglevel', 'error',
+    '-protocol_whitelist', 'http,https,tcp,tls,crypto',
+    '-analyzeduration', '2000000',
+    '-probesize', '2097152', ...MKV_HTTP_INPUT,
+    '-headers', hdr + '\r\n', '-i', input,
+    '-map', '0:v:0', '-map', '0:a:0?'];
+  /* Copy so H.264 8-bit: Hi10P/10-bit (yuv420p10le) copia
+     "com sucesso" mas o Chromium nao decodifica e a tela
+     fica preta; esse transcodifica pra yuv420p. */
+  if (codecs.video === 'h264'
+      && codecs.pixFmt === 'yuv420p')
+    args.push('-c:v', 'copy');
+  else args.push('-c:v', 'libx264', '-preset', 'superfast',
+    '-crf', '23', '-pix_fmt', 'yuv420p',
+    /* Keyframe a cada 4s: sem isso o corte do HLS espera o
+       GOP padrao (~10s) e o primeiro segmento demora. */
+    '-force_key_frames', 'expr:gte(t,n_forced*4)');
+  if (codecs.audio === 'aac') args.push('-c:a', 'copy');
+  else args.push('-c:a', 'aac', '-b:a', '192k', '-ac', '2');
+  args.push('-f', 'hls', '-hls_time', '4',
+    '-hls_list_size', '0', '-hls_playlist_type', 'event',
+    '-hls_segment_filename', path.join(dir, 'seg%05d.ts'),
+    path.join(dir, 'index.m3u8'));
+  const proc = spawn(ffmpeg, args,
+    { stdio: ['ignore', 'ignore', 'ignore'] });
+  const sess = { key, dir, proc, dead: false,
+    usedAt: Date.now() };
+  proc.on('exit', () => { sess.dead = true; });
+  proc.on('error', () => { sess.dead = true; });
+  mkvSessions.set(key, sess);
+  return sess;
+}
+async function mkvWaitPlaylist(sess, timeoutMs) {
+  const file = path.join(sess.dir, 'index.m3u8');
+  const until = Date.now() + timeoutMs;
+  while (Date.now() < until) {
+    try {
+      const text = fs.readFileSync(file, 'utf8');
+      if (text.includes('.ts')) return text;
+    } catch (e) {}
+    if (sess.dead) return '';
+    await new Promise(r => setTimeout(r, 300));
+  }
+  return '';
+}
 function registerMediaProxy() {
   protocol.handle('lhmedia', async req => {
     try {
@@ -2353,13 +2588,85 @@ function registerMediaProxy() {
       const asked = LilFeatures.parseMediaProxyHeaders(
         u.searchParams.get('h') || '', sensitive);
       const kindHint = u.searchParams.get('k') || '';
+      /* Segmento do MKV convertido: arquivo local da
+         sessao (nome validado, sem sair da pasta). */
+      if (kindHint === 'mkvseg') {
+        const sess = mkvSessions.get(
+          String(u.searchParams.get('sess') || ''));
+        const file = String(u.searchParams.get('f') || '');
+        if (!sess || !/^seg\d{5}\.ts$/.test(file))
+          return new Response('bad', { status: 404 });
+        sess.usedAt = Date.now();
+        try {
+          const buf = fs.readFileSync(
+            path.join(sess.dir, file));
+          return new Response(buf, { status: 200, headers: {
+            'Content-Type': 'video/mp2t',
+            'Access-Control-Allow-Origin': '*',
+            'Cache-Control': 'private, max-age=3600' } });
+        } catch (e) {
+          return new Response('bad', { status: 404 });
+        }
+      }
+      if (kindHint === 'mkv') {
+        const mkvError = (status, body) => new Response(body,
+          { status, headers: {
+            'Access-Control-Allow-Origin': '*',
+            'Cache-Control': 'no-store' } });
+        /* Sessao viva reaproveita direto (retry do player
+           nao refaz preflight nem conversao); senao resolve
+           o redirect antes e so converte o que e video. */
+        const cached = mkvSessions.get(
+          mkvKey(target.href, asked));
+        let sess = cached && !cached.dead ? cached : null;
+        if (!sess) {
+          const pre = await mkvPreflight(
+            target.href, asked, ua);
+          if (!pre.url) return mkvError(pre.status, pre.body);
+          sess = await mkvSession(
+            target.href, asked, ua, pre.url);
+        }
+        if (!sess) return mkvError(501, 'sem ffmpeg');
+        sess.usedAt = Date.now();
+        let text = await mkvWaitPlaylist(sess, 45000);
+        if (!text && sess.dead) {
+          /* Morreu antes da playlist (link expirou, rede
+             caiu): um segundo resolve fresco antes de
+             desistir da fonte. */
+          const pre = await mkvPreflight(
+            target.href, asked, ua);
+          if (!pre.url) return mkvError(pre.status, pre.body);
+          const retry = await mkvSession(target.href, asked,
+            ua, pre.url, { fresh: true });
+          if (retry) {
+            sess = retry;
+            text = await mkvWaitPlaylist(sess, 45000);
+          }
+        }
+        if (!text) return mkvError(502, 'conversao falhou');
+        const body = text.replace(/^(seg\d{5}\.ts)$/gm,
+          'lhmedia://s/?k=mkvseg&sess=' + sess.key
+            + '&f=$1');
+        return new Response(body, { status: 200, headers: {
+          'Content-Type': 'application/vnd.apple.mpegurl',
+          'Access-Control-Allow-Origin': '*',
+          'Cache-Control': 'no-store' } });
+      }
       const headers = { 'User-Agent': ua || UA,
         Accept: '*/*', ...(asked || {}) };
       const range = req.headers.get('range');
-      if (range && kindHint !== 'probe')
+      const probe = kindHint === 'probe';
+      /* Probe pede so o comeco: sem Range, mirror MP4 sem
+         extensao fazia o main buscar o arquivo inteiro
+         (e mirror morto segurava o farejo). Range do
+         cliente vale pro resto (seek/retomada). */
+      if (probe) headers.Range = 'bytes=0-8191';
+      else if (range)
         headers.Range = String(range).slice(0, 120);
       /* Abort do cliente (troca de faixa/fonte) propaga pra
-         rede; timeout de 20s so ate a resposta comecar. */
+         rede. Probe: timeout TOTAL de 5s, headers + leitura
+         do corpo. Resto: 20s so ate a resposta comecar,
+         corpo de stream nao tem teto aqui. */
       const ctl = new AbortController();
       const onAbort = () => ctl.abort();
       if (req.signal) {
@@ -2367,12 +2674,25 @@ function registerMediaProxy() {
         else req.signal.addEventListener('abort', onAbort,
           { once: true });
       }
-      const to = setTimeout(() => ctl.abort(), 20000);
+      const probeDeadline = Date.now() + 5000;
+      const to = setTimeout(() => ctl.abort(),
+        probe ? 5000 : 20000);
       let r;
       try {
         r = await netFetch(target.href, { headers, redirect: 'follow',
           signal: ctl.signal });
-      } finally { clearTimeout(to); }
+      } catch (e) {
+        clearTimeout(to);
+        if (!probe) throw e;
+        /* Timeout/rede no probe = fonte morta provada:
+           o player pula pro proximo mirror na hora. */
+        return new Response('probe', { status: 504,
+          headers: { 'Access-Control-Allow-Origin': '*',
+            'X-Lil-Kind': 'dead',
+            'X-Lil-Upstream-Status': '0',
+            'Cache-Control': 'no-store' } });
+      }
+      if (!probe) clearTimeout(to);
       const finalUrl = r.url || target.href;
       const type = String(r.headers.get('content-type') || '');
       const out = new Headers();
@@ -2380,27 +2700,64 @@ function registerMediaProxy() {
       out.set('X-Lil-Upstream-Status', String(r.status));
       if (!r.ok) {
         try { await r.body?.cancel(); } catch (e) {}
+        clearTimeout(to);
+        if (probe) {
+          out.set('X-Lil-Kind', 'dead');
+          if (r.status === 451) out.set('X-Lil-Drm', 'drm');
+        }
         out.set('Cache-Control', 'no-store');
         return new Response('upstream', { status: r.status,
           headers: out });
       }
-      /* Farejo: so o comeco, sem baixar o arquivo/canal. */
-      if (kindHint === 'probe') {
-        let head = '';
+      /* Farejo: so o comeco (Range curto), com o mesmo
+         prazo total na leitura: corpo que trava no meio
+         nao segura o player. Assinatura provada (ftyp/
+         EBML/HTML) encerra a leitura na hora; playlist
+         coleta ate 8KiB pra conferir DRM. Servidor que
+         ignora Range e manda chunk gigante e fatiado
+         aqui e cancelado, nunca baixado inteiro. */
+      if (probe) {
+        let headBytes = new Uint8Array(0);
+        let sawBody = false, readFailed = false;
         try {
           const reader = r.body && r.body.getReader();
           if (reader) {
-            const dec = new TextDecoder();
-            while (head.length < 8192) {
-              const { done, value } = await reader.read();
-              if (done) break;
-              head += dec.decode(value, { stream: true });
+            sawBody = true;
+            while (headBytes.length < 8192) {
+              const leftMs = probeDeadline - Date.now();
+              if (leftMs <= 0) { readFailed = true; break; }
+              let timer = 0;
+              const chunk = await Promise.race([
+                reader.read(),
+                new Promise(res => {
+                  timer = setTimeout(() => res(null), leftMs);
+                })]);
+              clearTimeout(timer);
+              if (!chunk) { readFailed = true; break; }
+              if (chunk.done) break;
+              const value = chunk.value
+                || new Uint8Array(0);
+              const take = value.subarray(
+                0, 8192 - headBytes.length);
+              const merged = new Uint8Array(
+                headBytes.length + take.length);
+              merged.set(headBytes);
+              merged.set(take, headBytes.length);
+              headBytes = merged;
+              const sig = LilFeatures
+                .playlistKindFromContent('', headBytes);
+              if (sig === 'file' || sig === 'mkv'
+                  || sig === 'dead') break;
             }
             try { await reader.cancel(); } catch (e) {}
           }
-        } catch (e) {}
-        const kind = LilFeatures.playlistKindFromContent(
-          type, head);
+        } catch (e) { readFailed = true; }
+        finally { clearTimeout(to); }
+        const head = new TextDecoder().decode(headBytes);
+        let kind = LilFeatures
+          .playlistKindFromContent(type, headBytes);
+        if (readFailed || (sawBody && !headBytes.length))
+          kind = 'dead';
         out.set('Content-Type', type || 'application/octet-stream');
         out.set('X-Lil-Kind', kind);
         if (kind === 'hls' && LilFeatures.hlsDrmKind(head))
@@ -2526,7 +2883,7 @@ function syncFrameRate() {
 function createWindow() {
   win = new BrowserWindow({
     width: 1440, height: 920, minWidth: 980, minHeight: 620,
-    backgroundColor: '#0b0b10', title: 'Lil Hub',
+    backgroundColor: '#0b0b10', title: 'Droppi',
     icon: path.join(__dirname, 'icon.png'),
     autoHideMenuBar: true,
     webPreferences: {
@@ -2614,7 +2971,7 @@ else {
        tentativa antes de a interface decidir login. */
     firebase.restoreSession().catch(() => {});
     /* Resto de atualizacao cancelada/fechada na sessao
-       anterior sai ja na abertura (so parcial do Lil Hub). */
+       anterior sai ja na abertura (so parcial do Droppi). */
     cleanStaleUpdateParts();
     mpris.start();
     registerMediaProxy();
@@ -2627,6 +2984,8 @@ else {
   /* Fechar janela/processo NAO limpa sessao nem cookies:
      so Sair da conta, exclusao ou revogacao apagam. */
   app.on('before-quit', () => {
+    mkvSessions.forEach(mkvKill);
+    mkvSessions.clear();
     cancelUpdateDownload();
     mpris.stop();
     dlnaShutdown();

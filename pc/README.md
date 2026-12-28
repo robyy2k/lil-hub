@@ -1,6 +1,6 @@
-# Lil Hub PC — Windows e Linux
+# Droppi PC — Windows e Linux
 
-Versão de computador do Lil Hub, em Electron, no nível do
+Versão de computador do Droppi, em Electron, no nível do
 Android (v2.37.5). Sem endereço, token ou link pessoal
 embutido no código: a configuração da conta vem de
 `firebase-config.json` ao lado do app (fora do Git, igual ao
@@ -84,7 +84,7 @@ Android) e cada usuário entra com a própria conta.
   catálogo sem repetir nada da tela. O gosto é o mesmo do
   Android (`taste_<perfil>`): o PC lê e grava, então aprender
   aqui melhora celular/projetor e vice-versa.
-- **Lil Cine**: fileiras por gênero, doramas/K-dramas e
+- **Droppi Cine**: fileiras por gênero, doramas/K-dramas e
   C-dramas, busca pelo nome em português ou original, gênero
   filtrando de verdade (dorama só dorama, terror só terror,
   "comédia romântica"…), sugestões conforme digita (máximo
@@ -136,10 +136,12 @@ Android) e cada usuário entra com a própria conta.
   Português/Portugal, Samsung TV Plus Brasil, LG Channels
   Brasil e Pluto TV Brasil), categorias, busca, favoritos.
 - **Biblioteca**: curtidas, playlists, recentes e minha
-  lista. **Ajustes** em painéis: conta, música, player de
-  vídeo, addons e fontes, backup (exportar cifrado com senha
-  sua, importar cifrado ou antigo legível; sem senhas,
-  tokens nem addons de link pessoal) e downloads, sobre.
+  lista. **Ajustes** por abas (Conta, Neste PC, Segurança
+  da nuvem, Atualização, Addons e fontes, Backup e
+  downloads, Sobre) com grade de cards e avisos longos
+  recolhidos em "Ver detalhes". Rodapé esquerdo só com
+  versão/plataforma; avatar circular no topo direito
+  (foto ou iniciais) abre Conta/perfil.
   Sessão da conta cifrada com o cofre do sistema; sem cofre
   disponível ela fica só em memória enquanto o app estiver
   aberto (nunca em texto puro no disco) e o app avisa.
@@ -175,8 +177,8 @@ abertura da v2.
 
 ## Novidades v2.0.4
 
-- O PC abre direto no Lil Cine (sem tela inicial separada).
-- Mais categorias no Lil Cine, incluindo **4K**: só filmes com fonte 2160p/4K confirmada nas fontes.
+- O PC abre direto no Droppi Cine (sem tela inicial separada).
+- Mais categorias no Droppi Cine, incluindo **4K**: só filmes com fonte 2160p/4K confirmada nas fontes.
 - Sem barra de busca fixa no topo: cada menu tem seu ícone de pesquisa num lugar próprio (Ctrl+K também abre).
 
 ## Novidades v2.0.5
@@ -247,10 +249,10 @@ abertura da v2.
   tela toda (todos os cards do mesmo tamanho, sem um maior que o
   outro), atalhos rápidos em 4 colunas, chips e busca no padrão
   Spotify e capas reais nas coleções de gênero.
-- **Lil Cine enxuto**: só as categorias mais usadas no topo
+- **Droppi Cine enxuto**: só as categorias mais usadas no topo
   (4K, Dorama, Anime, Terror, Comédia, Ação, Romance, Suspense,
   Drama e Animação).
-- **Busca própria do Lil Cine**: a lupa abre um menu de busca
+- **Busca própria do Droppi Cine**: a lupa abre um menu de busca
   só de filme/série/dorama, com buscas recentes, categorias pra
   explorar e resultados em grade uniforme.
 
@@ -293,7 +295,7 @@ abertura da v2.
   loopback `http://127.0.0.1:<porta-efêmera>/oauth2callback`,
   PKCE S256, `state`/`nonce` conferidos, timeout/cancelamento
   sem estado parcial, sessão cifrada). Cadastro no console
-  **feito em 21/12/2026**: cliente OAuth Desktop **Lil Hub PC**
+  **feito em 21/12/2026**: cliente OAuth Desktop **Droppi PC**
   criado no projeto `lil-hub`, Client ID público já em
   `googleDesktopClientId` na config e já adicionado aos
   **Allowed client IDs** do provedor Google no Firebase
@@ -339,3 +341,33 @@ abertura da v2.
   (comanda o remoto, sem áudio local). O MediaSession do
   Chromium é desligado no Linux pra não duplicar o player
   no widget; no Windows vale `navigator.mediaSession`.
+
+## Consolidação PC (22/12/2026)
+
+- **Atualização no Linux**: passo a passo em Ajustes >
+  Atualização. O instalador confere tamanho/sha256, instala
+  em `~/.local/opt/lil-hub` sem sudo, cria/atualiza
+  `~/.local/share/applications/lil-hub.desktop` e atualiza
+  o cache da gaveta de aplicativos. Se não concluir, há um
+  comando único revisado (sem sudo, sem rede) com botão
+  Copiar e a nota do caminho manual recolhida em
+  "Ver detalhes".
+- **Fila**: arrastar e soltar as próximas na gaveta (subir/
+  descer continua), com a gaveta aberta e atualização
+  otimista no lugar, sem redesenhar a tela toda. Aleatório
+  embaralha as próximas de verdade, então a próxima é a
+  mesma em todos os aparelhos pelo `music_now` (schema
+  intacto); crossfade publica destino e próxima no início.
+- **Handoff/comando**: transferir fixa a presença do
+  destino só nesta tela (nunca republica), mostra
+  "Transferindo para..." e confirma ou avisa timeout.
+  Comando sem confirmação também avisa e a tela volta ao
+  estado do aparelho ativo. Escrita sobre snapshot velho
+  não sai, pra não apagar presença/sessão de outro
+  aparelho.
+- **Pré-cache silencioso**: atual e próximas em disco, um
+  de cada vez, sem tocar e sem avisar, isolado por conta
+  e perfil com teto de 512 MB por perfil (despeja o menos
+  recente fora de atual + próximas). A troca de faixa usa
+  o arquivo na hora; se ele falhar, o stream assume na
+  mesma posição.

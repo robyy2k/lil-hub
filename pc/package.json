@@ -1,14 +1,14 @@
 {
-  "name": "lil-hub-pc",
-  "version": "2.0.86",
-  "description": "Lil Hub para PC (Windows e Linux): filmes, series, doramas, musica e TV ao vivo",
+  "name": "droppi-pc",
+  "version": "2.0.100",
+  "description": "Droppi para PC (Windows e Linux): filmes, series, doramas, musica e TV ao vivo",
   "main": "main.js",
   "author": "Lil Goat",
   "license": "MIT",
   "scripts": {
     "start": "electron .",
-    "pack:linux": "electron-packager . LilHub --platform=linux --arch=x64 --out=dist --overwrite --asar --icon=icon.png --ignore='^/dist' --ignore='^/dist-installer' --ignore='^/data.json' --ignore='^/test-pc.js' --ignore='^/installer.nsi' --ignore='^/README.md' --ignore='^/package-lock.json'",
-    "pack:win": "electron-packager . LilHub --platform=win32 --arch=x64 --out=dist --overwrite --asar --icon=icon.ico --ignore='^/dist' --ignore='^/dist-installer' --ignore='^/data.json' --ignore='^/test-pc.js' --ignore='^/installer.nsi' --ignore='^/README.md' --ignore='^/package-lock.json'",
+    "pack:linux": "electron-packager . Droppi --platform=linux --arch=x64 --out=dist --overwrite --asar --icon=icon.png --ignore='^/dist' --ignore='^/dist-installer' --ignore='^/data.json' --ignore='^/test-pc.js' --ignore='^/installer.nsi' --ignore='^/README.md' --ignore='^/package-lock.json'",
+    "pack:win": "electron-packager . Droppi --platform=win32 --arch=x64 --out=dist --overwrite --asar --icon=icon.ico --ignore='^/dist' --ignore='^/dist-installer' --ignore='^/data.json' --ignore='^/test-pc.js' --ignore='^/installer.nsi' --ignore='^/README.md' --ignore='^/package-lock.json'",
     "test": "node test-pc.js",
     "dist:linux": "electron-builder --linux AppImage deb --x64",
     "dist:win": "electron-builder --win nsis --x64"
@@ -19,11 +19,12 @@
   "devDependencies": {
     "@electron/packager": "^18.4.4",
     "electron": "^35.7.5",
-    "electron-builder": "^26.18.0"
+    "electron-builder": "^26.18.0",
+    "gsap": "^3.15.1"
   },
   "build": {
     "appId": "com.lilgoat.lilhub.pc",
-    "productName": "Lil Hub",
+    "productName": "Droppi",
     "directories": {
       "output": "dist-installer"
     },
@@ -56,6 +57,8 @@
       "watch-party-transport.js",
       "watch-party-ws.js",
       "patch-notes.js",
+      "droppi-logo.js",
+      "vendor/**",
       "debug-remote.js",
       "firebase-config.json",
       "avatars/**",
@@ -67,7 +70,7 @@
     "win": {
       "target": "nsis",
       "icon": "icon.ico",
-      "artifactName": "LilHub-PC-Windows-Setup.${ext}",
+      "artifactName": "Droppi-PC-Windows-Setup.${ext}",
       "signAndEditExecutable": false
     },
     "nsis": {
@@ -76,7 +79,7 @@
       "allowToChangeInstallationDirectory": false,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
-      "shortcutName": "Lil Hub"
+      "shortcutName": "Droppi"
     },
     "linux": {
       "target": [
@@ -85,15 +88,15 @@
       ],
       "icon": "icon.png",
       "category": "AudioVideo",
-      "artifactName": "LilHub-PC-Linux.${ext}",
+      "artifactName": "Droppi-PC-Linux.${ext}",
       "executableName": "lil-hub",
       "maintainer": "Lil Goat"
     },
     "deb": {
-      "artifactName": "LilHub-PC-Linux.${ext}"
+      "artifactName": "Droppi-PC-Linux.${ext}"
     },
     "appImage": {
-      "artifactName": "LilHub-PC-Linux.${ext}"
+      "artifactName": "Droppi-PC-Linux.${ext}"
     }
   },
   "homepage": "https://github.com/robyy2k/lil-hub"

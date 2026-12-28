@@ -4,11 +4,13 @@ import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.text.Normalizer;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
 /**
- * Logica pura das fontes do Lil Cine (sem Android): rotulo de
+ * Logica pura das fontes do Droppi Cine (sem Android): rotulo de
  * idioma PT-BR/espanhol, deteccao HLS x arquivo, normalizacao
  * do link de addon, elegibilidade dublado/legendado e a sonda
  * rapida de resposta da fonte. MainActivity delega pra ca;
@@ -264,6 +266,20 @@ final class CineSourceCore {
             return new URL(new URL(base.trim()), ext)
                 .toExternalForm();
         } catch (Exception e) { return ""; }
+    }
+
+    /** ID que addon entende: interno tmdb:movie:671 vira
+     *  tmdb:671 (FenixFlix devolve vazio pro formato interno;
+     *  era o Harry Potter sem fonte com fonte no Nuvio).
+     *  Serie tmdb:series:123 + :T:E vira tmdb:123:T:E. */
+    static String normalizeStreamId(String id) {
+        if (id == null) return "";
+        String x = id.trim();
+        if (x.startsWith("tmdb:movie:"))
+            return "tmdb:" + x.substring("tmdb:movie:".length());
+        if (x.startsWith("tmdb:series:"))
+            return "tmdb:" + x.substring("tmdb:series:".length());
+        return x;
     }
 
     /** ID no caminho /stream: codifica sem quebrar tt:1:1. */
@@ -625,6 +641,125 @@ final class CineSourceCore {
         return path.endsWith(".mpd")
             || path.contains(".mpd/")
             || path.contains("/dash/");
+    }
+
+    // ---------- corrida de fontes responsivas ----------
+    // A lista ja vem ordenada por lingua/qualidade/ultima
+    // fonte (e, na sala, pela origem comum): a posicao vira
+    // penalidade em ms sobre a latencia da sonda. Quem
+    // responde primeiro nem sempre ganha -- mirror da frente
+    // respondendo quase junto ganha do de tras mais rapido --
+    // mas mirror morto (timeout/403/HTML) nao segura o play:
+    // a graca pos-primeira-resposta e curta e quem chamou
+    // estende so pra fonte protegida (clicada, ultima fonte,
+    // mirror da clicada, origem da sala).
+    static final int RACE_BATCH = 6;      // sondadas em paralelo
+    static final int RACE_MAX_PROBE = 18; // teto de lotes (3x6)
+    static final long RACE_POS_PENALTY_MS = 200;
+
+    /** Estado da sonda p/ failover: 0=respondeu ha pouco,
+     *  1=desconhecida, 2=morta ha pouco. */
+    static int probeStateRank(long probeOkAt, long probeDeadAt,
+                              long nowMs) {
+        if (probeOkAt > 0 && nowMs - probeOkAt < 120000) return 0;
+        if (probeDeadAt > 0 && nowMs - probeDeadAt < 120000)
+            return 2;
+        return 1;
+    }
+
+    /**
+     * Vencedora da corrida: menor latencia+penalidade entre
+     * as que responderam. lat: >=0 respondeu (ms), -1 morta,
+     * -2 ainda sondando. -1 = nenhuma respondeu (ainda).
+     */
+    static int raceBestIndex(long[] latMs, long[] penaltyMs) {
+        if (latMs == null || penaltyMs == null) return -1;
+        int best = -1;
+        long bestScore = Long.MAX_VALUE;
+        int n = Math.min(latMs.length, penaltyMs.length);
+        for (int i = 0; i < n; i++) {
+            if (latMs[i] < 0) continue;
+            long score = latMs[i] + penaltyMs[i];
+            if (score < bestScore) {
+                bestScore = score; best = i;
+            }
+        }
+        return best;
+    }
+
+    /**
+     * Ja da pra decidir o lote? Decide quando todas
+     * responderam/morreram, quando o prazo do lote estourou,
+     * quando a graca (waitUntilMs, calculada por quem chama
+     * a partir da primeira resposta) venceu, ou quando
+     * nenhuma pendente consegue mais bater a vencedora nem
+     * respondendo neste instante (latencia minima dela ja e
+     * o tempo decorrido).
+     */
+    static boolean raceDecided(long[] latMs, long[] penaltyMs,
+            long elapsedMs, long deadlineMs, long waitUntilMs) {
+        if (latMs == null || latMs.length == 0) return true;
+        boolean pending = false;
+        for (long lat : latMs) if (lat == -2) pending = true;
+        if (!pending || elapsedMs >= deadlineMs) return true;
+        int best = raceBestIndex(latMs, penaltyMs);
+        if (best < 0) return false;
+        if (elapsedMs >= waitUntilMs) return true;
+        long bestScore = latMs[best] + penaltyMs[best];
+        int n = Math.min(latMs.length, penaltyMs.length);
+        for (int i = 0; i < n; i++)
+            if (latMs[i] == -2
+                    && elapsedMs + penaltyMs[i] < bestScore)
+                return false;
+        return true;
+    }
+
+    /** Mirror da clicada: mesma origem (normalizada, nao
+     *  vazia) e mesma qualidade rotulada. */
+    static boolean sameOriginQuality(String originA,
+            String qualityA, String originB, String qualityB) {
+        String oa = normOrigin(originA);
+        if (oa.isEmpty() || !oa.equals(normOrigin(originB)))
+            return false;
+        String qa = qualityA == null ? "" : qualityA.trim();
+        String qb = qualityB == null ? "" : qualityB.trim();
+        return qa.equals(qb);
+    }
+
+    /**
+     * Ordem de tentativa do clique manual: a clicada
+     * primeiro, depois os mirrors dela (mesma origem e
+     * qualidade) na ordem da lista, depois o resto na ordem
+     * da lista; fonte que ja falhou nesta sessao vai pro
+     * fim (mirror falhado atras do resto vivo, resto falhado
+     * por ultimo). Devolve indices na lista original. No
+     * Personalizado a lista ja e so o grupo lingua+qualidade,
+     * entao o resto continua dentro do grupo.
+     */
+    static List<Integer> manualTryOrder(List<String> origins,
+            List<String> qualities, boolean[] failed,
+            int clicked) {
+        List<Integer> out = new ArrayList<>();
+        if (origins == null || clicked < 0
+                || clicked >= origins.size()) return out;
+        String co = origins.get(clicked);
+        String cq = qualities != null && clicked < qualities.size()
+            ? qualities.get(clicked) : "";
+        out.add(clicked);
+        for (int tier = 0; tier < 4; tier++) {
+            for (int i = 0; i < origins.size(); i++) {
+                if (i == clicked) continue;
+                boolean mirror = sameOriginQuality(co, cq,
+                    origins.get(i),
+                    qualities != null && i < qualities.size()
+                        ? qualities.get(i) : "");
+                boolean bad = failed != null && i < failed.length
+                    && failed[i];
+                int t = mirror ? (bad ? 2 : 0) : (bad ? 3 : 1);
+                if (t == tier) out.add(i);
+            }
+        }
+        return out;
     }
 
     /**

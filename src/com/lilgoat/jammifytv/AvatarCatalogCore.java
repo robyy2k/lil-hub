@@ -18,7 +18,7 @@ import java.util.Locale;
  * cache em disco + loadImg), sem busca, sem inicial generica
  * esperando resolucao e sem "carregando" por celula. Nenhuma
  * imagem com copyright e embutida no app: so URLs remotas,
- * como as capas do Lil Cine. No perfil sincroniza so
+ * como as capas do Droppi Cine. No perfil sincroniza so
  * "tmdbimg:<url>|<rotulo>"; quem renderiza (celular, TV e PC)
  * aceita SOMENTE esse host/caminho (allowlist abaixo): valor
  * vindo de sync/backup com outro host volta pra inicial, nunca

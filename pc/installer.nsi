@@ -1,4 +1,4 @@
-; Instalador Windows do Lil Hub PC (item 13, 19/12/2026).
+; Instalador Windows do Droppi PC (item 13, 19/12/2026).
 ; Compilado com makensis (NSIS) a partir do win-unpacked do
 ; electron-builder: o electron-builder sozinho pede Wine no
 ; Linux para assinar o desinstalador; este script entrega o
@@ -10,12 +10,12 @@ Unicode True
   !define VERSION "2.0.23"
 !endif
 
-Name "Lil Hub"
-OutFile "dist-installer\LilHub-PC-Windows-Setup.exe"
+Name "Droppi"
+OutFile "dist-installer\Droppi-PC-Windows-Setup.exe"
 InstallDir "$LOCALAPPDATA\Programs\LilHub"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
-BrandingText "Lil Hub ${VERSION}"
+BrandingText "Droppi ${VERSION}"
 
 !define MUI_ICON "icon.ico"
 !define MUI_UNICON "icon.ico"
@@ -24,8 +24,8 @@ BrandingText "Lil Hub ${VERSION}"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
-!define MUI_FINISHPAGE_RUN "$INSTDIR\Lil Hub.exe"
-!define MUI_FINISHPAGE_RUN_TEXT "Abrir o Lil Hub agora"
+!define MUI_FINISHPAGE_RUN "$INSTDIR\Droppi.exe"
+!define MUI_FINISHPAGE_RUN_TEXT "Abrir o Droppi agora"
 !insertmacro MUI_PAGE_FINISH
 
 !insertmacro MUI_UNPAGE_CONFIRM
@@ -33,22 +33,22 @@ BrandingText "Lil Hub ${VERSION}"
 
 !insertmacro MUI_LANGUAGE "PortugueseBR"
 
-Section "Lil Hub" SecMain
+Section "Droppi" SecMain
   SetOutPath "$INSTDIR"
   File /r "dist-installer\win-unpacked\*.*"
-  CreateShortcut "$DESKTOP\Lil Hub.lnk" "$INSTDIR\Lil Hub.exe"
-  CreateDirectory "$SMPROGRAMS\Lil Hub"
-  CreateShortcut "$SMPROGRAMS\Lil Hub\Lil Hub.lnk" "$INSTDIR\Lil Hub.exe"
-  CreateShortcut "$SMPROGRAMS\Lil Hub\Desinstalar.lnk" "$INSTDIR\Uninstall.exe"
+  CreateShortcut "$DESKTOP\Droppi.lnk" "$INSTDIR\Droppi.exe"
+  CreateDirectory "$SMPROGRAMS\Droppi"
+  CreateShortcut "$SMPROGRAMS\Droppi\Droppi.lnk" "$INSTDIR\Droppi.exe"
+  CreateShortcut "$SMPROGRAMS\Droppi\Desinstalar.lnk" "$INSTDIR\Uninstall.exe"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LilHub" \
-    "DisplayName" "Lil Hub"
+    "DisplayName" "Droppi"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LilHub" \
     "DisplayVersion" "${VERSION}"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LilHub" \
     "Publisher" "Lil Goat"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LilHub" \
-    "DisplayIcon" "$INSTDIR\Lil Hub.exe"
+    "DisplayIcon" "$INSTDIR\Droppi.exe"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LilHub" \
     "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LilHub" \
@@ -58,8 +58,8 @@ Section "Lil Hub" SecMain
 SectionEnd
 
 Section "Uninstall"
-  Delete "$DESKTOP\Lil Hub.lnk"
-  RMDir /r "$SMPROGRAMS\Lil Hub"
+  Delete "$DESKTOP\Droppi.lnk"
+  RMDir /r "$SMPROGRAMS\Droppi"
   RMDir /r "$INSTDIR"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LilHub"
 SectionEnd

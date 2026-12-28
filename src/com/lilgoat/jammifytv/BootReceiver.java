@@ -9,7 +9,7 @@ import android.os.Looper;
 
 /**
  * Abrir ao iniciar (v2.34.0, só versão TV/projetor): ligou a TV
- * ou o projetor, o Lil Hub abre sozinho e vira a tela da casa.
+ * ou o projetor, o Droppi abre sozinho e vira a tela da casa.
  * Opt-in em Ajustes → Aparelho → Sobre e atualização → Abrir ao iniciar (desligado por
  * padrão). Espera a tela inicial do aparelho assentar antes de
  * abrir, pra não brigar com o launcher no boot.

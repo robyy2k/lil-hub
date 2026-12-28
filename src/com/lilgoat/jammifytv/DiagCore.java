@@ -128,7 +128,7 @@ final class DiagCore {
     static String summary(String title, List<String> lines) {
         StringBuilder sb = new StringBuilder();
         sb.append(sanitize(title == null || title.isEmpty()
-            ? "Diagnostico do Lil Hub" : title));
+            ? "Diagnostico do Droppi" : title));
         if (lines != null)
             for (String line : lines) {
                 String clean = sanitize(line);

@@ -36,7 +36,7 @@ import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 
 /**
- * Cast para TVs sem o Lil Hub (Samsung Tizen, LG, Sony etc.)
+ * Cast para TVs sem o Droppi (Samsung Tizen, LG, Sony etc.)
  * por DLNA/UPnP AVTransport, o protocolo que essas TVs ja
  * trazem de fabrica. Descoberta SSDP na rede local, controle
  * SOAP (tocar/pausar/parar/buscar/volume) e proxy local

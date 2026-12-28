@@ -721,7 +721,7 @@ class E2eHub {
                 + "enviado por cima.";
         } else if ("unsupported".equals(state)) {
             label = "Nuvem em formato mais novo";
-            sub = "Atualize o Lil Hub neste aparelho para ler "
+            sub = "Atualize o Droppi neste aparelho para ler "
                 + "suas coisas protegidas. Nada foi apagado.";
         } else if (hasDek) {
             label = "Chave neste aparelho";
@@ -1165,7 +1165,7 @@ class E2eHub {
             + "aparelhos com a chave abrem suas coisas na "
             + "nuvem. Sem chave, sem código de recuperação e "
             + "sem aparelho aprovado, ninguém recupera — nem "
-            + "o Lil Hub. Trocar a senha da conta não abre a "
+            + "o Droppi. Trocar a senha da conta não abre a "
             + "nuvem protegida.");
         TextView cancel = panelButton("Agora não", false,
             new View.OnClickListener() {

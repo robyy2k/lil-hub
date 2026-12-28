@@ -1,4 +1,4 @@
-// Sugestoes do Lil Hub PC (v2.0.1) no mesmo formato de gosto do
+// Sugestoes do Droppi PC (v2.0.1) no mesmo formato de gosto do
 // Android (Taste.java, chave taste_<perfil>): o PC le o que o
 // celular/projetor aprenderam e grava de volta igual, entao a
 // recomendacao melhora nos tres. Ranking de filmes/series junta

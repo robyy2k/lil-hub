@@ -96,7 +96,7 @@ function rootProperties() {
     CanSetFullscreen: { sig: 'b', value: false },
     CanRaise: { sig: 'b', value: true },
     HasTrackList: { sig: 'b', value: false },
-    Identity: { sig: 's', value: 'Lil Hub' },
+    Identity: { sig: 's', value: 'Droppi' },
     DesktopEntry: { sig: 's', value: 'lil-hub' },
     SupportedUriSchemes: { sig: 'as', value: [] },
     SupportedMimeTypes: { sig: 'as', value: [] },
