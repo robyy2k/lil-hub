@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Build do Lil Hub. aapt2 + javac + d8 + zipalign + apksigner
-# (chave definitiva, fail-closed, sem fallback). Saída: build/LilHub-celular.apk
+# Build do Droppi. aapt2 + javac + d8 + zipalign + apksigner
+# (chave definitiva, fail-closed, sem fallback). Saída: build/Droppi-celular.apk
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -81,7 +81,7 @@ AJ="$SDK/platforms/android-30/android.jar"
 
 VERSION_CODE=$(grep -oP 'android:versionCode="\K[0-9]+' AndroidManifest-phone.xml)
 VERSION_NAME=$(grep -oP 'android:versionName="\K[^"]+' AndroidManifest-phone.xml)
-echo "Lil Hub CELULAR v$VERSION_NAME (versionCode $VERSION_CODE)"
+echo "Droppi CELULAR v$VERSION_NAME (versionCode $VERSION_CODE)"
 rm -rf build && mkdir -p build/gen build/classes build/dex
 
 # Edicao normal: NetGuard desligado (HTTP como sempre foi).
@@ -162,7 +162,7 @@ with zipfile.ZipFile('build/unsigned.apk', 'a', zipfile.ZIP_DEFLATED) as z:
                 f'lib/{abi}/libffmpegJNI.so', compress_type=zipfile.ZIP_STORED)
 EOF
 
-OUT_APK="build/LilHub-celular.apk"
+OUT_APK="build/Droppi-celular.apk"
 SIGN_TMP="build/.signing-tmp.apk"
 rm -f "$SIGN_TMP" "$OUT_APK"
 "$BT/zipalign" -p -f 4 build/unsigned.apk build/aligned.apk

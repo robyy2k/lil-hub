@@ -161,7 +161,7 @@ final class TvSettingsUpdateCore {
         if (s.contains("arquivo") || s.contains("asset")
                 || s.contains("edicao") || s.contains("edição"))
             return "Não achei o arquivo certo para esta edição do "
-                + "Lil Hub nesta versão.";
+                + "Droppi nesta versão.";
         if (s.contains("manifesto") || s.contains("json")
                 || s.contains("versao") || s.contains("versão"))
             return "A resposta da atualização veio incompleta. "

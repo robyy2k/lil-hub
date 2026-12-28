@@ -284,7 +284,7 @@ class UpdateChecker {
                         updateState =
                             TvSettingsUpdateCore.UPDATE_CURRENT;
                         showInfo("Versão atual já instalada",
-                        "O Lil Hub v" + current + " é a versão mais recente. "
+                        "O Droppi v" + current + " é a versão mais recente. "
                         + "Quando sair uma nova, o app avisa aqui dentro.");
                     } else if (manual) {
                         updateState =
@@ -367,7 +367,7 @@ class UpdateChecker {
             if (nm == null) return;
             if (Build.VERSION.SDK_INT >= 26) {
                 NotificationChannel ch = new NotificationChannel(
-                    "lilhub_updates", "Atualizações do Lil Hub",
+                    "lilhub_updates", "Atualizações do Droppi",
                     NotificationManager.IMPORTANCE_DEFAULT);
                 nm.createNotificationChannel(ch);
             }
@@ -383,7 +383,7 @@ class UpdateChecker {
                 ? new android.app.Notification.Builder(a, "lilhub_updates")
                 : new android.app.Notification.Builder(a);
             b.setSmallIcon(android.R.drawable.stat_sys_download_done)
-                .setContentTitle("Nova versão do Lil Hub")
+                .setContentTitle("Nova versão do Droppi")
                 .setContentText("A versão " + rel.version
                     + " já está disponível. Toque para atualizar no app.")
                 .setContentIntent(pi)
@@ -612,7 +612,7 @@ class UpdateChecker {
     }
     private String conferenceMessage(String reason) {
         if ("package".equals(reason))
-            return "O arquivo baixado é de outra edição do Lil Hub.";
+            return "O arquivo baixado é de outra edição do Droppi.";
         if ("code".equals(reason))
             return "O arquivo baixado não é mais novo que o app instalado.";
         if ("signature".equals(reason))
@@ -824,7 +824,7 @@ class UpdateChecker {
         } catch (Throwable e) {
             waitingPermission = false;
             a.toast("Não consegui abrir a permissão. Abra os Ajustes "
-                + "do aparelho, Apps, Lil Hub, e permita instalar "
+                + "do aparelho, Apps, Droppi, e permita instalar "
                 + "aplicativos.");
         }
     }
@@ -834,7 +834,7 @@ class UpdateChecker {
         LinearLayout modal = modal(
             TvSettingsUpdateCore.updateStateTitle(
                 TvSettingsUpdateCore.UPDATE_CHECKING),
-            "Procurando a versão mais recente do Lil Hub. "
+            "Procurando a versão mais recente do Droppi. "
             + "Aguarde nesta tela; nada é baixado sem você "
             + "confirmar.");
         modal.addView(button("Voltar", false,
@@ -974,9 +974,9 @@ class UpdateChecker {
         updateState = TvSettingsUpdateCore.UPDATE_PERMISSION;
         LinearLayout modal = modal("Falta uma permissão do aparelho",
             "Para instalar a atualização, o aparelho pede sua "
-            + "permissão para o Lil Hub instalar aplicativos.\n\n"
+            + "permissão para o Droppi instalar aplicativos.\n\n"
             + "Toque em Abrir permissão, ligue a opção para o "
-            + "Lil Hub e volte aqui: a tela de instalar aparece "
+            + "Droppi e volte aqui: a tela de instalar aparece "
             + "de novo sozinha.");
         modal.addView(button("Abrir permissão", true,
             new View.OnClickListener() {
@@ -987,7 +987,7 @@ class UpdateChecker {
             public void onClick(View v) {
                 if (canInstall()) tryInstall();
                 else a.toast("Ainda falta ligar a permissão "
-                    + "para o Lil Hub.");
+                    + "para o Droppi.");
             }
         }), a.lpM(-1, -2, 0, 12, 0, 0));
         modal.addView(button("Voltar", false, new View.OnClickListener() {

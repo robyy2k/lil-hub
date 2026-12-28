@@ -5,7 +5,7 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * Logica pura do Personalizado do Lil Cine (sem Android):
+ * Logica pura do Personalizado do Droppi Cine (sem Android):
  * qualidade da fonte pelo rotulo e agrupamento por
  * lingua+qualidade. Quem escolhe 1080p so tenta 1080p:
  * o failover roda dentro da lista filtrada daqui, nunca

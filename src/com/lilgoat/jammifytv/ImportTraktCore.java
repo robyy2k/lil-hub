@@ -452,7 +452,7 @@ final class ImportTraktCore {
             + "/items?extended=full&limit="
             + TRAKT_LIST_ITEMS_LIMIT;
     }
-    // Home do Lil Cine: recomendados da conta e em alta
+    // Home do Droppi Cine: recomendados da conta e em alta
     // global, sempre extended=full (genero/certificacao/
     // nota) com limite de fileira. Recomendados voltam como
     // objetos diretos de filme/serie; em alta volta como
@@ -931,7 +931,7 @@ final class ImportTraktCore {
         String playback = "", historyMovies = "";
         String historyShows = "", lists = "";
         String listItems = "", listId = "";
-        // Home do Lil Cine: recomendados/em alta por tipo e
+        // Home do Droppi Cine: recomendados/em alta por tipo e
         // itens de TODAS as listas pessoais (nao so a
         // escolhida), pra fileira por lista offline tambem.
         // Campo "" = nunca buscado com sucesso (cache antigo

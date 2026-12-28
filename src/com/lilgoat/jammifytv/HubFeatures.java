@@ -2475,7 +2475,7 @@ class HubFeatures {
         List<ConnectRow> rows = new ArrayList<ConnectRow>();
         rows.add(new ConnectRow("devices", "Enviar para a TV",
             "Só o filme ou a música vai pra TV, mesmo sem o "
-                + "Lil Hub nela (Samsung e outras smart TVs). "
+                + "Droppi nela (Samsung e outras smart TVs). "
                 + "O celular fica livre.",
             new Runnable() { public void run() {
                 if (music) lanCastShowDevices(
@@ -2836,7 +2836,7 @@ class HubFeatures {
             }}, 3));
         if (rows.size() == 1) {
             connectShowDialog("Transmitir para a TV",
-                "Nenhuma TV com o Lil Hub online neste perfil. "
+                "Nenhuma TV com o Droppi online neste perfil. "
                     + "Pra TV sem o app, escolha abaixo.",
                 rows);
             return;
@@ -3553,7 +3553,7 @@ class HubFeatures {
                 }}));
         String subtitle = online.isEmpty()
             ? "Nenhum outro aparelho online neste perfil agora."
-                + " Abra o Lil Hub no outro aparelho, na mesma"
+                + " Abra o Droppi no outro aparelho, na mesma"
                 + " conta e no mesmo perfil."
             : "Escolha onde a música toca.";
         connectShowDialog("Aparelhos", subtitle, rows);
@@ -6181,8 +6181,8 @@ class HubFeatures {
         final String base = syncBase();
         final String email = a.prefs.getString("sync_email", "").trim();
         if (base.isEmpty()) { toast("Configure a URL do servidor de sincronização."); return; }
-        if (email.isEmpty() || !email.contains("@")) { toast("Configure seu e-mail da conta Lil Hub."); return; }
-        passwordDialog(register ? "Criar conta Lil Hub" : "Entrar na conta Lil Hub",
+        if (email.isEmpty() || !email.contains("@")) { toast("Configure seu e-mail da conta Droppi."); return; }
+        passwordDialog(register ? "Criar conta Droppi" : "Entrar na conta Droppi",
             new MainActivity.Cb<String>() { public void ok(final String pass) {
                 if (pass == null || pass.length() < 8) {
                     toast("Senha precisa de pelo menos 8 caracteres."); return;
@@ -6527,7 +6527,7 @@ class HubFeatures {
             System.currentTimeMillis() + Math.max(60, expires - 120) * 1000L);
         ed.apply();
     }
-    // ---------- login em painel (igual referencia, cores Lil Hub) ----------
+    // ---------- login em painel (igual referencia, cores Droppi) ----------
     // Criar conta/Entrar abre este painel sobre os Ajustes, nao a
     // tela antiga "Sua conta": titulo, conta/e-mail, senha,
     // esqueceu a senha, botao principal e outras opcoes reais
@@ -6677,7 +6677,7 @@ class HubFeatures {
         // topo: marca + fechar
         LinearLayout top = a.row();
         top.setGravity(Gravity.CENTER_VERTICAL);
-        top.addView(a.tv("LIL HUB {dot}", 13, MainActivity.GREEN, true));
+        top.addView(a.tv("DROPPI {dot}", 13, MainActivity.GREEN, true));
         LinearLayout tsp = a.col();
         top.addView(tsp, a.lpM(0, 1, 0, 0, 0, 0));
         ((LinearLayout.LayoutParams) tsp.getLayoutParams()).weight = 1;
@@ -7070,7 +7070,7 @@ class HubFeatures {
         t.setGravity(Gravity.CENTER);
         panel.addView(t, a.lpM(-1, -2, 0, 0, 0, 12));
         TextView sub = a.tv("Abrimos o Google no navegador. Entre com sua "
-            + "conta, autorize e volte para o Lil Hub — a entrada "
+            + "conta, autorize e volte para o Droppi — a entrada "
             + "termina sozinha aqui.", 15, MainActivity.MUT, false);
         sub.setGravity(Gravity.CENTER);
         panel.addView(sub, a.lpM(-1, -2, 0, 0, 0, 28));
@@ -9282,7 +9282,7 @@ class HubFeatures {
                 + "&code_challenge_method=S256&code_challenge=" + challenge
                 + "&state=" + state;
             a.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
-            toast("Autorize no navegador e volte pro Lil Hub.");
+            toast("Autorize no navegador e volte pro Droppi.");
         } catch (Exception e) { toast("Não consegui abrir o login do Spotify."); }
     }
     void handleIntent(Intent intent) {
@@ -9514,7 +9514,7 @@ class HubFeatures {
                         .setTitle("Conectar YouTube Music")
                         .setMessage("No celular ou PC, abra:\n" + verify
                             + "\n\ne digite o código:\n\n" + userCode
-                            + "\n\nDepois autorize. O Lil Hub detecta sozinho.")
+                            + "\n\nDepois autorize. O Droppi detecta sozinho.")
                         .setPositiveButton("Entendi", null).show();
                 }});
                 for (int tries = 0; tries < 60; tries++) {
@@ -10204,7 +10204,7 @@ class HubFeatures {
             + "contas. Guarde os dois em lugar seguro e não "
             + "envie para ninguém.\n\n"
             + "Se esquecer a senha, o backup não abre: ninguém "
-            + "consegue recuperar, nem o Lil Hub.\n\n"
+            + "consegue recuperar, nem o Droppi.\n\n"
             + "Downloads offline não vão em nenhum dos dois.";
         new AlertDialog.Builder(a,
                 android.R.style.Theme_Material_Dialog_Alert)
@@ -10684,16 +10684,16 @@ class HubFeatures {
                         + "importado."
                     : "version".equals(info.error)
                     ? "Este backup é de uma versão mais nova "
-                        + "do Lil Hub. Atualize o app antes "
+                        + "do Droppi. Atualize o app antes "
                         + "de importar."
-                    : "Arquivo não é um backup do Lil Hub. "
+                    : "Arquivo não é um backup do Droppi. "
                         + "Nada foi importado.");
                 return;
             }
             final JSONObject root = new JSONObject(text);
             final JSONObject fData = root.optJSONObject("data");
             if (fData == null) {
-                toast("Arquivo não é um backup do Lil Hub.");
+                toast("Arquivo não é um backup do Droppi.");
                 return;
             }
             a.ui.post(new Runnable() { public void run() {
@@ -11254,7 +11254,7 @@ class HubFeatures {
                     String msg = "Começando: " + o.optString("title")
                         + " em " + o.optString("channel");
           toast(msg);
-                    notifyUser("Lil Hub · TV ao vivo", msg);
+                    notifyUser("Droppi · TV ao vivo", msg);
                 } else if (start > now) kept.put(o);
             }
             if (kept.length() != arr.length())
@@ -11594,7 +11594,7 @@ class HubFeatures {
         JSONArray idx = movieIndex();
         if (idx.length() == 0) {
             a.addSettingsRow(page, a.settingsInfo("Nenhum filme baixado",
-                "Abra um filme, comece a assistir e baixe em Assistir → Lil Cine "
+                "Abra um filme, comece a assistir e baixe em Assistir → Droppi Cine "
                 + "→ Baixar filme/série atual."));
         }
         for (int i = 0; i < idx.length(); i++) {
@@ -11649,7 +11649,7 @@ class HubFeatures {
             a.addSettingsRow(page, a.toggleRow("set_backup_secrets",
                 "Permitir addons e tokens no backup", "backup_include_secrets",
                 "Sem isto, addons, links pessoais e tokens não entram nem saem no backup. Com isto, vão cifrados dentro do arquivo: "
-                + "quem tiver o arquivo e a senha usa suas contas. Na conta do Lil Hub esses tokens "
+                + "quem tiver o arquivo e a senha usa suas contas. Na conta do Droppi esses tokens "
                 + "também sincronizam entre seus aparelhos.", false));
         }
         a.addSettingsRow(page, action("set_backup_import", "Importar backup",

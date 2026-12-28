@@ -161,7 +161,7 @@ const ERRORS = {
     + 'nuvem.',
   'e2e-version-newer':
     'Sua nuvem foi guardada por uma versão mais nova do '
-    + 'Lil Hub. Atualize este PC pra continuar. Nada foi '
+    + 'Droppi. Atualize este PC pra continuar. Nada foi '
     + 'apagado nem gravado por cima.',
 };
 function e2eError(code) {

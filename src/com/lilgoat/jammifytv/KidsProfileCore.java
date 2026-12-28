@@ -42,7 +42,7 @@ import javax.crypto.spec.PBEKeySpec;
  * raramente traz classificacao etaria ou selo de explicito
  * estruturado; quando a fonte traz o selo, passe-o na
  * sobrecarga com explicitFlag. Sem selo, vale o mesmo lado
- * seguro do Lil Cine: sinal de explicito/adulto forte
+ * seguro do Droppi Cine: sinal de explicito/adulto forte
  * (explicit/explicito/parental advisory/marcador [E] ou (E),
  * palavroes e termos adultos fortes) bloqueia sempre; e sem
  * sinal infantil/familia conhecido (artista/franquia/termo
@@ -193,7 +193,7 @@ final class KidsProfileCore {
 
     /**
      * Titulo pode aparecer no perfil infantil? kind fora do
-     * Lil Cine (musica, canal) nao e assunto deste filtro --
+     * Droppi Cine (musica, canal) nao e assunto deste filtro --
      * musica tem musicAllowed(). genres: lista como vem do
      * catalogo ("Animation, Family").
      */

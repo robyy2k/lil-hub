@@ -16,7 +16,7 @@ import java.util.Set;
 /**
  * Logica pura do Bloco 3 + correcoes infantis v2.37.47, sem
  * Android: estado do topo/hero na troca de perfil, placeholder
- * de busca limpo, densidade das fileiras infantis do Lil Cine,
+ * de busca limpo, densidade das fileiras infantis do Droppi Cine,
  * estatisticas por perfil, compartilhamento saneado, colecoes
  * personalizadas e organizacao/pausa de downloads.
  *
@@ -383,7 +383,7 @@ final class Bloco3Core {
             if (b.length() > 0) b.append('\n');
             b.append(link);
         }
-        if (b.length() > 0) b.append("\nLil Hub");
+        if (b.length() > 0) b.append("\nDroppi");
         String out = b.toString().trim();
         return out.length() > 600
             ? out.substring(0, 600).trim() : out;
@@ -434,7 +434,7 @@ final class Bloco3Core {
         if (titles != null && titles.size() > shown)
             b.append("\n· e mais ")
                 .append(titles.size() - shown);
-        b.append("\nLil Hub");
+        b.append("\nDroppi");
         String out = b.toString();
         return out.length() > 1200
             ? out.substring(0, 1200).trim() : out;

@@ -8,14 +8,14 @@
    Sem DOM, sem rede e sem segredo. */
 (function (root) {
   const PATCH_NOTES = {
-    version: '2.0.86',
-    title: 'O que mudou no Lil Hub',
+    version: '2.0.100',
+    title: 'O que mudou no Droppi',
     subtitle: 'Novidades desta atualização',
     items: [
-      { icon: 'sync', title: 'Assistir juntos carrega nos dois', text: 'O filme só começa quando carregar em todos os aparelhos da sala, de preferência na mesma fonte. Se um travar carregando, os outros esperam e o app tenta outra fonte. Quem criou saiu do filme, fecha pra todo mundo.' },
-      { icon: 'tv', title: 'Modo TV no PC', text: 'Aperta uma seta ou usa um controle e a interface vira TV: navega com as setinhas, Enter seleciona e Esc volta. F9 liga e desliga.' },
-      { icon: 'check', title: 'Fechar encerra de vez', text: 'Fechou o player do filme, série ou anime, o som para na hora e o progresso fica salvo pra continuar depois.' },
-      { icon: 'sync', title: 'Última fonte primeiro e Trakt na conta', text: 'Ao abrir um título, o app tenta primeiro a última fonte que funcionou pra você. E o Trakt fica vinculado à sua conta e perfil: atualizar não desconecta mais.' },
+      { icon: 'film', title: 'Fontes de todos os addons', text: 'A busca não fecha mais só com o primeiro addon que responde: ela espera os outros trazerem as fontes deles, então filme e série mostram opções de vários addons, não só de um.' },
+      { icon: 'check', title: 'Carregamento sem travar', text: 'O carregamento só trava os cliques dentro do player em tela cheia. Fora dele, você continua navegando enquanto carrega.' },
+      { icon: 'check', title: 'Agora é Droppi', text: 'Novo nome e novo mascote: o polvo de óculos 3D. Sua conta, perfis, downloads e ajustes continuam os mesmos.' },
+      { icon: 'film', title: 'Fonte mais estável', text: 'Fonte que já está tocando não é trocada por uma pausa passageira: o app espera ela se recuperar antes de desistir.' },
     ],
   };
   const api = { PATCH_NOTES };

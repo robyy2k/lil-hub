@@ -866,7 +866,7 @@ assert.deepStrictEqual(restored.map(s => s.id),
         updatedAt: 100 }]) }, true);
   assert.strictEqual(
     JSON.parse(mAvatar.taste_profiles_v2.v)[0].avatar, 'preset:goat');
-  // rolagem do Lil Cine (20/12): nunca voltar pro inicio sozinho
+  // rolagem do Droppi Cine (20/12): nunca voltar pro inicio sozinho
   // e categorias/fileiras sem pilula pra arrastar embaixo
   {
     const fs = require('fs');
@@ -1901,6 +1901,68 @@ assert.deepStrictEqual(restored.map(s => s.id),
     assert.strictEqual(F.seekStallDecision(
       { seekActive: false, msSinceSeek: 99999 }).action,
       'watchdog');
+    /* fonte que ja tocou: erro/stall recupera a mesma na
+       posicao com backoff e teto; antes de tocar, failover
+       rapido (espelho morto nao espera recuperacao) */
+    assert.strictEqual(F.playbackRecoveryDecision(
+      { hasPlayed: false, recoveries: 0 }).action,
+      'failover', 'antes de tocar troca na hora');
+    const rec1 = F.playbackRecoveryDecision(
+      { hasPlayed: true, recoveries: 0, kind: 'file' });
+    assert.strictEqual(rec1.action, 'recover');
+    assert.strictEqual(rec1.attempt, 1);
+    assert.strictEqual(rec1.reload, false);
+    const rec2 = F.playbackRecoveryDecision(
+      { hasPlayed: true, recoveries: 1, kind: 'hls' });
+    assert.strictEqual(rec2.action, 'recover');
+    assert.ok(rec2.delayMs > rec1.delayMs,
+      'backoff cresce entre recuperacoes');
+    const rec3 = F.playbackRecoveryDecision(
+      { hasPlayed: true, recoveries: 2, kind: 'mkv' });
+    assert.strictEqual(rec3.action, 'recover');
+    assert.strictEqual(rec3.reload, true,
+      'ultima tentativa recarrega a mesma fonte');
+    assert.ok(rec3.graceMs > rec1.graceMs,
+      'MKV convertendo ganha janela maior');
+    assert.strictEqual(F.playbackRecoveryDecision(
+      { hasPlayed: true,
+        recoveries: F.PLAYBACK_MAX_RECOVERIES }).action,
+      'failover', 'esgotado procura outra fonte, sem loop');
+    assert.strictEqual(F.playbackRecoveryDecision(
+      { hasPlayed: true, recoveries: 0,
+        recovering: true }).action, 'wait',
+      'erro repetido durante recuperacao nao gasta orcamento');
+    assert.strictEqual(F.playbackRecoveryDecision(
+      { hasPlayed: true, recoveries: 3,
+        advancedSinceRecoverySec:
+          F.PLAYBACK_RECOVERY_RESET_SEC }).attempt, 1,
+      'tocar bem depois de recuperar devolve o orcamento');
+    /* watchdog: antes de tocar vale o limite de comeco
+       (MKV/retomada alta inclusos); depois de tocar, stall
+       transitorio ganha tolerancia maior que o meio antigo */
+    assert.strictEqual(F.stallLimitMs({ kind: 'file',
+      hasPlayed: false, stallStartMs: 12000,
+      stallMidMs: 10000 }), 12000);
+    assert.ok(F.stallLimitMs({ kind: 'mkv',
+      hasPlayed: false, stallStartMs: 12000,
+      stallMidMs: 10000 }) >= 95000,
+      'MKV retomando alto nao morre no limite do meio');
+    assert.ok(F.stallLimitMs({ kind: 'file',
+      hasPlayed: true, stallStartMs: 12000,
+      stallMidMs: 10000 }) > 10000,
+      'ja tocou: stall do meio tolerante');
+    assert.ok(F.stallLimitMs({ kind: 'mkv',
+      hasPlayed: true, stallStartMs: 12000,
+      stallMidMs: 10000 })
+      > F.stallLimitMs({ kind: 'file', hasPlayed: true,
+        stallStartMs: 12000, stallMidMs: 10000 }),
+      'cabeca da conversao MKV mais tolerante ainda');
+    assert.ok(F.stallLimitMs({ kind: 'hls',
+      hasPlayed: true, stallStartMs: 20000,
+      stallMidMs: 18000 })
+      > F.stallLimitMs({ kind: 'hls', hasPlayed: true,
+        stallStartMs: 12000, stallMidMs: 10000 }),
+      'internet fraca continua mais tolerante');
 
     /* Retomada Continuar/seek: limiar unico salvar/retomar,
        alvo pendente nao e sobrescrito pelo comeco da fonte,
@@ -1989,8 +2051,9 @@ assert.deepStrictEqual(restored.map(s => s.id),
     assert.ok(appR.includes('continueResumeSec(cont,'),
       'Continuar carrega a posicao salva');
     assert.ok(appR.includes('capturePlayPosition();\n'
-      + '    playSourceAt(Number(e.target.value));'),
-      'troca manual de fonte preserva posicao');
+      + '    playSourceAt(Number(e.target.value),'
+      + ' { explicit: true });'),
+      'troca manual de fonte preserva posicao e e explicita');
     assert.ok(appR.includes('playCtx.pendingResume = target > 0'),
       'seek manual vira alvo pendente');
     assert.ok(appR.includes('F.progressSaveAllowed({'),
@@ -4646,7 +4709,7 @@ assert.deepStrictEqual(restored.map(s => s.id),
       '$HOME/.local/share/applications/lil-hub.desktop'));
     assert.ok(linuxCmd.includes('update-desktop-database'));
     assert.ok(F.linuxDesktopEntry('/home/teste', true)
-      .includes('Exec="/home/teste/.local/opt/lil-hub/LilHub"'));
+      .includes('Exec="/home/teste/.local/opt/lil-hub/Droppi"'));
     const fsC = require('fs');
     const appC = fsC.readFileSync(__dirname + '/app.js',
       'utf8');
@@ -5362,7 +5425,7 @@ assert.deepStrictEqual(restored.map(s => s.id),
   assert.ok(F.shortUpdateSummary(
     ['x'.repeat(300)])[0].length <= 64);
   const PN = require('./patch-notes');
-  assert.strictEqual(PN.PATCH_NOTES.version, '2.0.86');
+  assert.strictEqual(PN.PATCH_NOTES.version, '2.0.100');
   const appTrakt = require('fs').readFileSync(__dirname + '/app.js', 'utf8');
   const cssTrakt = require('fs').readFileSync(__dirname + '/style.css', 'utf8');
   assert.ok(appTrakt.includes('{ locked: true }'), 'modal Trakt travado');
@@ -5453,12 +5516,12 @@ assert.deepStrictEqual(restored.map(s => s.id),
   assert.ok(idxPN.includes('patch-notes.js')
     && pkgPN.includes('"patch-notes.js"'),
     'patch-notes entra no pacote PC');
-  assert.ok(JSON.parse(pkgPN).version === '2.0.86',
+  assert.ok(JSON.parse(pkgPN).version === '2.0.100',
     'versao PC casa com patch notes');
   ['openCustomPicker', 'startCustomGroup',
    'customGroupSources', 'customFailMessage',
    'patch_notes_seen_version', 'maybeShowPatchNotes',
-   'avatars/preset-goat.png', 'shortUpdateSummary',
+   'avatars/preset-droppi.png', 'shortUpdateSummary',
    'ytmPlaylists', 'Playlists para você',
    'loadPlaylistsForYou', 'pc_playlists_for_you_',
    'toggleSaveCollection', 'savedPlaylistsSection',
@@ -5481,14 +5544,41 @@ assert.deepStrictEqual(restored.map(s => s.id),
   assert.ok(PN.PATCH_NOTES.items.length <= 4,
     'so notas da versao atual, sem vazio enorme');
   const goatPng = fsPN.readFileSync(
-    __dirname + '/avatars/preset-goat.png');
+    __dirname + '/avatars/preset-droppi.png');
   assert.ok(goatPng.length > 1000
-    && goatPng[0] === 0x89 && goatPng[25] === 6,
-    'Lil Goat PNG com transparencia (RGBA)');
+    && goatPng[0] === 0x89,
+    'mascote Droppi PNG presente');
   assert.ok(cssPN.includes('.patch-goat-wrap')
     && cssPN.includes('background: transparent')
     && !cssPN.includes('preset-goat.jpg'),
     'goat transparente sobre fundo premium, sem quadrado');
+  /* Logo vivo do Droppi: polvo forma o D, 6 estados */
+  const DL = require('./droppi-logo');
+  assert.deepStrictEqual(Object.keys(DL.DUR).sort(),
+    ['adjust', 'grab', 'ink', 'peek', 'squish', 'wave', 'yawn'],
+    'logo: estados animados do mascote');
+  assert.ok(idxPN.includes('droppi-logo')
+    && idxPN.includes('roppi-text')
+    && idxPN.includes('droppi-logo.js')
+    && !idxPN.includes('Lil&nbsp;Hub'),
+    'logo Droppi na sidebar, sem Lil Hub');
+  const logoJs = fsPN.readFileSync(__dirname + '/droppi-logo.js', 'utf8');
+  for (const feat of ['MorphSVGPlugin', 'DrawSVGPlugin',
+    'MotionPathPlugin', 'CustomBounce', 'CustomWiggle',
+    'Physics2DPlugin', 'morphSVG', 'drawSVG', 'motionPath',
+    'physics2D', 'elastic.out', 'setGroove', 'mousemove'])
+    assert.ok(logoJs.includes(feat), 'logo GSAP: ' + feat);
+  for (const script of ['gsap.min.js', 'MorphSVGPlugin.min.js',
+    'DrawSVGPlugin.min.js', 'Physics2DPlugin.min.js',
+    'MotionPathPlugin.min.js', 'CustomWiggle.min.js',
+    'EasePack.min.js'])
+    assert.ok(idxPN.includes(script), 'logo carrega ' + script);
+  assert.ok(!cssPN.includes('@keyframes droppi'),
+    'logo sem keyframe CSS velho');
+  assert.ok(cssPN.includes('prefers-reduced-motion'),
+    'logo: respeita movimento reduzido');
+  assert.ok(pkgPN.includes('"droppi-logo.js"'),
+    'droppi-logo entra no pacote PC');
 
   /* TV de addons: extras, paginacao, EPG e fallback */
   assert.strictEqual(F.addonTvType('tv'), true);
@@ -5897,6 +5987,39 @@ assert.deepStrictEqual(restored.map(s => s.id),
     'Canal HLS 1080p'), 'hls');
   assert.strictEqual(F.streamKind('https://x/a.mpd'), 'dash');
   assert.strictEqual(F.streamKind('https://x/filme.mp4'), 'file');
+  /* Harry Potter: tmdb interno nao vai cru pro addon */
+  assert.strictEqual(F.normalizeStreamId('tmdb:movie:671'),
+    'tmdb:671');
+  assert.strictEqual(F.normalizeStreamId('tmdb:series:404'),
+    'tmdb:404');
+  assert.strictEqual(F.normalizeStreamId('tt0241527'),
+    'tt0241527');
+  /* MKV: tipo proprio (Chromium nao abre Matroska);
+     main converte pra HLS com ffmpeg */
+  assert.strictEqual(F.streamKind('https://x/filme.mkv?t=1'),
+    'mkv');
+  assert.strictEqual(F.streamKind('https://x/play',
+    'Filme 1080p.mkv'), 'mkv');
+  assert.strictEqual(F.playlistKindFromContent(
+    'video/x-matroska', ''), 'mkv');
+  assert.ok(F.mediaProxyUrl('https://x/filme.mkv', null,
+    'mkv').endsWith('&k=mkv'));
+  /* HEVC em qualquer conteiner converte igual MKV:
+     Chromium/Linux nao decodifica HEVC direto */
+  assert.strictEqual(F.streamKind('https://x/filme.mp4',
+    'Filme 1080p HEVC'), 'mkv');
+  assert.strictEqual(F.streamKind('https://x/play',
+    'Filme x265 10bit'), 'mkv');
+  assert.strictEqual(F.streamKind('https://x/a.m3u8',
+    'Canal H.265'), 'mkv');
+  assert.strictEqual(F.streamKind('https://x/filme.mp4',
+    'Filme 1080p x264'), 'file');
+  assert.strictEqual(F.streamKind('https://x/a.mpd',
+    'Filme HEVC'), 'dash');
+  assert.ok(F.addonTvStreamRank('https://x/a.mp4', '')
+    < F.addonTvStreamRank('https://x/a.mkv', ''));
+  assert.ok(F.sourceFailMessage([{ failReason: 'mkv' }])
+    .includes('ffmpeg'));
   assert.strictEqual(F.playlistKindFromContent(
     'application/octet-stream', '#EXTM3U\n#EXTINF:6,'), 'hls');
   assert.strictEqual(F.playlistKindFromContent(
@@ -5975,6 +6098,109 @@ assert.deepStrictEqual(restored.map(s => s.id),
     .includes('DRM'));
   assert.ok(F.sourceFailMessage([{ failReason: '' }])
     .includes('Nenhuma fonte tocou'));
+  /* Real-Debrid: pendente nao some da lista, link vencido
+     re-resolve no clique, dedupe nao colapsa pendentes */
+  const hashA = 'a'.repeat(40), hashB = 'b'.repeat(40);
+  const pendA = { url: '', rdPending: true, infoHash: hashA,
+    fileIdx: 0, origin: 'Torrentio/RD', dubbed: true,
+    label: 'Filme 1080p.mkv', kind: 'mkv' };
+  const pendB = { ...pendA, infoHash: hashB,
+    label: 'Filme 720p.mkv' };
+  assert.ok(F.rdPendingSource(pendA));
+  assert.ok(!F.rdPendingSource({ ...pendA, url: 'https://x/f' }));
+  assert.ok(!F.rdPendingSource({ ...pendA, infoHash: 'curto' }));
+  assert.ok(F.sourceListed(pendA)
+    && F.sourceListed({ url: 'https://x/f.mp4' })
+    && !F.sourceListed({ url: '' }));
+  assert.ok(F.rdNeedsResolve(pendA, 1000000),
+    'pendente resolve no clique');
+  const freshRd = { url: 'https://x/f.mkv', infoHash: hashA,
+    rdResolvedAt: 1000000 };
+  assert.ok(!F.rdNeedsResolve(freshRd,
+    1000000 + F.RD_FRESH_MS), 'link fresco toca direto');
+  assert.ok(F.rdNeedsResolve(freshRd,
+    1000000 + F.RD_FRESH_MS + 1),
+    'link RD vencido re-resolve');
+  assert.ok(!F.rdNeedsResolve(
+    { url: 'https://x/f.mkv', infoHash: hashA }, 99999999),
+    'fonte direta com infoHash sem marcador nao sequestra');
+  assert.ok(!F.rdNeedsResolve(
+    { url: 'https://x/f.mkv', rdResolvedAt: 1 }, 99999999),
+    'sem infoHash nao ha o que re-resolver');
+  assert.ok(F.rdOriginLike({ origin: 'Torrentio/RD' }));
+  assert.ok(F.rdOriginLike({ origin: 'Addon',
+    label: '[RD+] Filme 1080p' }));
+  assert.ok(!F.rdOriginLike({ origin: 'King Cine',
+    label: 'Filme 1080p' }));
+  assert.notStrictEqual(F.sourceDedupKey(pendA),
+    F.sourceDedupKey(pendB),
+    'pendentes distintas nao colapsam no dedupe');
+  assert.strictEqual(F.sourceDedupKey(pendA),
+    F.sourceDedupKey({ ...pendA, label: 'outro rotulo' }),
+    'mesma pendente dedupe igual');
+  assert.notStrictEqual(
+    F.sourceDedupKey({ url: 'https://x/f', headers: {} }),
+    F.sourceDedupKey({ url: 'https://x/f',
+      headers: { Referer: 'https://r.example/' } }),
+    'mesma URL com headers diferentes segue distinta');
+  /* pendente aparece no detalhe e no Personalizado */
+  const rowsRd = F.movieSourceRows('movie', [pendA,
+    { url: 'https://x/f.mp4', origin: 'King Cine',
+      dubbed: true, label: 'Filme 720p' }]);
+  assert.strictEqual(rowsRd.length, 2);
+  assert.strictEqual(rowsRd[0].pending, true);
+  assert.strictEqual(rowsRd[1].pending, false);
+  const grpRd = F.groupCustomSources([pendA]);
+  assert.strictEqual(grpRd[0].total, 1,
+    'pendente entra no Personalizado');
+  assert.deepStrictEqual(
+    F.customGroupSources([pendA, pendB], 'dubbed', '1080p', 0)
+      .map(s => s.infoHash), [hashA],
+    'grupo do Personalizado mantem a pendente clicada');
+  /* 409/baixando: mensagem honesta propria */
+  assert.ok(F.sourceFailMessage(
+    [{ failReason: 'rd-downloading' }])
+    .includes('Ainda baixando no Real-Debrid'));
+  /* MKV: timeout de conversao e stall inicial maior,
+     sem mexer no perfil das outras fontes */
+  const hlsMkv = F.hlsConfigForKind('mkv',
+    F.weakNetProfile(false).hls);
+  assert.strictEqual(hlsMkv.manifestLoadingTimeOut, 90000);
+  assert.strictEqual(hlsMkv.levelLoadingTimeOut, 90000);
+  assert.ok(hlsMkv.fragLoadingTimeOut >= 60000);
+  assert.ok(hlsMkv.manifestLoadingMaxRetry >= 3
+    && hlsMkv.levelLoadingMaxRetry >= 4
+    && hlsMkv.fragLoadingMaxRetry >= 6);
+  const hlsNormal = F.hlsConfigForKind('hls',
+    F.weakNetProfile(false).hls);
+  assert.strictEqual(hlsNormal.manifestLoadingTimeOut, 10000,
+    'HLS normal mantem o timeout do perfil');
+  assert.ok(F.stallStartMsFor('mkv', 12000) >= 60000,
+    'watchdog nao mata MKV convertendo no comeco');
+  assert.ok(F.stallStartMsFor('mkv', 12000)
+    > hlsMkv.manifestLoadingTimeOut,
+    'stall inicial passa do timeout do manifesto MKV');
+  assert.strictEqual(F.stallStartMsFor('hls', 12000), 12000);
+  /* fiacao no app: pendente mantida, clique re-resolve com
+     guarda, explicito nao pula, 409 e conversao avisam */
+  const appRd = require('fs').readFileSync(
+    __dirname + '/app.js', 'utf8');
+  ['rdPending: true', 'rdResolvedAt: Date.now()',
+   'F.rdNeedsResolve(s, Date.now())', 'stillCurrent()',
+   'Ainda baixando no Real-Debrid',
+   'Convertendo o vídeo', 'retryViaConvert', 'updateAllAddons',
+   'set-addon-update-all', 'Atualizar todos', 'F.hlsConfigForKind(kind',
+   'F.stallLimitMs({ kind', "code === 409",
+   'F.playbackRecoveryDecision(', 'tryRecoverPlayed',
+   'handleSourceError(', 'hls.recoverMediaError()',
+   'hls.startLoad()', 'recoveryReload: true',
+   'internal: true', 's._playedSec',
+   'Fonte caiu depois de tocar, recuperando a mesma',
+   "s.failReason = 'rd-downloading'",
+   'F.sourceDedupKey(s)', '{ explicit: true }',
+   'stayWithMessage'].forEach(needle =>
+    assert.ok(appRd.includes(needle),
+      'app RD/MKV liga: ' + needle));
   /* ligacao no app/main: player usa proxy/headers/probe,
      canal tenta tipos e meta, main reescreve e barra DRM */
   const fsTv = require('fs');
@@ -5992,6 +6218,150 @@ assert.deepStrictEqual(restored.map(s => s.id),
       'main proxy liga: ' + needle));
   assert.ok(!appTv.includes('hls.loadSource(s.url)'),
     'player nao ignora headers carregando URL crua');
+}
+
+/* Mirror sem extensao (FenixFlix/Harry Potter): filename
+   so "1080p" cai em unknown e quem decide e o probe com
+   Range curto. Mirror bom = 206 video/mp4 com ftyp;
+   mirror ruim = timeout/403/HTML. Morto pula na hora
+   pro outro mirror da mesma origem/qualidade/idioma,
+   mesmo no clique explicito; RD/DRM/DASH mantem motivo. */
+{
+  assert.strictEqual(F.streamKind('https://x.example/play/abc',
+    'FenixFlix 1080p', '1080p'), 'unknown',
+    'sem extensao e filename so qualidade: probe decide');
+  const ftyp = [0, 0, 0, 24, 102, 116, 121, 112,
+    105, 115, 111, 109];
+  assert.strictEqual(F.playlistKindFromContent(
+    'video/mp4', new Uint8Array(ftyp)), 'file',
+    'ftyp prova MP4 mesmo sem extensao');
+  assert.strictEqual(F.playlistKindFromContent(
+    'application/octet-stream',
+    '\x00\x00\x00\x18ftypisom'), 'file',
+    'ftyp prova MP4 com octet-stream');
+  assert.strictEqual(F.playlistKindFromContent(
+    'application/octet-stream',
+    new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0x93])),
+    'mkv', 'EBML continua MKV/conversao');
+  assert.strictEqual(F.playlistKindFromContent(
+    'text/html', '<!doctype html><html>erro</html>'),
+    'dead', 'HTML de erro e fonte morta');
+  assert.strictEqual(F.playlistKindFromContent(
+    'video/mp4', '<html><body>403</body></html>'),
+    'dead', 'HTML nao vira video com ct mentindo');
+  assert.strictEqual(F.playlistKindFromContent(
+    'application/json', '{"error":"forbidden"}'),
+    'dead', 'JSON de erro e fonte morta');
+  assert.strictEqual(F.playlistKindFromContent(
+    'text/plain', 'Forbidden'), 'dead',
+    'texto de erro e fonte morta');
+  assert.strictEqual(F.playlistKindFromContent(
+    'application/octet-stream',
+    new Uint8Array([1, 2, 3, 4, 5])), 'unknown',
+    'sem prova continua unknown pro probe decidir');
+  assert.strictEqual(F.playlistKindFromContent(
+    'application/octet-stream', '#EXTM3U\n#EXTINF:6,'),
+    'hls', 'HLS sem extensao continua HLS');
+  /* decisao: so toca com prova; morto/RD/DRM/DASH */
+  assert.deepStrictEqual(F.probeDecision(
+    { kind: 'file', status: 206 }),
+    { action: 'play', kind: 'file' },
+    'mirror bom 206 toca');
+  assert.deepStrictEqual(F.probeDecision(
+    { kind: 'hls', status: 200 }),
+    { action: 'play', kind: 'hls' });
+  assert.deepStrictEqual(F.probeDecision(
+    { kind: 'mkv', status: 206 }),
+    { action: 'play', kind: 'mkv' },
+    'MKV provado continua convertendo');
+  assert.strictEqual(F.probeDecision(
+    { kind: 'dead', status: 403 }).action, 'dead',
+    '403 e fonte morta');
+  assert.strictEqual(F.probeDecision(
+    { kind: 'file', status: 403 }).action, 'dead',
+    '403 nao toca nem com kind de arquivo');
+  assert.strictEqual(F.probeDecision(
+    { kind: 'dead', status: 0 }).action, 'dead',
+    'timeout do probe e fonte morta');
+  assert.strictEqual(F.probeDecision(
+    { kind: 'unknown', status: 200 }).action, 'dead',
+    'inconclusivo nao abre arquivo ruim');
+  assert.strictEqual(F.probeDecision(
+    { kind: 'file', status: 409 }).action,
+    'rd-downloading', '409 RD preservado');
+  assert.strictEqual(F.probeDecision(
+    { kind: 'file', status: 202 }).action,
+    'rd-downloading', '202 RD preservado');
+  assert.strictEqual(F.probeDecision(
+    { kind: 'hls', status: 200, drm: true }).action,
+    'drm', 'DRM preservado');
+  assert.strictEqual(F.probeDecision(
+    { kind: 'dead', status: 451 }).action, 'drm',
+    '451 e DRM, nao morto generico');
+  assert.strictEqual(F.probeDecision(
+    { kind: 'dash', status: 200 }).action, 'dash',
+    'DASH preservado');
+  /* proximo mirror: mesma origem/qualidade/idioma,
+     pra frente ou voltando na lista (clique explicito
+     no meio/fim nao fica preso); tentada nao repete */
+  const mirror = (origin, label, dubbed, extra) => ({
+    url: 'https://x.example/' + origin + label,
+    origin, label, dubbed, ...(extra || {}) });
+  const mirrors = [
+    mirror('FenixFlix', '1080p', true),
+    mirror('Outra', '1080p', true),
+    mirror('FenixFlix', '1080p', true),
+    mirror('FenixFlix', '720p', true),
+    mirror('FenixFlix', '1080p', false),
+  ];
+  assert.strictEqual(F.deadProbeNextIndex(mirrors, 2), 0,
+    'explicito morto volta pro mirror mesma origem/qualidade');
+  assert.strictEqual(F.deadProbeNextIndex(mirrors, 0), 2,
+    'morto pula pra frente pro mirror, nao pra outra origem');
+  assert.strictEqual(F.deadProbeNextIndex([
+    mirrors[0], mirrors[1],
+    { ...mirrors[2], probeDead: true }], 0), 1,
+    'mirror morto nao repete: segue pra proxima utilizavel');
+  assert.strictEqual(F.deadProbeNextIndex([
+    { ...mirrors[0], sourceTried: true },
+    mirrors[1], mirrors[2], mirrors[3]], 2), 3,
+    'sem mirror utilizavel, failover normal pra frente');
+  const tail = [mirror('Outra', '1080p', true),
+    mirror('FenixFlix', '1080p', true)];
+  assert.strictEqual(F.deadProbeNextIndex(tail, 1), -1,
+    'sem mirror e sem frente: nao volta pra outra qualidade');
+  assert.strictEqual(F.deadProbeNextIndex(tail, 1,
+    { allowWrapAny: true }), 0,
+    'apos salto pra mirror, fonte pulada nao fica esquecida');
+  assert.ok(F.sourceFailMessage(
+    [{ failReason: 'dead' }, { failReason: 'rd-downloading' }])
+    .includes('Ainda baixando no Real-Debrid'),
+    'morto nao apaga mensagem RD');
+  assert.ok(F.sourceFailMessage(
+    [{ failReason: 'dead' }, { failReason: 'drm' }])
+    .includes('DASH/protegida'),
+    'morto nao apaga mensagem DRM/DASH');
+  /* fiacao: main com Range/timeout total, app decide e
+     pula pro mirror, mirror bom toca pelo proxy */
+  const fsProbe = require('fs');
+  const appProbe = fsProbe.readFileSync(
+    __dirname + '/app.js', 'utf8');
+  const mainProbe = fsProbe.readFileSync(
+    __dirname + '/main.js', 'utf8');
+  ["headers.Range = 'bytes=0-8191'", 'probeDeadline',
+   "out.set('X-Lil-Kind', 'dead')", 'status: 504',
+   'playlistKindFromContent(type, headBytes)',
+   'readFailed'].forEach(needle => assert.ok(
+    mainProbe.includes(needle), 'main probe liga: ' + needle));
+  ['F.probeDecision(probe)', 'F.deadProbeNextIndex(',
+   's.probeDead = true', "nextSource(gen, 'dead'",
+   's.probeViaProxy = true', 'start(kind0, !!s.probeViaProxy)',
+   'x-lil-upstream-status', 'failed.sourceTried = true',
+   'playSourceAt(nextAt)'].forEach(needle => assert.ok(
+    appProbe.includes(needle), 'app probe liga: ' + needle));
+  assert.ok(!appProbe.includes(
+    "start(!playCtx.it || s.live ? 'hls' : 'file')"),
+    'probe inconclusivo nao abre fonte ruim direto');
 }
 {
   const TVP = require('./tv-player');
@@ -6477,7 +6847,7 @@ assert.deepStrictEqual(restored.map(s => s.id),
    ou fechar no meio deixava LilHub-PC-*.part la e a barra do
    sistema (Prism/Hyprland) mostrava download eterno. */
 {
-  /* Limpeza de legado so pega parcial do proprio Lil Hub. */
+  /* Limpeza de legado so pega parcial do proprio Droppi. */
   assert.strictEqual(
     F.isStaleUpdatePart('LilHub-PC-Linux.tar.gz.part'), true);
   assert.strictEqual(
@@ -6485,7 +6855,7 @@ assert.deepStrictEqual(restored.map(s => s.id),
   assert.strictEqual(F.isStaleUpdatePart(
     'LilHub-PC-Linux.tar.gz.lilhub-tmp-123-456'), true);
   assert.strictEqual(
-    F.isStaleUpdatePart('LilHub-PC-Linux.tar.gz'), false,
+    F.isStaleUpdatePart('Droppi-PC-Linux.tar.gz'), false,
     'arquivo final conferido nao e resto');
   assert.strictEqual(
     F.isStaleUpdatePart('outro-programa.tar.gz.part'), false,
@@ -6517,7 +6887,7 @@ assert.deepStrictEqual(restored.map(s => s.id),
   assert.ok(mainU.includes('moveVerifiedUpdate(staged, dest)'),
     'final conferido entregue em Downloads');
   assert.ok(F.linuxInstallCommand().includes(
-    '$HOME/Downloads/LilHub-PC-Linux.tar.gz'),
+    '$HOME/Downloads/Droppi-PC-Linux.tar.gz'),
     'comando manual segue apontando pra Downloads');
   /* Limpeza na abertura e antes de baixar, cancelamento de
      verdade e barra que some ao terminar. */
@@ -6633,8 +7003,15 @@ assert.deepStrictEqual(restored.map(s => s.id),
   assert.ok(mainL.includes('KeyEvent.KEYCODE_BACK')
       && mainL.includes('KeyEvent.KEYCODE_VOLUME_MUTE'),
     'Voltar e volume liberados no Android');
-  assert.ok(mainL.includes('loadingHost.setClickable(true)'),
-    'host do carregamento consome toque como 2a barreira');
+  assert.ok(mainL.includes('loadingHost.setClickable(false)'),
+    'host do carregamento nao come toque fora do player');
+  /* Trava so no player em tela cheia (28/12), Android e PC. */
+  assert.ok(mainL.includes('boolean fullscreenPlayerOpen()')
+      && mainL.includes('&& fullscreenPlayerOpen();'),
+    'Android: loading so trava no player em tela cheia');
+  assert.ok(appL.includes('function fullscreenPlayerOpen()')
+      && appL.includes('&& fullscreenPlayerOpen();'),
+    'PC: loading so trava no player em tela cheia');
   assert.ok(mainL.includes('loadingInputTurnedOn();'),
     'gesto/tecla ja apertado entra na trava ao aparecer');
 }

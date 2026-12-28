@@ -39,7 +39,7 @@ function friendlyError(body, code) {
   if (msg.includes('INVALID_IDP_RESPONSE')
       || msg.includes('INVALID_CREDENTIAL')
       || msg.includes('MISSING_OR_INVALID_NONCE'))
-    return 'O Google não confirmou este login no Lil Hub. '
+    return 'O Google não confirmou este login no Droppi. '
       + 'Tente de novo; se repetir, entre com e-mail.';
   if (msg.includes('UNAUTHORIZED_DOMAIN'))
     return 'Este jeito de entrar ainda não está liberado. '
@@ -100,7 +100,7 @@ class Firebase {
   }
   /* Cliente OAuth Desktop (app instalado) publico, sem
      segredo: campo googleDesktopClientId da configuracao.
-     Cliente "Lil Hub PC" criado no projeto lil-hub em
+     Cliente "Droppi PC" criado no projeto lil-hub em
      21/12/2026 e ja nos Allowed client IDs do Firebase;
      auth-broker publicado e testado em 21/12/2026, ligado
      nas configs locais (googleAuthBrokerUrl +
@@ -319,10 +319,10 @@ class Firebase {
             'Content-Security-Policy': "default-src 'none'",
           });
           res.end('<!DOCTYPE html><html lang="pt-BR"><head>'
-            + '<meta charset="utf-8"><title>Lil Hub</title>'
+            + '<meta charset="utf-8"><title>Droppi</title>'
             + '</head><body style="font-family:sans-serif;'
             + 'background:#0b0b10;color:#fff;text-align:center;'
-            + 'padding:48px"><h1>Lil Hub</h1><p>' + text
+            + 'padding:48px"><h1>Droppi</h1><p>' + text
             + '</p></body></html>');
         };
         try {
@@ -341,7 +341,7 @@ class Firebase {
           const a = Buffer.from(got), b = Buffer.from(state);
           if (a.length !== b.length
               || !crypto.timingSafeEqual(a, b)) {
-            reply(400, 'Login nao confirmado. Volte ao Lil Hub '
+            reply(400, 'Login nao confirmado. Volte ao Droppi '
               + 'e tente de novo.');
             fail(new Error('Login com Google não confirmado. '
               + 'Tente de novo.'));
@@ -349,20 +349,20 @@ class Firebase {
           }
           if (u.searchParams.get('error')) {
             reply(200, 'Login cancelado. Pode fechar esta aba '
-              + 'e voltar ao Lil Hub.');
+              + 'e voltar ao Droppi.');
             fail(new Error('Login cancelado.'));
             return;
           }
           const authCode = u.searchParams.get('code') || '';
           if (!authCode) {
-            reply(400, 'Login nao concluido. Volte ao Lil Hub '
+            reply(400, 'Login nao concluido. Volte ao Droppi '
               + 'e tente de novo.');
             fail(new Error('Não consegui entrar com Google. '
               + 'Tente de novo.'));
             return;
           }
           reply(200, 'Pronto. Pode fechar esta aba e voltar '
-            + 'ao Lil Hub.');
+            + 'ao Droppi.');
           ok(authCode);
         } catch (e) {
           reply(400, 'Login nao concluido.');

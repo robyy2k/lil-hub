@@ -810,7 +810,7 @@ class PtMeta {
         if (it.rating > 0)
             s.append("Nota ").append(String.format(Locale.US, "%.1f",
                 it.rating).replace('.', ',')).append(" no catálogo. ");
-        s.append("Disponível dublado e legendado no Lil Cine.");
+        s.append("Disponível dublado e legendado no Droppi Cine.");
         return s.toString();
     }
 

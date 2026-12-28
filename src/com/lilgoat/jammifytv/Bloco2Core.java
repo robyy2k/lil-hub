@@ -43,7 +43,7 @@ final class Bloco2Core {
         "hero", "atalhos", "fixos", "continuar", "recentes",
         "tvfav", "historico", "busca"};
     static final String[] SECTION_LABELS = {
-        "Destaque do Lil Cine", "Atalhos principais",
+        "Destaque do Droppi Cine", "Atalhos principais",
         "Atalhos fixados", "Continuar assistindo",
         "Ouvido recentemente", "Canais favoritos",
         "Histórico", "Busca rápida"};
@@ -54,7 +54,7 @@ final class Bloco2Core {
         "music", "lilcine", "tv", "radio", "library",
         "search", "history", "settings"};
     static final String[] PIN_LABELS = {
-        "Música", "Lil Cine", "TV ao vivo", "Rádio",
+        "Música", "Droppi Cine", "TV ao vivo", "Rádio",
         "Biblioteca", "Buscar", "Histórico", "Ajustes"};
     static final int MAX_PINS = 6;
 
@@ -240,7 +240,7 @@ final class Bloco2Core {
 
     /**
      * Canal pode aparecer no perfil infantil? Lado seguro,
-     * igual musica/Lil Cine: precisa de sinal infantil
+     * igual musica/Droppi Cine: precisa de sinal infantil
      * conhecido no nome ou na categoria (infantil, kids,
      * desenho, cartoon, gloob, nick jr...) e nenhum sinal
      * adulto forte. Canal aberto de familia (Globo, SBT)
