@@ -1,6 +1,6 @@
 # Droppi
 
-> Antes Lil Hub. Rebrand em 28/12/2026: Android v2.37.117, PC v2.0.94, mascote polvo de óculos 3D. Pacotes, assinatura, conta e dados mantidos para atualizar por cima. Assets de release saem com nome Droppi e cópia com nome antigo na transição, para o atualizador das versões antigas continuar achando o arquivo. O slug do repositório segue lil-hub por enquanto: renomear quebraria o site de download no GitHub Pages (URL de projeto não redireciona).
+> Antes Lil Hub. Rebrand em 28/12/2026: Android v2.37.117, PC v2.0.94, mascote polvo de óculos 3D. Pacotes, assinatura, conta e dados mantidos para atualizar por cima. Assets de release saem com nome Droppi e cópia com nome antigo na transição, para o atualizador das versões antigas continuar achando o arquivo. Em 01/01/2027 o Roberth pediu renomear também o repositório para droppi e atualizar o site: textos e links do site já preparados localmente apontando para robyy2k/droppi e assets Droppi-*. Atenção: URL de projeto do GitHub Pages não redireciona, o site passa a viver em robyy2k.github.io/droppi e links antigos do Pages param de abrir; links do github.com e de release redirecionam após o rename. Assets com nome antigo LilHub-* continuam publicados como cópia para o atualizador das versões antigas.
 
 App Android nativo (Java puro) de música, rádio, TV ao vivo e catálogo
 de filmes/séries/anime, em duas versões do mesmo código: **TV/projetor**
