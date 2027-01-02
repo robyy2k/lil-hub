@@ -1,6 +1,6 @@
-# Site do Lil Hub
+# Site do Droppi
 
-Página pública de download do Lil Hub (GitHub Pages, pasta `docs/` da branch `main`).
+Página pública de download do Droppi (GitHub Pages, pasta `docs/` da branch `main`).
 
 - `index.html` — página única gerada, sem dependências externas; as imagens vão
   embutidas e otimizadas para o site abrir rápido em qualquer conexão.
